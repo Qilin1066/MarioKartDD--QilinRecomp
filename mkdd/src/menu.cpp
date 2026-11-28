@@ -21,6 +21,7 @@
 #include "video.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 
 #ifndef MKDD_VERSION
@@ -136,7 +137,7 @@ bool Menu::take_controls_changed() {
 
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", settings_file(folder_).string().c_str());
+    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
 }
 
 bool Menu::handle(const void* event) {
@@ -389,7 +390,7 @@ void Menu::finish_capture() {
     tar.add(name + "/info.txt", info.data(), info.size());
     const bool ok = tar.close();
     frames_.clear();
-    banner_ = ok ? "Captured for a report: " + file.string() : "The capture couldn't be written to " + file.string();
+    banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
     banner_until_ = SDL_GetTicks() + kBannerMs;
     qilin::rt::log("%s", banner_.c_str());
 }
@@ -908,8 +909,8 @@ void Menu::game_page() {
                        MKDD_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT). SMAA (MIT, Jimenez et al.). "
                        "AMD FidelityFX FSR 1 (MIT).");
-    ImGui::TextWrapped("Settings file: %s", settings_file(folder_).string().c_str());
-    ImGui::TextWrapped("Saves, captures and the pipeline cache: %s", folder_.string().c_str());
+    ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
+    ImGui::TextWrapped("Saves, captures and the pipeline cache: %s", qilin::utf8_path(folder_).c_str());
 }
 
 }  // namespace mkdd
