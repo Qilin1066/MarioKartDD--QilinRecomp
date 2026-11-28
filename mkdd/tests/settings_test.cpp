@@ -346,7 +346,9 @@ int main() {
     }
     {
         // The data folder's file: written with the defaults, then kept.
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "mkdd_settings_test";
+        // (Named outside the code page, as a Japanese or accented user name makes
+        // %LOCALAPPDATA%; this test has no UTF-8 manifest.)
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / u8"mkdd_settings_test_設定_Ærø";
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
         const mkdd::Settings s = mkdd::load_settings(dir);
