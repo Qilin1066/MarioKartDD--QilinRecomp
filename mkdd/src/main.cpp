@@ -52,6 +52,8 @@
 #include "save_history.hpp"
 #include "build.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 #include "recorder.hpp"
@@ -350,8 +352,8 @@ int main(int argc, char** argv) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         std::filesystem::rename(log, dir / "mkdd.old.log", ec);
-        static const std::string log_path = log.string();
-        if (std::FILE* f = std::fopen(log_path.c_str(), "w")) {
+        static const std::string log_path = qilin::utf8_path(log);
+        if (std::FILE* f = qilin::rt::open_file(log, "w")) {
             rt::set_log_file(f);  // open until the process ends
             rt::set_log_path(log_path.c_str());
         } else {

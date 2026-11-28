@@ -10,6 +10,7 @@
 #include <system_error>
 
 #include "qilin/host/pad.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 
@@ -675,11 +676,7 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     std::filesystem::path tmp = file;
     tmp += ".tmp";  // (not through string(): a name outside the code page would throw there without the manifest)
     // Flush and close before replacement; either failure leaves the old file intact.
-#if defined(_WIN32)
-    FILE* out = _wfopen(tmp.c_str(), L"wb");
-#else
-    FILE* out = std::fopen(tmp.c_str(), "wb");
-#endif
+    FILE* out = qilin::rt::open_file(tmp, "wb");
     if (!out) return false;
     const std::string text = settings_text(s);
     bool ok = std::fwrite(text.data(), 1, text.size(), out) == text.size();
@@ -711,7 +708,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         Settings s;
         std::string error;
         if (parse_settings(text, s, error)) {
-            qilin::rt::log("settings: read %s", file.string().c_str());
+            qilin::rt::log("settings: read %s", qilin::utf8_path(file).c_str());
             return s;
         }
         // A mistake in the file (an edit, a setting from another version) needn't stop the game: the
@@ -723,9 +720,9 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         bad += ".bad";
         std::error_code ec;
         std::filesystem::copy_file(file, bad, std::filesystem::copy_options::overwrite_existing, ec);
-        for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", file.string().c_str(), e.c_str());
+        for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), e.c_str());
         const bool kept = !ec && save_settings(folder, s);
-        qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", file.string().c_str(),
+        qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", qilin::utf8_path(file).c_str(),
                        kept ? " (the file as it was is mkdd.ini.bad; the rest is kept)" : "");
         if (problems) {
             problems->push_back("mkdd.ini: " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
@@ -737,14 +734,14 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     }
     std::error_code read_ec;
     if (std::filesystem::exists(file, read_ec) || read_ec)
-        qilin::rt::fatal(nullptr, "cannot read %s (the existing settings have been kept)", file.string().c_str());
+        qilin::rt::fatal(nullptr, "cannot read %s (the existing settings have been kept)", qilin::utf8_path(file).c_str());
     const Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
     if (!save_settings(folder, s))
         qilin::rt::log("settings: %s can't be written (a read-only or full folder?): playing with the defaults, and changes "
-                       "made in the menu won't be kept", file.string().c_str());
+                       "made in the menu won't be kept", qilin::utf8_path(file).c_str());
     else
-        qilin::rt::log("settings: wrote the defaults to %s", file.string().c_str());
+        qilin::rt::log("settings: wrote the defaults to %s", qilin::utf8_path(file).c_str());
     return s;
 }
 

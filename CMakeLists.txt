@@ -277,7 +277,7 @@ if(QILIN_HOST)
 
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
                 host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp)
-    target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES})
+    target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES} runtime/include)  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
     # Vulkan structures are written {sType} with the rest zeroed: that's the idiom, not a mistake.
     # (On the sources, so it comes after -Wextra on the command line.)
@@ -294,6 +294,12 @@ if(QILIN_HOST)
     target_link_libraries(qilin_vktest PRIVATE qilin_host qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
+
+    # The data folder from MKDD_SAVE_DIR named in Japanese and with accents, with
+    # no UTF-8 manifest: created where it says, a file written and read back there.
+    add_executable(qilin_paths_test host/tests/paths_test.cpp)
+    target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
+    add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
 
     # A controller reaches the game (SDL's virtual gamepad). Needs a window:
     # skips where there's no display, as on CI runners.
