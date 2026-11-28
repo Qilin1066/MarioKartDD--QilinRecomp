@@ -41,5 +41,5 @@
   "tags": [
     "in-progress"
   ],
-  "notes": "Scripted runs go from the disc through every menu into races, a whole cup, time trials, split screen and battle, with sound and memory cards; none of it has yet been seen in a real window or played with a real controller. The Linux ARM64 download is for the Raspberry Pi."
+  "notes": "The game runs and is playable, and has been play-tested by the maintainer. Bugs are still common, so feedback and bug reports are greatly appreciated. The Linux ARM64 download is for the Raspberry Pi."
 }
