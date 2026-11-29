@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+### Added
+
+- The launcher supports controller navigation. Use the D-pad or left stick to move and A/Cross to select Play, build options, or updates.
+
 ### Fixed
 
 - **Saves, settings and the log with any Windows user name, also where the UTF-8 manifest isn't in effect** (Windows 10 before version 1903, a build without it): the data folder is read from `LOCALAPPDATA` (and `MKDD_SAVE_DIR`) through the wide environment, `_wgetenv`, so a user name in Japanese or Cyrillic on an English Windows, or with accents the code page lacks, no longer puts saves in a mangled folder or fails to write them. The log, the pipeline cache and the settings' temporary file are opened through their Unicode names (`qilin::rt::open_file`, new beside `qilin/path.hpp`'s `utf8_path` and `native_path`, Toy Commander's), and the paths the log, the settings menu, the capture banner and the save history show are UTF-8 rather than `path::string()`, which throws for such a name without the manifest. `qilin_paths_test` sets `MKDD_SAVE_DIR` to a Japanese and accented folder and writes and reads a file there; `mkdd_card_test`, `mkdd_settings_test` and `mkdd_save_history_test` now save and load in such a folder.
