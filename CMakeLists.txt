@@ -301,6 +301,11 @@ if(QILIN_HOST)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
 
+    # One copy of the game to a data folder (paths.hpp's lock).
+    add_executable(qilin_folder_lock_test host/tests/folder_lock_test.cpp)
+    target_link_libraries(qilin_folder_lock_test PRIVATE qilin_host qilin_warnings)
+    add_test(NAME qilin_folder_lock_test COMMAND qilin_folder_lock_test)
+
     # A controller reaches the game (SDL's virtual gamepad). Needs a window:
     # skips where there's no display, as on CI runners.
     add_executable(qilin_padtest host/tests/padtest.cpp)
