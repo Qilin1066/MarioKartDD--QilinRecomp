@@ -76,6 +76,16 @@
 #include <windows.h>
 #include <timeapi.h>
 #endif
+#if defined(QILIN_IOS)
+// iPadOS and iOS: SDL's own main starts UIKit and calls this file's main
+// (renamed SDL_main) on the main thread.
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#include <cctype>
+#include <exception>
+#include "qilin/host/ios.hpp"
+#include "qilin/rt/memory.hpp"
+#endif
 
 // The lifted code's tables (qilin lift's table.cpp and replaced.cpp), declared
 // here rather than through its functions.hpp, so this file builds without the
@@ -297,7 +307,12 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
     }
 }
 
-int main(int argc, char** argv) {
+#if defined(QILIN_IOS)
+static std::filesystem::path g_ios_log;  // mkdd.log, where ios::start put stderr (empty: kept on stderr)
+#endif
+
+// (On iPadOS main is at the end: the disc from Documents, on a big stack.)
+static int run(int argc, char** argv) {
     namespace rt = qilin::rt;
     mkdd::set_command_line(argc, argv);  // for the game's reset
     mkdd::start_profiler();              // MKDD_PROFILE, for development
@@ -341,6 +356,7 @@ int main(int argc, char** argv) {
                              "       mkdd --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
         return 2;
     }
+#if !defined(QILIN_IOS)  // (an app runs once, in a container of its own)
     // One copy of the game to a data folder (paths.hpp), taken before the log is turned over. A
     // copy started again by the game's reset (restart.cpp) waits for the old one to let go.
     // (Side-by-side test runs give each its own folder: MKDD_SAVE_DIR.)
@@ -352,6 +368,7 @@ int main(int argc, char** argv) {
         return 3;
     }
     mkdd::g_before_restart = [] { qilin::host::unlock_user_folder(); };
+#endif
     // The log, beside the settings: mkdd.log for this run, mkdd.old.log
     // the run before. On Windows the console closes with the game, so after
     // a crash the file is what's left to read (or send).
@@ -359,6 +376,12 @@ int main(int argc, char** argv) {
     rt::set_thread_role("the main thread (the window, drawing, presenting)");
     // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal(nullptr, "%s", message); });
+#if defined(QILIN_IOS)
+    // iPadOS: stderr is the log already (ios::start: mkdd.log in the data
+    // folder, the one before kept as mkdd.old.log).
+    static const std::string ios_log_path = qilin::utf8_path(g_ios_log);
+    if (!ios_log_path.empty()) rt::set_log_path(ios_log_path.c_str());
+#else
     if (!bench_dff && !render_dff) {  // (a benchmark or a replay leaves the game's log alone)
         const std::filesystem::path dir = qilin::host::user_folder(), log = dir / "mkdd.log";
         std::error_code ec;
@@ -372,6 +395,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mkdd: the log %s can't be written: only here\n", log_path.c_str());
         }
     }
+#endif
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount),
               std::span(qilin::gen::kWrapped, qilin::gen::kWrappedCount)});
@@ -610,6 +634,9 @@ int main(int argc, char** argv) {
     }();
     std::vector<uint8_t> rgba;
     if (display) start_watchdog();
+#if defined(QILIN_IOS)
+    bool parked_for_background = false;  // the app in the background: the game parked, its sound paused
+#endif
     for (;;) {
         g_main_passes.fetch_add(1, std::memory_order_relaxed);
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
@@ -641,6 +668,29 @@ int main(int argc, char** argv) {
             std::fflush(nullptr);
             std::_Exit(0);  // guest threads are parked on host threads: no static destructors
         }
+#if defined(QILIN_IOS)
+        // The app in the background (the display saw it at its poll): the
+        // game parks at its next retrace with its time stopped (os.hpp), its
+        // sound pauses and nothing is drawn (the system allows no GPU work
+        // there); nothing extra is saved. In front again, it goes on where it
+        // was (the display makes its images again at the next present). The
+        // settings menu, if open, keeps its own pause.
+        if (display && display->in_background()) {
+            if (!parked_for_background) {
+                parked_for_background = true;
+                mkdd::request_background_pause(true);
+                if (audio) audio->set_paused(true);
+                display->rumble_off();
+            }
+            SDL_Delay(50);  // the system suspends the app meanwhile: this only runs on the way in and out
+            continue;
+        }
+        if (parked_for_background) {
+            parked_for_background = false;
+            mkdd::request_background_pause(false);
+            if (audio) audio->set_paused(false);
+        }
+#endif
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
         if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
             settings.fullscreen = display->fullscreen();
@@ -1001,4 +1051,88 @@ int main(int argc, char** argv) {
     }
 }
 
+#if !defined(QILIN_IOS)
+int main(int argc, char** argv) { return run(argc, argv); }
+#else
+namespace {
 
+// The disc: on iPadOS there's no command line, so it's the one disc image
+// (.iso, .gcm or .ciso, by its name) in the app's Documents, where the Mac
+// app's "Play on iPad" copies it and the Files app shows it (On My iPad,
+// Double Dash). None, or more than one: a message saying what to do, and
+// "Check again". Empty in the self test.
+std::string disc_in_documents() {
+    const std::filesystem::path folder = qilin::host::ios::documents();
+    const auto is_image = [](const std::filesystem::path& p) {
+        std::string ext = qilin::utf8_path(p.extension());
+        for (char& ch : ext) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        return ext == ".iso" || ext == ".gcm" || ext == ".ciso";
+    };
+    for (;;) {
+        std::vector<std::filesystem::path> found;
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string name = qilin::utf8_path(it->path().filename());
+            // (Not "._" files: the Mac's resource forks, made by some copies.)
+            if (!name.empty() && name[0] != '.' && it->is_regular_file(ec) && is_image(it->path())) found.push_back(it->path());
+        }
+        std::sort(found.begin(), found.end());
+        if (found.size() == 1) return qilin::utf8_path(found[0]);
+        std::string text;
+        if (found.empty()) {
+            text = "No disc image here yet. Double Dash is built from your own disc: put its image in this app's folder, "
+                   "as an .iso, .gcm or .ciso file. The Mac app's \"Play on iPad\" copies it there; or use the Files app "
+                   "(On My iPad, Double Dash). Then press Check again.";
+        } else {
+            text = "There's more than one disc image in this app's folder:";
+            for (const auto& f : found) text += " " + qilin::utf8_path(f.filename()) + ",";
+            text.back() = '.';
+            text += " Leave only one there (the Files app: On My iPad, Double Dash), then press Check again.";
+        }
+        if (qilin::host::ios::self_test()) {
+            std::fprintf(stderr, "QILIN_IOS_SELFTEST: no disc: %s\n", text.c_str());
+            return {};
+        }
+        if (!qilin::host::ios::ask(found.empty() ? "No disc" : "More than one disc", text.c_str(), "Check again", "Quit")) {
+            std::fflush(nullptr);
+            std::_Exit(0);
+        }
+    }
+}
+
+std::string g_program, g_disc;
+char* g_args[3];
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    g_ios_log = qilin::host::ios::start();
+    qilin::rt::on_fatal(qilin::host::ios::show_fatal);  // nobody sees the log: the message is shown too
+    // (Before run() sets the same: a stop on the way to it is shown too.)
+    qilin::host::set_fatal_handler([](const char* message) { qilin::rt::fatal(nullptr, "%s", message); });
+    g_disc = disc_in_documents();
+    if (qilin::host::ios::self_test()) {
+        // What the game needs of the system before its window: the guest's
+        // 4 GB of address space (rt::init's), MEM1 backed in it.
+        qilin::rt::GuestMemory memory;
+        if (memory.reserve() && memory.commit(0x80000000u, 24u << 20))
+            std::fprintf(stderr, "QILIN_IOS_SELFTEST: guest memory: 4 GB reserved, MEM1 backed\n");
+        else
+            std::fprintf(stderr, "QILIN_IOS_SELFTEST: guest memory: can't reserve 4 GB of address space\n");
+        qilin::host::ios::self_test_display();
+    }
+    g_program = argc > 0 && argv[0] ? argv[0] : "mkdd";
+    g_args[0] = g_program.data(), g_args[1] = g_disc.data(), g_args[2] = nullptr;
+    // On a stack as large as Windows gives the desktop game (iOS gives the
+    // main thread 1 MB).
+    return qilin::host::ios::run_on_big_stack([](void*) {
+        try {
+            return run(2, g_args);
+        } catch (const std::exception& e) {  // nothing may be thrown past the stack's switch
+            qilin::rt::fatal(nullptr, "%s", e.what());
+        } catch (...) {
+            qilin::rt::fatal(nullptr, "an exception nobody caught");
+        }
+    }, nullptr, 16u << 20);
+}
+#endif
