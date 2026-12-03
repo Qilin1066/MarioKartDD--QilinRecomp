@@ -1,6 +1,6 @@
 # MarioKartDD--QilinRecomp
 
-A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs are to run it through MoltenVK (macOS 10.15 or later).
+A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs are to run it through MoltenVK (macOS 10.15 or later).
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GM4E01`, revision 0. You point the game at it the first time you play.
 
@@ -61,10 +61,13 @@ Each release on the [Releases page](https://github.com/Qilin1066/MarioKartDD--Qi
 | Linux on x86-64 | `MarioKartDD--QilinRecomp-<version>-linux-x86_64.tar.gz` | unpack it and double-click **`Play Double Dash`** |
 | Linux on ARM64 (a Raspberry Pi 4 or 5 with the 64-bit Raspberry Pi OS) | `MarioKartDD--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
 | macOS 14.5 or newer, Apple silicon or Intel | `MarioKartDD--QilinRecomp-<version>-macos.dmg` | drag **Double Dash.app** onto Applications and open it (the first time, allow it in System Settings, Privacy & Security, Open Anyway: it isn't signed by an Apple developer account) |
+| iPad or iPhone, iOS 16 or newer | through the Mac download | build the game on the Mac, then **Play on iPad** (needs Xcode and your own Apple ID, a free one included) |
 
 Then choose your disc image (or drag it onto the window). The launcher says straight away if it is another game, region or revision. The first start builds the game from it: it takes `main.dol` from the image, recompiles it and the sound processor's program in it into C++, and compiles that with the compiler the download brings (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's command line tools, which the launcher offers to install). That takes a few minutes on a desktop PC (an hour or more on a Raspberry Pi 4). After that, Play starts the game at once. The launcher remembers the image (the game reads it while it runs), keeps a cache of compiled files so that an update rebuilds only what changed, and updates itself from the Releases page. Each download's `README.txt` has the details: what's in it, the logs, the Raspberry Pi's settings.
 
 The downloads are made by `.github/workflows/player-kit.yml` (Windows), `player-kit-linux.yml` and `player-kit-macos.yml` from `tools/player-kit/`. The launcher (`tools/player-kit/launcher/`) is the one shared by the QilinRecomp projects, copied unchanged from Toy Commander's; what it knows of this game is `kit/game.txt` (written by `tools/player-kit/games.sh`) and `qilin identify` (`recomp/src/identify.cpp`).
+
+**iPad.** On a Mac with Xcode, the app can also build the game for an iPad (or iPhone) and install it there: **Play on iPad** compiles the same recompiled code for iPadOS, signs the app with your own Apple ID (with a free one it must be installed again every 7 days: Reinstall on iPad) and copies your disc image across. The Mac app carries the runtime built for iPadOS for this (the iOS kit: `tools/player-kit/package-ios-kit.sh`, `ios.cmake`, the Xcode project in `ios/`; `docs/runtime.md`, "iPadOS and iOS"). It is played with a controller; saves, settings and `mkdd.log` are in the Files app (On My iPad, Double Dash). CI builds the kit for a device and for the Simulator and runs its self test in an iPad Simulator; **the game has not been tried on a real iPad yet.**
 
 ### From the source on Windows
 
