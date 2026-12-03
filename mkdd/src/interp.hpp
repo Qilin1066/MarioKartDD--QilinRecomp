@@ -125,6 +125,7 @@ private:
     std::vector<Prepared> prepared_;  // one for each of cur's loads
     std::vector<ViewPair> views_;
     std::vector<float> last_step_;    // each view's eye movement in the pair before (below 0: not known)
+    uint64_t stepped_serial_ = ~uint64_t{0};  // the newer frame of the pair last_step_ is from (gx::Frame::serial)
     std::vector<float> blended_;      // scratch: twelve floats a load, then a view
     Counts counts_;
 };
