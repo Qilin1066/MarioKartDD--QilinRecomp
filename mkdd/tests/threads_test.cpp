@@ -415,6 +415,28 @@ void test_exit(Cpu& c) {
            {"exiter", "owner 0", "state 8 value 99", "mCBA", "mCB state 0", "mCAB", "high 4", "mCB terminated 10"});
 }
 
+// OSCancelThread on a thread that has ended does nothing, as the OS's does (its switch on the
+// state returns for any but ready, running and waiting). A detached one already left the
+// active list as it ended: unlinking it again from the neighbours it had then would cut the
+// list where they have changed since.
+void test_cancel_ended(Cpu& c) {
+    const auto active = [](uint32_t thread) {
+        for (uint32_t t = rt::peek32(0x800000DCu); t; t = rt::peek32(t + 0x2FC))
+            if (t == thread) return true;
+        return false;
+    };
+    create(c, kThreadA, kFnHigh, 1, kStackA, 8, true);  // detached
+    create(c, kThreadB, kFnHigh, 2, kStackB, 20);
+    create(c, kThreadC, kFnHigh, 3, kStackC, 20);
+    os(c, kResumeThread, kThreadA);  // runs and ends: off the list, between its neighbours of then
+    os(c, kCancelThread, kThreadB);  // never run: moribund, listed
+    create(c, kThreadB, kFnHigh, 2, kStackB, 20);  // again: off the list and back on at its end, after C
+    os(c, kCancelThread, kThreadA);  // ended: nothing
+    note(std::string(active(kThreadB) ? "B" : "-") + (active(kThreadC) ? "C" : "-") + " state " + std::to_string(rt::peek16(kThreadA + 0x2C8)));
+    os(c, kCancelThread, kThreadB), os(c, kCancelThread, kThreadC);
+    expect("OSCancelThread on a thread that has ended changes nothing", {"high 1", "BC state 0"});
+}
+
 // With the scheduler off, the running thread keeps the CPU whatever it readies.
 void test_scheduler_off(Cpu& c) {
     create(c, kThreadA, kFnHigh, 6, kStackA, 8);
@@ -680,6 +702,7 @@ int main(int argc, char** argv) {
     test_priority_inheritance(c);
     test_yield_and_suspend(c);
     test_exit(c);
+    test_cancel_ended(c);
     test_scheduler_off(c);
     test_cancellation(c);
     test_donation_withdrawal(c);
