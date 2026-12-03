@@ -85,6 +85,25 @@ void add_hud(gx::Frame& f, float x0 = 20, float y0 = 20, float x1 = 100, float y
     f.packets.push_back({gx::Packet::kDraw, uint32_t(f.draws.size())});
     f.draws.push_back(d);
 }
+// A camera's step is weighed against its step in the pair just before only: after frames that
+// weren't paired, a step that would be a cut with none known before is one, whatever an older
+// pair's step was (a camera stepping 1 a tick, then 5 four frames on: 5 is beyond the 1.56 of
+// the far distance, and under six times the old step).
+void skipped_frames() {
+    gx::Frame f[4];
+    const float eye[4] = {0.0f, 1.0f, 10.0f, 15.0f};
+    for (unsigned i = 0; i < 4; ++i) {
+        add_view(f[i]);
+        f[i].views[0].m[3] = -eye[i];
+        add_model(f[i], 0, 0);
+        f[i].serial = i + 1;
+    }
+    interp::Blender b;
+    const bool first = b.pair(f[0], f[1]);
+    const uint32_t first_cuts = b.counts().cuts;
+    b.pair(f[2], f[3]);
+    check(first && first_cuts == 0 && b.counts().cuts == 1, "a camera's step after frames not paired is weighed as the first one");
+}
 float widening = 1;
 void widened_interpolation() {
     mkdd::hud::set_widening_source([] { return widening; });
@@ -329,6 +348,7 @@ int main() {
     recorded_shape();
     perspective_overlay();
     changed_texgen();
+    skipped_frames();
     callback_handoff();
     std::printf("interp_test: %d failures\n", failures);
     return failures ? 1 : 0;
