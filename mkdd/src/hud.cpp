@@ -24,7 +24,10 @@
 // Draws on one line (most of their height shared, no more than 3% of the
 // view's width apart) are one part and move together. Overlapping draws with
 // different anchors stay separate, so a centre effect cannot pull the map
-// away from its edge.
+// away from its edge. Except for a trail: a thin line from the view's middle
+// out to a part at a side, inside that part's height, carries the part with it
+// (the end-of-race menu's stars, each at the outer end of its trail from the
+// menu: on their own they went to the screen's edges, far from the text).
 #include "hud.hpp"
 
 #include <algorithm>
@@ -74,6 +77,19 @@ struct Flat {
     bool clip;             // its scissor clips a pane: squeezed with it
     int lane;              // left, centre or right anchor; overlays cannot join another lane
 };
+
+// Whether `t` is the trail of `h`, a part at a side of the same view: a line under half h's height,
+// inside it, with one end at the view's middle and the other at h (within a line's gap of it). The
+// end-of-race menu draws each star's trail as three such lines (608 wide: 120..304 to a star at
+// 77..123, each line 4 pixels high beside the star's 45). The countdown, which also overlaps the map, crosses the
+// middle, so it is no trail and leaves the map at its edge.
+bool trails_to(const Flat& t, const Flat& h) {
+    if (h.lane == 0) return false;  // (the two are in one view: the caller has seen to it)
+    if (!(2 * (t.y1 - t.y0) < h.y1 - h.y0) || t.y0 < h.y0 || t.y1 > h.y1) return false;
+    const float width = t.right - t.left, middle = 0.5f * (t.left + t.right), reach = kReaches * width, gap = kLineGap * width;
+    const float inner = h.lane < 0 ? t.x1 : t.x0, outer = h.lane < 0 ? t.x0 : t.x1;
+    return std::abs(inner - middle) <= reach && h.x0 - gap <= outer && outer <= h.x1 + gap;
+}
 
 // The extent of a draw's vertices as the vertex shader places them.
 template <class V>
@@ -217,7 +233,7 @@ void place(gx::Frame& f) {
             if (a.left != b.left || a.right != b.right || a.top != b.top || a.bottom != b.bottom || a.follows || b.follows) continue;
             const float gap = std::max(a.x0, b.x0) - std::min(a.x1, b.x1);
             const float ha = a.y1 - a.y0, hb = b.y1 - b.y0;
-            if (a.lane != b.lane && (gap < 0 || std::max(ha, hb) > 2 * std::min(ha, hb))) continue;
+            if (a.lane != b.lane && (gap < 0 || std::max(ha, hb) > 2 * std::min(ha, hb)) && !trails_to(a, b) && !trails_to(b, a)) continue;
             const float shared = std::min(a.y1, b.y1) - std::max(a.y0, b.y0);
             if (shared < 0.5f * std::min(a.y1 - a.y0, b.y1 - b.y0) || !(shared > 0)) continue;
             if (gap > kLineGap * (a.right - a.left)) continue;

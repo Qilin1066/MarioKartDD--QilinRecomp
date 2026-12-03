@@ -395,6 +395,26 @@ void test_hud() {
         scene("the item window, middle", hud::Place::middle, aspect, item_window,
               {{0, 304, "the item window's frame"}, {1, 304, "the item in its slot", true}}, 6);
 
+        // The end-of-race menu, as a captured frame of it draws it (a time trial's, the cursor on its
+        // first line): each star at the outer end of its trail, three thin lines from the middle.
+        // The stars go with the menu (alone they went to the edges, far from the text); a thin line
+        // that stops short of the middle carries nothing.
+        const auto race_menu = [](Gx& g) {
+            for (const float y : {151.0f, 139.0f, 145.0f}) g.quad(120, y, 304, y + 4);  // 0-2: the left star's trail
+            for (const float y : {151.0f, 139.0f, 145.0f}) g.quad(304, y, 488, y + 4);  // 3-5: the right star's
+            g.quad(175.7f, 128.8f, 434.3f, 161.2f);  // 6: "RETRY", the cursor's line
+            g.quad(77.3f, 121.3f, 122.7f, 166.7f);   // 7: the left star
+            g.quad(485.3f, 121.3f, 530.7f, 166.7f);  // 8: the right star
+            g.quad(177, 161, 433, 193);              // 9: "CHANGE COURSE"
+            g.quad(20, 400, 120, 440);               // 10: a part at the left, with a thin line
+            g.quad(110, 418, 250, 422);              // 11: to it that doesn't reach the middle
+        };
+        scene("the end-of-race menu, edges", hud::Place::edges, aspect, race_menu,
+              {{0, 304, "the left star's trail"}, {3, 304, "the right star's trail"}, {6, 304, "the cursor's line"},
+               {7, 304, "the left star"}, {8, 304, "the right star"}, {9, 305, "the next line"},
+               {10, 0, "a part with a line short of the middle"}, {11, 0, "that line"}},
+              12);
+
         // Four views by viewports, each with a 2D box of its own (608 wide, mapped to 303 pixels).
         const auto four_viewports = [](Gx& g) {
             g.view(305, 0, 303, 223), g.scissor(305, 0, 303, 223);

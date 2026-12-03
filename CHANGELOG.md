@@ -12,6 +12,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - **The players' launcher is launcher 6** (copied from Toy Commander's): Play on iPad builds an app that asks for entitlements again without them when a free team can't sign them, and says what that may cost; this game's iPad app asks for none, so nothing changes for it.
 
+### Fixed
+
+- Widescreen HUD: the end-of-race menu's stars stood far out from its text, at the screen's edges. Each star is drawn at the outer end of its trail, thin lines from the middle of the screen; the star went to the edge on its own, the trail with the menu. A thin line from a view's middle out to a part at a side, inside that part's height, now takes the part with it (`mkdd/src/hud.cpp`; `mkdd_enhance_test` checks it with the draws of a frame captured at that menu). The countdown, which overlaps the map but crosses the middle, still leaves the map at its edge.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
