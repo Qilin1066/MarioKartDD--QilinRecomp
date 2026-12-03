@@ -7,6 +7,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Changed
 
 - `qilin`: a function refused for an invalid instruction word, and `qilin cfg`'s suspects, name the word (`an invalid word (0012ABCD)`), as Billy Hatcher QilinRecomp's do.
+- `.gitattributes`: text files are normalised, `.sh` files are checked out with LF and `.bat` files with CRLF on every machine (the shell scripts were unusable from a Windows checkout under WSL), and the launcher's icon is marked binary. `.gitignore` no longer begins with a byte-order mark.
 
 ### Fixed
 
