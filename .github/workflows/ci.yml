@@ -4,8 +4,17 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+# A newer push to a branch or pull request replaces the run before it (not on main: each of its commits is checked).
+concurrency:
+  group: ci-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   build:
+    timeout-minutes: 45   # (a hung download or test would hold the runner for six hours)
     strategy:
       fail-fast: false
       matrix:
@@ -14,13 +23,27 @@ jobs:
           - { name: linux-x64-clang19, os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19 }
           - { name: linux-arm64-gcc14, os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14 }
           # macOS: the runtime is built for 10.15 (CMakeLists.txt's default), the tools for 13.3, on Apple Silicon and Intel.
-          - { name: macos-arm64,       os: macos-latest }
+          - { name: macos-arm64,       os: macos-15 }   # (pinned, as the macOS download's workflow)
           - { name: macos-x64,         os: macos-15-intel }
           - { name: windows-x64,       os: windows-2022 }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+      # Nothing .gitignore names is in the repository: game data and build output can't be committed by a slip.
+      - name: Check for tracked local data and build files
+        shell: bash
+        run: |
+          unexpected="$(git ls-files --cached --ignored --exclude-standard)"
+          if [ -n "$unexpected" ]; then
+            printf 'Ignored files are tracked:\n%s\n' "$unexpected"
+            exit 1
+          fi
+      # Compiler errors and warnings (GCC, Clang, Visual Studio) as annotations on the commit: file,
+      # line and message, readable on GitHub without opening the log.
+      - name: Annotate compiler messages
+        shell: bash
+        run: echo "::add-matcher::.github/matchers/compilers.json"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -80,6 +103,7 @@ jobs:
   sanitize:
     name: linux-x64-asan-ubsan
     runs-on: ubuntu-24.04
+    timeout-minutes: 120   # (about 40 as of 0.2.1)
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
@@ -116,9 +140,42 @@ jobs:
 
   # Thread handoffs, the guest clock and HUD callback publication with ThreadSanitizer (Clang 19). Newer
   # kernels randomise mmap over more bits than TSan's memory layout allows: lowered for the run.
+  # The lifter's tests that compile lifted code (the sequence and differential tests) built for AVX2
+  # processors (x86-64-v3: every GitHub x86-64 runner has it; -march=native would vary between
+  # runners), at -O2 and -O3, with Clang: as the downloads build the game (-march=native with the
+  # bundled Clang), where its code for lifted code differs from the baseline build's (the rare
+  # paths' calling convention, runtime/include/qilin/rt/cpu.hpp's QILIN_RARE: Clang's vzeroupper
+  # after preserve_all zeroed registers the caller kept). No Vulkan host: these need none.
+  lifted-avx2:
+    strategy:
+      fail-fast: false
+      matrix:
+        opt: [O2, O3]
+    name: lifted-avx2-clang19-${{ matrix.opt }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Clang and Ninja
+        run: |
+          grep -qw avx2 /proc/cpuinfo || { echo "this runner has no AVX2"; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-14 clang-19 ninja-build
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQILIN_HOST=OFF -DQILIN_WERROR=ON \
+            -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3 \
+            "-DCMAKE_C_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG"
+      - name: Build
+        run: cmake --build build --parallel 4 --target qilin_seqtest qilin_difftest qilin_tests
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -R '^qilin_(seqtest|difftest|tests)$'
+
   tsan:
     name: linux-x64-tsan
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - name: Install
