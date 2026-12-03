@@ -533,8 +533,10 @@ QILIN_INLINE uint32_t store_single(double d) {
     return t | static_cast<uint32_t>((x >> 32) & 0x80000000u);
 }
 
-// fres and frsqrte: Broadway's estimate tables (base, decrement), measured on
-// hardware by the Dolphin project.
+// fres and frsqrte: Broadway's estimate tables (base, decrement) and algorithms,
+// measured on hardware by the Dolphin project and adapted from its
+// Source/Core/Common/FloatUtils.cpp.
+// Copyright 2018 Dolphin Emulator Project (GPL-2.0-or-later). See docs/prior-art.md.
 struct Estimate {
     int32_t base, dec;
 };
