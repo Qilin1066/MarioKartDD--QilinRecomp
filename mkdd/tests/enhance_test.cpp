@@ -250,6 +250,7 @@ struct Expect {
     size_t draw;
     float anchor;
     const char* what;
+    bool clipped = false;  // its scissor is a pane's clip: squeezed about the same anchor
 };
 template <class Scene>
 void scene(const char* name, hud::Place place, float aspect, Scene&& draw, std::initializer_list<Expect> expects, size_t draws) {
@@ -280,6 +281,16 @@ void scene(const char* name, hud::Place place, float aspect, Scene&& draw, std::
                   std::to_string(x0) + ".." + std::to_string(x1) + ", is " + std::to_string(n.x0) + ".." + std::to_string(n.x1));
         // What the squeeze is for: shown `w` times as wide, the part has the width it had at 4:3.
         check(close((n.x1 - n.x0) * w, o.x1 - o.x0, 0.05f), at + e.what + " keeps its 4:3 width on screen");
+        const int32_t* os = plain->draws[e.draw].scissor;
+        const int32_t* ns = wide->draws[e.draw].scissor;
+        if (e.clipped) {
+            const float s0 = e.anchor + (float(os[0]) - e.anchor) / w, s1 = e.anchor + (float(os[0] + os[2]) - e.anchor) / w;
+            check(std::abs(float(ns[0]) - s0) <= 0.51f && std::abs(float(ns[0] + ns[2]) - s1) <= 0.51f && ns[1] == os[1] && ns[3] == os[3],
+                  at + e.what + "'s clip goes with it: " + std::to_string(ns[0]) + "+" + std::to_string(ns[2]) + ", about " + std::to_string(s0) + ".." +
+                      std::to_string(s1));
+        } else {
+            check(std::equal(os, os + 4, ns), at + e.what + "'s scissor (a view) is left as it was");
+        }
     }
     gx::recycle_frame(std::move(plain));
     gx::recycle_frame(std::move(wide));
@@ -347,15 +358,42 @@ void test_hud() {
             g.quad(320, 240, 380, 270);    // 3: bottom-right view, its left (by the divider)
             g.quad(540, 240, 600, 270);    // 4: bottom-right view, its right
             g.quad(305, 225, 608, 448);    // 5: that view's fade
+            g.scissor(240, 100, 50, 30);   // 6: a pane in the first quarter, clipped to its own box
+            g.quad(238, 98, 292, 132);
         };
         scene("four views by scissor, edges", hud::Place::edges, aspect, four_scissors,
               {{0, 0, "a quarter's left part"}, {1, 303, "a quarter's right part"}, {2, 151, "a quarter's middle part"},
-               {3, 305, "the last quarter's left part"}, {4, 608, "the last quarter's right part"}, {5, kLeave, "a quarter's fade"}},
-              6);
+               {3, 305, "the last quarter's left part"}, {4, 608, "the last quarter's right part"}, {5, kLeave, "a quarter's fade"},
+               {6, 303, "a clipped pane at a quarter's right", true}},
+              7);
         scene("four views by scissor, middle", hud::Place::middle, aspect, four_scissors,
               {{0, 151.5f, "a quarter's left part"}, {1, 151.5f, "a quarter's right part"}, {3, 456.5f, "the last quarter's left part"},
-               {4, 456.5f, "the last quarter's right part"}},
+               {4, 456.5f, "the last quarter's right part"}, {6, 151.5f, "a clipped pane", true}},
+              7);
+
+        // J2D panes clipped to their own boxes (J2DPane::draw): the item window's frame, and the item
+        // filling its slot's scissor. The item is no view of its own: it goes with the frame.
+        const auto item_window = [](Gx& g) {
+            g.quad(60, 20, 200, 80);       // 0: the window's frame (full-screen scissor)
+            g.scissor(70, 28, 60, 44);     // 1: the item, its slot's box as the scissor
+            g.quad(70, 28, 130, 72);
+            g.scissor(140, 28, 50, 44);    // 2: the second slot's item, larger than its box
+            g.quad(130, 20, 200, 80);
+            g.scissor(400, 20, 160, 60);   // 3: a pane at the right, clipped
+            g.quad(400, 20, 560, 80);
+            g.scissor(0, 300, 608, 40);    // 4: a banner pane across the screen
+            g.quad(0, 300, 608, 340);
+            g.scissor(520, 400, 40, 30);   // 5: a pane wholly outside its clip: nothing of it shows
+            g.quad(300, 200, 340, 230);
+            g.scissor(0, 0, 608, 448);
+        };
+        scene("the item window, edges", hud::Place::edges, aspect, item_window,
+              {{0, 0, "the item window's frame"}, {1, 0, "the item in its slot", true}, {2, 0, "an item larger than its slot", true},
+               {3, 608, "a clipped pane at the right", true}, {4, kLeave, "a banner pane across the screen"},
+               {5, kLeave, "a pane outside its clip"}},
               6);
+        scene("the item window, middle", hud::Place::middle, aspect, item_window,
+              {{0, 304, "the item window's frame"}, {1, 304, "the item in its slot", true}}, 6);
 
         // Four views by viewports, each with a 2D box of its own (608 wide, mapped to 303 pixels).
         const auto four_viewports = [](Gx& g) {

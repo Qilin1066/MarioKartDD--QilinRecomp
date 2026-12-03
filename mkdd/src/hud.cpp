@@ -12,10 +12,19 @@
 // area, not the HUD).
 //
 // A view is the draw's viewport cut by its scissor box, so a player's HUD in
-// a half or a quarter of the screen keeps to it. Draws on one line (most of
-// their height shared, no more than 3% of the view's width apart) are one
-// part and move together. Overlapping draws with different anchors stay
-// separate, so a centre effect cannot pull the map away from its edge.
+// a half or a quarter of the screen keeps to it. But J2D also scissors every
+// pane to its own box (J2DPane::draw sets the scissor to the pane's clip
+// rectangle, its bounds cut by its parents'), so a small scissor is a clip,
+// not a view: such a draw is measured against the view it lies in (a port:
+// a scissor covering most of its viewport both ways, from any draw of the
+// frame), only its part inside the clip counts, and the clip is squeezed
+// with it. Without that, the item roulette's icon filled its own box, was
+// left stretched, and showed outside its squeezed window.
+//
+// Draws on one line (most of their height shared, no more than 3% of the
+// view's width apart) are one part and move together. Overlapping draws with
+// different anchors stay separate, so a centre effect cannot pull the map
+// away from its edge.
 #include "hud.hpp"
 
 #include <algorithm>
@@ -36,13 +45,33 @@ std::atomic<FollowsSource> g_follows{nullptr};
 constexpr float kFills = 0.9f;     // of the view's width: not a part of the HUD
 constexpr float kLineGap = 0.03f;  // of the view's width: pieces of one line
 constexpr float kReaches = 0.05f;  // of the view's width: a part this near the middle reaches it
+constexpr float kPort = 0.45f;     // of the viewport, both ways: a scissor this large bounds a view (a quarter is 0.498)
+
+struct Box {
+    float x0, y0, x1, y1;  // EFB pixels
+};
+
+// The draw's viewport, and that cut by its scissor box.
+Box viewport_of(const gx::Draw& d) {
+    const float x = d.viewport[0], y = d.viewport[1], w = d.viewport[2], h = d.viewport[3];
+    return {x, y, x + w, y + h};
+}
+Box cut(const Box& v, const gx::Draw& d) {
+    return {std::max(v.x0, float(d.scissor[0])), std::max(v.y0, float(d.scissor[1])), std::min(v.x1, float(d.scissor[0] + d.scissor[2])),
+            std::min(v.y1, float(d.scissor[1] + d.scissor[3]))};
+}
+// Whether the draw's scissor bounds a view (the screen, a half, a quarter) rather than clipping a pane.
+bool is_port(const gx::Draw& d) {
+    return float(d.scissor[2]) >= kPort * d.viewport[2] && float(d.scissor[3]) >= kPort * d.viewport[3];
+}
 
 struct Flat {
     uint32_t draw;
     float left, right, top, bottom;  // the clipped view, EFB pixels
-    float x0, x1, y0, y1;  // the draw's extent, EFB pixels
+    float x0, x1, y0, y1;  // the draw's extent (inside its clip, if its scissor is one), EFB pixels
     float sign;            // the vertex shader's flip of x (the viewport's width negative)
     bool follows;
+    bool clip;             // its scissor clips a pane: squeezed with it
     int lane;              // left, centre or right anchor; overlays cannot join another lane
 };
 
@@ -99,6 +128,19 @@ void place(gx::Frame& f) {
     const Place p = g_place.load(std::memory_order_relaxed);
     if (!(w > 1.001f) || p == Place::stretched) return;
 
+    // The frame's views: what any draw's scissor bounds when it covers most of its viewport.
+    thread_local std::vector<Box> ports;
+    ports.clear();
+    for (const gx::Packet& pk : f.packets) {
+        if (pk.kind != gx::Packet::kDraw) continue;
+        const gx::Draw& d = f.draws[pk.index];
+        if (!is_port(d)) continue;
+        const Box b = cut(viewport_of(d), d);
+        if (!(b.x1 > b.x0) || !(b.y1 > b.y0)) continue;
+        if (std::none_of(ports.begin(), ports.end(), [&](const Box& q) { return q.x0 == b.x0 && q.y0 == b.y0 && q.x1 == b.x1 && q.y1 == b.y1; }))
+            ports.push_back(b);
+    }
+
     thread_local std::vector<Flat> flats;
     flats.clear();
     thread_local gx::State s;  // the draw's state (the frame keeps them as blocks)
@@ -122,11 +164,24 @@ void place(gx::Frame& f) {
         const float flip = s.pixel_center[1] < 0 ? 1.0f : -1.0f;  // (the shader's, then Vulkan's y down)
         const float ya = d.viewport[1] + (1 - flip * lo[1]) * 0.5f * d.viewport[3], yb = d.viewport[1] + (1 - flip * hi[1]) * 0.5f * d.viewport[3];
         fl.y0 = std::min(ya, yb), fl.y1 = std::max(ya, yb);
-        fl.left = std::max(vx, float(d.scissor[0]));
-        fl.right = std::min(vx + vw, float(d.scissor[0] + d.scissor[2]));
-        fl.top = std::max(d.viewport[1], float(d.scissor[1]));
-        fl.bottom = std::min(d.viewport[1] + d.viewport[3], float(d.scissor[1] + d.scissor[3]));
-        if (!(fl.right > fl.left) || !(fl.bottom > fl.top)) continue;
+        Box view = cut(viewport_of(d), d);
+        if (!(view.x1 > view.x0) || !(view.y1 > view.y0)) continue;
+        fl.clip = !is_port(d);
+        if (fl.clip) {
+            // A pane's clip: what shows of the draw is inside it, and its view is the smallest port
+            // holding the clip's centre (else its viewport).
+            fl.x0 = std::max(fl.x0, view.x0), fl.x1 = std::min(fl.x1, view.x1);
+            fl.y0 = std::max(fl.y0, view.y0), fl.y1 = std::min(fl.y1, view.y1);
+            if (!(fl.x1 > fl.x0) || !(fl.y1 > fl.y0)) continue;  // nothing of it shows
+            const float cx = 0.5f * (view.x0 + view.x1), cy = 0.5f * (view.y0 + view.y1);
+            Box in = viewport_of(d);
+            float area = 1e30f;
+            for (const Box& q : ports)
+                if (q.x0 <= cx && cx <= q.x1 && q.y0 <= cy && cy <= q.y1 && (q.x1 - q.x0) * (q.y1 - q.y0) < area)
+                    in = q, area = (q.x1 - q.x0) * (q.y1 - q.y0);
+            view = in;
+        }
+        fl.left = view.x0, fl.right = view.x1, fl.top = view.y0, fl.bottom = view.y1;
         if (fl.x1 <= fl.left || fl.x0 >= fl.right || fl.y1 <= fl.top || fl.y0 >= fl.bottom) continue;
         if (std::min(fl.x1, fl.right) - std::max(fl.x0, fl.left) >= kFills * (fl.right - fl.left)) continue;
         // Read back by a texture copy later in the frame: something's work area.
@@ -190,6 +245,11 @@ void place(gx::Frame& f) {
         // A group of small sprites spanning the view is still HUD, not a fade.
         if (!anchor_of(p, fl.left, fl.right, x0[r], x1[r], fl.follows, at)) at = 0.5f * (fl.left + fl.right);
         gx::Draw& d = f.draws[fl.draw];
+        if (fl.clip) {  // the pane's clip goes with it (to whole EFB pixels, the scissor's unit)
+            const int32_t sl = int32_t(std::lround(at + (float(d.scissor[0]) - at) * k));
+            const int32_t sr = int32_t(std::lround(at + (float(d.scissor[0] + d.scissor[2]) - at) * k));
+            d.scissor[0] = sl, d.scissor[2] = std::max(int32_t(1), sr - sl);
+        }
         const float anchor = fl.sign * ((at - d.viewport[0]) / d.viewport[2] * 2 - 1);  // in clip space, before the flip
         const auto same = std::find_if(made.begin(), made.end(), [&](const Made& m) { return m.from == d.state && m.anchor == anchor; });
         if (same != made.end()) {
@@ -215,5 +275,3 @@ void place(gx::Frame& f) {
 }
 
 }  // namespace mkdd::hud
-
-
