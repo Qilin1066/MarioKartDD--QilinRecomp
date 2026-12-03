@@ -7,6 +7,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Fixed
 
 - **Game code compiled for the player's own x86-64 processor with AVX (the launcher's `-march=native` on Windows and Linux, and `mkdd.sh` with Clang) could lose writes or crash**: Clang (17 to 23 at least) ends a `preserve_all` function built with AVX with a `vzeroupper`, which zeroes the upper halves of the ymm registers its caller kept across the call, and the lifted code's rare floating-point helpers used that convention (`QILIN_RARE`, `runtime/include/qilin/rt/cpu.hpp`). With AVX they now use the usual convention, under a mangled name of their own. From Billy Hatcher QilinRecomp, whose sequence test found it; whether this game's own code met it isn't known. macOS (Apple's Clang) and builds without AVX were not affected.
+- `OSCancelThread` of a thread that had already ended unlinked it from the OS's list of active threads a second time, through the neighbours it had when it ended: once those had changed, live threads were cut out of the list at `0x800000DC`, and the thread's join queue was woken again. It now does nothing for such a thread, as the SDK's does (from Billy Hatcher QilinRecomp; `mkdd_threads_test` checks it).
 
 ## [0.2.1] - 2026-11-29
 
