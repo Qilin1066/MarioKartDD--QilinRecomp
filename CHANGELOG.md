@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Game code compiled for the player's own x86-64 processor with AVX (the launcher's `-march=native` on Windows and Linux, and `mkdd.sh` with Clang) could lose writes or crash**: Clang (17 to 23 at least) ends a `preserve_all` function built with AVX with a `vzeroupper`, which zeroes the upper halves of the ymm registers its caller kept across the call, and the lifted code's rare floating-point helpers used that convention (`QILIN_RARE`, `runtime/include/qilin/rt/cpu.hpp`). With AVX they now use the usual convention, under a mangled name of their own. From Billy Hatcher QilinRecomp, whose sequence test found it; whether this game's own code met it isn't known. macOS (Apple's Clang) and builds without AVX were not affected.
+
 ## [0.2.1] - 2026-11-29
 
 ### Added
