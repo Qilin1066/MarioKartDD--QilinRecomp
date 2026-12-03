@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
 ### Added
 
 - **iPad and iPhone (iOS 16 or newer) through the Mac download**, as Toy Commander's and Billy Hatcher QilinRecomp's: the Mac app carries the runtime built for iPadOS (the iOS kit, `Contents/Resources/ios-kit`: `tools/player-kit/package-ios-kit.sh`, `ios.cmake`, the Xcode project in `tools/player-kit/ios/`), and its launcher's **Play on iPad** builds the game from it with Xcode, signs it with the player's own Apple ID (a free one included: then Reinstall on iPad every 7 days) and installs it with a copy of the disc image. The runtime on iPadOS (`QILIN_IOS`; `docs/runtime.md`, "iPadOS and iOS"): SDL3 for UIKit with the main loop on a 16 MB stack of its own, MoltenVK linked in statically (volk in its own namespace, the surface from a Metal layer), the one disc image found in the app's Documents (none or several: a message and Check again), the data folder and `mkdd.log` there (the Files app shows them), fatal errors shown in a message (`rt::on_fatal`), the game parked and its sound paused while the app is in the background (`Display::in_background`, `request_background_pause`), the menu inside the safe area without the window and refresh-rate settings, and the game's reset closing the app. CI's `ios-kit` job (`player-kit-macos.yml`) builds the kit for a device and for the Simulator, links an app from each (`check-ios-kit.sh`) and runs a self test in an iPad Simulator (the no-disc message, the guest's 4 GB of address space, a window and 60 frames through MoltenVK). **Not yet tried on a real iPad.**
