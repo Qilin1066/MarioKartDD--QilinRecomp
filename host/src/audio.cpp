@@ -103,6 +103,7 @@ bool AudioOut::open(bool fallback) {
         stream_ = nullptr;
         return false;
     }
+    if (paused_) (void)SDL_PauseAudioStreamDevice(stream_);  // opened while paused: stays quiet
     return true;
 }
 
@@ -120,6 +121,10 @@ AudioOut::~AudioOut() {
 std::string AudioOut::keep_playing() {
     const uint64_t now = SDL_GetTicksNS();
     if (now - checked_ns_ < 500'000'000) return {};
+    if (paused_) {  // (a paused device asks for nothing: that isn't its being lost)
+        checked_ns_ = now, feeds_seen_ = feeds_.load(std::memory_order_relaxed), silent_ = 0;
+        return {};
+    }
     const uint64_t since = now - checked_ns_;
     checked_ns_ = now;
     const uint64_t feeds = feeds_.load(std::memory_order_relaxed);
@@ -230,6 +235,16 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
     const StreamLock stream_lock(stream_);
     if (!SDL_SetAudioStreamGain(stream_, gain)) fail("sound volume cannot change");
     gain_ = gain;
+}
+
+void AudioOut::set_paused(bool paused) {
+    const std::lock_guard device_lock(device_lock_);
+    if (paused == paused_) return;
+    paused_ = paused;  // kept for a device opened again meanwhile (open)
+    if (!stream_) return;
+    if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_)))
+        std::fprintf(stderr, "mkdd: sound: can't %s the device: %s\n", paused ? "pause" : "resume", SDL_GetError());
+    if (!paused) silent_ = 0, checked_ns_ = SDL_GetTicksNS();  // (keep_playing starts its look again)
 }
 
 AudioOut::Stats AudioOut::take_stats() {

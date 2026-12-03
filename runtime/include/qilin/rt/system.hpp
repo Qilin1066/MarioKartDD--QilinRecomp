@@ -86,6 +86,10 @@ void call(Cpu& c, uint32_t address);
 uint32_t function_containing(uint32_t address);
 
 [[noreturn]] void fatal(Cpu* c, const char* format, ...) QILIN_PRINTF(2, 3);
+// Also given fatal's message, after it is written and before the program
+// ends: where nobody sees stderr or the log (an iPad app), the host shows it.
+// Unset (the desktops), nothing more happens.
+void on_fatal(void (*show)(const char* message));
 void log(const char* format, ...) QILIN_PRINTF(1, 2);
 
 // Guest memory from native code, in the guest's byte order.

@@ -9,6 +9,10 @@
 
 namespace qilin::host {
 
+#if defined(QILIN_IOS)
+PFN_vkGetInstanceProcAddr moltenvk_loader();  // moltenvk.cpp
+#endif
+
 namespace {
 std::atomic<void (*)(const char*)> g_fatal{nullptr};
 }  // namespace
@@ -101,8 +105,12 @@ void Gpu::prefer(const std::string& name) { g_preferred = name; }
 
 Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swapchain,
                 VkSurfaceKHR (*make_surface)(VkInstance, void*), void* surface_arg, VkSurfaceKHR* surface_out) {
+#if defined(QILIN_IOS)
+    volkInitializeCustom(moltenvk_loader());  // linked in: nothing to look for
+#else
     if (volkInitialize() != VK_SUCCESS)
         die("no Vulkan loader was found: install your GPU's Vulkan 1.3 driver (on macOS, MoltenVK)");
+#endif
     if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
         die("the Vulkan loader is older than 1.3: update your GPU driver");
 
@@ -111,6 +119,22 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     app.pApplicationName = "Mario Kart: Double Dash!! (MarioKartDD--QilinRecomp)";
     app.apiVersion = VK_API_VERSION_1_3;
     std::vector<const char*> ext(instance_extensions.begin(), instance_extensions.end());
+#if defined(QILIN_IOS)
+    // A missing extension (MoltenVK built without Metal surfaces, say) is
+    // named, not a bare VK_ERROR_EXTENSION_NOT_PRESENT.
+    {
+        uint32_t count = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> offered(count);
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
+        offered.resize(count);
+        for (const char* name : ext) {
+            bool found = false;
+            for (const VkExtensionProperties& e : offered) found = found || std::strcmp(e.extensionName, name) == 0;
+            if (!found) die("Vulkan: the instance has no %s, which the window needs", name);
+        }
+    }
+#endif
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
 #if defined(__APPLE__)
     // MoltenVK is a portability implementation: through the Vulkan loader
