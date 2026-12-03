@@ -428,7 +428,7 @@ measure for it is `qilin_game_difftest --thp` (above), not a run.
 **What is left in the movie:** the row function is 81% of a decoded frame (the difftest's own sampler, `--reps
 100`), and in it the ordinary-result checks and 38 float locals for 16 x86 vector registers (spilled). The next lever
 is keeping a paired single's two halves in one 2-lane vector (one operation and one check for both); a larger change
-to the lifter, not started. Also untried here: GCC on ARM64 (none on this PC), and whether a CPU without FMA should
+to the lifter, not started. Open: whether a CPU without FMA should
 keep the run-time choice, which emits both forms of every single multiply-add.
 
 MSVC gains less on the movie than Clang does: it has no `preserve_all`, and its Windows convention keeps

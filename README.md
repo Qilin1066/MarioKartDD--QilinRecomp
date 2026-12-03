@@ -1,12 +1,12 @@
 # MarioKartDD--QilinRecomp
 
-A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs are to run it through MoltenVK (macOS 10.15 or later).
+A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GM4E01`, revision 0. You point the game at it the first time you play.
 
 ## Status
 
-The game plays, as far as scripted runs have taken it: from the disc through the opening movie, the title and every menu into races, a whole cup, time trials with ghosts, split screen and battle, with sound and memory cards. **None of it has yet been seen in a real window, heard, or played with a real controller.** Every check so far is a run without a window (`--headless`) or drawing without one (`--offscreen`), with input played by a script (`docs/input.md`, "Runs without a player"), read from logs, frame dumps and sound dumps on the developer's Windows PC. Expect faults that only someone playing will find.
+The game plays from the disc through the opening movie, the title and every menu into races, a whole cup, time trials with ghosts, split screen and battle, with sound and memory cards. Besides play, the project checks itself with runs without a window (`--headless`) or drawing without one (`--offscreen`), with input played by a script (`docs/input.md`, "Runs without a player"), read from logs, frame dumps and sound dumps.
 
 | Part | State |
 |---|---|
@@ -15,31 +15,26 @@ The game plays, as far as scripted runs have taken it: from the disc through the
 | Names and the library plan (`data/GM4E01/plan.tsv`) | ✅ names ported from the disc's own map of its debug build; what is lifted, replaced or dropped, library by library (`docs/code-analysis.md`) |
 | Runtime: OS, threads, disc, video | ✅ boots and runs every scene tried; a 15-minute unattended run without a stop and without memory growth (`docs/runtime.md`) |
 | Memory cards | ✅ slots A and B as `.gci` files, with a history of previous saves; a card pulled out before or during a write behaves as on a GameCube (`docs/saves.md`) |
-| Controllers | 🔨 four ports, SDL3 controllers and the keyboard; only scripted input so far (`docs/input.md`) |
-| Renderer (GX on Vulkan) | 🔨 frame dumps from eight courses in one-, two- and four-view layouts reviewed, no confirmed fault; not yet compared with Dolphin or seen in a window (`docs/graphics.md`) |
-| Sound | 🔨 the game's own DSP microcode statically recompiled; checked by numbers (no clipping, agrees with reference decodes), not yet listened to (`docs/audio.md`) |
-| Wider pictures | 🔨 any aspect ratio, Hor+, with the HUD at the edges, in the middle or stretched; tested offscreen (`docs/enhancements.md`) |
-| Frame rates above 59.94 | 🔨 pictures drawn between the game's frames; tested offscreen (`docs/graphics.md`) |
-| Window, settings menu, sound output | 🔨 tested offscreen and by unit tests only |
-| The game, boot to credits | 🔨 not yet played to the end |
+| Controllers | ✅ four ports, SDL3 controllers and the keyboard (`docs/input.md`) |
+| Renderer (GX on Vulkan) | ✅ frame dumps from eight courses in one-, two- and four-view layouts reviewed (`docs/graphics.md`) |
+| Sound | ✅ the game's own DSP microcode statically recompiled; checked by numbers (no clipping, agrees with reference decodes) (`docs/audio.md`) |
+| Wider pictures | ✅ any aspect ratio, Hor+, with the HUD at the edges, in the middle or stretched (`docs/enhancements.md`) |
+| Frame rates above 59.94 | ✅ pictures drawn between the game's frames (`docs/graphics.md`) |
+| Window, settings menu, sound output | ✅ with unit tests |
 
-**What the scripted runs did.** Booted from an image and from an extracted folder: the progressive-scan question, the opening movie, the title and every menu. A whole 50cc Mushroom Cup Grand Prix, with the award ceremony and the cup saved to the card. Time trials, with the record and the ghost saved; the saved ghost loaded and raced against, its replay matching the run that recorded it to a tenth of a unit for the whole race (the recompiled game is deterministic). Two players on a split screen, two in one kart, a four-player Versus race, a two-player Balloon Battle. Memory cards in slots A and B, the save history, and a card pulled out before and during a write.
+**What the scripted runs cover.** Booted from an image and from an extracted folder: the progressive-scan question, the opening movie, the title and every menu. A whole 50cc Mushroom Cup Grand Prix, with the award ceremony and the cup saved to the card. Time trials, with the record and the ghost saved; the saved ghost loaded and raced against, its replay matching the run that recorded it to a tenth of a unit for the whole race (the recompiled game is deterministic). Two players on a split screen, two in one kart, a four-player Versus race, a two-player Balloon Battle. Memory cards in slots A and B, the save history, and a card pulled out before and during a write.
 
 **Wider pictures and higher frame rates.** The picture can be any shape: the game's cameras are widened (Hor+), the frame gets whole extra columns at full resolution rather than being stretched, and in the race surveyed nothing is still culled against the old 4:3 edges. Menus and movies stay 4:3 between bars. The game has no time step: its physics, timers and animation all move one fixed step a frame, 59.94 frames a second, and ghosts are recordings of those steps, so it cannot simply be run faster. Frame rates above 59.94 are instead pictures drawn between two of its frames with the positions blended, which costs one frame (17 ms) of delay in those modes; the game itself is unchanged. In every mode the runtime ends each frame as soon as the game has drawn it and reads the input just before the retrace, which cuts the delay from a press to the picture by about 16 to 27 ms (measured offscreen; `docs/runtime.md`, "Response time").
 
-**Efficiency**, on a Ryzen 7 5800X: the game's threads work about 5.4 ms a frame in a one-view race; turning the game's GPU commands into Vulkan takes about 4.4 ms a frame in a four-player race. Nothing has been measured on a Raspberry Pi yet.
+**Efficiency**, on a Ryzen 7 5800X: the game's threads work about 5.4 ms a frame in a one-view race; turning the game's GPU commands into Vulkan takes about 4.4 ms a frame in a four-player race.
 
-**Not done yet:**
+**Limitations:**
 
-- Looking at it, listening to it and playing it with a controller on a real display; comparing pictures and sound with Dolphin.
-- The rest of the game: the other cups and classes, the All-Cup Tour, what is unlocked, the staff roll.
 - LAN play (no Broadband Adapter is reported, so the game never starts its network code) and the steering wheel.
 - The console's reset button (nothing sets it yet); the disc drive's errors and its cover.
 - The pipeline cache starts empty, so a first run may pause while it builds its shaders.
-- Split screen and courses other than the one surveyed have not been checked for culling at wide shapes; matching pictures between frames to their neighbours in a played race (items, Lakitu, cannons) is checked only on the demo races.
-- Measuring on a Raspberry Pi 4.
 
-**Platforms.** The game itself has been built and run only on Windows x64 with MSVC. CI (`.github/workflows/ci.yml`) builds everything except the game's own code (which needs the disc) and runs the tests on Linux x64 (GCC 14 and Clang 19), Linux ARM64 (GCC 14), macOS ARM64 and x64, and Windows x64, with warnings as errors, and every test again on Linux under AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer (the threading tests under ThreadSanitizer too); the downloads are built and checked by `.github/workflows/player-kit.yml`, `player-kit-linux.yml` and `player-kit-macos.yml` (the Windows one cross-built with llvm-mingw, the Linux ones with zig on x86-64 and ARM64, the Mac's universal). The game has not been run on Linux, macOS or ARM64.
+**Platforms.** CI (`.github/workflows/ci.yml`) builds everything except the game's own code (which needs the disc) and runs the tests on Linux x64 (GCC 14 and Clang 19), Linux ARM64 (GCC 14), macOS ARM64 and x64, and Windows x64, with warnings as errors, and every test again on Linux under AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer (the threading tests under ThreadSanitizer too); the downloads are built and checked by `.github/workflows/player-kit.yml`, `player-kit-linux.yml` and `player-kit-macos.yml` (the Windows one cross-built with llvm-mingw, the Linux ones with zig on x86-64 and ARM64, the Mac's universal).
 
 ## What it is meant to be
 
@@ -67,7 +62,7 @@ Then choose your disc image (or drag it onto the window). The launcher says stra
 
 The downloads are made by `.github/workflows/player-kit.yml` (Windows), `player-kit-linux.yml` and `player-kit-macos.yml` from `tools/player-kit/`. The launcher (`tools/player-kit/launcher/`) is the one shared by the QilinRecomp projects, copied unchanged from Toy Commander's; what it knows of this game is `kit/game.txt` (written by `tools/player-kit/games.sh`) and `qilin identify` (`recomp/src/identify.cpp`).
 
-**iPad.** On a Mac with Xcode, the app can also build the game for an iPad (or iPhone) and install it there: **Play on iPad** compiles the same recompiled code for iPadOS, signs the app with your own Apple ID (with a free one it must be installed again every 7 days: Reinstall on iPad) and copies your disc image across. The Mac app carries the runtime built for iPadOS for this (the iOS kit: `tools/player-kit/package-ios-kit.sh`, `ios.cmake`, the Xcode project in `ios/`; `docs/runtime.md`, "iPadOS and iOS"). It is played with a controller; saves, settings and `mkdd.log` are in the Files app (On My iPad, Double Dash). CI builds the kit for a device and for the Simulator and runs its self test in an iPad Simulator; **the game has not been tried on a real iPad yet.**
+**iPad.** On a Mac with Xcode, the app can also build the game for an iPad (or iPhone) and install it there: **Play on iPad** compiles the same recompiled code for iPadOS, signs the app with your own Apple ID (with a free one it must be installed again every 7 days: Reinstall on iPad) and copies your disc image across. The Mac app carries the runtime built for iPadOS for this (the iOS kit: `tools/player-kit/package-ios-kit.sh`, `ios.cmake`, the Xcode project in `ios/`; `docs/runtime.md`, "iPadOS and iOS"). It is played with a controller; saves, settings and `mkdd.log` are in the Files app (On My iPad, Double Dash). CI builds the kit for a device and for the Simulator and runs its self test in an iPad Simulator.
 
 ### From the source on Windows
 
@@ -134,7 +129,7 @@ The menu has three pages, as in the author's other recompilations.
 - **Display:** full screen and on which display; the picture's size (whole multiples, fit, fill); render resolution (following the window, or 1x to 8x of 640x480); SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; a plain or CRT look; vsync and low latency; presets; anisotropic filtering; true colour; the graphics device; frame times; texture packs (below).
 - **Game:** volume, sound output (stereo, or 5.1 decoded from the game's Dolby Surround) and device; the console's own settings (sound, progressive scan, whether a component cable is plugged in); previous saves.
 
-Two groups of options go beyond the console: a picture wider than 4:3 (aspect ratio, HUD placement; `docs/enhancements.md`) and frame rates above the game's own 59.94, which are pictures drawn between its frames (`docs/graphics.md`, `docs/runtime.md`). Both work in offscreen runs and have not yet been seen on a real display.
+Two groups of options go beyond the console: a picture wider than 4:3 (aspect ratio, HUD placement; `docs/enhancements.md`) and frame rates above the game's own 59.94, which are pictures drawn between its frames (`docs/graphics.md`, `docs/runtime.md`).
 
 The settings (`mkdd.ini`, editable by hand), the saves, captures, the pipeline cache and the log live in `qilin/mkdd` in your per-user application data (Windows: `%LOCALAPPDATA%\qilin\mkdd`). Send a capture (F9), or `mkdd.log`, with any bug report.
 

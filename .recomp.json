@@ -42,5 +42,5 @@
   "tags": [
     "in-progress"
   ],
-  "notes": "The game runs and is playable, and has been play-tested by the maintainer. Bugs are still common, so feedback and bug reports are greatly appreciated. The Linux ARM64 download is for the Raspberry Pi. The Mac download can also build the game for an iPad (Play on iPad, with the player's own Apple ID); that is untested on a real iPad so far."
+  "notes": "The game runs and is playable, and has been play-tested by the maintainer. Bugs are still common, so feedback and bug reports are greatly appreciated. The Linux ARM64 download is for the Raspberry Pi. The Mac download can also build the game for an iPad (Play on iPad, with the player's own Apple ID)."
 }

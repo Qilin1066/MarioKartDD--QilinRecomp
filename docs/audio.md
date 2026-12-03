@@ -152,7 +152,7 @@ Details that matter (`dsp_core.hpp`):
 
 On the guest thread, synchronously: whenever the CPU sends a mail, takes one, raises the external interrupt or releases the halt, the lifted function runs until the DSP halts or **provably waits**: at a taken backward jump, if nothing was stored and no device was touched since the same jump was last taken, and every register is the same as then, only the CPU can change what happens next, so the function returns with the program counter at the jump's target. This finds the mail waits, the wait for channels and the main loop without knowing them. The external interrupt is taken on entry and wherever the microcode has just set the enable bit (`SBSET #5`, `RTI`).
 
-So the CPU's busy-waits on the mailbox end on their first poll, a sub-frame is mixed inside the register write that released its last channel group, and everything is deterministic. The base's AX emulation ran on the guest thread in the same way. Running the DSP on its own host thread exists as an experiment ("In the game", below).
+So the CPU's busy-waits on the mailbox end on their first poll, a sub-frame is mixed inside the register write that released its last channel group, and everything is deterministic. The base's AX emulation ran on the guest thread in the same way. Running the DSP on its own host thread is a switch ("In the game", below).
 
 ### Cost
 

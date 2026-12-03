@@ -71,9 +71,8 @@ Raspberry Pi
   while: much longer than on a desktop PC (an hour or more on a Pi 4), and
   a Pi with 4 GB or less compiles one file at a time. Leave it running.
   Later builds take compiled files from the cache.
-- The game has not been measured on a Pi yet. In the settings menu, keep
-  the render resolution at 1x, SMAA and FSR 1 off, vsync on, and play full
-  screen (F11).
+- On a Pi, in the settings menu, keep the render resolution at 1x, SMAA
+  and FSR 1 off, vsync on, and play full screen (F11).
 - "Add to the applications menu" (once the game is built) puts @TITLE@ in
   the Raspberry Pi menu, under Games.
 

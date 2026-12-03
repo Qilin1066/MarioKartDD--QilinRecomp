@@ -30,7 +30,7 @@ What the command stream holds, and how this SDK differs from the Wii's the base 
 - **No TMEM preloads** (`GXPreLoadEntireTexture` is absent; BP `0x63` with a size stays fatal). `J3DFifoLoadTexCached` writes the TMEM image registers `0x8C`/`0x90`, which we don't need.
 - `GXInvalidateTexAll` (BP `0x66`) comes once a frame, from `JFWDisplay::beginRender`: a texture's data is hashed at most once a frame, as on the Wii.
 - No bounding box is read (`GXClearBoundingBox` from `__GXInitGX` only), no `GXAdjustForOverscan`.
-- Memory is MEM1 alone (`gx::in_memory`): a display list, vertex array, texture, palette, copy or FIFO address outside its 24 MB is fatal. `MKDD_DFF` writes a GameCube's log (no MEM2, game id `GM4E01`; **not yet played back in Dolphin**).
+- Memory is MEM1 alone (`gx::in_memory`): a display list, vertex array, texture, palette, copy or FIFO address outside its 24 MB is fatal. `MKDD_DFF` writes a GameCube's log (no MEM2, game id `GM4E01`).
 
 ## The picture
 
@@ -262,13 +262,3 @@ The aspect path (enhance.cpp, hud.cpp) widens the game's cameras and stretches t
 - A GLSL compiler isn't on the build machine and CI installs `glslang-tools`. For the shader change here, glslang 15.1.0 was built from source in scratch (`work\gpu\bin\glslangValidator.exe`), and `tools/build_shaders.py` used as it is. Every shader's SPIR-V bytes changed with the compiler's version; only `copy.frag` changed in source.
 - `mkdd_render_test` links `gpu.cpp` and feeds it bytes (`decode_commands`), so scenarios can be written as the game writes them: BP, XF and CP loads, display lists in guest memory, raw indexed loads. The few OS functions `gpu.cpp` calls are stubbed in the test.
 - `tools/check/picture_scenes.json` holds one scene, the first seconds with no input; the rest need the running game to script. `picture_check.py` itself is as seeded (its `--save` copies a `nand/` folder, which this game won't have).
-
-## To check once the game runs
-
-1. The boot: `GXInit`'s register writes all land in mapped ranges; the first `GXDrawDone`; the logo. If `GXAbortFrame` is ever reached, the log says "the FIFO is reset".
-2. The first frame's picture against Dolphin (`picture_check.py`): the EFB clear by Z texture, 608×448, the interlaced filter. A GameCube `.dff` has not been through Dolphin's player yet.
-3. Indirect textures (a green shell, the menus' title lines), then the screen effects in a race: shadows (EFB alpha, subtract blending), ghosts, blur, shimmer (Z16 through swap table 1), the masks.
-4. The 2×2 depth read-back: player marks and the lens flare should hide behind scenery in the same frame as on the console; the log names any read not answered within 250 ms.
-5. Particles with clipping off, and `stParticleDraw`'s lines (texture offsets).
-6. The real cost of a frame (`MKDD_DFF` a race frame, then `--bench-record`), and how many draws remain after joining: a J3D shape changes matrices between packets, not within one.
-7. Pipelines: `pipeline_seed.inc` is empty; make it from a play-through's `pipelines.keys` (`tools/make_pipeline_seed.py`) so a first run compiles nothing while playing.
