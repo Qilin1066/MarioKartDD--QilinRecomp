@@ -450,6 +450,26 @@ else()
     set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 add_test(NAME qilin_difftest COMMAND qilin_difftest)
+# Small programs (calls, loops, branches, single mode across instructions) against the same
+# reference: what the lifter does across instructions, which the test above can't see.
+add_executable(qilin_seqtest_gen recomp/tests/difftest/seqgen.cpp)
+target_include_directories(qilin_seqtest_gen PRIVATE recomp/tests/difftest runtime/include)
+target_link_libraries(qilin_seqtest_gen PRIVATE qilin_core qilin_warnings)
+qilin_tool(qilin_seqtest_gen)
+add_custom_command(
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/seqtest_cases.cpp
+    COMMAND qilin_seqtest_gen ${CMAKE_CURRENT_BINARY_DIR}/seqtest_cases.cpp
+    DEPENDS qilin_seqtest_gen
+    COMMENT "Generating the lifter's sequence test cases")
+add_executable(qilin_seqtest
+    recomp/tests/difftest/seqrun.cpp
+    recomp/tests/difftest/ref.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/seqtest_cases.cpp)
+target_include_directories(qilin_seqtest PRIVATE recomp/tests/difftest)
+target_link_libraries(qilin_seqtest PRIVATE qilin_core qilin_rt qilin_warnings)
+qilin_tool(qilin_seqtest)
+set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/seqtest_cases.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/bigobj,-w>")
+add_test(NAME qilin_seqtest COMMAND qilin_seqtest)
 
 # The same reference against the game's own code (recomp/tests/difftest/game.cpp): main.dol
 # lifted with the library plan, each lifted function run from made-up states. Not part of "all"
