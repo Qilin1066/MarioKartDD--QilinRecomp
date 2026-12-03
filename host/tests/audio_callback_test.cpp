@@ -68,5 +68,33 @@ int main() {
         }
         std::printf("a lost device: %s; then %u callbacks in 300 ms\n", note.c_str(), stats.callbacks);
     }
+    {
+        // No sound output at start (here no sound system at all: a driver SDL doesn't have) doesn't
+        // stop the program: it runs silent, takes what is pushed, and plays once there is a device.
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "no-such-driver", SDL_HINT_OVERRIDE);
+        AudioOut out;
+        if (out.device_name() != "none") {
+            std::printf("FAIL sound started with no driver (%s)\n", out.device_name().c_str());
+            return 1;
+        }
+        std::vector<int16_t> samples(160 * 2, 1000);
+        out.push(samples.data(), 160, 32000);
+        out.set_volume(50);
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
+        std::string note;
+        for (int i = 0; i < 800 && note.empty(); ++i) note = out.keep_playing(), SDL_Delay(10);
+        if (note.find("now on") == std::string::npos || out.device_name() == "none") {
+            std::printf("FAIL sound didn't start once there was a device (%s)\n", note.c_str());
+            return 1;
+        }
+        out.take_stats();
+        for (int i = 0; i < 60; ++i) out.push(samples.data(), 160, 32000), SDL_Delay(5);
+        const auto stats = out.take_stats();
+        if (stats.callbacks == 0 || stats.pushes == 0) {
+            std::printf("FAIL the device found later doesn't play: callbacks=%u pushes=%u\n", stats.callbacks, stats.pushes);
+            return 1;
+        }
+        std::printf("no sound output at start: %s\n", note.c_str());
+    }
     return 0;
 }
