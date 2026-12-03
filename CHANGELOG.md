@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- `qilin_seqtest`, from Billy Hatcher QilinRecomp: 1,500 generated programs (forward branches, conditional returns, a CTR loop with its safe points, calls and tail calls into a callee) lifted as the game's functions are (call summaries, write-backs cut down to what a callee may touch, single mode with the double version taking over) and each run 32 times from random states against the reference interpreter. `qilin_difftest` lifts one instruction at a time and can't see what the lifter does across instructions; this needs no game data either. Built for AVX2 with Clang it fails with the calling convention the fix above replaced (lost stores, then a crash, at -O2 and -O3) and passes with the new one.
+
 ### Changed
 
 - `qilin`: a function refused for an invalid instruction word, and `qilin cfg`'s suspects, name the word (`an invalid word (0012ABCD)`), as Billy Hatcher QilinRecomp's do.
