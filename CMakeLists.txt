@@ -309,7 +309,7 @@ if(QILIN_HOST)
     endif()
 
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-                host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp)
+                host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp host/src/image.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES} runtime/include)  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
     if(QILIN_IOS)  # iPadOS and iOS: start-up, messages, the big stack, MoltenVK linked in (ios.hpp)
@@ -373,6 +373,8 @@ if(QILIN_HOST)
     # The write-gather pipe: stores of every size reach the FIFO as their bytes (cpu.hpp's inline gathering).
     add_test(NAME mkdd_pipe_test COMMAND mkdd_render_test --pipe)
     set_tests_properties(mkdd_pipe_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME mkdd_pack_test COMMAND mkdd_render_test --pack-test)  # (texture packs: names, PNG files, dumps, replacements; no GPU)
+    set_tests_properties(mkdd_pack_test PROPERTIES TIMEOUT 60)
     # More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer
     # run preloads the driver, so the loader's dlclose at vkDestroyInstance doesn't unmap it before
     # the leak check, which then can't name (or suppress) what the driver keeps.
@@ -458,12 +460,16 @@ target_link_libraries(mkdd_settings_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_settings_test)
 add_test(NAME mkdd_settings_test COMMAND mkdd_settings_test)
 # The widened picture without the game: the aspect getters and the cameras over
-# guest memory, the HUD's placing through the recorder (no window, no GPU).
-add_executable(mkdd_enhance_test mkdd/tests/enhance_test.cpp mkdd/src/enhance.cpp mkdd/src/hud.cpp mkdd/src/recorder.cpp mkdd/src/latency.cpp mkdd/src/texture.cpp)
-target_include_directories(mkdd_enhance_test PRIVATE mkdd/src host/include)
-target_link_libraries(mkdd_enhance_test PRIVATE qilin_rt qilin_warnings)
-qilin_tool(mkdd_enhance_test)
-add_test(NAME mkdd_enhance_test COMMAND mkdd_enhance_test)
+# guest memory, the HUD's placing through the recorder (no window, no GPU). With the host layer:
+# texture.cpp's texture packs read and write PNG files through it (SDL).
+if(QILIN_HOST)
+    add_executable(mkdd_enhance_test mkdd/tests/enhance_test.cpp mkdd/src/enhance.cpp mkdd/src/hud.cpp mkdd/src/recorder.cpp mkdd/src/latency.cpp
+                   mkdd/src/texture.cpp mkdd/src/priority.cpp)
+    target_include_directories(mkdd_enhance_test PRIVATE mkdd/src host/include)
+    target_link_libraries(mkdd_enhance_test PRIVATE qilin_rt qilin_host qilin_warnings)
+    qilin_tool(mkdd_enhance_test)
+    add_test(NAME mkdd_enhance_test COMMAND mkdd_enhance_test)
+endif()
 # The controller ports: bindings to a GameCube controller, and scripted input.
 add_executable(mkdd_input_test mkdd/tests/input_test.cpp mkdd/src/input.cpp mkdd/src/settings.cpp)
 target_include_directories(mkdd_input_test PRIVATE mkdd/src host/include)

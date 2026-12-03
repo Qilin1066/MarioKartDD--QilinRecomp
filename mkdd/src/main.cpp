@@ -56,6 +56,7 @@
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
+#include "texture.hpp"
 #include "recorder.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/display.hpp"
@@ -479,6 +480,15 @@ static int run(int argc, char** argv) {
     std::unique_ptr<qilin::host::Display> display;
     std::unique_ptr<mkdd::Renderer> renderer;
     std::unique_ptr<mkdd::Menu> menu;
+    // Texture packs (texture.hpp): textures/load and textures/dump in the data folder, as the settings
+    // say; told again only when they change or `again` (the menu's Reload): telling reads the load folder again.
+    auto apply_texture_packs = [&, told = -1](bool again = false) mutable {
+        const int now = (settings.texture_load ? 1 : 0) | (settings.texture_dump ? 2 : 0);
+        if (!renderer || (now == told && !again)) return;
+        told = now;
+        mkdd::gx::set_texture_packs(settings.texture_load ? data / "textures" / "load" : std::filesystem::path{},
+                                    settings.texture_dump ? data / "textures" / "dump" : std::filesystem::path{});
+    };
     unsigned renderer_scale = 1;
     if (!headless) {
         qilin::host::Gpu::prefer(settings.gpu);
@@ -525,6 +535,7 @@ static int run(int argc, char** argv) {
                 menu->notify(text);
             }
         }
+        apply_texture_packs();
     }
     std::unique_ptr<qilin::host::AudioOut> audio;
     // (MKDD_AUDIO=1: sound without a window too, to test its queue; SDL_AUDIO_DRIVER=dummy plays to nowhere.)
@@ -705,6 +716,7 @@ static int run(int argc, char** argv) {
                 std::_Exit(0);
             }
             if (menu->take_controls_changed()) look_up_controls();
+            if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 wait_control_release = true;
                 mkdd::g_reset_button.store(false, std::memory_order_relaxed);
@@ -722,6 +734,7 @@ static int run(int argc, char** argv) {
         }
         if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
         if (renderer) renderer->set_true_color(settings.true_color);
+        apply_texture_packs();
         if (display && mkdd::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
             int ww = 0, wh = 0;
             if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
