@@ -13,6 +13,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - `qilin`: a function refused for an invalid instruction word, and `qilin cfg`'s suspects, name the word (`an invalid word (0012ABCD)`), as Billy Hatcher QilinRecomp's do.
 - `.gitattributes`: text files are normalised, `.sh` files are checked out with LF and `.bat` files with CRLF on every machine (the shell scripts were unusable from a Windows checkout under WSL), and the launcher's icon is marked binary. `.gitignore` no longer begins with a byte-order mark.
 - CI: a job that builds the lifter's tests for AVX2 with Clang at -O2 and -O3, as the downloads build the game (`lifted-avx2`, from Billy Hatcher QilinRecomp: the test of the `preserve_all` fix above); a time limit on every job, in the three download workflows too; a newer push to a branch cancels the run before it (never a version tag's); the check that nothing `.gitignore` names is tracked; compiler messages as annotations on the commit; `permissions: contents: read`; `macos-15` named rather than `macos-latest`. The download workflows retry their downloads, and a version tag that isn't `CMakeLists.txt`'s version stops the build (as APB QilinRecomp's).
+- The floating-point estimate tables in `cpu.hpp` and the test vectors beside them name their source and its licence (Dolphin's `FloatUtils.cpp`, `FloatUtilsTest.cpp` and `TestValues.h`, GPL-2.0-or-later), in the code and in `docs/prior-art.md`, which said none of Dolphin's code was used; as Billy Hatcher QilinRecomp's provenance notes.
 
 ### Fixed
 
