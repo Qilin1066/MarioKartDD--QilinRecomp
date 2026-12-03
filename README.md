@@ -131,12 +131,22 @@ The console's reset button has no key by default (a stray press loses the race b
 The menu has three pages, as in the author's other recompilations.
 
 - **Controls:** which controller plays which port, rumble for each, every control's inputs (keys, a pad's buttons, sticks and triggers, the mouse), the console's reset button, the sticks' dead zone, where the triggers click, rumble strength.
-- **Display:** full screen and on which display; the picture's size (whole multiples, fit, fill); render resolution (following the window, or 1x to 8x of 640x480); SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; a plain or CRT look; vsync and low latency; presets; anisotropic filtering; true colour; the graphics device; frame times.
+- **Display:** full screen and on which display; the picture's size (whole multiples, fit, fill); render resolution (following the window, or 1x to 8x of 640x480); SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; a plain or CRT look; vsync and low latency; presets; anisotropic filtering; true colour; the graphics device; frame times; texture packs (below).
 - **Game:** volume, sound output (stereo, or 5.1 decoded from the game's Dolby Surround) and device; the console's own settings (sound, progressive scan, whether a component cable is plugged in); previous saves.
 
 Two groups of options go beyond the console: a picture wider than 4:3 (aspect ratio, HUD placement; `docs/enhancements.md`) and frame rates above the game's own 59.94, which are pictures drawn between its frames (`docs/graphics.md`, `docs/runtime.md`). Both work in offscreen runs and have not yet been seen on a real display.
 
 The settings (`mkdd.ini`, editable by hand), the saves, captures, the pipeline cache and the log live in `qilin/mkdd` in your per-user application data (Windows: `%LOCALAPPDATA%\qilin\mkdd`). Send a capture (F9), or `mkdd.log`, with any bug report.
+
+### Texture packs
+
+Replacement textures, as PNG files, drawn in place of the game's own at any size (as Billy Hatcher QilinRecomp has them). To make a pack:
+
+1. Set `texture_dump = true` in `mkdd.ini` (or tick **Dump textures** on the menu's Display page) and play the parts you want to change. Each texture the game draws is saved once to `textures/dump` in the data folder (a file already there is kept). A texture the game rewrites every frame, such as a movie's, is saved a few times and then skipped while it keeps changing.
+2. Copy the files you want to change to `textures/load` (folders inside it are fine: one per course, say) and edit them, keeping their names. Any size works: a picture twice as wide and high is drawn with twice the detail. Turn dumping off again.
+3. Start the game: every file in `textures/load` is read at start-up (`texture_load = true`, the default), and each replacement is drawn from the first time its texture is, a frame or two after the original while the file is read on a thread of its own. To see an edit while the game runs, save the file and press **Reload texture pack** beside **Load texture packs** on the menu's Display page: the folder is read again and the textures whose files were added, changed (their time or size) or removed are drawn anew once the menu closes; the rest are left as they are.
+
+A file's name is the texture's identity, `<hash>_<format>_<width>x<height>.png`: a hash of the texture's bytes as the game gives them to the GPU (with its format, size and mip level count), its GX format (`I4`, `I8`, `IA4`, `IA8`, `RGB565`, `RGB5A3`, `RGBA8`, `C4`, `C8`, `C14X2`, `CMPR`) and its size. The palette formats (`C4`, `C8`, `C14X2`) add `_<palette hash>`, so the same picture with another palette is a texture of its own. The names are the same on every system and in every version, and the same scheme as Billy Hatcher QilinRecomp's (not Dolphin's `tex1_...` names: a Dolphin pack's files have to be renamed). Two files for one texture (the first found is used) or a file that can't be read (the game's own texture is drawn) are named in the log; other files in the folder are ignored. With nothing in `textures/load` and dumping off, textures aren't hashed at all; with a pack, each texture is hashed once when it is loaded, not every frame (the log's `texture packs:` line every five seconds gives the cost and counts). On an iPad the data folder is the app's Documents, in the Files app (On My iPad, Double Dash, `qilin`, `mkdd`): `textures/load` and `textures/dump` are there.
 
 ## Building
 
