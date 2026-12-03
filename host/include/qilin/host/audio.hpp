@@ -234,6 +234,7 @@ private:
     // keep_playing while it replaces the stream (null: no device for now).
     std::mutex device_lock_;
     SDL_AudioStream* stream_ = nullptr;
+    bool started_ = false;            // SDL's audio subsystem is up (the constructor's try, or keep_playing's)
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
     uint64_t feeds_seen_ = 0, checked_ns_ = 0, retry_ns_ = 0;  // keep_playing's own
     unsigned silent_ = 0;

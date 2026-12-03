@@ -61,6 +61,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/pacing.hpp"
 #include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
 #include "threads.hpp"
@@ -340,6 +341,17 @@ int main(int argc, char** argv) {
                              "       mkdd --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
         return 2;
     }
+    // One copy of the game to a data folder (paths.hpp), taken before the log is turned over. A
+    // copy started again by the game's reset (restart.cpp) waits for the old one to let go.
+    // (Side-by-side test runs give each its own folder: MKDD_SAVE_DIR.)
+    if (!bench_dff && !render_dff && !qilin::host::lock_user_folder(3000)) {
+        const std::string text = "Mario Kart: Double Dash!! is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
+                                 ". Close it first: two copies would overwrite each other's saves and settings.";
+        std::fprintf(stderr, "mkdd: %s\n", text.c_str());
+        if (!headless && !offscreen) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Mario Kart: Double Dash!!", text.c_str(), nullptr);
+        return 3;
+    }
+    mkdd::g_before_restart = [] { qilin::host::unlock_user_folder(); };
     // The log, beside the settings: mkdd.log for this run, mkdd.old.log
     // the run before. On Windows the console closes with the game, so after
     // a crash the file is what's left to read (or send).
@@ -785,6 +797,7 @@ int main(int argc, char** argv) {
                 if (mkdd::latency::hashing_frames() && display && !display->sdl_window())  // MKDD_PICTURE_HASHES: each frame's own picture
                     for (const auto& c : f->copies)
                         if (const qilin::host::Image* x = c.to_xfb && &c == &f->copies.back() ? renderer->xfb(c.dest) : nullptr) {
+                            renderer->set_shown(x);
                             display->present_image(x->image, x->view, x->width, x->height, f->aspect(), x->height / renderer_scale);
                             mkdd::latency::hash_picture(display->read_back(), mkdd::frame_count() / 60.0,
                                                         f->foretold ? "foretold" : f->confirming ? "real" : "frame");
@@ -792,6 +805,7 @@ int main(int argc, char** argv) {
                 if (f->captured && display) {  // MKDD_DFF: our picture of the captured frame, beside it
                     for (const auto& c : f->copies)
                         if (const qilin::host::Image* x = c.to_xfb ? renderer->xfb(c.dest) : nullptr) {
+                            renderer->set_shown(x);
                             display->present_image(x->image, x->view, x->width, x->height, f->aspect(), x->height / renderer_scale);
                             const std::vector<uint8_t> px = display->read_back();
                             std::string name = std::getenv("MKDD_DFF");
@@ -898,6 +912,7 @@ int main(int argc, char** argv) {
                 shown_phase = phase;
             }
             if (!x) continue;  // (no picture of it yet)
+            renderer->set_shown(x);  // (kept for the menu and a capture: renderer.hpp)
             display->present_image(x->image, x->view, x->width, x->height, picture_aspect,
                                    vi_h ? vi_h : x->height / renderer->scale());
             mkdd::latency::presented(taken);  // (blended or whole, the newest frame is in it)
@@ -921,6 +936,7 @@ int main(int argc, char** argv) {
             const bool cpu_wrote = xfb && renderer->cpu_wrote_xfb(xfb);
             if (xfb && newest_xfb && !newest_foretold && mkdd::gx::early_frame_end() && !cpu_wrote) xfb = newest_xfb;
             if (const qilin::host::Image* x = xfb && !cpu_wrote ? renderer->xfb(xfb) : nullptr) {
+                renderer->set_shown(x);
                 display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h);
                 if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); it != xfb_frame.end()) mkdd::latency::presented(it->second);
                 if ((mkdd::latency::checking() || mkdd::latency::hashing()) && !display->sdl_window()) {
@@ -934,6 +950,7 @@ int main(int argc, char** argv) {
             } else {
                 uint64_t s2 = sequence - 1;
                 if (mkdd::take_frame(&s2, 0, rgba, w, h)) {
+                    renderer->set_shown(nullptr);
                     display->present(w, h, rgba.data(), 4.0f / 3.0f, h);  // CPU-drawn console screens
                     g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
                     if (menu) menu->frame_shown();
@@ -972,6 +989,7 @@ int main(int argc, char** argv) {
                         x = renderer->xfb(at);
                     }
                     if (!x) break;
+                    renderer->set_shown(x);
                     display->present_image(x->image, x->view, x->width, x->height, held->aspect(),
                                            vi_h ? vi_h : x->height / renderer->scale());
                     std::snprintf(name, sizeof name, "%s/frame%05llu_%uof%u%s.ppm", dump, static_cast<unsigned long long>(shown / every), k,

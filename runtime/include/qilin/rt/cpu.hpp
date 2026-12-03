@@ -55,7 +55,15 @@
 #else
 #define QILIN_TWIN
 #endif
-#if defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 17 && (defined(__x86_64__) || defined(__aarch64__))
+// Not on x86-64 with AVX: Clang (17 to 23 at least) saves the ymm registers such a function
+// uses, as preserve_all asks, then ends it with a vzeroupper all the same, which zeroes the
+// upper halves of every ymm register its caller kept across the call (found by Billy Hatcher
+// QilinRecomp's sequence test: an stmw stored zeros for guest registers held there). The usual
+// convention there, under its own mangled name (abi_tag), so that a caller built with AVX
+// never links to a copy from a file built without it, which keeps the other convention.
+#if defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 17 && defined(__x86_64__) && defined(__AVX__)
+#define QILIN_RARE [[gnu::abi_tag("avx")]] QILIN_COLD_OUTLINE
+#elif defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 17 && (defined(__x86_64__) || defined(__aarch64__))
 #define QILIN_RARE [[clang::preserve_all]] QILIN_COLD_OUTLINE
 #else
 #define QILIN_RARE QILIN_COLD_OUTLINE
@@ -525,8 +533,10 @@ QILIN_INLINE uint32_t store_single(double d) {
     return t | static_cast<uint32_t>((x >> 32) & 0x80000000u);
 }
 
-// fres and frsqrte: Broadway's estimate tables (base, decrement), measured on
-// hardware by the Dolphin project.
+// fres and frsqrte: Broadway's estimate tables (base, decrement) and algorithms,
+// measured on hardware by the Dolphin project and adapted from its
+// Source/Core/Common/FloatUtils.cpp.
+// Copyright 2018 Dolphin Emulator Project (GPL-2.0-or-later). See docs/prior-art.md.
 struct Estimate {
     int32_t base, dec;
 };

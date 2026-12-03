@@ -15,7 +15,7 @@ What this project builds on or consults, and under which rule. Two rules hold th
 
 ## 3. Dolphin
 
-The reference for hardware facts (register layouts, formats, timing) and, running the original game, the ground truth for behaviour, picture and sound. Its code is not copied. Its disc tools are the player's way to convert a compressed image (`.rvz`, `.gcz`) to one this project reads (`disc.md`).
+The reference for hardware facts (register layouts, formats, timing) and, running the original game, the ground truth for behaviour, picture and sound. Its code is not copied, with two exceptions, both from files under GPL-2.0-or-later (this project is GPL version 3): the PowerPC floating-point estimate tables and the formulas that use them in `runtime/include/qilin/rt/cpu.hpp` adapt the hardware measurements in Dolphin's [FloatUtils.cpp](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Common/FloatUtils.cpp) (Copyright 2018 Dolphin Emulator Project), and the floating-point test vectors in `recomp/tests/tests.cpp` and `recomp/tests/fp/dolphin_frsqrte.json` are from its [FloatUtilsTest.cpp](https://github.com/dolphin-emu/dolphin/blob/master/Source/UnitTests/Common/FloatUtilsTest.cpp) and [TestValues.h](https://github.com/dolphin-emu/dolphin/blob/master/Source/UnitTests/Core/PowerPC/TestValues.h) (Copyright 2018 and 2021 Dolphin Emulator Project). Its disc tools are the player's way to convert a compressed image (`.rvz`, `.gcz`) to one this project reads (`disc.md`).
 
 ## 4. GNU binutils
 

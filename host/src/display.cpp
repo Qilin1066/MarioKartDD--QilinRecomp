@@ -468,7 +468,8 @@ struct Display::Impl {
         if (picture.scaling == Scaling::stretch) return {{0, 0}, size};
         if (picture.scaling == Scaling::integer && lines) {
             const uint32_t bh = lines, bw = uint32_t(std::lround(lines * aspect));
-            const uint32_t k = std::min(size.width / bw, size.height / bh);
+            // (bw is 0 for a shape under half a pixel across: fitted as below)
+            const uint32_t k = bw ? std::min(size.width / bw, size.height / bh) : 0;
             if (k >= 1) return {{int32_t((size.width - bw * k) / 2), int32_t((size.height - bh * k) / 2)}, {bw * k, bh * k}};
         }
         float w = W, h = W / aspect;  // fit, and whole multiples where even 1x doesn't fit
@@ -999,9 +1000,8 @@ bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(i
 // The fullscreen mode for even frames: the desktop's (borderless) when its
 // refresh is a whole multiple of the console's 59.94 Hz (or of 60) within
 // half a percent (pacing.hpp), or with variable refresh; else the highest
-// mode at the same size that is, if any.
-static const SDL_DisplayMode* even_mode(SDL_Window* w, const Picture& p, std::string& why) {
-    const SDL_DisplayID id = SDL_GetDisplayForWindow(w);
+// mode at the same size that is, if any. On display `id`.
+static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std::string& why) {
     const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(id);
     if (!desk || p.variable_refresh || !p.match_refresh || !p.vsync) return nullptr;
     const auto even = [](const SDL_DisplayMode& m) {
@@ -1033,8 +1033,12 @@ static const SDL_DisplayMode* even_mode(SDL_Window* w, const Picture& p, std::st
 
 void Display::set_fullscreen(bool on) {
     if (!impl_->window) return;
+    fullscreen_on(on, SDL_GetDisplayForWindow(impl_->window));
+}
+// A mode is its display's: SDL takes the window to the display of the mode it's given.
+void Display::fullscreen_on(bool on, uint32_t display) {
     std::string why;
-    const SDL_DisplayMode* mode = on ? even_mode(impl_->window, impl_->picture, why) : nullptr;
+    const SDL_DisplayMode* mode = on ? even_mode(display, impl_->picture, why) : nullptr;
     impl_->mode_note = why;
     SDL_SetWindowFullscreenMode(impl_->window, mode);  // nullptr: borderless, at the desktop's mode
     SDL_SetWindowFullscreen(impl_->window, on);
@@ -1061,7 +1065,9 @@ void Display::move_to(const std::string& monitor) {
     if (full) SDL_SetWindowFullscreen(w, false);
     const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(id));
     SDL_SetWindowPosition(w, at, at);
-    if (full) set_fullscreen(true);  // the new display's own even mode, not the old one's
+    // (The new display's own even mode, by its id: the window may not be there yet when asked,
+    // and a mode of the old display's would take it back.)
+    if (full) fullscreen_on(true, id);
 }
 
 void* Display::sdl_window() const { return impl_->window; }

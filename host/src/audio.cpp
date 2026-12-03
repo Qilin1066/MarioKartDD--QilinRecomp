@@ -40,9 +40,16 @@ std::vector<std::string> AudioOut::playback_devices() {
 AudioOut::AudioOut() : AudioOut(Options{}) {}
 
 AudioOut::AudioOut(const Options& options) : options_(options) {
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) fail("SDL audio can't start");
     rate_ = 32000;
-    if (!open(false)) fail("no sound output device");
+    // No sound device (none connected, its driver stuck) or no sound system at all doesn't stop
+    // the game, as in Toy Commander QilinRecomp's host: it plays silent, and keep_playing tries
+    // again every few seconds, as it does once the last device is unplugged.
+    started_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
+    if (!started_ || !open(false)) {
+        std::fprintf(stderr, "mkdd: no sound output (%s: %s): silent until a device is connected\n",
+                     started_ ? "no sound output device" : "SDL audio can't start", SDL_GetError());
+        device_name_ = "none";
+    }
 }
 
 // The stream on the device the options name (or, `fallback`, the system's
@@ -101,7 +108,7 @@ bool AudioOut::open(bool fallback) {
 
 AudioOut::~AudioOut() {
     if (stream_) SDL_DestroyAudioStream(stream_);
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (started_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 // The main thread, each pass: a device that has stopped asking for sound (its
@@ -131,10 +138,12 @@ std::string AudioOut::keep_playing() {
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
     silent_ = 0;
-    if (!open(true)) {
+    if (!started_) started_ = SDL_InitSubSystem(SDL_INIT_AUDIO);  // (it didn't start with the game)
+    if (!started_ || !open(true)) {
         device_name_ = "none";
         return was == "none" ? std::string() : "sound: " + was + " stopped, and there is no other sound device: silent until one is connected";
     }
+    if (was == "none") return "sound: a device is connected: now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
     return "sound: " + was + " stopped (unplugged?): now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
 }
 

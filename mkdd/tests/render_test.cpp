@@ -797,6 +797,27 @@ void joined_primitives(Target& t, Stream& st) {
                        std::to_string(shown[2]));
 }
 
+// A primitive too short to draw anything (a triangle list of two vertices) after a change of state:
+// the new state is recorded for it, and the primitive after it must not join the draw before the
+// change, which has the old state.
+void degenerate_after_change(Target& t, Stream& st) {
+    stream_begin(st);
+    const auto triangles = [&](uint16_t n, float x) {
+        stream_format(st, false);
+        st.u8(0x90), st.u16(n);
+        for (uint16_t i = 0; i < n; ++i) st.u32(f2u(x + 40.0f * float(i))), st.u32(f2u(100.0f + 40.0f * float(i % 2))), st.u32(f2u(-0.5f)), st.u32(0xFFFFFFFFu);
+    };
+    triangles(3, 100);
+    st.bp(0xF3, (7u << 16) | (7u << 19) | 0x40);  // the alpha test: another state
+    triangles(2, 200);
+    triangles(3, 300);
+    st.end_frame();
+    st.send();
+    t.shown();
+    check(t.last_draws == 2, "a primitive after a change of state and one with nothing to draw is a draw of its own, with the new state: " +
+                                 std::to_string(t.last_draws) + " draws");
+}
+
 // JFWDisplay::clearEfb, each frame of this game: a quad with a 4x4 Z24X8 texture of 0x00FFFFFF as a
 // Z texture (replace), the Z test after texturing and always passing, a constant destination alpha.
 // It must reset the depth to far whatever its own vertices' depth is.
@@ -1863,6 +1884,7 @@ int main(int argc, char** argv) {
         t.finish(g, false);  // everything this renderer's textures are in, drawn by it
         Stream st;
         joined_primitives(t, st);
+        degenerate_after_change(t, st);
         clear_by_z_texture(t, st);
         depth_copies(t, st);
         z_on_time(t, st);

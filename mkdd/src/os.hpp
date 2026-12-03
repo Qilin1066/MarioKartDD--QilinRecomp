@@ -84,6 +84,9 @@ void civil_from_days(int64_t days, int64_t& y, unsigned& m, unsigned& d);
 // Start the program again with its original command line (the game's reset).
 // main sets it up; it doesn't return.
 void set_command_line(int argc, char** argv);
+// Run as the program starts itself again (restart.cpp), after before_exit: main.cpp lets go of
+// the data folder's lock with it.
+inline void (*g_before_restart)() = nullptr;
 [[noreturn]] void restart_program();
 inline constexpr uint64_t kTimerHz = 40500000;
 // A safe point: run what's queued if interrupts are on, then switch threads
