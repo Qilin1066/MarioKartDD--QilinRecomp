@@ -269,6 +269,22 @@ void JFWDisplay_endRender(Cpu& c) {
     rt::wrapped(0x8007AE78u)(c);
 }
 
+// LogoApp::calc (801CFB24, the plan's wrap): progressive scan without the question. At
+// its start-up state the game sets mShowDialog (+0x10) to 1 when a component cable is
+// in and SRAM's progressive flag is on or B is held (801CFBE0 on), and that brings up
+// "display in progressive scan mode?" after the logos. The game's own value 3 (read
+// at 801CFF54: mcDialogApplyOption) applies progressive scan without asking, and with
+// the flag already on goes straight on to the movie. So a 1 that comes from the
+// saved flag alone becomes 3; holding B at start-up still asks (the way to say no).
+// mShowDialog is first read in mcDolbyFadeIn, seconds later; restart() comes back
+// through the start-up state, which this sees again.
+void LogoApp_calc(Cpu& c) {
+    const uint32_t self = c.r[3];
+    rt::wrapped(0x801CFB24u)(c);
+    constexpr uint32_t kShowDialog = 0x10, kPad1Buttons = 0x803B4428u, kButtonB = 0x200;  // gGamePad1P's held buttons (801CFBF4)
+    if (rt::peek32(self + kShowDialog) == 1 && !(rt::peek32(kPad1Buttons) & kButtonB)) rt::poke32(self + kShowDialog, 3);
+}
+
 const rt::Provided kReplacements[] = {
     {0x8007AE78u, "JFWDisplay::endRender (wrapped: the early frame end)", JFWDisplay_endRender},
     {0x800AEEB0u, "VISetPreRetraceCallback", VISetPreRetraceCallback},
@@ -286,6 +302,7 @@ const rt::Provided kReplacements[] = {
     {0x800B06E8u, "VIGetCurrentLine", VIGetCurrentLine},
     {0x800B0780u, "VIGetTvFormat", VIGetTvFormat},
     {0x800B07E8u, "VIGetDTVStatus", VIGetDTVStatus},
+    {0x801CFB24u, "LogoApp::calc (wrapped: progressive scan without the question)", LogoApp_calc},
 };
 
 }  // namespace

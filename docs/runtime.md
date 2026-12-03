@@ -312,7 +312,7 @@ What only a real display can show: the present's own wait to the screen (FIFO, t
 
 Checked on 2026-11-26, on Windows, with no controller and an empty memory-card folder:
 
-- **Unattended, drawn without a window** (`--offscreen`, frames dumped), 170 s from the extracted disc: the progressive-scan question with its countdown, the Lakitu loading scene, the opening movie, the title screen with "PRESS START", and the attract mode's demo races, in the game's own cycle, without a stop. With the progressive setting off there is no question and the movie follows the loading scene directly.
+- **Unattended, drawn without a window** (`--offscreen`, frames dumped), 170 s from the extracted disc: the progressive-scan question with its countdown (now skipped while the setting is on: docs/enhancements.md, "The progressive-scan prompt"), the Lakitu loading scene, the opening movie, the title screen with "PRESS START", and the attract mode's demo races, in the game's own cycle, without a stop. With the progressive setting off there is no question and the movie follows the loading scene directly.
 - **From a disc image** (`.ciso`), headless, 60 s: the same start, into the movie.
 - **Tests:** all 27 of `ctest -E qilin_padtest` pass on the merged tree.
 - **A 15-minute unattended headless run** through the attract loop (movie, demo races on several courses in one-, two- and four-view layouts, title, round again): no stop; the process's working set stayed between 77 and 99 MB.

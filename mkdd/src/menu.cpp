@@ -908,7 +908,7 @@ void Menu::game_page() {
     ImGui::Checkbox("Progressive scan (480p; off: interlaced)", &s_.progressive);
     ImGui::TextDisabled("The game saves its own choice here when it asks at start-up.");
     ImGui::Checkbox("Component cable plugged in", &s_.component_cable);
-    ImGui::TextDisabled(s_.component_cable ? "The game asks about progressive scan at start-up while it is saved on; while off, hold B then to be asked."
+    ImGui::TextDisabled(s_.component_cable ? "While it is saved on, the game starts in progressive scan without asking; hold B at start-up to be asked."
                                            : "Without one the game never offers progressive scan and stays interlaced.");
 
     ImGui::SeparatorText("Save recovery");

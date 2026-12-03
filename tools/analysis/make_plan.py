@@ -111,6 +111,9 @@ FUNCTIONS = {
     "endRender__10JFWDisplayFv": ("wrap", "JSystem: JFWDisplay::endRender (the early frame end)"),
     # The 2x2 Z the CPU reads: the wrapper waits until the copy is in memory (mtxtag.cpp, texture.hpp).
     "getZValue__Q214ZCaptureScreen12ZCaptureNodeFv": ("wrap", "game: ZCaptureNode::getZValue (the Z read back on time)"),
+    # The logo application's tick: its wrapper (vi.cpp) answers the progressive-scan question
+    # for the game when the saved flag is on, so the question isn't shown at every start.
+    "calc__7LogoAppFv": ("wrap", "game: LogoApp::calc (progressive scan without the question)"),
     "OSReport": ("lift", "dolphin/os: OSReport (formats through MSL's vprintf)"),
     "__PADDisableRecalibration": ("lift", "dolphin/pad: __PADDisableRecalibration (a flag in low memory)"),
     "EXIGetType": ("lift", "dolphin/exi: EXIGetType (a table over EXIGetID)"),
