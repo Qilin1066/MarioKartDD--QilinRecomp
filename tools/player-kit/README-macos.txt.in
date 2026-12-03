@@ -64,6 +64,22 @@ Apple's command line tools from Xcode 16 or newer, which need that macOS
 Software Update). Graphics go through MoltenVK, Vulkan over Apple's Metal.
 
 
+Playing on an iPad
+------------------
+Once the game is built for your Mac, "Play on iPad" builds it for an iPad
+(or iPhone, iOS 16 or newer) too, from the same recompiled game, and installs
+it there with a copy of your disc image. It needs Xcode (the full one, free
+from the App Store), your Apple ID added in Xcode (Settings, Accounts: a free
+one works) and the iPad connected and trusted, with Developer Mode on
+(Settings, Privacy & Security); the app says what's missing. With a free
+Apple ID the game stops opening after 7 days: "Reinstall on iPad" signs it
+again without rebuilding. On the iPad, play with a controller (MFi, Xbox,
+PlayStation); Back + Start opens the settings. Saves, settings and mkdd.log
+are in the Files app: On My iPad, @TITLE@, qilin, @GAME@. The game pauses
+when the app goes to the background; its own reset closes the app, to be
+opened again. Not yet tried on a real iPad: reports are welcome.
+
+
 Controls
 --------
 Four GameCube controllers. Controllers take the ports in the order each
@@ -112,6 +128,10 @@ Contents/Resources/kit/lib, include
                                   sound, the window and controls (SDL3),
                                   the menu (Dear ImGui)
 Contents/Resources/kit/files.txt  every file this release holds (see below)
+Contents/Resources/ios-kit        the same prebuilt rest of the game for
+                                  iPadOS and iOS, with an Xcode project:
+                                  what "Play on iPad" builds from
+                                  (README-ios.txt there)
 Contents/Frameworks/libMoltenVK.dylib
                                   MoltenVK: Vulkan over Metal (Khronos)
 Contents/Resources/LICENSES       the licences of everything included
