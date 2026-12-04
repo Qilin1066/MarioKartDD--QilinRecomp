@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
 ### Added
 
 - **Texture packs**, from Billy Hatcher QilinRecomp: `texture_dump = true` saves each texture the game draws once to `textures/dump` in the data folder as `<hash>_<format>_<width>x<height>.png` (palette formats: `_<palette hash>` added, so palette swaps are textures of their own); PNG files so named in `textures/load` (or folders in it) are drawn in those textures' place, at any size, with mip levels made for them (`texture_load`, on by default). Both, and **Reload texture pack** (the folder read again while the game runs; only the textures whose files were added, edited or removed made again), on the menu's Display page. Files are read, decoded and written on a thread of their own, so no frame waits for the disk; a texture is hashed only when it is loaded and only while there is a pack or a dump; a texture rewritten every frame is dumped a few times only; a file that can't be read is named in the log and the game's own texture drawn. On the iPad the folders are in the app's Documents (the Files app). `mkdd_pack_test` checks names, PNG files, dumps, replacements and reloads without a GPU. See the README.
