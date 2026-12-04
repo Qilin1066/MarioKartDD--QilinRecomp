@@ -67,7 +67,7 @@ The same requirements and scope as the author's other recompilations (Grabbed by
 
 ## Playing
 
-The game's code is built on your own computer from your own disc, and never distributed. The downloads do that for you; the source build is for working on the project. Of these, only the source build on Windows has been used so far: the downloads are built and checked by CI but haven't yet been played.
+The game's code is built on your own computer from your own disc, and never distributed. The downloads do that for you; the source build is for working on the project.
 
 Your disc is an image of it as it is: `.iso`, `.gcm` or `.ciso` (GameCube discs aren't encrypted, so nothing has to be extracted first). Dolphin's compressed formats aren't read: convert an `.rvz`, `.wia` or `.gcz` image to ISO in Dolphin (right-click the game, Convert File); an NKit image has to be converted back to a full one with NKit. The launcher says which it is and what to do. (The source build also takes a folder extracted from an image, the one holding `sys` and `files`.)
 
