@@ -251,8 +251,8 @@ part of it spent waiting for the GPU thread; the figure here is work less that w
 attract mode's title (retraces 2100-3600 of a run from boot, the same 89,700 draws every time: the steadiest
 figure), its first demo race (windows 5700-6900; it varies more, as the demo isn't the same race every run), and a
 four-player Versus race reached with the devices role's `p4-steps.txt` (ports 2-4 pressing A, from retrace 4200).
-Builds are compared **side by side**, both running at once, so whatever else the PC is doing weighs on both: six
-agents share it, and a build in the background moved a single run's figure by half. The scripts are in the work
+Builds are compared **side by side**, both running at once, so whatever else the PC is doing weighs on both: other
+work shares it, and a build in the background moved a single run's figure by half. The scripts are in the work
 folder (`core/bench.sh`, `bench4.sh`, `pair.sh`); `core/mbench` times single lifted functions (copied out of the
 generated code) under both compilers. All numbers: Ryzen 7 5800X, the MSVC build, unless they say otherwise.
 

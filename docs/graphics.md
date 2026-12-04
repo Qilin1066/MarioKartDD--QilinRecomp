@@ -148,7 +148,7 @@ What changed, in order of effect:
 
 ### Real race frames (2026-11-26)
 
-Captured with `MKDD_DFF` on Luigi Circuit (`frame_rate = original`, the devices agent's scripts), then `mkdd_render_test --bench-dff <file.dff>` (the same as `mkdd --bench-record`, without the game). A four-view frame is 30,000 primitives of 4.6 vertices (28,000 of them from 1,950 display lists), 137,000 vertices, 843 draws after joining and as many states, 1.3 MB of textures hashed; one view, 9,200 primitives, 41,600 vertices, 314 draws. Commands: 36,000 BP writes, 30,000 NOPs (the lists' padding), 23,000 CP writes and 9,000 XF loads a four-view frame. Decode and record, best median of alternated runs (the machine shared with other builds):
+Captured with `MKDD_DFF` on Luigi Circuit (`frame_rate = original`, the devices work's scripts), then `mkdd_render_test --bench-dff <file.dff>` (the same as `mkdd --bench-record`, without the game). A four-view frame is 30,000 primitives of 4.6 vertices (28,000 of them from 1,950 display lists), 137,000 vertices, 843 draws after joining and as many states, 1.3 MB of textures hashed; one view, 9,200 primitives, 41,600 vertices, 314 draws. Commands: 36,000 BP writes, 30,000 NOPs (the lists' padding), 23,000 CP writes and 9,000 XF loads a four-view frame. Decode and record, best median of alternated runs (the machine shared with other builds):
 
 | | 4 views, MSVC | 1 view, MSVC | 4 views, Clang | 1 view, Clang |
 |---|---|---|---|---|

@@ -156,7 +156,7 @@ target_link_libraries(qilin_rt PRIVATE qilin_warnings)
 
 enable_testing()
 
-# ---- The disc: >>> the disc agent's block (docs/disc.md) ----
+# ---- The disc: >>> the disc block (docs/disc.md) ----
 # A GameCube image (.iso, .gcm, .ciso) or extracted folder, read in place.
 # Runtime code too (no std::format): the game reads its files through it.
 add_library(qilin_disc STATIC disc/src/disc.cpp disc/src/file.cpp disc/src/tools.cpp)
@@ -176,7 +176,7 @@ target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_warnings)
 qilin_tool(qilin_disc_tests)
 add_test(NAME qilin_disc_tests COMMAND qilin_disc_tests)
 set_tests_properties(qilin_disc_tests PROPERTIES TIMEOUT 120)
-# ---- <<< the disc agent's block ----
+# ---- <<< the disc block ----
 
 # qilin identify (recomp/src/identify.hpp): what a disc image is, for the
 # downloads' launcher, through the disc reader. Its tests make their own images.
