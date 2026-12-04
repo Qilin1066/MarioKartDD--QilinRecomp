@@ -4,6 +4,31 @@ A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 200
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GM4E01`, revision 0. You point the game at it the first time you play.
 
+## Features
+
+**Picture**
+
+- **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides rather than a stretched picture, with the HUD at the edges, in the middle or stretched.
+- **Higher resolution:** the game drawn at 1x to 8x the GameCube's 640x480, or at whatever fills the window line for line.
+- **Anti-aliasing and upscaling:** SMAA, and AMD FSR 1 upscaling with adjustable sharpening.
+- **Sharper textures and colour:** anisotropic filtering up to 16x, and 24-bit colour in place of the console's 18-bit dither.
+- **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from and a reload while the game runs.
+- **CRT look:** raster lines and phosphor stripes, if you want the old television back.
+
+**Performance**
+
+- **High frame rates:** your display's own refresh (120, 144 Hz and above) or unlimited, with pictures drawn between the game's frames; races, timers and ghosts keep the game's own 59.94 steps.
+- **Lower latency:** each frame is shown as soon as it is drawn and the controllers are read just before it, about 16 to 27 ms less from a press to the picture.
+- **Even frame pacing:** switches a 144 or 165 Hz display to a multiple of 60 Hz in full screen, or follows a G-Sync, FreeSync or VRR display.
+
+**Play**
+
+- **Controllers:** four ports for any SDL3 controller and the keyboard, every control rebound by pressing, rumble for each player.
+- **5.1 surround:** decoded from the game's Dolby Surround.
+- **Save protection:** memory cards as `.gci` files with a history of previous saves.
+- **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
+- **Platforms:** Windows, Linux on x86-64 and ARM64 (Raspberry Pi 4 and 5 included), macOS on Apple silicon and Intel, and iPad or iPhone through the Mac download.
+
 ## Status
 
 The game plays from the disc through the opening movie, the title and every menu into races, a whole cup, time trials with ghosts, split screen and battle, with sound and memory cards. Besides play, the project checks itself with runs without a window (`--headless`) or drawing without one (`--offscreen`), with input played by a script (`docs/input.md`, "Runs without a player"), read from logs, frame dumps and sound dumps.
