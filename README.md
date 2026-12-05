@@ -232,4 +232,6 @@ Releases are tagged `vX.Y.Z`, and every release is recorded in [`CHANGELOG.md`](
 
 This project's own code and documentation are under the [GNU General Public License, version 3](LICENSE) (GPL-3.0). The dependencies CMake fetches keep their own: SDL3 (zlib), the Vulkan headers (Apache-2.0 or MIT), volk (MIT), Dear ImGui (MIT), SMAA (MIT; Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro, Diego Gutierrez) and AMD FidelityFX FSR 1 (MIT). The last two are also in the repository in compiled form, as SPIR-V (`host/src/post_shaders.inc`). Each download carries each licence under `LICENSES/`, with those of what it adds: the compiler it brings (LLVM-MinGW, zig with the libraries it bundles), MoltenVK in the Mac's app, and the PAL symbol lists in `third_party/mkdd` (CC0) that the library plan's names were checked against.
 
+The Quiver launcher icon (`assets/quiver/icon.png`) is *Mario Kart Double Dash Dock Icon* by [LexiLoo826](https://www.deviantart.com/lexiloo826/art/Mario-Kart-Double-Dash-Dock-Icon-1070862677), used with the artist's permission and credited at their request (`assets/quiver/CREDITS.md`).
+
 Mario Kart: Double Dash!! itself, its code and data, belong to Nintendo and are not covered by anything here: you need your own copy, and nothing built from it may be shared.
