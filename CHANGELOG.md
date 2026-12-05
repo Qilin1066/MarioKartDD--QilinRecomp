@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- **Performance**: verified SDK routines now use native host memory operations in cached guest RAM (`memcpy`, `__fill_mem`). Transfers that need the original interrupt or hardware behaviour use the lifted routines.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added
