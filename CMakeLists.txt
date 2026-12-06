@@ -155,6 +155,11 @@ target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
 
 enable_testing()
+    add_executable(qilin_cache_file_test host/tests/cache_file_test.cpp host/src/cache_file.cpp)
+    target_include_directories(qilin_cache_file_test PRIVATE host/include)
+    target_link_libraries(qilin_cache_file_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
+
 
 # ---- The disc: >>> the disc block (docs/disc.md) ----
 # A GameCube image (.iso, .gcm, .ciso) or extracted folder, read in place.
@@ -878,3 +883,8 @@ if(QILIN_POWERSHELL)
 endif()
 
 
+
+# Checked cache persistence is part of the host archive shipped in player kits.
+if(TARGET qilin_host)
+    target_sources(qilin_host PRIVATE host/src/cache_file.cpp)
+endif()
