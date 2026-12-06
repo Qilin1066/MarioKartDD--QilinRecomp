@@ -531,6 +531,35 @@ void test_partial_matrix() {
 
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 
+void test_texture_expiry() {
+    gx::Frame frame;
+    uint32_t bp[256]{};
+    bp[0x88] = (6u << 20) | (3u << 10) | 3u;  // a 4x4 RGBA8 texture
+    const auto use = [&](uint32_t address) {
+        bp[0x94] = address >> 5;
+        uint32_t width = 0, height = 0;
+        return gx::texture_for(bp, 0, frame, width, height);
+    };
+    const auto released = [&](int32_t id) {
+        return std::find(frame.released.begin(), frame.released.end(), id) != frame.released.end();
+    };
+    constexpr uint32_t kBase = 0x54000;
+    const int32_t idle = use(kBase), active = use(kBase + 64);
+    const int32_t idle_copy = gx::texture_from_copy(kBase + 128, 4, 4, frame);
+    const int32_t active_copy = gx::texture_from_copy(kBase + 192, 4, 4, frame);
+    for (unsigned i = 0; i < 300; ++i) gx::textures_end_frame(frame);
+    check(use(kBase + 64) == active && use(kBase + 192) == active_copy, "a later cache hit refreshes both kinds of texture");
+    for (unsigned i = 0; i < 300; ++i) gx::textures_end_frame(frame);
+    check(!released(idle) && !released(idle_copy), "unused texture entries are retained for 600 frames");
+    gx::textures_end_frame(frame);
+    check(released(idle) && released(idle_copy), "unused texture entries are released on frame 601");
+    check(!released(active) && !released(active_copy), "refreshed texture entries keep their own deadline");
+    for (unsigned i = 0; i < 299; ++i) gx::textures_end_frame(frame);
+    check(!released(active) && !released(active_copy), "refreshed entries remain until 600 frames after their hit");
+    gx::textures_end_frame(frame);
+    check(released(active) && released(active_copy), "refreshed entries expire on their new deadline");
+}
+
 void test_indexed_tiles() {
     // Exercise the expanded palette with right and bottom clipped tiles,
     // including a C4 row whose last pixel uses only the high nibble.
@@ -604,6 +633,7 @@ int main() {
     test_hud();
     test_confirming_shape();
     test_partial_matrix();
+    test_texture_expiry();
     if (g_failures) {
         std::printf("enhance_test: %d check(s) failed\n", g_failures);
         return 1;
