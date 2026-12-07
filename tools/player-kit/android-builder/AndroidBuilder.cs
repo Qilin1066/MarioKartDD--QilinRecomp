@@ -24,7 +24,9 @@ internal static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         if (args.Length == 2 && args[0] == "--job-test") return TestJob(args[1]);
-        using (var form = new Builder(args.Length == 2 && args[0] == "--bootstrap-test" ? args[1] : null))
+        if (!Environment.Is64BitOperatingSystem) { MessageBox.Show("Android setup needs a 64-bit Windows PC (Intel or AMD). Use that PC to create the app for your Android phone.", "64-bit Windows required"); return 1; }
+        using (var form = new Builder(args.Length == 2 && args[0] == "--bootstrap-test" ? args[1] :
+                                      args.Length == 2 && args[0] == "--smoke-test" ? Path.Combine(Path.GetFullPath(args[1]), "state") : null))
         {
             if (args.Length == 2 && args[0] == "--bootstrap-test") return form.BootstrapTest();
             if (args.Length == 2 && args[0] == "--smoke-test") return form.SmokeTest(args[1]);
@@ -81,10 +83,12 @@ internal sealed class Builder : Form
     readonly string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "qilin", "mkdd-android-builder");
     readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 1048576 };
     readonly TextBox disc = new TextBox(), work = new TextBox(), log = new TextBox();
-    readonly Label status = new Label(), requirements = new Label();
+    readonly Label status = new Label(), requirements = new Label(), result = new Label();
     readonly Button install = new Button(), build = new Button(), stop = new Button(), reveal = new Button(), phone = new Button();
     readonly NumericUpDown jobs = new NumericUpDown();
     readonly ProgressBar progress = new ProgressBar();
+    readonly Panel details = new Panel();
+    readonly Button save = new Button();
     readonly object logLock = new object();
     Process child;
     Job job;
@@ -95,65 +99,78 @@ internal sealed class Builder : Form
     string failure;
     readonly List<Button> browseButtons = new List<Button>();
     string apk;
+    string operation, lastProject;
+    bool restoring;
+    string Version { get { return File.Exists(Path.Combine(kit, "VERSION")) ? File.ReadAllText(Path.Combine(kit, "VERSION")).Trim() : "new"; } }
     string logFile { get { return Path.Combine(root, "builder.log"); } }
 
     public Builder(string rootOverride = null)
     {
         if (rootOverride != null) root = Path.GetFullPath(rootOverride);
-        Text = "Build Double Dash for Android";
+        Text = "Set up Double Dash for Android";
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Font = new Font("Segoe UI", 10F); BackColor = Color.FromArgb(246, 248, 252);
-        ClientSize = new Size(830, 680); MinimumSize = new Size(760, 640);
+        ClientSize = new Size(860, 660); MinimumSize = new Size(760, 620);
         StartPosition = FormStartPosition.CenterScreen; AutoScaleMode = AutoScaleMode.Dpi;
-        var page = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), ColumnCount = 1, RowCount = 11 };
-        page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        int[] heights = { 42, 48, 65, 30, 38, 30, 38, 44, 35, 0, 46 };
-        foreach (int height in heights) page.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
+        var page = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
         Controls.Add(page);
-        page.Controls.Add(new Label { Text = "Double Dash for Android", Font = new Font(Font.FontFamily, 19, FontStyle.Bold), AutoSize = true }, 0, 0);
-        page.Controls.Add(new Label { Text = "Build your personal APK from your own USA disc (GM4E01, revision 0).\nPhone requirements: Android 13+, ARM64 and Vulkan 1.3.", Dock = DockStyle.Fill }, 0, 1);
-        var setup = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2 };
-        setup.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); setup.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190));
-        requirements.Text = "1. Build tools\nClick Install dependencies to check and set up this computer.";
-        requirements.Dock = DockStyle.Fill; setup.Controls.Add(requirements, 0, 0);
-        install.Text = "Install dependencies"; install.Dock = DockStyle.Fill; install.Height = 35;
-        setup.Controls.Add(install, 1, 0); page.Controls.Add(setup, 0, 2);
-        page.Controls.Add(new Label { Text = "2. Choose your disc image", AutoSize = true }, 0, 3);
-        page.Controls.Add(PathRow(disc, BrowseDisc), 0, 4);
-        page.Controls.Add(new Label { Text = "3. Build folder - failed builds can be resumed here", AutoSize = true }, 0, 5);
-        work.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "DoubleDashAndroid", "build-" + (File.Exists(Path.Combine(kit, "VERSION")) ? File.ReadAllText(Path.Combine(kit, "VERSION")).Trim() : "new"));
-        page.Controls.Add(PathRow(work, BrowseWork), 0, 6);
-        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-        build.Text = "Build APK"; build.Width = 145; build.Height = 34; build.BackColor = Color.FromArgb(218, 233, 253);
-        stop.Text = "Stop"; stop.Width = 85; stop.Height = 34;
-        actions.Controls.Add(build); actions.Controls.Add(stop);
-        actions.Controls.Add(new Label { Text = "Build jobs:", AutoSize = true, Margin = new Padding(16, 8, 0, 0) });
-        jobs.Minimum = 1; jobs.Maximum = 8; jobs.Value = 2; jobs.Width = 50; jobs.Margin = new Padding(5, 5, 0, 0);
-        actions.Controls.Add(jobs);
-        actions.Controls.Add(new Label { Text = "Use 1 on a low-memory PC.", AutoSize = true, Margin = new Padding(10, 8, 0, 0) });
-        page.Controls.Add(actions, 0, 7);
-        var activity = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2 };
-        activity.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); activity.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 135));
-        status.Text = "Ready to set up. Your disc is never uploaded."; status.Dock = DockStyle.Fill;
-        progress.Dock = DockStyle.Fill; activity.Controls.Add(status, 0, 0); activity.Controls.Add(progress, 1, 0); page.Controls.Add(activity, 0, 8);
+        page.Controls.Add(new Label { Text = "Double Dash for Android", Font = new Font(Font.FontFamily, 22, FontStyle.Bold), AutoSize = true });
+        page.Controls.Add(new Label { Text = "Use this Windows PC to create the app for your phone.", AutoSize = true, Margin = new Padding(3, 4, 3, 12) });
+        page.Controls.Add(new Label { Text = "PC: 64-bit Windows (Intel / AMD). Phone: Android 13+, ARM64, Vulkan 1.3.\nExperimental Android build. Your game files stay on this PC.", AutoSize = true, Margin = new Padding(3, 0, 3, 14) });
+
+        var game = Card("1  Choose your game (USA, revision 0)", 96); page.Controls.Add(game);
+        var gamePath = PathRow(disc, BrowseDisc); gamePath.SetBounds(14, 42, 760, 34); gamePath.Dock = DockStyle.None; gamePath.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        game.Controls.Add(gamePath);
+
+        var create = Card("2  Create the Android app", 136); page.Controls.Add(create);
+        requirements.Text = "Setup is automatic. Missing tools are downloaded when you create the app.";
+        requirements.SetBounds(14, 39, 755, 24); requirements.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; create.Controls.Add(requirements);
+        build.Text = "Create Android app"; build.SetBounds(14, 78, 205, 38); build.BackColor = Color.FromArgb(218, 233, 253);
+        stop.Text = "Stop"; stop.SetBounds(230, 78, 85, 38); create.Controls.Add(build); create.Controls.Add(stop);
+
+        var finish = Card("3  Install on your phone", 164); page.Controls.Add(finish);
+        result.Text = "Your app will appear here when it is ready."; result.SetBounds(14, 37, 755, 53); result.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; finish.Controls.Add(result);
+        save.Text = "Save Android app..."; save.SetBounds(14, 103, 190, 36);
+        reveal.Text = "Open app folder"; reveal.SetBounds(215, 103, 155, 36);
+        phone.Text = "Install by USB..."; phone.SetBounds(381, 103, 155, 36);
+        finish.Controls.Add(save); finish.Controls.Add(reveal); finish.Controls.Add(phone);
+
+        var activity = new TableLayoutPanel { Width = 795, Height = 34, ColumnCount = 2, Margin = new Padding(3, 8, 3, 2) };
+        activity.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); activity.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
+        status.Text = "Choose your own USA game image (.iso, .gcm or .ciso)."; status.Dock = DockStyle.Fill;
+        progress.Visible = false; progress.Dock = DockStyle.Fill; activity.Controls.Add(status, 0, 0); activity.Controls.Add(progress, 1, 0); page.Controls.Add(activity);
+        var options = new LinkLabel { UseMnemonic = false, Text = "Options & build details", AutoSize = true, Margin = new Padding(3, 7, 3, 5) };
+        page.Controls.Add(options);
+        details.Width = 795; details.Height = 300; details.Visible = false; page.Controls.Add(details);
+        details.Controls.Add(new Label { Text = "Custom build folder (leave empty for automatic setup)", AutoSize = true, Location = new Point(0, 0) });
+        var workPath = PathRow(work, BrowseWork); workPath.Dock = DockStyle.None; workPath.SetBounds(0, 25, 785, 33); workPath.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; details.Controls.Add(workPath);
+        details.Controls.Add(new Label { Text = "Build jobs:", AutoSize = true, Location = new Point(0, 73) });
+        jobs.Minimum = 1; jobs.Maximum = 8; jobs.Value = 2; jobs.SetBounds(85, 68, 52, 30); details.Controls.Add(jobs);
+        details.Controls.Add(new Label { Text = "Use 1 on a low-memory PC.", AutoSize = true, Location = new Point(148, 73) });
+        install.Text = "Install dependencies"; install.SetBounds(0, 105, 185, 34); details.Controls.Add(install);
+        var openLog = new Button { Text = "Open log", Bounds = new Rectangle(195, 105, 110, 34) }; details.Controls.Add(openLog);
         log.Multiline = true; log.ReadOnly = true; log.ScrollBars = ScrollBars.Both; log.WordWrap = false;
-        log.Font = new Font("Consolas", 9F); log.BackColor = Color.White; log.Dock = DockStyle.Fill;
-        page.Controls.Add(log, 0, 9);
-        var results = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-        reveal.Text = "Open APK folder"; reveal.Width = 155; reveal.Height = 34;
-        phone.Text = "Install on phone"; phone.Width = 155; phone.Height = 34;
-        var openLog = new Button { Text = "Open log", Width = 110, Height = 34 };
-        results.Controls.Add(reveal); results.Controls.Add(phone); results.Controls.Add(openLog); page.Controls.Add(results, 0, 10);
+        log.Font = new Font("Consolas", 9F); log.BackColor = Color.White; log.SetBounds(0, 148, 785, 145); log.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; details.Controls.Add(log);
+        options.LinkClicked += delegate { details.Visible = !details.Visible; options.Text = details.Visible ? "Hide options & build details" : "Options & build details"; };
+        page.SizeChanged += delegate {
+            int width = Math.Max(690, page.ClientSize.Width - page.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth - 6);
+            game.Width = create.Width = finish.Width = activity.Width = details.Width = width;
+        };
         install.Click += delegate { InstallTools(); };
-        build.Click += delegate { StartBackend("build", new[] { "--disc", disc.Text, "--work", work.Text, "--jobs", jobs.Value.ToString() }); };
+        build.Click += delegate { CreateApp(); };
         stop.Click += delegate { Cancel(); };
+        save.Click += delegate { SaveApp(); };
         reveal.Click += delegate { Open(Path.GetDirectoryName(apk)); };
         openLog.Click += delegate { if (File.Exists(logFile)) Open(logFile); };
         phone.Click += delegate
         {
-            if (MessageBox.Show(this, "Connect your phone by USB, enable USB debugging, and accept the phone's authorisation prompt.\n\nInstall your APK on the connected phone?", "Install on phone", MessageBoxButtons.OKCancel) == DialogResult.OK)
+            if (MessageBox.Show(this, "Connect one phone by USB and enable USB debugging in its Developer options. Unlock the phone and accept its authorisation prompt.\n\nPrefer copying the app yourself? Use Save Android app instead.\n\nInstall on the connected phone now?", "Install by USB", MessageBoxButtons.OKCancel) == DialogResult.OK)
                 StartBackend("install-apk", new[] { "--apk", apk });
         };
-        disc.TextChanged += delegate { Buttons(); };
+        RestoreSettings();
+        disc.TextChanged += delegate { if (!restoring) { apk = null; failure = null; result.Text = "Create the app for this game image, then save it to your phone."; SaveSettings(); } Buttons(); };
+        work.TextChanged += delegate { if (!restoring) SaveSettings(); };
+        jobs.ValueChanged += delegate { if (!restoring) SaveSettings(); };
         AllowDrop = true;
         DragEnter += delegate(object sender, DragEventArgs e) { if (!busy && e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
         DragDrop += delegate(object sender, DragEventArgs e) { var paths = e.Data.GetData(DataFormats.FileDrop) as string[]; if (!busy && paths != null && paths.Length == 1) disc.Text = paths[0]; };
@@ -163,15 +180,22 @@ internal sealed class Builder : Form
             completeKit = File.Exists(Path.Combine(kit, "VERSION")) && File.Exists(Path.Combine(kit, "dependencies.json")) &&
                           File.Exists(Path.Combine(kit, "android_setup.py")) && File.Exists(Path.Combine(kit, "lib", "libmkdd_android_kit.a")) &&
                           File.Exists(Path.Combine(kit, "desktop-tools", "qilin.exe"));
-            if (!completeKit) { requirements.Text = "Extract the complete Android Windows ZIP first."; status.Text = "Open the builder from the extracted folder, not from inside the ZIP."; Buttons(); return; }
+            if (!completeKit) { requirements.Text = "Extract the whole Android setup ZIP first."; status.Text = "Open the builder from the extracted folder, not from inside the ZIP."; Buttons(); return; }
             if (File.Exists(Python)) StartBackend("check", new string[0]);
         };
         FormClosing += delegate(object sender, FormClosingEventArgs e)
         {
             if (busy && MessageBox.Show(this, "Stop the current operation and close?", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
-            closing = true; Cancel();
+            SaveSettings(); closing = true; Cancel();
         };
         Buttons();
+    }
+
+    Panel Card(string title, int height)
+    {
+        var panel = new Panel { Width = 795, Height = height, BackColor = Color.White, Margin = new Padding(3, 0, 3, 10) };
+        panel.Controls.Add(new Label { Text = title, AutoSize = true, Font = new Font(Font, FontStyle.Bold), Location = new Point(14, 12) });
+        return panel;
     }
 
     Control PathRow(TextBox box, EventHandler browse)
@@ -186,7 +210,7 @@ internal sealed class Builder : Form
     {
         if (busy) return;
         using (var picker = new OpenFileDialog { Title = "Choose your USA Double Dash disc", Filter = "GameCube disc image|*.iso;*.gcm;*.ciso", CheckFileExists = true })
-            if (picker.ShowDialog(this) == DialogResult.OK) disc.Text = picker.FileName;
+            if (picker.ShowDialog(this) == DialogResult.OK) { disc.Text = picker.FileName; Buttons(); }
     }
     void BrowseWork(object sender, EventArgs args)
     {
@@ -200,11 +224,14 @@ internal sealed class Builder : Form
     {
         foreach (var button in browseButtons) button.Enabled = !busy;
         install.Enabled = !busy && completeKit; disc.ReadOnly = busy; work.ReadOnly = busy; jobs.Enabled = !busy;
-        build.Enabled = !busy && ready && File.Exists(disc.Text);
+        string extension; try { extension = Path.GetExtension(disc.Text).ToLowerInvariant(); } catch (ArgumentException) { extension = ""; }
+        build.Enabled = !busy && completeKit && File.Exists(disc.Text) && (extension == ".iso" || extension == ".gcm" || extension == ".ciso");
+        build.Text = failure != null ? "Try again" : apk != null ? "Create again" : "Create Android app";
         stop.Enabled = busy; reveal.Enabled = !busy && apk != null && File.Exists(apk);
+        save.Enabled = reveal.Enabled;
         phone.Enabled = reveal.Enabled && ready;
     }
-    void Busy(bool value) { busy = value; progress.Style = value ? ProgressBarStyle.Marquee : ProgressBarStyle.Blocks; Buttons(); }
+    void Busy(bool value) { busy = value; progress.Visible = value; progress.Style = value ? ProgressBarStyle.Marquee : ProgressBarStyle.Blocks; Buttons(); }
     void Append(string text)
     {
         lock (logLock) { Directory.CreateDirectory(root); File.AppendAllText(logFile, text + Environment.NewLine, Encoding.UTF8); }
@@ -214,16 +241,74 @@ internal sealed class Builder : Form
 
     void InstallTools()
     {
+        Prepare("install", new string[0]);
+    }
+
+    void CreateApp()
+    {
+        var args = new List<string> { "--disc", disc.Text, "--jobs", jobs.Value.ToString() };
+        if (!string.IsNullOrWhiteSpace(work.Text)) { args.Add("--work"); args.Add(work.Text); }
+        Prepare("create", args.ToArray());
+    }
+
+    void Prepare(string action, string[] extra)
+    {
         if (busy) return;
-        if (MessageBox.Show(this, "Download and install the missing build tools into:\n" + root +
-            "\n\nThis can use several GB and needs an internet connection. Existing complete Java/SDK installations can be reused. You will be shown any required Google SDK licence for review.\n\nContinue?",
-            "Install dependencies", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
-        cancelled = false; ready = false; Busy(true); status.Text = "Preparing Python for the builder...";
+        if ((!ready || action == "install") && MessageBox.Show(this,
+            "This PC may need several GB of build tools. Setup downloads missing tools automatically and keeps them for next time. Your game is never uploaded.\n\nYou will be asked to review any required Android SDK licence.\n\nContinue?",
+            "Prepare this PC", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+        if (action == "create") { apk = null; result.Text = "Creating your Android app. You can save it here when it is ready."; SaveSettings(); }
+        if (File.Exists(Python)) { StartBackend(action, extra); return; }
+        cancelled = false; failure = null; Busy(true); status.Text = "Preparing this PC for Android setup...";
         Task.Run(delegate
         {
-            try { EnsurePython(); Ui(delegate { Busy(false); if (!cancelled) StartBackend("install", new string[0]); else status.Text = "Stopped. You can retry setup."; }); }
-            catch (Exception error) { Append(error.Message); Ui(delegate { Busy(false); status.Text = cancelled ? "Stopped. You can retry setup." : "Setup failed - see log."; }); }
+            try { EnsurePython(); Ui(delegate { Busy(false); if (!cancelled) StartBackend(action, extra); else status.Text = "Stopped. Click Create Android app to continue later."; }); }
+            catch (Exception error) { Append(error.Message); Ui(delegate { failure = cancelled ? null : error.Message; Busy(false); status.Text = cancelled ? "Stopped. You can retry setup." : "Could not prepare this PC. Open build details and try again."; details.Visible = !cancelled; }); }
         });
+    }
+
+    void SaveApp()
+    {
+        using (var picker = new SaveFileDialog { Title = "Save the app to copy to your phone", FileName = "DoubleDash-Android.apk", Filter = "Android app (*.apk)|*.apk", DefaultExt = "apk", AddExtension = true, OverwritePrompt = true })
+        {
+            if (picker.ShowDialog(this) != DialogResult.OK) return;
+            try {
+                if (!string.Equals(Path.GetFullPath(apk), Path.GetFullPath(picker.FileName), StringComparison.OrdinalIgnoreCase)) File.Copy(apk, picker.FileName, true);
+                status.Text = "Saved. Copy DoubleDash-Android.apk to your phone and tap it to install.";
+            } catch (Exception error) { MessageBox.Show(this, error.Message, "Could not save the app"); }
+        }
+    }
+
+    void RestoreSettings()
+    {
+        restoring = true;
+        try {
+            string file = Path.Combine(root, "settings.json");
+            if (!File.Exists(file)) return;
+            var values = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(file));
+            if (values.ContainsKey("disc")) disc.Text = Convert.ToString(values["disc"]);
+            if (values.ContainsKey("work")) work.Text = Convert.ToString(values["work"]);
+            if (values.ContainsKey("jobs")) jobs.Value = Math.Max(1, Math.Min(8, Convert.ToInt32(values["jobs"])));
+            if (values.ContainsKey("version") && Convert.ToString(values["version"]) == Version && values.ContainsKey("apk")) {
+                string previous = Convert.ToString(values["apk"]);
+                if (File.Exists(previous)) { apk = previous; AppReady(); }
+            }
+        } catch (Exception error) { Append("Could not restore setup choices: " + error.Message); }
+        finally { restoring = false; }
+    }
+    void SaveSettings()
+    {
+        try {
+            Directory.CreateDirectory(root);
+            string file = Path.Combine(root, "settings.json"), temporary = file + ".new";
+            File.WriteAllText(temporary, json.Serialize(new { disc = disc.Text, work = work.Text, jobs = (int)jobs.Value, apk = apk, version = Version, project = lastProject }), Encoding.UTF8);
+            if (File.Exists(file)) File.Replace(temporary, file, null); else File.Move(temporary, file);
+        } catch (Exception error) { Append("Could not save setup choices: " + error.Message); }
+    }
+    void AppReady()
+    {
+        result.Text = "Save DoubleDash-Android.apk. Copy it and your game image to your phone.\nTap the APK to install, then open Double Dash, choose your game image and tap Play.";
+        status.Text = "Your Android app is ready. Continue with step 3.";
     }
 
     void EnsurePython()
@@ -255,7 +340,7 @@ internal sealed class Builder : Form
                         Ui(delegate { status.Text = "Downloading Python: " + (received / 1048576) + " MB"; if (total > 0) { progress.Style = ProgressBarStyle.Blocks; progress.Value = (int)Math.Min(100, received * 100 / total); } });
                     }
                 }
-                if (Hash(partial) != expected) throw new Exception("Python failed its SHA-256 check. Click Install dependencies to retry.");
+                if (Hash(partial) != expected) throw new Exception("The setup download could not be verified. Click Try again to retry.");
                 if (File.Exists(archive)) File.Delete(archive); File.Move(partial, archive);
             }
             finally { activeDownload = null; if (File.Exists(partial)) File.Delete(partial); }
@@ -287,8 +372,8 @@ internal sealed class Builder : Form
     {
         if (busy) return;
         if (!File.Exists(Python)) { status.Text = "Click Install dependencies first."; return; }
-        if (action == "build") apk = null;
-        failure = null; cancelled = false; Busy(true); status.Text = action == "check" ? "Checking build tools..." : "Starting " + action + "...";
+        operation = action;
+        failure = null; cancelled = false; Busy(true); status.Text = action == "check" ? "Checking this PC..." : "Preparing your Android app...";
         var args = new List<string> { "-X", "utf8", "-u", Path.Combine(kit, "android_setup.py"), action, "--root", root, "--handshake" };
         args.AddRange(extra);
         var command = new StringBuilder(); foreach (string arg in args) { if (command.Length > 0) command.Append(' '); command.Append(Program.Quote(arg)); }
@@ -307,7 +392,7 @@ internal sealed class Builder : Form
             {
                 int code;
                 try { running.WaitForExit(); code = running.ExitCode; } catch (InvalidOperationException) { return; }
-                Ui(delegate { if (child != running) return; if (job != null) { job.Dispose(); job = null; } running.Dispose(); child = null; Busy(false); if (cancelled) status.Text = "Stopped. Click Build APK or Install dependencies to retry."; else if (code != 0) status.Text = failure ?? "Could not finish - see the log."; });
+                Ui(delegate { if (child != running) return; if (job != null) { job.Dispose(); job = null; } running.Dispose(); child = null; Busy(false); if (cancelled) status.Text = "Stopped. Click Create Android app to continue later."; else if (code != 0) { failure = failure ?? "Could not finish. Open build details and try again."; status.Text = failure; details.Visible = true; } else if (operation == "create" && apk != null) AppReady(); Buttons(); });
             };
             child.Start(); job.Assign(child);
             // The backend waits for this before it can create any children.
@@ -333,8 +418,8 @@ internal sealed class Builder : Form
             ready = (bool)item["ready"];
             var missing = new List<string>();
             foreach (object value in (System.Collections.IEnumerable)item["missing"]) missing.Add(Convert.ToString(value));
-            requirements.Text = ready ? "1. Build tools ready\nChoose your disc and build the APK." : "1. Build tools need setup\n" + string.Join(", ", missing.ToArray());
-            status.Text = ready ? "Build tools ready." : "Install dependencies to finish setup.";
+            requirements.Text = ready ? "This PC is ready. Your game image will be checked before creating the app." : "Missing tools will be installed automatically when you create the app.";
+            if (operation == "check") status.Text = apk != null ? "Your saved Android app is ready. Continue with step 3." : "Choose your game, then click Create Android app.";
             Buttons();
         }
         else if (type == "status" || type == "error") { status.Text = (string)item["message"]; if (type == "error") failure = status.Text; Append(status.Text); if (busy && type == "status") { progress.Style = ProgressBarStyle.Marquee; progress.Value = 0; } }
@@ -344,7 +429,9 @@ internal sealed class Builder : Form
             long total = Convert.ToInt64(item["total"]), received = Convert.ToInt64(item["received"]);
             if (total > 0) { progress.Style = ProgressBarStyle.Blocks; progress.Value = (int)Math.Min(100, received * 100 / total); }
         }
-        else if (type == "built") { apk = (string)item["apk"]; status.Text = "APK ready. Open its folder or install it on your phone."; }
+        else if (type == "project") { lastProject = (string)item["work"]; SaveSettings(); }
+        else if (type == "built") { apk = (string)item["apk"]; AppReady(); SaveSettings(); }
+        else if (type == "installed") { status.Text = (string)item["message"]; result.Text = "Installed. Copy your game image to the phone.\nOpen Double Dash, choose your game image, then tap Play."; }
         else if (type == "license")
         {
             bool accept;
@@ -359,16 +446,21 @@ internal sealed class Builder : Form
 
     public int SmokeTest(string folder)
     {
+        disc.Clear(); apk = null; failure = null; Buttons();
         smoke = true; Directory.CreateDirectory(folder); ShowInTaskbar = false; Opacity = 0; Show(); Application.DoEvents();
-        if (build.Enabled || stop.Enabled || reveal.Enabled) return 1;
+        if (build.Enabled || stop.Enabled || save.Enabled || reveal.Enabled || details.Visible) return 1;
         using (var initial = new Bitmap(Width, Height)) { DrawToBitmap(initial, new Rectangle(Point.Empty, Size)); initial.Save(Path.Combine(folder, "android-builder-setup.png")); }
         string fake = Path.Combine(folder, "example disc & unicode-\u00e9.iso"); File.WriteAllText(fake, "test"); disc.Text = fake;
-        Protocol("{\"type\":\"check\",\"ready\":true,\"missing\":[]}"); if (!build.Enabled) return 2;
+        if (!build.Enabled) return 2;  // tool setup is automatic, never an extra prerequisite
         Busy(true); if (build.Enabled || install.Enabled || !stop.Enabled) return 3;
-        Busy(false); Protocol("{\"type\":\"check\",\"ready\":false,\"missing\":[\"Java 17\"]}"); if (build.Enabled) return 4;
+        Busy(false); Protocol("{\"type\":\"check\",\"ready\":false,\"missing\":[\"Java 17\"]}"); if (!build.Enabled || save.Enabled) return 4;
         Protocol("{\"type\":\"check\",\"ready\":true,\"missing\":[]}");
+        string testApp = Path.Combine(folder, "DoubleDash-Android.apk"); File.WriteAllText(testApp, "synthetic test, not an APK");
+        Protocol(json.Serialize(new { type = "built", apk = testApp })); Buttons();
+        if (!save.Enabled || !reveal.Enabled || !phone.Enabled) return 5;
+        using (var restored = new Builder(root)) { if (restored.disc.Text != fake || restored.apk != testApp || !restored.save.Enabled) return 6; }
         using (var image = new Bitmap(Width, Height)) { DrawToBitmap(image, new Rectangle(Point.Empty, Size)); image.Save(Path.Combine(folder, "android-builder.png")); }
-        File.Delete(fake); return 0;
+        File.Delete(fake); File.Delete(testApp); return 0;
     }
 }
 

@@ -40,34 +40,36 @@ public final class LauncherActivity extends Activity {
         view.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
         view.setPadding(pad, pad, pad, pad);
+        TextView title = new TextView(this);
+        title.setText("Double Dash"); title.setTextSize(28);
+        title.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(title);
         TextView notice = new TextView(this);
-        notice.setText("Double Dash — experimental Android build\n\n"
-            + "Requires Android 13 or newer, a 64-bit ARM device, and a GPU driver supporting Vulkan 1.3. "
-            + "Device testing is still needed.\n\n"
-            + "Touch controls or a controller can be used. Tap Settings in-game to open the F1 menu; its controls accept touch. "
-            + "Import your own USA GM4E01 revision 0 disc image (.iso, .gcm or .ciso), the same disc used to build this APK. "
-            + "Import makes a local copy and needs space for it. No game data is included.\n\n"
-            + "Reset and save restoration close the app; open it again to restart.\n");
-        view.addView(notice);
-        android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
-        CheckBox touch = new CheckBox(this); touch.setText("Touch driving controls");
-        touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
-        touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
-        TextView help = new TextView(this);
-        help.setText("Touch driving auto-accelerates. Hold B before the start countdown to release the accelerator, then let B go at your boost timing. "
-            + "B also brakes while driving. Use Drift to drift. Steer to choose in game menus, then tap Confirm; B goes back. "
-            + "Settings stays accessible by touch with driving controls switched off.\n");
-        view.addView(help);
-        status = new TextView(this);
-        view.addView(status);
-        choose = new Button(this); choose.setText("Import disc image"); view.addView(choose);
+        notice.setText("Experimental Android build\nAndroid 13+ · ARM64 · Vulkan 1.3");
+        notice.setTextSize(14); notice.setPadding(0, 8, 0, pad); view.addView(notice);
+        status = new TextView(this); status.setTextSize(18);
+        status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
+        TextView instruction = new TextView(this);
+        instruction.setText("Choose the same USA game image you used on your PC. It is saved on this phone, so allow space for a full copy.");
+        instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
+        choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
             startActivityForResult(i, IMPORT);
         });
-        play = new Button(this); play.setText("Play"); view.addView(play);
+        play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> startActivity(new Intent(this, GameActivity.class)));
-        log = new Button(this); log.setText("Export last run's log"); view.addView(log);
+        android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
+        CheckBox touch = new CheckBox(this); touch.setText("Use touch controls");
+        touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
+        touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
+        Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
+        help.setOnClickListener(v -> message("Playing Double Dash",
+            "Game image: choose your own USA GM4E01 revision 0 ISO, GCM or CISO, the same one used to create this app. Convert RVZ/WIA to ISO with Dolphin on your PC first.\n\n"
+            + "Touch driving accelerates automatically. Hold B during the countdown to release the accelerator, then let go at your boost timing. B also brakes. Drift handles drifting; Item uses an item; Swap switches characters.\n\n"
+            + "In game menus, steer to choose and tap Confirm; B goes back. Tap Settings in-game for the touch-operated settings menu.\n\n"
+            + "Switch off touch controls to use a controller. Settings stays available either way.\n\n"
+            + "Reset and restoring a save close the app. Open it again to restart. Device testing is still needed."));
+        log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
             if (!logFile().isFile()) { message("No log yet", "Start the game first."); return; }
             startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
@@ -82,8 +84,9 @@ public final class LauncherActivity extends Activity {
         choose.setEnabled(!copying); log.setEnabled(!copying);
         if (copying) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
-        status.setText(!supported ? "Vulkan 1.3 is not advertised by this device. Play is unavailable."
-            : discFile(this).isFile() ? "Disc imported. Choose touch controls or connect a controller, then press Play." : "Import your disc image to start.");
+        status.setText(!supported ? "This device needs a Vulkan 1.3 driver to play."
+            : discFile(this).isFile() ? "Ready to play" : "Choose your game to get started");
+        choose.setText(discFile(this).isFile() ? "Change game image" : "Choose game image");
         play.setEnabled(supported && discFile(this).isFile());
     }
     private void message(String title, String text) {
@@ -95,7 +98,7 @@ public final class LauncherActivity extends Activity {
         if (copying) return;
         Uri uri = data.getData();
         copying = true; update();
-        status.setText(request == IMPORT ? "Copying disc image…" : "Exporting log…");
+        status.setText(request == IMPORT ? "Copying disc imageâ€¦" : "Exporting logâ€¦");
         new Thread(() -> {
             File temporary = new File(discFile(this).getParentFile(), "disc.importing");
             try {
@@ -103,8 +106,15 @@ public final class LauncherActivity extends Activity {
                     try (InputStream in = getContentResolver().openInputStream(uri);
                          OutputStream out = new FileOutputStream(temporary)) {
                         if (in == null) throw new java.io.IOException("Cannot open the selected file.");
-                        byte[] buffer = new byte[1024 * 1024]; int n;
-                        while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                        byte[] buffer = new byte[1024 * 1024]; int n; long copied = 0, shown = -1;
+                        while ((n = in.read(buffer)) != -1) {
+                            out.write(buffer, 0, n); copied += n;
+                            long mb = copied / (1024 * 1024);
+                            if (mb / 8 != shown) {
+                                shown = mb / 8;
+                                runOnUiThread(() -> status.setText("Preparing your game… " + mb + " MB copied"));
+                            }
+                        }
                     }
                     Files.move(temporary.toPath(), discFile(this).toPath(), StandardCopyOption.REPLACE_EXISTING);
                 } else if (request == EXPORT_LOG) {

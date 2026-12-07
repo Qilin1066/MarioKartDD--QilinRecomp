@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -54,7 +55,7 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             target = Path(temporary) / "tool.zip"
             with patch.object(setup.urllib.request, "urlopen", return_value=response(b"bad")):
-                with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                with self.assertRaisesRegex(RuntimeError, "could not be verified"):
                     setup.download(dict(url="https://example.test/tool.zip", sha256="0" * 64), target)
             self.assertFalse(target.exists())
             self.assertFalse(target.with_suffix(".zip.part").exists())
@@ -152,6 +153,8 @@ class BuildTests(unittest.TestCase):
         self.calls = []
 
     def tearDown(self):
+        self.assertEqual(self.root.resolve().parent, Path(tempfile.gettempdir()).resolve())
+        shutil.rmtree(build.file_path(self.root))
         self.temporary.cleanup()
 
     def fake_run(self, args, **kwargs):
@@ -166,7 +169,8 @@ class BuildTests(unittest.TestCase):
         else:
             self.assertEqual(exe, "java")
             self.assertIn("org.gradle.wrapper.GradleWrapperMain", args)
-            apk = self.work / "app/build/outputs/apk/debug/app-debug.apk"; apk.parent.mkdir(parents=True, exist_ok=True); apk.write_bytes(b"synthetic APK")
+            self.assertIn("assembleRelease", args)
+            apk = self.work / "app/build/outputs/apk/release/app-release.apk"; apk.parent.mkdir(parents=True, exist_ok=True); apk.write_bytes(b"synthetic APK")
 
     def invoke(self, resume=False):
         args = ["build-apk.py", str(self.disc), "--tools", str(self.tools), "--work", str(self.work)] + (["--resume"] if resume else [])
@@ -180,6 +184,7 @@ class BuildTests(unittest.TestCase):
     def test_retry_reuses_completed_recompilation_and_safe_arguments(self):
         self.invoke()
         self.assertEqual(len(self.calls), 4)
+        self.assertEqual((self.work / "DoubleDash-Android.apk").read_bytes(), b"synthetic APK")
         self.calls.clear()
         self.invoke(resume=True)
         self.assertEqual(len(self.calls), 1)
@@ -196,6 +201,13 @@ class BuildTests(unittest.TestCase):
         self.invoke(resume=True)
         self.assertEqual(len(self.calls), 4)
 
+    def test_deeply_extracted_kit_can_be_fingerprinted_and_copied(self):
+        header = self.kit / "include" / ("long-folder-" * 12) / ("nested-" * 20) / "example.hpp"
+        build.file_path(header.parent).mkdir(parents=True)
+        build.file_path(header).write_text("synthetic deep header")
+        self.invoke()
+        self.assertTrue(build.file_path(self.work / header.relative_to(self.kit)).is_file())
+
     def test_unrelated_folder_is_never_overwritten(self):
         self.work.mkdir(); sentinel = self.work / "important.txt"; sentinel.write_text("keep")
         with self.assertRaises(SystemExit): self.invoke(resume=True)
@@ -211,6 +223,61 @@ class BuildTests(unittest.TestCase):
         outside = self.root / "outside"; outside.mkdir(); sentinel = outside / "keep"; sentinel.write_text("keep")
         with self.assertRaises(RuntimeError): build.remove_generated(outside, self.work)
         self.assertTrue(sentinel.is_file())
+
+    def test_automatic_projects_separate_changed_games_and_kits(self):
+        with patch.object(setup, "KIT", self.kit):
+            # Use the real script with a synthetic kit's inputs.
+            import shutil
+            shutil.copy2(ANDROID / "build-apk.py", self.kit / "build-apk.py")
+            first = setup.managed_work(self.root, self.disc, self.tools)
+            self.assertEqual(first, setup.managed_work(self.root, self.disc, self.tools))
+            self.disc.write_bytes(b"different game image")
+            self.assertNotEqual(first, setup.managed_work(self.root, self.disc, self.tools))
+            changed = setup.managed_work(self.root, self.disc, self.tools)
+            (self.kit / "include/example.hpp").write_text("changed runtime")
+            self.assertNotEqual(changed, setup.managed_work(self.root, self.disc, self.tools))
+
+    def create_app(self, install_error=None, wrong_disc=False, already_ready=False):
+        import shutil
+        shutil.copy2(ANDROID / "build-apk.py", self.kit / "build-apk.py")
+        before = dict(ready=False, java=str(self.root / "Java 17"), sdk=str(self.root / "sdk"), missing=["Java 17"])
+        after = dict(before, ready=True, missing=[])
+        identified = subprocess.CompletedProcess([], 0, json.dumps(dict(ok=not wrong_disc, message="Wrong game")), "")
+        def make_app(args, env):
+            work = Path(args[args.index("--work") + 1]); work.mkdir(parents=True)
+            (work / "DoubleDash-Android.apk").write_bytes(b"synthetic app")
+        argv = ["android_setup.py", "create", "--root", str(self.root), "--disc", str(self.disc), "--tools", str(self.tools)]
+        with patch.object(setup, "KIT", self.kit), patch.object(sys, "argv", argv), \
+             patch.object(setup.subprocess, "run", return_value=identified), \
+             patch.object(setup, "check", side_effect=[after] if already_ready else [before, after]), \
+             patch.object(setup, "install", side_effect=install_error) as install, \
+             patch.object(setup, "build_environment", return_value={}), \
+             patch.object(setup, "stream_command", side_effect=make_app) as stream, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            if install_error or wrong_disc:
+                with self.assertRaises(RuntimeError): setup.main()
+                stream.assert_not_called()
+                if wrong_disc: install.assert_not_called()
+            else:
+                setup.main()
+                if already_ready: install.assert_not_called()
+                else: install.assert_called_once()
+                events = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertTrue(any(event["type"] == "check" and event["ready"] for event in events))
+                self.assertEqual(events[-1]["type"], "built")
+                self.assertEqual(Path(events[-1]["apk"]).name, "DoubleDash-Android.apk")
+
+    def test_create_sets_up_missing_tools_and_continues_without_another_click(self):
+        self.create_app()
+
+    def test_existing_tools_are_reused_and_reported_ready_for_usb_install(self):
+        self.create_app(already_ready=True)
+
+    def test_declining_setup_never_continues_into_a_build(self):
+        self.create_app(install_error=RuntimeError("SDK licence declined"))
+
+    def test_wrong_game_does_not_download_tools(self):
+        self.create_app(wrong_disc=True)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,15 @@ def run(args, **kwargs):
     subprocess.run([str(a) for a in args], check=True, **kwargs)
 
 
+def file_path(path):
+    value = str(Path(path).absolute())
+    if os.name == "nt" and not value.startswith("\\\\?\\"):
+        value = "\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value
+    return Path(value)
+
+
 def fingerprint(kit, disc, tools):
+    kit = file_path(kit)
     h = hashlib.sha256()
     for name in ("app", "gradle", "lib", "include"):
         for path in sorted((kit / name).rglob("*")):
@@ -87,7 +95,7 @@ def main():
     java_home = env.get("JAVA_HOME")
     sdk = env.get("ANDROID_HOME") or env.get("ANDROID_SDK_ROOT")
     if not java_home or not sdk:
-        raise RuntimeError("Install dependencies with Build Android APK.exe, or set JAVA_HOME and ANDROID_HOME as the README describes.")
+        raise RuntimeError("Open Set up Double Dash for Android.exe to prepare this PC, or follow the manual setup in README.txt.")
     java = Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java")
     if not java.is_file():
         raise RuntimeError("Java was not found. Click Install dependencies in the desktop builder.")
@@ -107,7 +115,7 @@ def main():
         src, dst = kit / name, work / name
         if not dst.resolve().is_relative_to(work):
             raise RuntimeError("A project folder points outside this build. Choose a new build folder.")
-        shutil.copytree(src, dst, dirs_exist_ok=True) if src.is_dir() else shutil.copy2(src, dst)
+        shutil.copytree(file_path(src), file_path(dst), dirs_exist_ok=True) if src.is_dir() else shutil.copy2(src, dst)
     generated = work / "generated"
     complete = work / ".qilin-generated.json"
     valid = (generated.is_dir() and complete.is_file() and
@@ -121,7 +129,7 @@ def main():
             run([executables[0], "lift", dol, "-o", stage, "--plan", work / "plan.tsv", "--files", "32"])
             run([executables[2], "lift", dol, "-o", stage / "dsp_ucode.cpp"])
             if not (stage / "dsp_ucode.cpp").is_file() or not list(stage.glob("*.hpp")):
-                raise RuntimeError("The recompiler did not finish. Click Build APK to retry.")
+                raise RuntimeError("The game could not be prepared. Click Create Android app to retry.")
             digest = generated_hash(stage)
             if generated.exists():
                 remove_generated(generated, work)
@@ -138,11 +146,15 @@ def main():
                "--no-daemon", "--max-workers", str(a.jobs), "-PqilinVersion=" + version]
     if a.ndk:
         command.append("-PqilinNdk=" + str(a.ndk.resolve()))
-    run(command + ["assembleDebug"], cwd=work, env=env)
-    apk = work / "app/build/outputs/apk/debug/app-debug.apk"
+    run(command + ["assembleRelease"], cwd=work, env=env)
+    apk = work / "app/build/outputs/apk/release/app-release.apk"
     if not apk.is_file():
         raise RuntimeError("Gradle returned successfully but did not produce the APK")
-    print(f"\nYour personal APK: {apk}\nInstall it on your device, then import the same disc image in the app.")
+    destination = work / "DoubleDash-Android.apk"
+    temporary = destination.with_suffix(".apk.new")
+    shutil.copy2(apk, temporary)
+    temporary.replace(destination)
+    print(f"\nYour Android app: {destination}\nCopy this file to your phone and tap it to install.\nOpen Double Dash, choose the same game image, then tap Play.")
     print("Keep the APK and generated sources private: they contain code from your disc.")
 
 

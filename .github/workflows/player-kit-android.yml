@@ -70,9 +70,9 @@ jobs:
           mkdir "$kit/generated"
           cp tools/player-kit/link_check.cpp mkdd/src/dsp_no_ucode.cpp "$kit/generated/"
           chmod +x "$kit/gradlew"
-          (cd "$kit" && ./gradlew --no-daemon --max-workers 2 assembleDebug)
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$kit/app/build/outputs/apk/debug/app-debug.apk"
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$kit/app/build/outputs/apk/debug/app-debug.apk"
+          (cd "$kit" && ./gradlew --no-daemon --max-workers 2 assembleRelease)
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$kit/app/build/outputs/apk/release/app-release.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$kit/app/build/outputs/apk/release/app-release.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: android-arm64-experimental
@@ -125,10 +125,10 @@ jobs:
         if: hashFiles('tools/player-kit/android-builder/build.ps1') != ''
         shell: pwsh
         run: |
-          tools/player-kit/android-builder/build.ps1 -Output "$PWD/Build Android APK.exe"
-          $process = Start-Process -FilePath "$PWD/Build Android APK.exe" -ArgumentList @('--smoke-test', "$PWD/ui-check") -WindowStyle Hidden -Wait -PassThru
+          tools/player-kit/android-builder/build.ps1 -Output "$PWD/Set up Double Dash for Android.exe"
+          $process = Start-Process -FilePath "$PWD/Set up Double Dash for Android.exe" -ArgumentList @('--smoke-test', "$PWD/ui-check") -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode) { exit $process.ExitCode }
-          $process = Start-Process -FilePath "$PWD/Build Android APK.exe" -ArgumentList @("--job-test", (Get-Command python).Source) -WindowStyle Hidden -Wait -PassThru
+          $process = Start-Process -FilePath "$PWD/Set up Double Dash for Android.exe" -ArgumentList @("--job-test", (Get-Command python).Source) -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode) { exit $process.ExitCode }
           python tools/tests/android_builder_test.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -137,9 +137,9 @@ jobs:
         shell: pwsh
         run: |
           $version = ((Select-String '^project\(MarioKartDDQilinRecomp VERSION ([0-9.]+)' CMakeLists.txt).Matches.Groups[1].Value)
-          $asset = "MarioKartDD--QilinRecomp-$version-android-windows-x64.zip"
+          $asset = "MarioKartDD--QilinRecomp-$version-android-setup-windows-x64.zip"
           $kit = (Get-ChildItem android-runtime -Filter '*-android-arm64.zip').FullName
-          python tools/player-kit/package-android-windows.py "$kit" --tools build-desktop/Release --builder 'Build Android APK.exe' --output "$asset"
+          python tools/player-kit/package-android-windows.py "$kit" --tools build-desktop/Release --builder 'Set up Double Dash for Android.exe' --output "$asset"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "WINDOWS_ASSET=$asset" >> $env:GITHUB_ENV
       - uses: actions/upload-artifact@v4

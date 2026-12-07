@@ -31,10 +31,10 @@ def main():
         for name in ("qilin.exe", "qilin-disc.exe", "qilin-dsp.exe"):
             shutil.copy2(args.tools / name, desktop / name)
         (desktop / "VERSION").write_text(version + "\n")
-        shutil.copy2(args.builder, kit / "Build Android APK.exe")
+        shutil.copy2(args.builder, kit / "Set up Double Dash for Android.exe")
         source = Path(__file__).resolve().parent / "android-builder"
         shutil.copytree(source, kit / "builder-source")
-        name = f"MarioKartDD--QilinRecomp-{version}-android-windows-x64"
+        name = "Double Dash Android setup"
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(args.output, "w", zipfile.ZIP_DEFLATED) as output:
             for path in sorted(kit.rglob("*")):

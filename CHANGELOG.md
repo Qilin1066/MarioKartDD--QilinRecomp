@@ -4,6 +4,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-07
+
+- Android setup now guides users from choosing a game to creating the app and installing it on their phone. Tools install automatically, choices are remembered, and build settings/logs stay behind Options & build details. New images and kit versions receive separate managed build folders.
+- Personal Android apps use a non-debuggable build with the existing local signing key, and are saved as **DoubleDash-Android.apk**. The Windows download and setup program clearly identify the PC-to-phone workflow. The phone launcher puts choosing a game and Play first, with control instructions available in Help.
+
 ## [0.6.0] - 2026-12-07
 
 - Android setup: one Windows download with **Build Android APK.exe** and the matching desktop tools. **Install dependencies** downloads and verifies Python, Java 17 and the Android build tools into the user account, with explicit SDK licence review. The window chooses the disc and build folder, shows progress/logs, resumes failed builds, reveals the APK and can install it on one USB-connected phone. Manual builds remain available.

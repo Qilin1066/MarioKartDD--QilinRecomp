@@ -6,6 +6,7 @@ The Windows window bootstraps Python; no pip packages or administrator install.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -134,7 +135,7 @@ def download(spec, destination, report=emit):
                     report("download", received=received, total=total)
                     reported = percent
         if sha256(temporary) != spec["sha256"]:
-            raise RuntimeError("The download failed its SHA-256 check. Click Install dependencies to retry.")
+            raise RuntimeError("The download could not be verified. Click Try again to download it again.")
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
@@ -255,7 +256,31 @@ def install(root, tools):
     emit("check", **result)
     if not result["ready"]:
         raise RuntimeError("Still missing: " + ", ".join(result["missing"]))
-    emit("status", message="Dependencies ready. Choose your disc and click Build APK.")
+    emit("status", message="This PC is ready to create your Android app.")
+
+
+def managed_work(root, disc, tools):
+    """Separate owned projects automatically when a game or kit changes."""
+    spec = importlib.util.spec_from_file_location("qilin_android_build", KIT / "build-apk.py")
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    identity = build.fingerprint(KIT, disc.resolve(), tools.resolve())
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+    return root / "builds" / key
+
+
+def validate_disc(disc, tools):
+    tool = tools / ("qilin.exe" if os.name == "nt" else "qilin")
+    if not tool.is_file():
+        raise RuntimeError("Extract the whole Android setup ZIP, then open Set up Double Dash for Android.exe from that folder.")
+    result = subprocess.run([str(tool), "identify", str(disc.resolve()), "--json", "--build", "Mario Kart: Double Dash!! (USA)"],
+                            capture_output=True, text=True, encoding="utf-8", creationflags=hidden(), timeout=60)
+    try:
+        identified = json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError("The game image could not be read. Choose a complete ISO, GCM or CISO image.") from None
+    if result.returncode or not identified.get("ok"):
+        raise RuntimeError(identified.get("message", "Choose the USA GM4E01 revision 0 game image."))
 
 
 def install_apk(root, apk):
@@ -271,12 +296,12 @@ def install_apk(root, apk):
     if len(devices) != 1:
         raise RuntimeError("Connect one phone with USB debugging enabled. Disconnect other devices and emulators.")
     stream_command([adb, "-s", devices[0], "install", "-r", apk], os.environ.copy())
-    emit("status", message="Installed. Open Double Dash on your phone and import the same disc image.")
+    emit("installed", message="Installed on your phone. Open Double Dash, choose the same game image, then tap Play.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "install", "build", "install-apk"])
+    parser.add_argument("action", choices=["check", "install", "build", "create", "install-apk"])
     parser.add_argument("--root", type=Path, default=default_root())
     parser.add_argument("--tools", type=Path, default=KIT / "desktop-tools")
     parser.add_argument("--disc", type=Path)
@@ -297,16 +322,28 @@ def main():
             raise RuntimeError("Build an APK first.")
         install_apk(root, args.apk.resolve())
     else:
-        if not args.disc or not args.work:
-            raise RuntimeError("Choose your disc image and build folder first.")
+        if not args.disc or not args.disc.is_file() or args.disc.suffix.lower() not in (".iso", ".gcm", ".ciso"):
+            raise RuntimeError("Choose your USA game image (.iso, .gcm or .ciso) first. Convert RVZ/WIA to ISO with Dolphin.")
+        if args.action == "create":
+            emit("status", message="Checking your game image...")
+            validate_disc(args.disc, tools)
         status = check(root, tools)
+        if args.action == "create" and not status["ready"]:
+            emit("status", message="Preparing this PC. Missing tools are installed automatically; review any licence shown.")
+            install(root, tools)
+            status = check(root, tools)
         if not status["ready"]:
             raise RuntimeError("Click Install dependencies first. Missing: " + ", ".join(status["missing"]))
+        emit("check", **status)
         env = build_environment(root, Path(status["java"]), Path(status["sdk"]))
-        emit("status", message="Building your APK. This can take several minutes; your disc stays on this computer.")
+        work = args.work.resolve() if args.work else managed_work(root, args.disc, tools)
+        emit("project", work=str(work))
+        emit("status", message="Creating your Android app. This can take several minutes; your game stays on this PC.")
         stream_command([sys.executable, "-X", "utf8", "-u", KIT / "build-apk.py", args.disc.resolve(),
-                        "--tools", tools, "--work", args.work.resolve(), "--jobs", str(args.jobs), "--resume"], env)
-        apk = args.work.resolve() / "app/build/outputs/apk/debug/app-debug.apk"
+                        "--tools", tools, "--work", work, "--jobs", str(args.jobs), "--resume"], env)
+        apk = work / "DoubleDash-Android.apk"
+        if not apk.is_file():
+            raise RuntimeError("The app file was not created. Open build details and try again.")
         emit("built", apk=str(apk))
 
 
