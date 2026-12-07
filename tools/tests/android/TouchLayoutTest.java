@@ -1,0 +1,58 @@
+package io.github.qilin1066.mkdd;
+
+public final class TouchLayoutTest {
+    static int checks;
+    static void check(boolean value, String message) {
+        ++checks;
+        if (!value) throw new AssertionError(message);
+    }
+    static TouchLayout.Button button(TouchLayout l, int code) {
+        for (TouchLayout.Button b : l.buttons) if (b.code == code) return b;
+        throw new AssertionError("missing button " + code);
+    }
+    public static void main(String[] args) {
+        TouchLayout l=new TouchLayout(1920,1080,3,40,0,0,24);
+        l.mode(true,false);
+        l.driving(true);
+        TouchLayout.Button b=button(l,0x200), r=button(l,0x20);
+        for (TouchLayout.Button x : l.buttons) check(x.code != 0x100 && x.code != 0x40,"no A or duplicate shoulder button in the driving layout");
+        check(r.label.equals("Drift"),"one Drift button replaces the shoulders");
+        check(l.down(10,l.stick.x,l.stick.y),"first finger captures the stick");
+        l.move(10,l.stick.x+l.stick.radius*2,l.stick.y);
+        check(l.stickX == 100 && l.stickY == 0,"dragging beyond the stick clamps its range");
+        check(l.down(21,b.x,b.y) && l.down(37,r.x,r.y),"other fingers can hold B and drift together");
+        check(l.held == (0x200|0x20) && l.stickX == 100,"steering, braking and drift coexist");
+        l.up(21); check(l.held == 0x20 && l.stickX == 100,"releasing B preserves the other fingers");
+        l.down(60,b.x,b.y); check(l.held == (0x200|0x20),"B can be held while steering and drifting");
+        l.move(60,b.x,b.y-b.radius*3); check(l.held == 0x20,"dragging off a button releases it");
+        l.move(60,b.x,b.y); check(l.held == (0x200|0x20),"dragging back onto a held button restores it");
+        l.up(60); check(l.held == 0x20,"releasing B has an independent edge");
+        l.mode(true,true); check(l.held == 0 && l.stickX == 0,"opening F1 releases all driving fingers");
+        check(!l.down(1,b.x,b.y),"the overlay does not intercept settings taps at the B position");
+        check(!l.down(2,700,300),"settings content receives touch through transparent space");
+        check(!l.down(3,l.stick.x,l.stick.y),"the steering area is transparent to settings too");
+        l.mode(false,false);
+        check(!l.down(4,b.x,b.y),"launcher toggle disables the driving hit areas");
+        l.clear(); check(l.held == 0 && l.stickX == 0 && l.stickY == 0,"cancel/background cannot leave held driving input");
+        l.mode(true,false); l.driving(true);
+        check(!l.down(70,l.confirm.x,l.confirm.y),"there is no confirmation hit area during driving");
+        l.driving(false);
+        check(l.down(71,l.confirm.x,l.confirm.y) && l.held == 0x100,"Confirm is available in the game's menus");
+        l.down(72,b.x,b.y); l.driving(true);
+        check(l.held == 0x200,"starting a race releases Confirm while preserving a held B override");
+        for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1}}) {
+            l=new TouchLayout(size[0],size[1],size[2],32,16,24,16);
+            for (TouchLayout.Button x : l.buttons) {
+                check(x.x-x.radius >= 32 && x.x+x.radius <= size[0]-24 && x.y-x.radius >= 16 && x.y+x.radius <= size[1]-16,
+                      "buttons stay in the safe area");
+                for (TouchLayout.Button y : l.buttons) if (x != y)
+                    check(Math.hypot(x.x-y.x,x.y-y.y) > x.radius+y.radius,"button hit areas do not overlap");
+                check(Math.hypot(x.x-l.confirm.x,x.y-l.confirm.y) > x.radius+l.confirm.radius,"menu Confirm does not overlap other controls");
+            }
+            l.mode(true,false);
+            l.down(1,l.stick.x,l.stick.y); l.move(1,l.stick.x+l.stick.radius,l.stick.y-l.stick.radius);
+            check(l.stickX > 0 && l.stickY > 0 && Math.hypot(l.stickX,l.stickY) <= 101,"diagonal steering keeps a circular range");
+        }
+        System.out.println("Touch layout: " + checks + " checks passed");
+    }
+}

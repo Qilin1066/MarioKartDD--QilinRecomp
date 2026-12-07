@@ -7,8 +7,22 @@ driver supporting Vulkan 1.3, including dynamic rendering and
 synchronization2. No physical Android device has
 been tested by the maintainer. This is an experimental build for testing.
 
-A controller is required for driving; there are no on-screen driving
-controls. Back + Start opens settings. The settings accept touch input.
+The launcher has a saved Touch driving controls toggle (on by default).
+Touch controls play player 1: steer with the left stick and use B, Drift,
+X/Y (items), Z (switch characters) and Start. One Drift control replaces the
+shoulder buttons. There is no A button in the driving layout. Confirm
+appears in the game's menus; use the stick to choose, Confirm to select,
+and B to go back.
+Switch touch driving off to use a controller. The separate Settings button
+stays available either way: tap it to open F1, then tap/drag the menu itself.
+Close returns to driving. A controller's Back + Start also opens settings.
+
+Touch driving auto-accelerates during a playable race and its countdown.
+Hold B before the countdown to release the accelerator, then release B at
+your normal boost timing. The timing is still yours; no automatic boost is
+performed. B also brakes while driving. Automatic acceleration is
+off in pauses, results, replays, demos, F1 and the background. Opening F1 or
+leaving the app releases held touch input.
 Reset and restoring a save close the app; open it again to restart.
 
 BUILD YOUR PERSONAL APK
@@ -35,8 +49,9 @@ game is compiled from your own disc. Build on Windows, Linux or macOS:
 5. Open Double Dash, read the notice, and tap Import disc image to choose
    the same disc used to build the APK. Android's document picker grants
    access to that file only. The app copies it locally: allow storage for
-   the APK, a full copy of your disc, saves and caches. Connect a controller
-   and press Play. A device without advertised Vulkan 1.3 cannot start Play.
+   the APK, a full copy of your disc, saves and caches. Choose touch controls
+   or connect a controller and press Play. A device without advertised
+   Vulkan 1.3 cannot start Play.
 
 Keep your generated sources and APK private: they contain your game's
 code. No game files go to GitHub or a build server. The disc is never
@@ -45,8 +60,9 @@ uploaded by these tools. APKs and generated code are not release assets.
 REPORTING RESULTS
 Use Export last run's log on the start screen. Report the phone/tablet
 model, Android version, chipset/GPU, driver version if known, kit version,
-and what worked or failed. Test launching, racing, sound, controller input,
-opening settings, background/resume, saving, and reopening the app.
+and what worked or failed. Test launching, racing, sound, touch steering,
+multi-finger button presses, B-release starts, controller input, touching
+the settings menu, background/resume, saving, and reopening the app.
 Disc imports are in the app's external files folder; saves, settings and
 logs are private app files. Uninstalling clears them. Back them up first.
 

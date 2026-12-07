@@ -9,6 +9,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.File;
@@ -43,11 +44,20 @@ public final class LauncherActivity extends Activity {
         notice.setText("Double Dash — experimental Android build\n\n"
             + "Requires Android 13 or newer, a 64-bit ARM device, and a GPU driver supporting Vulkan 1.3. "
             + "Device testing is still needed.\n\n"
-            + "Use a controller; there are no on-screen driving controls. Back + Start opens settings. "
+            + "Touch controls or a controller can be used. Tap Settings in-game to open the F1 menu; its controls accept touch. "
             + "Import your own USA GM4E01 revision 0 disc image (.iso, .gcm or .ciso), the same disc used to build this APK. "
             + "Import makes a local copy and needs space for it. No game data is included.\n\n"
             + "Reset and save restoration close the app; open it again to restart.\n");
         view.addView(notice);
+        android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
+        CheckBox touch = new CheckBox(this); touch.setText("Touch driving controls");
+        touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
+        touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
+        TextView help = new TextView(this);
+        help.setText("Touch driving auto-accelerates. Hold B before the start countdown to release the accelerator, then let B go at your boost timing. "
+            + "B also brakes while driving. Use Drift to drift. Steer to choose in game menus, then tap Confirm; B goes back. "
+            + "Settings stays accessible by touch with driving controls switched off.\n");
+        view.addView(help);
         status = new TextView(this);
         view.addView(status);
         choose = new Button(this); choose.setText("Import disc image"); view.addView(choose);
@@ -73,7 +83,7 @@ public final class LauncherActivity extends Activity {
         if (copying) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
         status.setText(!supported ? "Vulkan 1.3 is not advertised by this device. Play is unavailable."
-            : discFile(this).isFile() ? "Disc imported. Connect a controller, then press Play." : "Import your disc image to start.");
+            : discFile(this).isFile() ? "Disc imported. Choose touch controls or connect a controller, then press Play." : "Import your disc image to start.");
         play.setEnabled(supported && discFile(this).isFile());
     }
     private void message(String title, String text) {

@@ -26,6 +26,9 @@
 #include "latency.hpp"
 #include "os.hpp"
 #include "pilot.hpp"
+#if defined(QILIN_ANDROID)
+#include "android_touch.hpp"
+#endif
 
 namespace mkdd {
 namespace rt = qilin::rt;
@@ -144,6 +147,9 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
             disable(port);
             write_error(s, kErrNoController);
         } else {
+#if defined(QILIN_ANDROID)
+            if (port == 0) android_touch::apply(p);
+#endif
             if (port == 0 && pilot_pad(p)) latency::probe_apply(p);  // (MKDD_LATENCY's press, through the pilot's)
             if (port == 0) latency::pad_read(p);
             write_status(s, p);

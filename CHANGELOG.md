@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-07
+
+- Android: launcher-toggleable touch driving with auto-acceleration. A multi-touch stick, B, one Drift button, X/Y/Z and Start drive player 1; there is no A button while driving, and Confirm appears in the game's menus; the Settings button opens/closes F1 and remains available with driving controls disabled. The F1 menu accepts touch. With auto-acceleration, holding B releases A and releasing B presses A, including during the start countdown; the player chooses the boost timing. Auto A is suppressed in menus, pauses, replays, demos, finished races and the background. Input is released when opening settings or leaving the app.
+
 ## [0.5.0] - 2026-12-07
 
 - Experimental Android ARM64 player kit, requested by JimmyMota in #1. Includes the native runtime, disc import, controller-based play, background pause/resume, log export and a desktop script to build a personal APK from the player's own disc. Android 13+ and a Vulkan 1.3 GPU driver are required; the maintainer has not tested a physical Android device. Release CI cross-compiles the runtime and assembles a check APK with synthetic tables; no game code or playable APK is published.

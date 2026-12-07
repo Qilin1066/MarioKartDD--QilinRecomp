@@ -43,6 +43,8 @@ public:
     // Open and showing: the main loop shows the paused picture under it
     // (present_again) and gives the game no input.
     bool is_open() const { return open_; }
+    bool is_active() const { return open_ || opening_; }
+    void request_toggle() { if (ok_) toggle(); }
     // Once per pass of the main loop, after the display's poll: opens once
     // the game has parked, builds the menu's (or the hint's) drawing.
     void tick();

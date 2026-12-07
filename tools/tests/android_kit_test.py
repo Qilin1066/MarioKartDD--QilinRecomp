@@ -36,7 +36,9 @@ with zipfile.ZipFile(a.kit) as z:
     gradle = z.read(top + 'app/build.gradle').decode()
     assert "abiFilters 'arm64-v8a'" in gradle and 'minSdk 33' in gradle
 symbols = subprocess.check_output([a.readelf, '--dyn-syms', '--wide', a.library], text=True)
-for name in ('JNI_OnLoad', 'SDL_main'):
+for name in ('JNI_OnLoad', 'SDL_main', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeTouch',
+             'Java_io_github_qilin1066_mkdd_GameActivity_nativeConfigure', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeResumed',
+             'Java_io_github_qilin1066_mkdd_GameActivity_nativeUiState', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeSettings'):
     assert re.search(r'\bGLOBAL\s+DEFAULT\s+(?!UND)\S+\s+' + name + r'\b', symbols), name
 headers = subprocess.check_output([a.readelf, '--program-headers', '--wide', a.library], text=True)
 for line in headers.splitlines():

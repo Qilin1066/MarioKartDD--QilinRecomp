@@ -1,0 +1,83 @@
+package io.github.qilin1066.mkdd;
+
+import java.util.HashMap;
+import java.util.Map;
+
+// Geometry and multi-pointer input without Android dependencies: the same
+// implementation is exercised by the desktop JVM tests.
+final class TouchLayout {
+    static final int STICK = -1;
+    static final class Button {
+        final String label;
+        final int code;
+        final float x, y, radius;
+        Button(String label, int code, float x, float y, float radius) {
+            this.label = label; this.code = code; this.x = x; this.y = y; this.radius = radius;
+        }
+        boolean contains(float px, float py) { return (px-x)*(px-x)+(py-y)*(py-y) <= radius*radius; }
+    }
+    private static final class Pointer {
+        final Button button;
+        float x, y;
+        Pointer(Button button, float x, float y) { this.button = button; this.x = x; this.y = y; }
+    }
+    final float scale;
+    final Button stick, confirm;
+    final Button[] buttons;
+    private final Map<Integer, Pointer> pointers = new HashMap<>();
+    boolean menu, enabled, driving;
+    int held, stickX, stickY;
+    TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
+        float w = width-left-right, h = height-top-bottom, edge = height-bottom;
+        scale = Math.min(density*1.1f, Math.min(w/800, h/420));
+        stick = new Button("Steer", STICK, left+96*scale, edge-104*scale, 74*scale);
+        confirm = new Button("Confirm", 0x100, left+w/2+90*scale, edge-48*scale, 36*scale);
+        buttons = new Button[] {
+            new Button("B", 0x200, width-right-62*scale, edge-88*scale, 36*scale),
+            new Button("X", 0x400, width-right-146*scale, edge-130*scale, 28*scale),
+            new Button("Y", 0x800, width-right-226*scale, edge-88*scale, 27*scale),
+            new Button("Z", 0x10, width-right-226*scale, edge-172*scale, 27*scale),
+            new Button("Drift", 0x20, width-right-62*scale, edge-180*scale, 30*scale),
+            new Button("Start", 0x1000, left+w/2, edge-48*scale, 29*scale)
+        };
+    }
+    void mode(boolean enabled, boolean menu) {
+        if (this.enabled != enabled || this.menu != menu) clear();
+        this.enabled = enabled; this.menu = menu;
+    }
+    void driving(boolean onTrack) {
+        if (driving == onTrack) return;
+        driving=onTrack;
+        if (onTrack) pointers.entrySet().removeIf(e -> e.getValue().button == confirm);
+        sample();
+    }
+    boolean down(int id, float x, float y) {
+        Button found = null;
+        if (enabled && !menu) {
+            if (stick.contains(x,y) && pointers.values().stream().noneMatch(p -> p.button == stick)) found = stick;
+            for (Button b : buttons) if (b.contains(x,y)) found = b;
+            if (!driving && confirm.contains(x,y)) found=confirm;
+        }
+        if (found == null) return false;
+        pointers.put(id,new Pointer(found,x,y)); sample(); return true;
+    }
+    void move(int id, float x, float y) {
+        Pointer p = pointers.get(id);
+        if (p != null) { p.x=x; p.y=y; sample(); }
+    }
+    void up(int id) {
+        pointers.remove(id);
+        sample();
+    }
+    void clear() { pointers.clear(); held=stickX=stickY=0; }
+    private void sample() {
+        held=stickX=stickY=0;
+        for (Pointer p : pointers.values()) {
+            if (p.button == stick) {
+                float x=(p.x-stick.x)/stick.radius, y=(stick.y-p.y)/stick.radius;
+                float length=(float)Math.sqrt(x*x+y*y), divisor=Math.max(1,length);
+                stickX=Math.round(x/divisor*100); stickY=Math.round(y/divisor*100);
+            } else if (p.button.code > 0 && p.button.contains(p.x,p.y)) held |= p.button.code;
+        }
+    }
+}

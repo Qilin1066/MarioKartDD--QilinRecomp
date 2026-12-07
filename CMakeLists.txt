@@ -12,7 +12,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(MarioKartDDQilinRecomp VERSION 0.5.0 LANGUAGES C CXX)
+project(MarioKartDDQilinRecomp VERSION 0.5.1 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -492,6 +492,11 @@ target_include_directories(mkdd_input_test PRIVATE mkdd/src host/include)
 target_link_libraries(mkdd_input_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_input_test)
 add_test(NAME mkdd_input_test COMMAND mkdd_input_test)
+add_executable(mkdd_touch_test mkdd/tests/touch_test.cpp mkdd/src/android_touch.cpp)
+target_include_directories(mkdd_touch_test PRIVATE mkdd/src)
+target_link_libraries(mkdd_touch_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(mkdd_touch_test)
+add_test(NAME mkdd_touch_test COMMAND mkdd_touch_test)
 
 # The lifter's differential test: random encodings of every instruction in the
 # slice, lifted at build time, run against an independent reference interpreter.
@@ -589,6 +594,9 @@ list(APPEND mkdd_runtime_sources mkdd/src/enhance.cpp mkdd/src/hud.cpp)  # the w
 # Windows: the game's manifest (UTF-8 for every narrow path and string, long paths): MSVC's linker
 # takes the .manifest, MinGW links the resource (where there is a resource compiler: the option
 # QILIN_WINDOWS_RESOURCES, launcher.cmake's, which enables RC; zig has none).
+if(ANDROID)
+    list(APPEND mkdd_runtime_sources mkdd/src/android_touch.cpp)
+endif()
 function(mkdd_manifest target)
     if(MSVC)
         target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/mkdd/res/mkdd.manifest)
@@ -885,6 +893,11 @@ endif()
 
 if(Python3_FOUND)
     add_test(NAME mkdd_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
+    find_package(Java QUIET COMPONENTS Runtime Development)
+    if(Java_FOUND)
+        add_test(NAME mkdd_android_touch_layout_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py
+                 --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
+    endif()
 endif()
 if(Python3_FOUND AND UNIX)
     add_test(NAME mkdd_launcher_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/launcher_test.py)

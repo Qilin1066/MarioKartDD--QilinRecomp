@@ -70,6 +70,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <pthread.h>
+#include "android_touch.hpp"
 #endif
 #include "threads.hpp"
 #include "video.hpp"
@@ -714,7 +715,13 @@ static int run(int argc, char** argv) {
             if (!mkdd::save_settings(data, settings)) rt::log("the settings can't be saved");
         }
         if (menu) {
+#if defined(QILIN_ANDROID)
+            if (mkdd::android_touch::take_menu_request()) menu->request_toggle();
+#endif
             menu->tick();
+#if defined(QILIN_ANDROID)
+            mkdd::android_touch::update_ui(menu->is_active(), menu->is_active() || wait_control_release);
+#endif
             if (menu->quit_requested()) {
                 rt::log("quit from the settings menu");
                 mkdd::before_exit();
@@ -768,6 +775,9 @@ static int run(int argc, char** argv) {
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
                 any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l || pads[p].r;
             }
+#if defined(QILIN_ANDROID)
+            any = any || mkdd::android_touch::manual_held();
+#endif
             // The reset button, held while its input is; the game's own reset (ResetAgent) does the rest.
             bool reset = mkdd::reset_held(bound_reset, states, mkdd::kPlayers, keys);
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) reset = reset || mkdd::script_reset(scripts[p], now);
@@ -1075,6 +1085,7 @@ int main(int argc, char** argv) {
 #if defined(QILIN_ANDROID)
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");  // our background loop parks the game and sound
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");  // tap/drag the F1 menu through ImGui's mouse input
     qilin::rt::on_fatal([](const char* message) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Double Dash", message, nullptr);
     });
