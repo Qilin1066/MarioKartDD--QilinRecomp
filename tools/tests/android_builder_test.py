@@ -184,7 +184,8 @@ class BuildTests(unittest.TestCase):
         self.invoke(resume=True)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(Path(self.calls[0][0]).stem, "java")
-        self.assertEqual(Path(self.calls[0][self.calls[0].index("-classpath") + 1]), self.work / "gradle/wrapper/gradle-wrapper.jar")
+        self.assertEqual(Path(self.calls[0][self.calls[0].index("-classpath") + 1]).resolve(),
+                         (self.work / "gradle/wrapper/gradle-wrapper.jar").resolve())
 
     def test_empty_folder_from_the_folder_picker_is_accepted(self):
         self.work.mkdir(); self.invoke(resume=True)
