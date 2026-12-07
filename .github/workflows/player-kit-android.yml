@@ -4,6 +4,12 @@ on:
     branches: ['**']
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Source revision to validate (blank uses the triggering commit)
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: write
 concurrency:
@@ -17,12 +23,17 @@ jobs:
       NDK_VERSION: 29.0.14206865
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.source_ref || github.sha }}
+      - name: Report source revision
+        run: echo "SOURCE_COMMIT=$(git rev-parse HEAD)"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
       - name: Install Android build tools
-        run: sdkmanager "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.31.6'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.31.6'
       - name: Configure ARM64 runtime
         run: |
           cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
