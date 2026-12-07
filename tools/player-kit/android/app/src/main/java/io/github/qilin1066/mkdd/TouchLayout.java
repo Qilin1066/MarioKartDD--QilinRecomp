@@ -32,11 +32,15 @@ final class TouchLayout {
         scale = Math.min(density*1.1f, Math.min(w/800, h/420));
         stick = new Button("Steer", STICK, left+96*scale, edge-104*scale, 74*scale);
         confirm = new Button("Confirm", 0x100, left+w/2+90*scale, edge-48*scale, 36*scale);
+        float spacing=100*scale, secondaryRadius=30*scale, driftRadius=40*scale, margin=20*scale;
+        float mainX=width-right-margin-driftRadius;
+        float mainY=edge-margin-secondaryRadius-spacing*.5f;
+        float sideX=mainX-spacing*(float)Math.sqrt(3)*.5f;
         buttons = new Button[] {
-            new Button("B", 0x200, width-right-62*scale, edge-88*scale, 36*scale),
-            new Button("Item", 0x400, width-right-146*scale, edge-130*scale, 32*scale),
-            new Button("Z", 0x10, width-right-146*scale, edge-48*scale, 27*scale),
-            new Button("Drift", 0x20, width-right-62*scale, edge-180*scale, 30*scale)
+            new Button("Drift", 0x20, mainX, mainY, driftRadius),
+            new Button("Item", 0x400, sideX, mainY-spacing*.5f, secondaryRadius),
+            new Button("Swap", 0x10, sideX, mainY+spacing*.5f, secondaryRadius),
+            new Button("B", 0x200, mainX, mainY-spacing, secondaryRadius)
         };
     }
     void mode(boolean enabled, boolean menu) {

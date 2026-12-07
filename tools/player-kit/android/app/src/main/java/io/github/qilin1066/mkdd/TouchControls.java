@@ -67,11 +67,15 @@ final class TouchControls extends View {
     }
     @Override public boolean performClick() { super.performClick(); return true; }
     private void button(Canvas canvas, TouchLayout.Button b, String label, boolean pressed) {
-        paint.setStyle(Paint.Style.FILL); paint.setColor(pressed ? Color.argb(215,70,145,110) : Color.argb(145,24,28,35));
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(pressed ? Color.argb(215,70,145,110)
+            : b.code == 0x20 ? Color.argb(185,35,48,65) : Color.argb(145,24,28,35));
         canvas.drawCircle(b.x,b.y,b.radius,paint);
         paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f*layout.scale); paint.setColor(Color.argb(210,240,240,245));
         canvas.drawCircle(b.x,b.y,b.radius,paint);
-        paint.setStyle(Paint.Style.FILL); paint.setTextAlign(Paint.Align.CENTER); paint.setTextSize((label.length()>2 ? 12 : 20)*layout.scale);
+        paint.setStyle(Paint.Style.FILL); paint.setTextAlign(Paint.Align.CENTER); paint.setTextSize(b.radius*.55f);
+        float width=paint.measureText(label);
+        if (width > b.radius*1.5f) paint.setTextSize(paint.getTextSize()*b.radius*1.5f/width);
         canvas.drawText(label,b.x,b.y-(paint.ascent()+paint.descent())/2,paint);
     }
     @Override protected void onDraw(Canvas canvas) {

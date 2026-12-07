@@ -9,7 +9,11 @@ been tested by the maintainer. This is an experimental build for testing.
 
 The launcher has a saved Touch driving controls toggle (on by default).
 Touch controls play player 1: steer with the left stick and use B, Drift,
-Item (the shared X/Y action) and Z (switch characters). One Drift control
+Item (the shared X/Y action) and Swap (Z, switch characters). Drift is the
+largest main thumb control. The staggered cluster sits in the bottom-right
+safe area: Item upper-left of Drift, Swap lower-left, and B above. The three
+secondary controls are the same size and evenly spaced around Drift.
+One Drift control
 replaces the shoulder buttons. There is no A button in the driving layout. Confirm
 appears in the game's menus; use the stick to choose, Confirm to select,
 and B to go back.

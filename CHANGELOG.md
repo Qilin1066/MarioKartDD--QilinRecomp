@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Android touch layout priorities: a staggered cluster anchored to the bottom-right safe area, with larger Drift, Item upper-left, Swap lower-left and B above. Item, Swap and B share one size and sit equally far from Drift, with even spacing between adjacent secondary controls. Labels scale with their buttons.
+
 ## [0.5.3] - 2026-12-07
 
 - Android touch layout: moved Z below Item, to the lower-left of B, grouping Item, Drift and Z around B.
