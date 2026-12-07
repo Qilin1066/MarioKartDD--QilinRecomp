@@ -1,6 +1,7 @@
 // The settings file (mkdd/src/settings.cpp): what it writes reads back
 // the same, edits are read, and mistakes are reported with their line.
 #include <cstdio>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -49,9 +50,12 @@ std::string error_of(const std::string& text) {
 }
 bool error_has(const std::string& text, const char* part) { return error_of(text).find(part) != std::string::npos; }
 
+#include "settings_cross_regressions.inc"
+
 }  // namespace
 
 int main() {
+    test_cross_game_settings();
     using mkdd::Binding;
     namespace host = qilin::host;
     const mkdd::Settings d = mkdd::default_settings();

@@ -242,7 +242,7 @@ float aspect_ratio(const Settings& s, float screen) {
 unsigned render_scale(const Settings& s, int height_pixels) {
     if (s.scale) return s.scale < 8 ? s.scale : 8;
     if (height_pixels <= 0) return 3;
-    const int k = (height_pixels + 479) / 480;
+    const int k = height_pixels / 480 + (height_pixels % 480 != 0);
     return unsigned(k < 1 ? 1 : k > 8 ? 8 : k);
 }
 
@@ -260,6 +260,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             errors.push_back("line " + std::to_string(n) + ": " + why);
             return false;
         };
+        if (line.find('\0') != std::string::npos) return fail("a setting contains a NUL character");
         if (n == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
         // A # starts a comment, except inside a value written in double quotes (a display or a
         // sound device can be called "Speakers #2"); there, "" is a quote.
