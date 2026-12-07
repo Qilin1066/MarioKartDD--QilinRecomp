@@ -85,10 +85,6 @@ final class TouchControls extends View {
                               layout.stick.y-layout.stickY/100f*layout.stick.radius*.6f,25*layout.scale,paint);
             for (TouchLayout.Button b : layout.buttons) button(canvas,b,b.label,(layout.held & b.code) != 0);
             if (!layout.driving) button(canvas,layout.confirm,"Confirm",(layout.held & 0x100) != 0);
-            if (layout.driving) {
-                paint.setTextSize(12*layout.scale); paint.setTextAlign(Paint.Align.CENTER); paint.setColor(Color.WHITE);
-                canvas.drawText("Auto accel",getWidth()/2f,getHeight()-safe.bottom-90*layout.scale,paint);
-            }
         }
     }
     @Override protected void onDetachedFromWindow() { release(); super.onDetachedFromWindow(); }

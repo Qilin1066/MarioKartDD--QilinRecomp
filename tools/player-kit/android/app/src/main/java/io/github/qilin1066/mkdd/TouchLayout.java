@@ -34,11 +34,9 @@ final class TouchLayout {
         confirm = new Button("Confirm", 0x100, left+w/2+90*scale, edge-48*scale, 36*scale);
         buttons = new Button[] {
             new Button("B", 0x200, width-right-62*scale, edge-88*scale, 36*scale),
-            new Button("X", 0x400, width-right-146*scale, edge-130*scale, 28*scale),
-            new Button("Y", 0x800, width-right-226*scale, edge-88*scale, 27*scale),
+            new Button("Item", 0x400, width-right-146*scale, edge-130*scale, 32*scale),
             new Button("Z", 0x10, width-right-226*scale, edge-172*scale, 27*scale),
-            new Button("Drift", 0x20, width-right-62*scale, edge-180*scale, 30*scale),
-            new Button("Start", 0x1000, left+w/2, edge-48*scale, 29*scale)
+            new Button("Drift", 0x20, width-right-62*scale, edge-180*scale, 30*scale)
         };
     }
     void mode(boolean enabled, boolean menu) {

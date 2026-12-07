@@ -14,14 +14,19 @@ public final class TouchLayoutTest {
         TouchLayout l=new TouchLayout(1920,1080,3,40,0,0,24);
         l.mode(true,false);
         l.driving(true);
-        TouchLayout.Button b=button(l,0x200), r=button(l,0x20);
-        for (TouchLayout.Button x : l.buttons) check(x.code != 0x100 && x.code != 0x40,"no A or duplicate shoulder button in the driving layout");
+        TouchLayout.Button b=button(l,0x200), r=button(l,0x20), item=button(l,0x400);
+        for (TouchLayout.Button x : l.buttons) check(x.code != 0x100 && x.code != 0x40 && x.code != 0x800 && x.code != 0x1000,
+            "no accelerator, duplicate shoulder/item, or Start button in the driving layout");
         check(r.label.equals("Drift"),"one Drift button replaces the shoulders");
+        check(item.label.equals("Item"),"one Item button replaces X and Y");
         check(l.down(10,l.stick.x,l.stick.y),"first finger captures the stick");
         l.move(10,l.stick.x+l.stick.radius*2,l.stick.y);
         check(l.stickX == 100 && l.stickY == 0,"dragging beyond the stick clamps its range");
         check(l.down(21,b.x,b.y) && l.down(37,r.x,r.y),"other fingers can hold B and drift together");
         check(l.held == (0x200|0x20) && l.stickX == 100,"steering, braking and drift coexist");
+        l.down(99,item.x,item.y);
+        check(l.held == (0x200|0x20|0x400),"Item triggers one item input while steering, braking and drifting");
+        l.up(99); check(l.held == (0x200|0x20),"releasing Item preserves the other fingers");
         l.up(21); check(l.held == 0x20 && l.stickX == 100,"releasing B preserves the other fingers");
         l.down(60,b.x,b.y); check(l.held == (0x200|0x20),"B can be held while steering and drifting");
         l.move(60,b.x,b.y-b.radius*3); check(l.held == 0x20,"dragging off a button releases it");

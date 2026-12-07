@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-07
+
+- Simplified Android touch driving: one Item button replaces X/Y. Removed the on-screen Start button and automatic-acceleration label. Driving accelerates automatically; B remains the brake/accelerator override, and Settings provides touch access to the paused F1 menu.
+
 ## [0.5.1] - 2026-12-07
 
 - Android: launcher-toggleable touch driving with auto-acceleration. A multi-touch stick, B, one Drift button, X/Y/Z and Start drive player 1; there is no A button while driving, and Confirm appears in the game's menus; the Settings button opens/closes F1 and remains available with driving controls disabled. The F1 menu accepts touch. With auto-acceleration, holding B releases A and releasing B presses A, including during the start countdown; the player chooses the boost timing. Auto A is suppressed in menus, pauses, replays, demos, finished races and the background. Input is released when opening settings or leaving the app.

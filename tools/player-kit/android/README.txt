@@ -9,13 +9,15 @@ been tested by the maintainer. This is an experimental build for testing.
 
 The launcher has a saved Touch driving controls toggle (on by default).
 Touch controls play player 1: steer with the left stick and use B, Drift,
-X/Y (items), Z (switch characters) and Start. One Drift control replaces the
-shoulder buttons. There is no A button in the driving layout. Confirm
+Item (the shared X/Y action) and Z (switch characters). One Drift control
+replaces the shoulder buttons. There is no A button in the driving layout. Confirm
 appears in the game's menus; use the stick to choose, Confirm to select,
 and B to go back.
 Switch touch driving off to use a controller. The separate Settings button
 stays available either way: tap it to open F1, then tap/drag the menu itself.
 Close returns to driving. A controller's Back + Start also opens settings.
+There is no on-screen accelerator or Start button. Settings pauses the game
+through F1; acceleration remains automatic while driving.
 
 Touch driving auto-accelerates during a playable race and its countdown.
 Hold B before the countdown to release the accelerator, then release B at
