@@ -12,7 +12,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(MarioKartDDQilinRecomp VERSION 0.4.1 LANGUAGES C CXX)
+project(MarioKartDDQilinRecomp VERSION 0.5.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -44,6 +44,13 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
+if(ANDROID)
+    if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a only")
+    endif()
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    add_compile_definitions(QILIN_ANDROID=1)
+endif()
 # iPadOS and iOS: the game's runtime only (the iOS kit, target mkdd_ios_kit),
 # for a device or the Simulator, as Toy Commander's and Billy Hatcher's. QILIN_IOS is defined for
 # every compile: the host layer's iOS side (host/src/ios.cpp), the disc from
@@ -392,7 +399,9 @@ if(QILIN_HOST)
     # The downloads' launcher, `Play Double Dash` (Windows: .exe; macOS: the
     # app's program), which reads kit/game.txt (tools/player-kit/launcher).
     find_package(Threads REQUIRED)
-    qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR} LIBRARIES qilin_imgui qilin_volk SDL3::SDL3-static Threads::Threads)
+    if(NOT ANDROID)
+        qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR} LIBRARIES qilin_imgui qilin_volk SDL3::SDL3-static Threads::Threads)
+    endif()
     if(WIN32)
         # The launcher's icon for the game too, which the player's PC links
         # (the player kit's icon.o; QILIN_WINDOWS_RESOURCES is launcher.cmake's).
@@ -407,7 +416,9 @@ endif()
 # The macOS download's CMake side (the universal kit): tools/player-kit/macos.cmake.
 # The iOS kit (iPadOS and iOS, a device or the Simulator) is the Mac
 # download's too, but built for iOS: tools/player-kit/ios.cmake.
-if(QILIN_IOS)
+if(ANDROID)
+    include(tools/player-kit/android.cmake)
+elseif(QILIN_IOS)
     include(tools/player-kit/ios.cmake)
 elseif(APPLE)
     include(tools/player-kit/macos.cmake)
@@ -700,7 +711,9 @@ if(QILIN_PLAYER_KIT)
     set(kit_libraries mkdd_kit_main qilin_rt qilin_dol qilin_disc qilin_host qilin_imgui qilin_volk SDL3-static)
     set(kit_archive "${CMAKE_BINARY_DIR}/kit/libmkdd_kit.a")
     string(JOIN " " lifted_text ${QILIN_LIFTED_OPTIONS})
-    if(QILIN_IOS)
+    if(ANDROID)
+        qilin_player_kit_android()
+    elseif(QILIN_IOS)
         qilin_player_kit_ios()  # tools/player-kit/ios.cmake: mkdd_ios_kit
     elseif(APPLE)
         qilin_player_kit_macos()  # tools/player-kit/macos.cmake

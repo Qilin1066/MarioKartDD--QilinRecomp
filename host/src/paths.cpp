@@ -23,6 +23,9 @@
 
 #include "qilin/host/vulkan.hpp"
 #include "qilin/path.hpp"
+#if defined(QILIN_ANDROID)
+#include <SDL3/SDL_system.h>
+#endif
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
 #endif
@@ -36,6 +39,8 @@ std::filesystem::path user_data_base() {
     // user name (Japanese on an English Windows, say) where the UTF-8 manifest
     // isn't in effect (Windows before 10 version 1903, a build without it).
     if (const wchar_t* p = _wgetenv(L"LOCALAPPDATA"); p && *p) return p;
+#elif defined(QILIN_ANDROID)
+    if (const char* p = SDL_GetAndroidInternalStoragePath(); p && *p) return p;
 #elif defined(QILIN_IOS)
     // The app's Documents, which the Files app shows (UIFileSharingEnabled):
     // the player can copy saves (the memory cards) in and out.

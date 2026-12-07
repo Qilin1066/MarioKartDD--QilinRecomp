@@ -39,7 +39,11 @@ void set_command_line(int argc, char** argv) {
 
 void restart_program() {
     before_exit();  // the pipeline cache, for the program started next
-#if defined(QILIN_IOS)
+#if defined(QILIN_ANDROID)
+    qilin::rt::log("reset: closing the Android app; open it again to restart");
+    std::fflush(nullptr);
+    std::_Exit(0);
+#elif defined(QILIN_IOS)
     // An app can't start itself again: the game's reset, or a save restore
     // (whose request is written already, and done at the next start), closes
     // it, and the player opens it again.

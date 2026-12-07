@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -65,6 +66,11 @@
 #include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
+#if defined(QILIN_ANDROID)
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#include <pthread.h>
+#endif
 #include "threads.hpp"
 #include "video.hpp"
 #if defined(_WIN32)
@@ -645,7 +651,7 @@ static int run(int argc, char** argv) {
     }();
     std::vector<uint8_t> rgba;
     if (display) start_watchdog();
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     bool parked_for_background = false;  // the app in the background: the game parked, its sound paused
 #endif
     for (;;) {
@@ -679,7 +685,7 @@ static int run(int argc, char** argv) {
             std::fflush(nullptr);
             std::_Exit(0);  // guest threads are parked on host threads: no static destructors
         }
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
         // The app in the background (the display saw it at its poll): the
         // game parks at its next retrace with its time stopped (os.hpp), its
         // sound pauses and nothing is drawn (the system allows no GPU work
@@ -1065,7 +1071,40 @@ static int run(int argc, char** argv) {
 }
 
 #if !defined(QILIN_IOS)
-int main(int argc, char** argv) { return run(argc, argv); }
+int main(int argc, char** argv) {
+#if defined(QILIN_ANDROID)
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");  // our background loop parks the game and sound
+    qilin::rt::on_fatal([](const char* message) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Double Dash", message, nullptr);
+    });
+    // Android's Java-created SDL thread has a small stack. The lifted code
+    // gets the same 16 MB as the guest's other host threads.
+    struct Start { int argc; char** argv; int result = 1; } start{argc, argv};
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) qilin::rt::fatal(nullptr, "can't initialise the game's thread attributes");
+    const int sized = pthread_attr_setstacksize(&attr, 16u << 20);
+    pthread_t thread;
+    const int created = sized == 0 ? pthread_create(&thread, &attr, [](void* arg) -> void* {
+        auto& s = *static_cast<Start*>(arg);
+        try {
+            // Initialise video here: SDL's video, events and all Vulkan
+            // window operations must stay on this same thread.
+            if (!SDL_Init(SDL_INIT_VIDEO)) qilin::rt::fatal(nullptr, "SDL can't start: %s", SDL_GetError());
+            s.result = run(s.argc, s.argv);
+        }
+        catch (const std::exception& e) { qilin::rt::fatal(nullptr, "%s", e.what()); }
+        catch (...) { qilin::rt::fatal(nullptr, "an exception nobody caught"); }
+        return nullptr;
+    }, &start) : sized;
+    pthread_attr_destroy(&attr);
+    if (created != 0) qilin::rt::fatal(nullptr, "can't start the game's thread (error %d)", created);
+    if (pthread_join(thread, nullptr) != 0) qilin::rt::fatal(nullptr, "can't wait for the game's thread");
+    return start.result;
+#else
+    return run(argc, argv);
+#endif
+}
 #else
 namespace {
 

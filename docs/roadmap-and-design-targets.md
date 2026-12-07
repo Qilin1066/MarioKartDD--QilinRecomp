@@ -25,7 +25,9 @@ The requirements and scope are the same as GBTGhoulies--QilinRecomp's (Grabbed b
 - macOS on Intel and Apple Silicon Macs through MoltenVK (Vulkan on Metal), from macOS 10.15;
 - ARM boards with Vulkan 1.3 drivers, such as the Raspberry Pi 4 and newer (Mesa v3dv, Mesa 24.3 or later).
 
-**Out of scope:** anything without Vulkan 1.3, 32-bit hosts, phones and tablets. Because of this there is one renderer and one memory model.
+**Experimental mobile targets:** iPadOS/iOS through the Mac kit, and Android 13+ on ARM64 through the [Android kit](../tools/player-kit/android/README.txt). Android requires a Vulkan 1.3 GPU driver and a controller. No physical Android device has been tested by the maintainer.
+
+**Out of scope:** anything without Vulkan 1.3 and 32-bit hosts. There is one renderer and one memory model.
 
 **Low-end reference:** a Raspberry Pi 4-class board. It is what efficiency is measured against and tested on, not a floor.
 

@@ -43,6 +43,12 @@ pal_names.txt
 /out/
 CMakeUserPresets.json
 compile_commands.json
+*.apk
+*.aab
+*.keystore
+local.properties
+.gradle/
+.cxx/
 .cache/
 
 # ---- Editors / OS ----

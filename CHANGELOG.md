@@ -4,6 +4,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+- Experimental Android ARM64 player kit, requested by JimmyMota in #1. Includes the native runtime, disc import, controller-based play, background pause/resume, log export and a desktop script to build a personal APK from the player's own disc. Android 13+ and a Vulkan 1.3 GPU driver are required; the maintainer has not tested a physical Android device. Release CI cross-compiles the runtime and assembles a check APK with synthetic tables; no game code or playable APK is published.
+- POSIX guest-memory commits use the system's page size, including Android devices with 16 KB pages.
+
 ## [0.4.1] - 2026-12-07
 
 - The saver stays alive until shader compiler workers finish, so its final snapshot includes their results.
