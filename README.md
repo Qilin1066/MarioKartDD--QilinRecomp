@@ -1,6 +1,6 @@
 # MarioKartDD--QilinRecomp
 
-**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone. An experimental Android ARM64 kit builds a personal APK on your desktop; physical-device testing is still needed.
+**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone. An experimental Android ARM64 kit builds a personal APK on your desktop. The Windows Android download includes a guided builder with dependency installation; physical-device testing is still needed.
 
 A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
 
@@ -84,7 +84,7 @@ Each release on the [Releases page](https://github.com/Qilin1066/MarioKartDD--Qi
 | Linux on ARM64 (a Raspberry Pi 4 or 5 with the 64-bit Raspberry Pi OS) | `MarioKartDD--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
 | macOS 14.5 or newer, Apple silicon or Intel | `MarioKartDD--QilinRecomp-<version>-macos.dmg` | drag **Double Dash.app** onto Applications and open it (the first time, allow it in System Settings, Privacy & Security, Open Anyway: it isn't signed by an Apple developer account) |
 | iPad or iPhone, iOS 16 or newer | through the Mac download | build the game on the Mac, then **Play on iPad** (needs Xcode and your own Apple ID, a free one included) |
-| Android 13 or newer, ARM64 (experimental) | `MarioKartDD--QilinRecomp-<version>-android-arm64.zip` | build your personal APK on a desktop using the included `build-apk.py`, matching desktop kit and Android SDK; see [Android instructions](tools/player-kit/android/README.txt) |
+| Android 13 or newer, ARM64 (experimental) | `MarioKartDD--QilinRecomp-<version>-android-windows-x64.zip` on Windows; `-android-arm64.zip` for manual builds | on Windows, extract and open **Build Android APK.exe**, click **Install dependencies**, choose your disc and **Build APK**; see [Android instructions](tools/player-kit/android/README.txt) |
 
 **Android disclaimer:** a device GPU driver supporting **Vulkan 1.3 is required**. This ARM64 build is experimental and has not been tested on a physical Android device by the maintainer. Touch driving with auto-acceleration can be toggled in the Android launcher. A separate Settings button opens the F1 menu, which accepts touch. Hold B to release the accelerator and let B go at your chosen start timing. A single Drift button handles drifting; Confirm appears in the game's menus. There is no A button in the driving layout. Controllers are supported too. The download contains the runtime and tools to build an APK from your own supported disc, with no game code or playable APK included. Thanks to [JimmyMota for requesting Android support](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues/1).
 

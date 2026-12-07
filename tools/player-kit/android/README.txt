@@ -31,37 +31,78 @@ off in pauses, results, replays, demos, F1 and the background. Opening F1 or
 leaving the app releases held touch input.
 Reset and restoring a save close the app; open it again to restart.
 
-BUILD YOUR PERSONAL APK
-This download contains the native runtime and app shell, with no Nintendo
-game data, lifted code or playable APK. As with the desktop releases, the
-game is compiled from your own disc. Build on Windows, Linux or macOS:
+WINDOWS - GUIDED SETUP (ONE DOWNLOAD)
+Download MarioKartDD--QilinRecomp-<version>-android-windows-x64.zip from the
+release's Assets list. Extract the whole ZIP before opening anything.
 
-1. Download and unpack the matching desktop release. Its kit/ folder
-   supplies qilin, qilin-disc and qilin-dsp. Versions must match.
-2. Install Python 3.10+, JDK 17, and Android Studio's SDK tools. In SDK
-   Manager install Android SDK Platform 35, Build Tools 35.0.0, NDK
-   29.0.14206865, and CMake 3.31.6. Review and accept Google's SDK licences
-   yourself. Set ANDROID_HOME to your SDK folder and JAVA_HOME to JDK 17.
-   Gradle 8.12 downloads automatically on the first build (internet needed).
-3. Run (replace the paths; --work must name a new folder):
+1. Open Build Android APK.exe. You do not need to install Python, Java or
+   Android Studio first. This is a Windows program; it runs on your PC.
+2. Click Install dependencies. The builder downloads and checks Python,
+   Java 17, the Android SDK, NDK and CMake in your user account. It does not
+   change your system PATH or Java installation and does not need admin.
+   Allow several GB of free space and an internet connection. Read each
+   Google SDK licence in the window and choose whether to accept it.
+3. Choose your own USA GM4E01 revision 0 disc image (.iso, .gcm or .ciso).
+   An RVZ or WIA must first be converted to ISO with Dolphin. The builder
+   checks the disc before recompiling it.
+4. Choose a build folder and click Build APK. The first build can take
+   several minutes and downloads Gradle and Android build plug-ins. Keep the
+   internet connection available. The log shows progress. Use one build job on a
+   low-memory PC (about 2.4 GB of RAM per compiler job, plus the OS).
+   Stop cancels the operation and its background tools. Build APK resumes
+   your previous build; completed recompilation is reused after a failure.
+   A different disc or kit needs a different build folder. Unrelated files
+   in an existing folder are never overwritten.
+5. Click Open APK folder. Copy app-debug.apk to your phone, open it there
+   and allow installation from that file manager when Android asks.
+   Alternatively, connect one phone with USB debugging enabled, accept its
+   USB authorisation prompt and click Install on phone.
+6. Open Double Dash on the phone, read the notice, then tap Import disc
+   image and choose the same disc used for the build. The app copies it
+   locally; allow storage for the APK, a full copy of the disc and saves.
+   Choose touch driving or connect a controller, then tap Play.
+
+Open log shows the setup/build log if something fails. Downloads are
+SHA-256 checked, and verified downloads are reused when you retry. Build
+tools live in %LOCALAPPDATA%/qilin/mkdd-android-builder. The app's personal
+Android debug-signing key stays in Android's existing user key location
+(normally %USERPROFILE%/.android/debug.keystore). Keep that key: future APK
+updates must use the same key. No game data is uploaded by the builder.
+
+Older releases without Build Android APK.exe use the manual steps below.
+
+MANUAL BUILD (WINDOWS, LINUX OR MACOS)
+The platform-neutral android-arm64.zip remains available for advanced use.
+It contains the runtime and application shell, without a playable APK.
+
+1. Download and unpack the matching desktop release (on Windows, the
+   Android desktop-tools ZIP is sufficient). Its kit/ folder supplies
+   qilin, qilin-disc and qilin-dsp. Kit versions must match.
+2. Install Python 3.10+, JDK 17 and Android SDK tools. Install Android SDK
+   Platform 35, Build Tools 35.0.0, NDK 29.0.14206865 and CMake 3.31.6.
+   Review and accept the required SDK licences yourself. Set ANDROID_HOME
+   to your SDK folder and JAVA_HOME to JDK 17. Gradle 8.12 downloads on the
+   first build. For a separately installed NDK r29, add --ndk <folder>.
+3. In the folder containing build-apk.py, run (replace these example paths):
      python build-apk.py "/path/to/your-disc.iso" --tools "/path/to/desktop/kit" --work "/path/to/android-build"
-   Supported disc: USA GM4E01 revision 0, .iso/.gcm/.ciso. Convert RVZ/WIA to
-   ISO with Dolphin first. Default: two compiler jobs; allow about 2.4 GB of
-   desktop RAM per job plus the OS. --jobs 1 uses less RAM.
-4. Install android-build/app/build/outputs/apk/debug/app-debug.apk on your
-   device, by USB (adb install -r <APK>) or your device's file manager.
-   It is signed with your desktop's personal development key. Keep that key
-   for future updates; a different key cannot update the installed app.
-5. Open Double Dash, read the notice, and tap Import disc image to choose
-   the same disc used to build the APK. Android's document picker grants
-   access to that file only. The app copies it locally: allow storage for
-   the APK, a full copy of your disc, saves and caches. Choose touch controls
-   or connect a controller and press Play. A device without advertised
-   Vulkan 1.3 cannot start Play.
+   Use a new or empty build folder. To retry a build made by this version
+   of the script, add --resume with the same disc, kit and folder. Add
+   --jobs 1 to use less memory. The script never accepts SDK licences.
+4. Your APK is android-build/app/build/outputs/apk/debug/app-debug.apk.
+   Install it on the phone, open Double Dash and import the same disc.
 
-Keep your generated sources and APK private: they contain your game's
-code. No game files go to GitHub or a build server. The disc is never
-uploaded by these tools. APKs and generated code are not release assets.
+Keep generated sources and APKs private: they contain your game's code.
+They are not release assets. The public downloads contain the game's
+runtime, app shell, build tools, source and dependency notices only.
+
+DOWNLOADED TOOLS
+The Windows setup uses the pinned URLs and SHA-256 digests in
+dependencies.json. Python is from python.org (PSF licence), Java is Eclipse
+Temurin OpenJDK 17 (GPL with the Classpath Exception), and the SDK tools are
+from Google (Android SDK terms, shown by the installer). Their own notices
+remain in their installations. These dependencies are downloaded on your
+PC; they are not included in the ZIP. Android SDK Manager verifies the SDK
+packages it installs. Gradle's download also has its pinned checksum.
 
 REPORTING RESULTS
 Use Export last run's log on the start screen. Report the phone/tablet
@@ -75,5 +116,6 @@ logs are private app files. Uninstalling clears them. Back them up first.
 Source: https://github.com/Qilin1066/MarioKartDD--QilinRecomp
 The release's matching source archive/tag includes the runtime and build
 scripts; dependency versions and licences are in CMakeLists.txt and
-LICENSES/. This project is GPL-3.0; see LICENSE.txt.
+LICENSES/. See LICENSE.txt for this project's terms; third-party components retain
+their own licence terms.
 Thanks to JimmyMota for requesting Android support in issue #1.

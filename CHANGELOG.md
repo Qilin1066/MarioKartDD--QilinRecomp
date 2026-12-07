@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-07
+
+- Android setup: one Windows download with **Build Android APK.exe** and the matching desktop tools. **Install dependencies** downloads and verifies Python, Java 17 and the Android build tools into the user account, with explicit SDK licence review. The window chooses the disc and build folder, shows progress/logs, resumes failed builds, reveals the APK and can install it on one USB-connected phone. Manual builds remain available.
+
 - Android touch layout priorities: a staggered cluster anchored to the bottom-right safe area, with larger Drift, Item upper-left, Swap lower-left and B above. Item, Swap and B share one size and sit equally far from Drift, with even spacing between adjacent secondary controls. Labels scale with their buttons.
 
 ## [0.5.3] - 2026-12-07

@@ -20,7 +20,7 @@ with zipfile.ZipFile(a.kit) as z:
     required = ['lib/libmkdd_android_kit.a', 'include/qilin/rt/system.hpp', 'include/dsp_core.hpp',
                 'app/src/main/java/org/libsdl/app/SDLActivity.java', 'app/src/main/java/io/github/qilin1066/mkdd/GameActivity.java',
                 'gradlew', 'gradlew.bat', 'gradle/wrapper/gradle-wrapper.jar', 'build-apk.py', 'plan.tsv', 'VERSION',
-                'README.txt', 'LICENSE.txt', 'LICENSES/libc++-NOTICE.txt']
+                'README.txt', 'android_setup.py', 'dependencies.json', 'LICENSE.txt', 'LICENSES/libc++-NOTICE.txt']
     for n in required:
         assert len(z.read(top + n)) > 0, n
     for n in names:
