@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-07
+
+- Android touch layout: moved Z below Item, to the lower-left of B, grouping Item, Drift and Z around B.
+
 ## [0.5.2] - 2026-12-07
 
 - Simplified Android touch driving: one Item button replaces X/Y. Removed the on-screen Start button and automatic-acceleration label. Driving accelerates automatically; B remains the brake/accelerator override, and Settings provides touch access to the paused F1 menu.

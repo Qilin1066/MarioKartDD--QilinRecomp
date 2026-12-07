@@ -35,7 +35,7 @@ final class TouchLayout {
         buttons = new Button[] {
             new Button("B", 0x200, width-right-62*scale, edge-88*scale, 36*scale),
             new Button("Item", 0x400, width-right-146*scale, edge-130*scale, 32*scale),
-            new Button("Z", 0x10, width-right-226*scale, edge-172*scale, 27*scale),
+            new Button("Z", 0x10, width-right-146*scale, edge-48*scale, 27*scale),
             new Button("Drift", 0x20, width-right-62*scale, edge-180*scale, 30*scale)
         };
     }
