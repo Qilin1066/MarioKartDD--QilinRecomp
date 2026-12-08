@@ -372,6 +372,8 @@ if(QILIN_HOST)
         set_source_files_properties(mkdd/tests/render_test.cpp mkdd/src/renderer.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()
     add_test(NAME mkdd_render_test COMMAND mkdd_render_test)
+    add_test(NAME mkdd_scaled_copy_test COMMAND mkdd_render_test --scaled-copy-test)  # (the deflicker filter at 2x)
+    set_tests_properties(mkdd_scaled_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     set_tests_properties(mkdd_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     # The same checks on each pixel shader path: the ubershader alone, and
     # every draw specialised to its shape (compiled as it's needed).
