@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-08
+
+### Fixed
+
+- Keep compiler cache entries separate when source paths, compiler arguments, or environment overrides differ.
+- Preserve complete launcher records during concurrent writes. Keep both streams when child output and errors share a log.
+- Validate update names and sizes, honor cancellation before unpacking, and preserve files when a new launcher name is already in use.
+
 ## [0.6.1] - 2026-12-07
 
 - Android setup now guides users from choosing a game to creating the app and installing it on their phone. Tools install automatically, choices are remembered, and build settings/logs stay behind Options & build details. New images and kit versions receive separate managed build folders.
