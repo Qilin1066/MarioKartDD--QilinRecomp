@@ -9,6 +9,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - HUD placement: Custom moves the HUD in from the screen's edges in a race, its parts at the sides by a horizontal inset and those also at the top or bottom by a vertical one (0-25% of the picture each; `hud_placement`, `hud_inset_x`, `hud_inset_y` in `[display]`), as Simpsons Road Rage QilinRecomp has it. At 4:3 and on wider pictures; the middle, menus and movies stay as the game lays them out.
 - A texture LOD bias (`texture_lod_bias`, -2 to 2 in quarters, and a slider on the Display page) added to each mipmapped texture's own, as Billy Hatcher QilinRecomp's: below 0 sharper in the distance. 0, the default, leaves the pictures as they were.
 
+### Changed
+
+- Launcher 16 (`tools/player-kit/launcher/`): the same launcher folder as every sister project, the union of their copies (Toy Commander's several games per download, Wii Play's Dolphin disc images, Road Rage's image extraction, shader preparation, disc library scan and crash report, Metropolis Street Racer's bounded file reads and safer program swaps, and the shared JSON, version and command parser tests). Each game-specific feature is a `game.txt` key, off by default, so nothing changes for this game's players beyond the shared fixes; ADOPTING.md lists the keys.
+
 ### Fixed
 
 - At a render resolution above 1x the frame buffer copy's deflicker filter keeps to the line itself instead of blurring across several rows of the sharper picture (as Wii Sports QilinRecomp does); effect copies with other weights and texture copies keep theirs.
