@@ -530,6 +530,7 @@ static int run(int argc, char** argv) {
         else rt::log("frame rate: the game's own (pictures between frames aren't in this build)");
         if (const char* e = std::getenv("MKDD_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
         renderer = std::make_unique<mkdd::Renderer>(display->gpu(), scale, settings.anisotropy);
+        if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         static mkdd::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
         saving = renderer.get();
         mkdd::g_before_exit = [] { saving->save_now(); };
@@ -751,6 +752,7 @@ static int run(int argc, char** argv) {
             }
         }
         if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
+        if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         if (renderer) renderer->set_true_color(settings.true_color);
         apply_texture_packs();
         if (display && mkdd::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now

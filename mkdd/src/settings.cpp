@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <initializer_list>
 #include <set>
@@ -121,6 +124,12 @@ const char* scaling_name(host::Scaling s) {
     return "fit";
 }
 // In their enumerations' order.
+// A LOD bias in quarters as the file writes it: "0", "-0.5", "1.25".
+std::string lod_text(int quarters) {
+    char text[16];
+    std::snprintf(text, sizeof text, "%g", quarters / 4.0);
+    return text;
+}
 constexpr const char* kFrameRates[] = {"original", "display", "unlimited"};
 constexpr const char* kHuds[] = {"edges", "middle", "stretched"};
 constexpr const char* kHudPlacements[] = {"original", "custom"};
@@ -400,6 +409,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!number(a, 1, 16)) return false;
                 if (a & (a - 1)) return fail("anisotropy is 1, 2, 4, 8 or 16");
                 s.anisotropy = a;
+            } else if (name == "texture_lod_bias") {
+                // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
+                char* end = nullptr;
+                const double q = std::strtod(v.c_str(), &end) * 4.0;
+                if (v.empty() || end != v.c_str() + v.size() || !(q >= -8.0 && q <= 8.0) || q != std::floor(q))
+                    return fail("texture_lod_bias is -2 to 2, in quarters (-0.5, 0, 0.25, 1)");
+                s.lod_bias = int(q);
             } else if (name == "true_color") {
                 if (!boolean(s.true_color)) return false;
             } else if (name == "vsync") {
@@ -426,7 +442,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else {
                 return fail("[display] has no '" + name +
                             "' (preset fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask "
-                            "render_resolution anisotropy true_color vsync low_latency frame_rate gpu performance_overlay "
+                            "render_resolution anisotropy texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay "
                             "match_refresh variable_refresh texture_dump texture_load)");
             }
             return true;
@@ -600,6 +616,9 @@ std::string settings_text(const Settings& s) {
         "render_resolution = " + (s.scale ? std::to_string(s.scale) : std::string("auto")) + "\n"
         "# Texture filtering at an angle: 1 (the console's), 2, 4, 8 or 16.\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
+        "# Texture LOD bias, added to each mipmapped texture's own: -2 to 2 in quarters (0, the game's; below 0,\n"
+        "# sharper in the distance and maybe shimmering; above, blurrier).\n"
+        "texture_lod_bias = " + lod_text(s.lod_bias) + "\n"
         "# Colour depth: true, 24-bit colour (smooth gradients); false, the console's 18 bits with its dither\n"
         "# pattern where the game draws that way.\n"
         "true_color = " + b(s.true_color) + "\n"

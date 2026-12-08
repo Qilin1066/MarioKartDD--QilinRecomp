@@ -13,7 +13,7 @@ A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 200
 - **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides rather than a stretched picture, with the HUD at the edges, in the middle or stretched. In a race the HUD can also be moved in from the screen's edges (HUD placement Custom: 0-25% across and down, at any shape).
 - **Higher resolution:** the game drawn at 1x to 8x the GameCube's 640x480, or at whatever fills the window line for line.
 - **Anti-aliasing and upscaling:** SMAA, and AMD FSR 1 upscaling with adjustable sharpening.
-- **Sharper textures and colour:** anisotropic filtering up to 16x, and 24-bit colour in place of the console's 18-bit dither.
+- **Sharper textures and colour:** anisotropic filtering up to 16x, a texture LOD bias (sharper or softer in the distance), and 24-bit colour in place of the console's 18-bit dither.
 - **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from and a reload while the game runs.
 - **CRT look:** raster lines and phosphor stripes, if you want the old television back.
 
@@ -156,7 +156,7 @@ The console's reset button has no key by default (a stray press loses the race b
 The menu has three pages, as in the author's other recompilations.
 
 - **Controls:** which controller plays which port, rumble for each, every control's inputs (keys, a pad's buttons, sticks and triggers, the mouse), the console's reset button, the sticks' dead zone, where the triggers click, rumble strength.
-- **Display:** full screen and on which display; the picture's size (whole multiples, fit, fill); render resolution (following the window, or 1x to 8x of 640x480); SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; a plain or CRT look; vsync and low latency; presets; anisotropic filtering; true colour; the graphics device; frame times; texture packs (below).
+- **Display:** full screen and on which display; the picture's size (whole multiples, fit, fill); render resolution (following the window, or 1x to 8x of 640x480); SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; a plain or CRT look; vsync and low latency; presets; anisotropic filtering; texture LOD bias; true colour; the graphics device; frame times; texture packs (below).
 - **Game:** volume, sound output (stereo, or 5.1 decoded from the game's Dolby Surround) and device; the console's own settings (sound, progressive scan, whether a component cable is plugged in); previous saves.
 
 Two groups of options go beyond the console: a picture wider than 4:3 (aspect ratio, HUD placement; `docs/enhancements.md`) and frame rates above the game's own 59.94, which are pictures drawn between its frames (`docs/graphics.md`, `docs/runtime.md`).

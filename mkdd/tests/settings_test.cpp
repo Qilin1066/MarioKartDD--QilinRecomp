@@ -25,7 +25,7 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
         a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
-        a.scale != b.scale || a.anisotropy != b.anisotropy || a.true_color != b.true_color || a.vsync != b.vsync ||
+        a.scale != b.scale || a.anisotropy != b.anisotropy || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
         a.frame_rate != b.frame_rate || a.low_latency != b.low_latency || a.gpu != b.gpu ||
         a.performance_overlay != b.performance_overlay || a.match_refresh != b.match_refresh ||
         a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.mute_unfocused != b.mute_unfocused ||
@@ -310,6 +310,18 @@ int main() {
         check(mkdd::parse_settings("[console]\nlanguage = English\nsound = mono\nprogressive = false\n", s, e) && s.language == 0 &&
                   s.sound == 0 && !s.progressive,
               "the console's settings");
+    }
+    {
+        mkdd::Settings s, back;
+        std::string e;
+        check(d.lod_bias == 0 && mkdd::settings_text(d).find("\ntexture_lod_bias = 0\n") != std::string::npos, "no LOD bias by default");
+        check(mkdd::parse_settings("[display]\ntexture_lod_bias = -0.75\n", s, e) && s.lod_bias == -3 &&
+                  mkdd::parse_settings(mkdd::settings_text(s), back, e) && back.lod_bias == -3 &&
+                  mkdd::settings_text(s).find("\ntexture_lod_bias = -0.75\n") != std::string::npos,
+              "texture_lod_bias reads in quarters, and reads back as written");
+        check(mkdd::parse_settings("[display]\ntexture_lod_bias = 2\n", s, e) && s.lod_bias == 8, "a whole number of levels");
+        for (const char* bad : {"0.3", "2.25", "-3", "x", "nan", ""})
+            check(error_has(std::string("[display]\ntexture_lod_bias = ") + bad + "\n", "in quarters"), "a LOD bias out of range or between quarters");
     }
     check(error_has("[console]\nlanguage = german\n", "language is english"), "a language not on the disc");
     check(error_has("[console]\nlanguage = 1\n", "language is english"), "nor a number for one");
