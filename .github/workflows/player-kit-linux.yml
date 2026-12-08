@@ -93,7 +93,7 @@ jobs:
       # (identify's among them).
       - name: Launcher and recompiler tests (zig)
         run: |
-          cmake --build build-player-kit-linux --target qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub qilin_tests \
+          cmake --build build-player-kit-linux --target qilin_launcher_cleanup_test qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub qilin_tests \
             qilin_identify_test qilin_disc_tests --parallel
           ctest --test-dir build-player-kit-linux -R 'qilin_launcher|qilin_tests|qilin_identify|qilin_disc' --output-on-failure
       - name: Smoke test (the unpacked download)
