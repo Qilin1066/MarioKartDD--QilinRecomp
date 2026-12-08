@@ -9,6 +9,12 @@
 // the id the recorder gave them) or external frame buffers, kept by address
 // for VI to show.
 //
+// With multisampling (set_msaa) the draws go into a multisampled twin of each (efb_ms,
+// efb_depth_ms), which keeps its samples from one EFB pass to the next; a pass that something
+// reads the EFB after (a copy, a conversion, MKDD_PROBE) resolves into the two above at its end,
+// in the pass (a tiled GPU writes the resolved pixels from its tile memory): colour averaged,
+// depth from sample 0. Every reader reads those as without.
+//
 // Two frames are in flight at most: each has its own command buffer, fence,
 // buffers and descriptor pool, and frees what the guest released once its
 // fence says the GPU is done with it.
@@ -167,9 +173,15 @@ struct TextureSetHash {
         return size_t(h ^ (h >> 32));
     }
 };
+// A pipeline's key: the game's (pipelines.keys keeps these) and the samples a pixel it draws with
+// (Renderer::set_msaa; the device's choice, not the game's, so not in the file).
 struct PipelineKey {
     gx::PipelineKey k;
-    bool operator<(const PipelineKey& o) const { return std::memcmp(&k, &o.k, sizeof k) < 0; }
+    uint32_t samples = 1;
+    bool operator<(const PipelineKey& o) const {
+        const int c = std::memcmp(&k, &o.k, sizeof k);
+        return c != 0 ? c < 0 : samples < o.samples;
+    }
 };
 
 // A pixel shader's SPIR-V with early fragment tests declared: the depth test
@@ -189,6 +201,33 @@ std::vector<uint32_t> with_early_tests(const uint32_t* code, size_t bytes) {
         i += words;
     }
     rt::fatal(nullptr, "render: a pixel shader with no execution mode to put early tests beside");
+}
+
+// gx.frag's inputs (the colours and texture coordinates: every Input variable with a Location and
+// not Flat) interpolated at the centroid, for multisampled draws: a pixel whose centre is outside
+// the triangle but some of whose samples are inside is shaded from inside it, not from values
+// carried past the edge (which, where a mesh's texture coordinates or colours jump at an edge,
+// left dots of the wrong colour along it). One Centroid decoration a variable, beside its
+// Location, rather than a second copy of every module in shaders.inc.
+std::vector<uint32_t> with_centroid(std::vector<uint32_t> spv) {
+    std::set<uint32_t> inputs, located, skip;
+    size_t first_decorate = 0;
+    for (size_t i = 5; i < spv.size() && (spv[i] >> 16);) {
+        const uint32_t op = spv[i] & 0xFFFFu, words = spv[i] >> 16;
+        if (op == 59 && i + 3 < spv.size() && spv[i + 3] == 1) inputs.insert(spv[i + 2]);  // OpVariable, Input
+        if (op == 71 && words >= 3) {                                                     // OpDecorate
+            if (!first_decorate) first_decorate = i;
+            if (spv[i + 2] == 30) located.insert(spv[i + 1]);                              // Location
+            if (spv[i + 2] == 14 || spv[i + 2] == 11 || spv[i + 2] == 16) skip.insert(spv[i + 1]);  // Flat, BuiltIn, Centroid already
+        }
+        i += words;
+    }
+    if (!first_decorate) rt::fatal(nullptr, "render: a pixel shader with no decorations to put centroid inputs beside");
+    std::vector<uint32_t> add;
+    for (uint32_t id : inputs)
+        if (located.contains(id) && !skip.contains(id)) add.insert(add.end(), {(3u << 16) | 71u, id, 16u});  // OpDecorate Centroid
+    spv.insert(spv.begin() + long(first_decorate), add.begin(), add.end());
+    return spv;
 }
 
 // gx.frag's second output (ocol1, an output at location 1) moved to location 0, index 1: the
@@ -256,6 +295,83 @@ struct Renderer::Impl {
     bool stencil_valid = false;  // the stencil's dynamic state is set on the command buffer
     Image efb, efb_depth, white;
     Image efb_other;  // made at the first change of pixel format: convert() draws into it, and the two swap
+    // Multisampling (set_msaa): `samples` a pixel (1: none). With more, the draws go into efb_ms and
+    // efb_depth_ms (efb_depth_ms_rt: its view of both aspects, with a stencil), and an EFB pass
+    // resolves into efb and efb_depth at its end what efb_resolve says (begin_efb: what reads the
+    // EFB after it; nothing at a frame's end). The pictures between frames have twins of their own.
+    static constexpr unsigned kResolveColor = 1, kResolveDepth = 2, kResolveAll = 3;
+    uint32_t samples = 1, wanted_samples = 1, max_samples = 1;
+    VkSampleCountFlags sample_counts = VK_SAMPLE_COUNT_1_BIT;  // the device's (create)
+    Image efb_ms, efb_depth_ms, efb_ms_between, efb_depth_ms_between;
+    VkImageView efb_depth_ms_rt = VK_NULL_HANDLE, efb_depth_ms_between_rt = VK_NULL_HANDLE;
+    unsigned efb_resolve = 0;
+    std::vector<uint8_t> resolve_need;  // render(): what each pass resolves (its own comment there)
+    // The most samples at or below `n` the device has for the EFB's colour, depth and stencil.
+    uint32_t supported_samples(unsigned n) const {
+        uint32_t s = 1;
+        for (uint32_t c = 2; c <= 8; c *= 2)
+            if (c <= n && (sample_counts & c)) s = c;
+        return s;
+    }
+    // Multisampled colour and depth for the EFB's size (none without multisampling), and their end.
+    void make_samples(Image& color, Image& depth, VkImageView& depth_rt) {
+        if (samples == 1) return;
+        color = Image::create(gpu, efb.width, efb.height, kColor,
+                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1,
+                              VkSampleCountFlagBits(samples));
+        depth = make_depth(efb.width, efb.height, depth_rt, samples);
+    }
+    void destroy_samples(Image& color, Image& depth, VkImageView& depth_rt) {
+        if (color.image) color.destroy(gpu), destroy_depth(depth, depth_rt);
+        color = depth = {}, depth_rt = VK_NULL_HANDLE;
+    }
+    // Multisampled images just made, into GENERAL: the depth at the far plane, the colour `c`
+    // (none: left for fill_samples). Nothing without them.
+    void clear_samples(VkCommandBuffer cmd, Image& color, Image& depth, const VkClearColorValue* c) {
+        if (!color.image) return;
+        host::transition(cmd, color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        host::transition(cmd, depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, depth_aspects());
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (c) vkCmdClearColorImage(cmd, color.image, VK_IMAGE_LAYOUT_GENERAL, c, 1, &all);
+        const VkClearDepthStencilValue far{1.0f, 0};
+        const VkImageSubresourceRange d{depth_aspects(), 0, 1, 0, 1};
+        vkCmdClearDepthStencilImage(cmd, depth.image, VK_IMAGE_LAYOUT_GENERAL, &far, 1, &d);
+    }
+    // The resolved EFB's picture drawn into every sample of efb_ms (made anew at a change of scale
+    // or of samples), so the next frame goes on from it: the copy shader's RGBA8 in true colour,
+    // a byte for a byte. (Outside the EFB's rendering; `s`: the slot whose descriptors it takes.)
+    void fill_samples(VkCommandBuffer cmd, Slot& s) {
+        if (!efb_ms.image) return;
+        barrier(cmd);
+        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color.imageView = efb_ms.view;
+        color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {efb.width, efb.height}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &color;
+        vkCmdBeginRendering(cmd, &ri);
+        bind_copy(cmd, s, VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL}, samples);
+        FullscreenPush p{};
+        p.src[2] = p.src[3] = 1.0f;
+        p.format = 6;     // RGBA8
+        p.flags = 4 | 8;  // with alpha, all eight bits
+        p.gamma = 1.0f;
+        p.filter[1] = 64;
+        p.line = 1.0f / float(kEfbHeight);
+        p.clamp_bottom = 1.0f;
+        vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        const VkViewport vp{0, 0, float(efb.width), float(efb.height), 0, 1};
+        const VkRect2D sc{{0, 0}, {efb.width, efb.height}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+        barrier(cmd);
+    }
     Slot slots[2];
     unsigned slot = 0;
     // Copies the CPU reads: the GPU's progress through them (a timeline semaphore, its
@@ -294,6 +410,12 @@ struct Renderer::Impl {
     VkShaderModule gx_vert, gx_frag, gx_frag_depth, fs_vert, clear_frag, copy_frag;
     VkShaderModule gx_frag_stages[16];  // specialised, by TEV stage count
     VkShaderModule gx_frag_early, gx_frag_stages_early[16];  // the same with early tests (PipelineKey::depth_out 2)
+    // The alpha test for each sample (build_gx), early tests or not: the ubershader's, and specialised
+    // to 1-4 TEV stages (more: the ubershader's, specialised by its constants).
+    static constexpr unsigned kCoverStages = 4;
+    VkShaderModule gx_frag_cover, gx_frag_cover_early, gx_frag_cover_stages[kCoverStages], gx_frag_cover_stages_early[kCoverStages];
+    // The plain modules with centroid inputs (with_centroid), for multisampled draws: the same four kinds.
+    VkShaderModule gx_frag_ms, gx_frag_depth_ms, gx_frag_stages_ms[16], gx_frag_early_ms, gx_frag_stages_early_ms[16];
     VkDescriptorSetLayout states_layout, textures_layout, copy_set_layout;
     VkPipelineLayout gx_layout, clear_layout, copy_layout;
     std::map<PipelineKey, VkPipeline> pipelines;  // the ubershader's (main thread)
@@ -316,9 +438,10 @@ struct Renderer::Impl {
     struct SpecKey {
         gx::PipelineKey k;
         uint32_t shape;
+        uint32_t samples;  // (PipelineKey's)
         bool operator<(const SpecKey& o) const {
             const int c = std::memcmp(&k, &o.k, sizeof k);
-            return c != 0 ? c < 0 : shape < o.shape;
+            return c != 0 ? c < 0 : shape != o.shape ? shape < o.shape : samples < o.samples;
         }
     };
     std::map<SpecKey, VkPipeline> specialized;  // ready (main thread)
@@ -363,8 +486,8 @@ struct Renderer::Impl {
     VkDeviceSize vertices_at(uint8_t layout) const { return layout == gx::kLayoutTiny ? tiny_at : layout == gx::kLayoutSmall ? small_at : 0; }
     double spec_ms = 0;      // time the worker spent compiling (under spec_lock)
     uint64_t spec_count = 0;
-    std::map<unsigned, VkPipeline> clear_pipelines;  // colour mask | depth write << 4
-    VkPipeline copy_pipeline = VK_NULL_HANDLE;
+    std::map<unsigned, VkPipeline> clear_pipelines;  // colour mask | depth write << 4 | samples << 8
+    std::map<uint32_t, VkPipeline> copy_pipelines;   // by the samples a pixel they draw into
     std::map<SamplerKey, VkSampler> samplers;
     VkSampler unused_sampler = VK_NULL_HANDLE;  // for texture slots a draw doesn't use (one of samplers)
     VkSampler efb_sampler = VK_NULL_HANDLE, efb_depth_sampler = VK_NULL_HANDLE;  // linear for colour, nearest for depth
@@ -480,8 +603,11 @@ struct Renderer::Impl {
 
     // An EFB depth image, and with a stencil its view of both aspects for drawing into (the
     // image's own view, of the depth alone, is the one copies sample).
-    Image make_depth(uint32_t w, uint32_t h, VkImageView& both) {
-        Image im = Image::create(gpu, w, h, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    // `n` samples: a multisampled one's (drawn into, cleared; never sampled).
+    Image make_depth(uint32_t w, uint32_t h, VkImageView& both, uint32_t n = 1) {
+        Image im = n > 1 ? Image::create(gpu, w, h, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1,
+                                         VkSampleCountFlagBits(n))
+                         : Image::create(gpu, w, h, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         both = VK_NULL_HANDLE;
         if (stencil) {
             VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -523,8 +649,28 @@ struct Renderer::Impl {
                 }
             }
         }
+        {  // the samples the EFB's colour, depth and stencil can all have
+            const VkPhysicalDeviceLimits& l = gpu.properties.limits;
+            VkSampleCountFlags counts = l.framebufferColorSampleCounts & l.framebufferDepthSampleCounts;
+            if (stencil) counts &= l.framebufferStencilSampleCounts;
+            VkImageFormatProperties ip;
+            const auto format_counts = [&](VkFormat f, VkImageUsageFlags usage) {
+                return vkGetPhysicalDeviceImageFormatProperties(gpu.physical, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &ip) == VK_SUCCESS
+                           ? ip.sampleCounts : VkSampleCountFlags{VK_SAMPLE_COUNT_1_BIT};
+            };
+            counts &= format_counts(kColor, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            counts &= format_counts(depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            sample_counts = counts | VK_SAMPLE_COUNT_1_BIT;
+            for (uint32_t c = 2; c <= 8; c *= 2)
+                if (counts & c) max_samples = c;
+            if (max_samples > 1 && !l.standardSampleLocations)  // (gx.frag's COVERAGE assumes them: a cut-out's edge a little off)
+                rt::log("render: the GPU's sample locations aren't Vulkan's standard ones: alpha-tested edges are smoothed as if they were");
+            samples = wanted_samples = supported_samples(wanted_samples);
+            if (samples > 1) rt::log("render: %ux multisampling (the device has up to %ux)", samples, max_samples);
+        }
         efb = Image::create(gpu, kEfbWidth * xscale, kEfbHeight * scale, kColor, kEfbUsage);
         efb_depth = make_depth(efb.width, efb.height, efb_depth_rt);
+        make_samples(efb_ms, efb_depth_ms, efb_depth_ms_rt);
         white = Image::create(gpu, 1, 1, kColor, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         {
             uint32_t qn = 0;
@@ -565,9 +711,11 @@ struct Renderer::Impl {
         }
         gx_vert = module(gpu.device, kGxVert, sizeof kGxVert);
         // The TEV's modules: with dual-source blending, their second output is the blend's second source.
-        const auto tev = [&](const uint32_t* code, size_t bytes, bool early_tests) {
+        // `centroid`: for multisampled draws (with_centroid); the cover modules are only ever that.
+        const auto tev = [&](const uint32_t* code, size_t bytes, bool early_tests, bool centroid = false) {
             std::vector<uint32_t> spv = early_tests ? with_early_tests(code, bytes) : std::vector<uint32_t>(code, code + bytes / 4);
             if (dual) spv = with_second_output(std::move(spv));
+            if (centroid) spv = with_centroid(std::move(spv));
             return module(gpu.device, spv.data(), spv.size() * 4);
         };
         gx_frag = tev(kGxFrag, sizeof kGxFrag, false);
@@ -579,6 +727,24 @@ struct Renderer::Impl {
         for (unsigned i = 0; i < 16; ++i) gx_frag_stages[i] = tev(kStages[i].code, kStages[i].bytes, false);
         gx_frag_early = tev(kGxFrag, sizeof kGxFrag, true);
         for (unsigned i = 0; i < 16; ++i) gx_frag_stages_early[i] = tev(kStages[i].code, kStages[i].bytes, true);
+        gx_frag_ms = tev(kGxFrag, sizeof kGxFrag, false, true);
+        gx_frag_depth_ms = tev(kGxFragDepth, sizeof kGxFragDepth, false, true);
+        gx_frag_early_ms = tev(kGxFrag, sizeof kGxFrag, true, true);
+        for (unsigned i = 0; i < 16; ++i) {
+            gx_frag_stages_ms[i] = tev(kStages[i].code, kStages[i].bytes, false, true);
+            gx_frag_stages_early_ms[i] = tev(kStages[i].code, kStages[i].bytes, true, true);
+        }
+        gx_frag_cover = tev(kGxFragCoverage, sizeof kGxFragCoverage, false, true);
+        gx_frag_cover_early = tev(kGxFragCoverage, sizeof kGxFragCoverage, true, true);
+        static constexpr struct {
+            const uint32_t* code;
+            size_t bytes;
+        } kCover[kCoverStages] = {{kGxFragCoverStages1, sizeof kGxFragCoverStages1}, {kGxFragCoverStages2, sizeof kGxFragCoverStages2},
+                                  {kGxFragCoverStages3, sizeof kGxFragCoverStages3}, {kGxFragCoverStages4, sizeof kGxFragCoverStages4}};
+        for (unsigned i = 0; i < kCoverStages; ++i) {
+            gx_frag_cover_stages[i] = tev(kCover[i].code, kCover[i].bytes, false, true);
+            gx_frag_cover_stages_early[i] = tev(kCover[i].code, kCover[i].bytes, true, true);
+        }
         fs_vert = module(gpu.device, kFullscreenVert, sizeof kFullscreenVert);
         clear_frag = module(gpu.device, kClearFrag, sizeof kClearFrag);
         copy_frag = module(gpu.device, kCopyFrag, sizeof kCopyFrag);
@@ -628,6 +794,7 @@ struct Renderer::Impl {
             const VkImageSubresourceRange d{depth_aspects(), 0, 1, 0, 1};
             vkCmdClearDepthStencilImage(cmd, efb_depth.image, VK_IMAGE_LAYOUT_GENERAL, &far, 1, &d);
             host::transition(cmd, white.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            clear_samples(cmd, efb_ms, efb_depth_ms, &black);
         });
         start_warmup();
     }
@@ -664,7 +831,8 @@ struct Renderer::Impl {
     VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout, bool vertices, VkPrimitiveTopology topology,
                              const VkPipelineColorBlendAttachmentState& blend, bool depth, bool depth_dynamic, int logic_op = -1,
                              bool line_width_dynamic = false, const VkSpecializationInfo* fs_constants = nullptr,
-                             uint8_t vertex_layout = gx::kLayoutFull, bool blend_dynamic = false, bool depth_clamp = false) {
+                             uint8_t vertex_layout = gx::kLayoutFull, bool blend_dynamic = false, bool depth_clamp = false,
+                             uint32_t samples_here = 1) {
         const VkPipelineShaderStageCreateInfo stages[2] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr},
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", fs_constants}};
@@ -716,7 +884,7 @@ struct Renderer::Impl {
         rs.lineWidth = 1.0f;
         rs.depthClampEnable = depth_clamp;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = VkSampleCountFlagBits(samples_here);
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         ds.depthTestEnable = depth;
         ds.depthWriteEnable = depth;
@@ -833,30 +1001,55 @@ struct Renderer::Impl {
         }
     }
 
-    // A GX pipeline: the ubershader's, or specialised to `shape` (thread-safe).
-    VkPipeline build_gx(const gx::PipelineKey& k, const gx::ShapeWords* shape) {
+    // A GX pipeline: the ubershader's, or specialised to `shape`, drawing `n` samples a pixel (thread-safe).
+    VkPipeline build_gx(const gx::PipelineKey& k, const gx::ShapeWords* shape, uint32_t n) {
         int logic;
         VkPipelineColorBlendAttachmentState b = blend_for(k, logic);
         if (gpu.dynamic_blend && gpu.dynamic_logic) logic = 0;  // logic op enable and op are dynamic: any value
         static constexpr VkPrimitiveTopology kTopology[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
                                                               VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
         // Specialisation: constants 1-70 are the shape's words (constant 0, the
-        // switch, is fixed on in the specialised modules; an entry for it is ignored).
-        uint32_t values[1 + gx::kShapeWords];
-        VkSpecializationMapEntry entries[1 + gx::kShapeWords];
+        // switch, is fixed on in the specialised modules; an entry for it is ignored),
+        // 73 the samples (the cover modules').
+        constexpr uint32_t kCount = 1 + gx::kShapeWords;
+        uint32_t values[kCount + 1];
+        VkSpecializationMapEntry entries[kCount + 1];
         VkSpecializationInfo info{};
         if (shape) {
             values[0] = 1;
             for (uint32_t i = 0; i < gx::kShapeWords; ++i) values[1 + i] = (*shape)[i];
-            for (uint32_t i = 0; i <= gx::kShapeWords; ++i) entries[i] = {i, uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)};
-            info = {1 + gx::kShapeWords, entries, sizeof values, values};
+            for (uint32_t i = 0; i < kCount; ++i) entries[i] = {i, uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)};
+            info = {kCount, entries, sizeof values, values};
         }
+        // Multisampled, a draw whose alpha test can fail (by its shape; the ubershader's, any) makes
+        // the test for each sample (gx.frag's COVERAGE): a cut-out's edges smoothed as a polygon's,
+        // the TEV still run once a pixel. Z-texture depth writers (rare) keep the plain test.
+        const auto test_passes = [](uint32_t f3) {  // BP 0xF3 bits 16-23 (recorder.cpp's alpha_test_passes)
+            const uint32_t a = f3 & 7, c = (f3 >> 3) & 7;  // 7 always, 0 never
+            switch ((f3 >> 6) & 3) {
+                case 0: return a == 7 && c == 7;
+                case 1: return a == 7 || c == 7;
+                case 2: return (a == 7 && c == 0) || (a == 0 && c == 7);
+                default: return (a == 7 && c == 7) || (a == 0 && c == 0);
+            }
+        };
         const bool early = k.depth_out == 2;
-        const VkShaderModule fs = shape ? (early ? gx_frag_stages_early : gx_frag_stages)[((*shape)[0] >> 10) & 15]
+        const bool cover = n > 1 && k.depth_out != 1 && (!shape || !test_passes((*shape)[gx::kShapeWords - 1]));
+        if (cover) {
+            values[kCount] = n;
+            entries[kCount] = {73, uint32_t(kCount * sizeof(uint32_t)), sizeof(uint32_t)};
+            info = shape ? VkSpecializationInfo{kCount + 1, entries, sizeof values, values} : VkSpecializationInfo{1, entries + kCount, sizeof values, values};
+        }
+        const unsigned stages = shape ? (((*shape)[0] >> 10) & 15) : 0;  // (less one)
+        const VkShaderModule fs = cover ? shape && stages < kCoverStages ? (early ? gx_frag_cover_stages_early : gx_frag_cover_stages)[stages]
+                                                                         : early ? gx_frag_cover_early : gx_frag_cover
+                                  : n > 1 ? shape ? (early ? gx_frag_stages_early_ms : gx_frag_stages_ms)[stages]
+                                            : k.depth_out == 1 ? gx_frag_depth_ms : early ? gx_frag_early_ms : gx_frag_ms
+                                  : shape ? (early ? gx_frag_stages_early : gx_frag_stages)[stages]
                                   : k.depth_out == 1 ? gx_frag_depth : early ? gx_frag_early : gx_frag;
         return make_pipeline(gx_vert, fs, gx_layout, true, kTopology[k.topology], b, true, true, logic,
-                             k.topology == 1 && gpu.wide_lines, shape ? &info : nullptr, k.small_vertices, gpu.dynamic_blend,
-                             k.no_clip != 0);
+                             k.topology == 1 && gpu.wide_lines, shape || cover ? &info : nullptr, k.small_vertices, gpu.dynamic_blend,
+                             k.no_clip != 0, n);
     }
 
     // pipelines.keys records: a kind byte (0 the ubershader's, 1 specialised),
@@ -893,12 +1086,12 @@ struct Renderer::Impl {
             const auto src1 = [](uint8_t factor) { return factor >= VK_BLEND_FACTOR_SRC1_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; };
             if (!dual && (src1(k.src) || src1(k.dst))) k.src = k.dst = VK_BLEND_FACTOR_ONE;  // (remembered on a GPU with dual-source blending: not buildable here)
             if (kind == 0) {
-                if (uber_requested.insert({k}).second) uber.push_back({true, {k, 0}});
+                if (uber_requested.insert({k, samples}).second) uber.push_back({true, {k, 0, samples}});
                 p += one, n -= one;
             } else if (kind == 1 && n >= one + sizeof(gx::ShapeWords)) {
                 gx::ShapeWords w;
                 std::memcpy(w.data(), p + one, sizeof w);
-                const SpecKey key{k, gx::intern_shape(w)};
+                const SpecKey key{k, gx::intern_shape(w), samples};
                 if (k.depth_out != 1 && requested.insert(key).second) spec.push_back({false, key});
                 p += one + sizeof w, n -= one + sizeof w;
             } else {
@@ -949,7 +1142,7 @@ struct Renderer::Impl {
                             gx::PipelineKey k{};
                             k.topology = topology, k.depth_out = depth_out, k.small_vertices = small, k.no_clip = no_clip;
                             k = base_key(k);
-                            if (uber_requested.insert({k}).second) uber.push_back({true, {k, 0}});
+                            if (uber_requested.insert({k, samples}).second) uber.push_back({true, {k, 0, samples}});
                         }
         }
         rt::log("pipelines: %llu of the ubershader's and %llu specialised remembered, compiling as the game starts",
@@ -963,7 +1156,7 @@ struct Renderer::Impl {
         // one): a dozen or so, milliseconds each from the driver's cache after
         // the first run. The specialised ones go to the workers.
         const auto t0 = std::chrono::steady_clock::now();
-        for (const Job& j : uber) pipelines[{j.key.k}] = build_gx(j.key.k, nullptr);
+        for (const Job& j : uber) pipelines[{j.key.k, j.key.samples}] = build_gx(j.key.k, nullptr, j.key.samples);
         if (!uber.empty())
             rt::log("pipelines: the ubershader's %llu built in %.0f ms before the first frame", static_cast<unsigned long long>(uber.size()),
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -1007,7 +1200,7 @@ struct Renderer::Impl {
         ++draws_total;
         const gx::PipelineKey k = base_key(raw);
         if (specialize != Specialize::kOff && specialize_on && k.depth_out != 1) {  // depth-writing draws (rare) keep the ubershader
-            const SpecKey key{k, shape};
+            const SpecKey key{k, shape, samples};
             if (auto it = specialized.find(key); it != specialized.end()) {
                 ++draws_specialized;
                 return it->second;
@@ -1017,7 +1210,7 @@ struct Renderer::Impl {
                 ++draws_specialized;
                 if (requested.insert(key).second) remember(false, raw, shape);
                 ++pipelines_version;
-                return specialized[key] = build_gx(k, &w);
+                return specialized[key] = build_gx(k, &w, samples);
             }
             if (requested.insert(key).second) {
                 remember(false, raw, shape);
@@ -1031,18 +1224,18 @@ struct Renderer::Impl {
                 spec_wake.notify_one();
             }
         }
-        auto& p = pipelines[{k}];
+        auto& p = pipelines[{k, samples}];
         if (!p) {
             take_done();  // a worker may have just finished it
             if (!p) {     // new to every run so far (or not reached yet): compile it here
                 const auto t0 = std::chrono::steady_clock::now();
-                p = build_gx(k, nullptr);
+                p = build_gx(k, nullptr, samples);
                 ++pipelines_version;
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 ++stalls, stall_ms += ms;
                 if (stalls <= 64)
                     rt::log("pipelines: the ubershader's pipeline for a new blend state compiled on the drawing thread in %.0f ms", ms);
-                if (uber_requested.insert({k}).second) remember(true, raw, 0);
+                if (uber_requested.insert({k, samples}).second) remember(true, raw, 0);
             }
         }
         return p;
@@ -1072,15 +1265,15 @@ struct Renderer::Impl {
             const auto t0 = std::chrono::steady_clock::now();
             VkPipeline p;
             if (job.uber) {
-                p = build_gx(job.key.k, nullptr);
+                p = build_gx(job.key.k, nullptr, job.key.samples);
             } else {
                 const gx::ShapeWords w = gx::shape_words(job.key.shape);
-                p = build_gx(job.key.k, &w);
+                p = build_gx(job.key.k, &w, job.key.samples);
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::lock_guard lock(spec_lock);
             if (job.uber) {
-                uber_done.push_back({{job.key.k}, p});
+                uber_done.push_back({{job.key.k, job.key.samples}, p});
             } else {
                 spec_done.push_back({job.key, p});
                 spec_ms += ms;
@@ -1215,12 +1408,13 @@ struct Renderer::Impl {
         for (auto& [k, p] : specialized) vkDestroyPipeline(gpu.device, p, nullptr);
         vkDestroyPipelineCache(gpu.device, pipeline_cache, nullptr);
     }
-    VkPipeline clear_pipeline(unsigned mask, bool depth) {
-        auto& p = clear_pipelines[mask | (depth ? 16u : 0u)];
+    VkPipeline clear_pipeline(unsigned mask, bool depth) {  // (into the EFB: its samples)
+        auto& p = clear_pipelines[mask | (depth ? 16u : 0u) | samples << 8];
         if (p) return p;
         VkPipelineColorBlendAttachmentState b{};
         b.colorWriteMask = mask;
-        p = make_pipeline(fs_vert, clear_frag, clear_layout, false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, true, true);
+        p = make_pipeline(fs_vert, clear_frag, clear_layout, false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, true, true, -1, false, nullptr,
+                          gx::kLayoutFull, false, false, samples);
         return p;
     }
 
@@ -1266,14 +1460,26 @@ struct Renderer::Impl {
 
     // ---- a frame
 
+    // With multisampling, into the samples, and what efb_resolve says is resolved at the end.
     void begin_efb(VkCommandBuffer cmd) {
+        const bool ms = samples > 1;
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        color.imageView = efb.view;
+        color.imageView = ms ? efb_ms.view : efb.view;
         color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         VkRenderingAttachmentInfo depth = color;
-        depth.imageView = stencil ? efb_depth_rt : efb_depth.view;
+        depth.imageView = ms ? (stencil ? efb_depth_ms_rt : efb_depth_ms.view) : stencil ? efb_depth_rt : efb_depth.view;
+        if (ms && (efb_resolve & kResolveColor)) {
+            color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            color.resolveImageView = efb.view;
+            color.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        if (ms && (efb_resolve & kResolveDepth)) {  // (the stencil too, with it: the same mode, which every device allows)
+            depth.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            depth.resolveImageView = stencil ? efb_depth_rt : efb_depth.view;
+            depth.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        }
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {efb.width, efb.height}};
         ri.layerCount = 1;
@@ -1421,16 +1627,18 @@ struct Renderer::Impl {
 
     // The EFB's picture read as the other pixel format (gx::Packet::kConvert): drawn from
     // the EFB into its twin by the copy shader, pixel for pixel, and the twin is the EFB from
-    // then on. (In the middle of the EFB's rendering, like a copy.)
+    // then on. (In the middle of the EFB's rendering, like a copy.) With multisampling, from
+    // the resolved EFB into every sample of efb_ms (each pixel's converted average).
     void convert(VkCommandBuffer cmd, Slot& s, uint32_t kind) {
         vkCmdEndRendering(cmd);
         barrier(cmd);
-        if (!efb_other.image) {
+        const bool ms = samples > 1;
+        if (!ms && !efb_other.image) {
             efb_other = Image::create(gpu, efb.width, efb.height, kColor, kEfbUsage);
             host::transition(cmd, efb_other.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         }
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        color.imageView = efb_other.view;
+        color.imageView = ms ? efb_ms.view : efb_other.view;
         color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1440,7 +1648,7 @@ struct Renderer::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        bind_copy(cmd, s, VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL});
+        bind_copy(cmd, s, VkDescriptorImageInfo{efb_sampler, efb.view, VK_IMAGE_LAYOUT_GENERAL}, samples);
         const VkViewport vp{0, 0, float(efb.width), float(efb.height), 0, 1};
         const VkRect2D sc{{0, 0}, {efb.width, efb.height}};
         vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -1451,16 +1659,19 @@ struct Renderer::Impl {
         vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
-        std::swap(efb, efb_other);
+        if (!ms) std::swap(efb, efb_other);  // (with: the next pass that resolves makes efb anew)
         barrier(cmd);
         begin_efb(cmd);
     }
 
-    void bind_copy(VkCommandBuffer cmd, Slot& s, const VkDescriptorImageInfo& ii) {
+    // The copy shader bound to read `ii` (inside the copy's rendering, into `n` samples a pixel).
+    void bind_copy(VkCommandBuffer cmd, Slot& s, const VkDescriptorImageInfo& ii, uint32_t n = 1) {
+        VkPipeline& copy_pipeline = copy_pipelines[n];
         if (!copy_pipeline) {
             VkPipelineColorBlendAttachmentState b{};
             b.colorWriteMask = 0xF;
-            copy_pipeline = make_pipeline(fs_vert, copy_frag, copy_layout, false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, false, false);
+            copy_pipeline = make_pipeline(fs_vert, copy_frag, copy_layout, false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, false, false, -1, false,
+                                          nullptr, gx::kLayoutFull, false, false, n);
         }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline);
         VkDescriptorSet set = allocate(s, copy_set_layout);
@@ -1755,27 +1966,39 @@ struct Renderer::Impl {
         }
     }
 
-    // Renderer::request_scale, at a frame's start: nothing of ours is on the GPU once it is idle,
-    // so the EFB (and its twin, made again when next needed) can be replaced. The colour is
-    // carried over, filtered; the depth is cleared to the far plane.
+    // Renderer::request_scale and set_msaa, at a frame's start: nothing of ours is on the GPU once
+    // it is idle, so the EFB (and its twin, made again when next needed) can be replaced. The colour
+    // is carried over, filtered (from the samples resolved, into every new sample); the depth is
+    // cleared to the far plane.
     void apply_scale() {
         const unsigned to = wanted_scale ? wanted_scale : scale;
         wanted_scale = 0;
         // Across: enough whole columns for the widened picture (16:9 on the game's 4:3 is 1.33 times: 2 at 1x, 3 at 2x).
         const unsigned to_x = std::max(to, unsigned(std::ceil(float(to) * widening - 0.01f)));
-        if (to == scale && to_x == xscale) return;
+        if (to == scale && to_x == xscale && wanted_samples == samples) return;
         vkDeviceWaitIdle(gpu.device);
         poll_readbacks();  // (made at the old scale: finished with it)
         // The EFB for pictures between frames is made again at the new size when next needed; the
-        // frame held was drawn at the old one, so it has no more pictures between.
+        // frame held was drawn at the old one (and its pipelines with the old samples), so it has no
+        // more pictures between, nor is it drawn again (take_real_copy).
         if (efb_between.image) efb_between.destroy(gpu), destroy_depth(efb_depth_between, efb_depth_between_rt);
-        can_blend = false;
-        Image old = efb, old_depth = efb_depth;
-        VkImageView old_depth_rt = efb_depth_rt;
-        scale = to, xscale = to_x;
+        destroy_samples(efb_ms_between, efb_depth_ms_between, efb_depth_ms_between_rt);
+        can_blend = can_replay = false;
+        Image old = efb, old_depth = efb_depth, old_ms = efb_ms, old_depth_ms = efb_depth_ms;
+        VkImageView old_depth_rt = efb_depth_rt, old_depth_ms_rt = efb_depth_ms_rt;
+        const bool new_samples = wanted_samples != samples;
+        if (new_samples) rt::log("render: multisampling %ux (was %ux)", wanted_samples, samples);
+        scale = to, xscale = to_x, samples = wanted_samples;
         efb = Image::create(gpu, kEfbWidth * xscale, kEfbHeight * scale, kColor, kEfbUsage);
         efb_depth = make_depth(efb.width, efb.height, efb_depth_rt);
+        efb_ms = efb_depth_ms = {}, efb_depth_ms_rt = VK_NULL_HANDLE;
+        make_samples(efb_ms, efb_depth_ms, efb_depth_ms_rt);
         one_time([&](VkCommandBuffer cmd) {
+            if (old_ms.image) {  // (a frame's last pass resolves nothing: the picture is in the samples)
+                const VkImageResolve whole{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {old.width, old.height, 1}};
+                vkCmdResolveImage(cmd, old_ms.image, VK_IMAGE_LAYOUT_GENERAL, old.image, VK_IMAGE_LAYOUT_GENERAL, 1, &whole);
+                barrier(cmd);
+            }
             host::transition(cmd, efb.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             host::transition(cmd, efb_depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, depth_aspects());
             VkImageBlit whole{};
@@ -1786,11 +2009,44 @@ struct Renderer::Impl {
             const VkClearDepthStencilValue far{1.0f, 0};
             const VkImageSubresourceRange d{depth_aspects(), 0, 1, 0, 1};
             vkCmdClearDepthStencilImage(cmd, efb_depth.image, VK_IMAGE_LAYOUT_GENERAL, &far, 1, &d);
+            clear_samples(cmd, efb_ms, efb_depth_ms, nullptr);
+            fill_samples(cmd, slots[0]);
         });
         vkDeviceWaitIdle(gpu.device);  // the old images were read by that
         old.destroy(gpu);
         destroy_depth(old_depth, old_depth_rt);
+        destroy_samples(old_ms, old_depth_ms, old_depth_ms_rt);
         if (efb_other.image) efb_other.destroy(gpu);
+        if (new_samples) requeue_pipelines();
+    }
+    // The pipelines for a new number of samples (apply_scale, the GPU idle): every one asked for so far
+    // made again as at start-up, the ubershader's now and the specialised ones by the workers. Those
+    // for the old number stay (a change back costs nothing).
+    void requeue_pipelines() {
+        ++pipelines_version;
+        if (specialize != Specialize::kAsync) return;  // (made as draws need them)
+        take_done();
+        std::vector<gx::PipelineKey> uber;
+        for (const PipelineKey& k : uber_requested)
+            if (k.samples != samples) uber.push_back(k.k);
+        std::vector<SpecKey> spec;
+        for (const SpecKey& k : requested)
+            if (k.samples != samples) spec.push_back({k.k, k.shape, samples});
+        const auto t0 = std::chrono::steady_clock::now();
+        unsigned built = 0;
+        for (const gx::PipelineKey& k : uber)
+            if (uber_requested.insert({k, samples}).second) {
+                VkPipeline& p = pipelines[{k, samples}];
+                if (!p) p = build_gx(k, nullptr, samples), ++built;
+            }
+        std::erase_if(spec, [this](const SpecKey& k) { return !requested.insert(k).second; });
+        rt::log("pipelines: %u of the ubershader's built again for %ux multisampling in %.0f ms, %zu specialised queued", built, samples,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), spec.size());
+        {
+            std::lock_guard lock(spec_lock);
+            for (const SpecKey& k : spec) spec_queue.push_back({false, k});
+        }
+        spec_wake.notify_all();
     }
 
     void render(gx::Frame& f) {
@@ -1864,7 +2120,38 @@ struct Renderer::Impl {
         wr.pBufferInfo = &bufi;
         vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
 
+        // MKDD_PROBE (below) reads the EFB after every packet: then every pass resolves both.
+        static const int probe_x = [] { const char* e = std::getenv("MKDD_PROBE"); return e ? std::atoi(e) : -1; }();
+        static const int probe_y = [] { const char* e = std::getenv("MKDD_PROBE"); const char* c = e ? std::strchr(e, ',') : nullptr; return c ? std::atoi(c + 1) : -1; }();
+        const bool probing = f.captured && probe_x >= 0 && probe_y >= 0;
+        // With multisampling, what each EFB pass resolves at its end: what reads the EFB next. An
+        // EFB pass ends at each copy (its colour, or its depth) and conversion (colour), and at the
+        // frame's end (nothing; a pass split for the CPU's copies resolves as the pass it continues).
+        // resolve_need[i]: the pass that ends at packet i or after; resolve_need[n]: nothing.
+        // MKDD_MSAA_RESOLVE_ALL=1: every pass resolves both (to check these against).
+        static const bool resolve_all = [] { const char* e = std::getenv("MKDD_MSAA_RESOLVE_ALL"); return e && *e && *e != '0'; }();
+        const size_t n_packets = f.packets.size();
+        if (samples > 1) {
+            resolve_need.resize(n_packets + 1);
+            uint8_t next = 0;
+            resolve_need[n_packets] = next;
+            for (size_t i = n_packets; i-- > 0;) {
+                const gx::Packet& pk = f.packets[i];
+                if (pk.kind == gx::Packet::kCopy) {
+                    const gx::Copy& c = f.copies[pk.index];
+                    next = c.from_depth && !c.to_xfb ? kResolveDepth : kResolveColor;
+                } else if (pk.kind == gx::Packet::kConvert) {
+                    next = kResolveColor;
+                }
+                resolve_need[i] = next;
+            }
+        }
+        const auto resolve_from = [&](size_t i) {
+            if (samples == 1) return;
+            efb_resolve = probing || resolve_all ? kResolveAll : resolve_need[std::min(i, n_packets)];
+        };
         stencil_ref = 0;
+        resolve_from(0);
         begin_efb(cmd);
         VkPipeline bound = VK_NULL_HANDLE;
         gx::PipelineKey blend_key{};  // the blend state last set (dynamic blend)
@@ -1890,9 +2177,6 @@ struct Renderer::Impl {
         // captured, read that pixel's colour and depth after every packet and
         // log the packets that change it, with their state. For finding which
         // draw makes a pixel differ from a reference render.
-        static const int probe_x = [] { const char* e = std::getenv("MKDD_PROBE"); return e ? std::atoi(e) : -1; }();
-        static const int probe_y = [] { const char* e = std::getenv("MKDD_PROBE"); const char* c = e ? std::strchr(e, ',') : nullptr; return c ? std::atoi(c + 1) : -1; }();
-        const bool probing = f.captured && probe_x >= 0 && probe_y >= 0;
         // MKDD_PROBE_SOLO=<draw>: that draw of the captured frame unblended,
         // writing RGBA, so the probe shows what its pixel shader gives.
         static const int solo = [] { const char* e = std::getenv("MKDD_PROBE_SOLO"); return e ? std::atoi(e) : -1; }();
@@ -1932,6 +2216,7 @@ struct Renderer::Impl {
             if (probing && probe_i > 0) probe(probe_i);
             if (probing) ++probe_i;
             if (pk.kind != gx::Packet::kDraw) {
+                resolve_from(pi + 1);  // (for the pass the copy or conversion begins)
                 if (pk.kind == gx::Packet::kCopy) {
                     copy(cmd, s, f.copies[pk.index]);
                     // The last of a run of copies the CPU reads: the work so far goes to the GPU now.
@@ -2079,6 +2364,7 @@ struct Renderer::Impl {
         }
         if (probing) probe(probe_i);
         vkCmdEndRendering(cmd);
+        efb_resolve = 0;
         if (timestamps) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamps, slot * 2 + 1);
             timed[slot] = true;
@@ -2217,6 +2503,10 @@ struct Renderer::Impl {
         take_copy(held->copies.back(), r.copy);
         if (can_replay) draw_picture(1.0f, xfbs[held->copies.back().dest & 0x1FFFFFFFu]);
     }
+    void swap_between() {  // the EFB's images and those for pictures between frames
+        std::swap(efb, efb_between), std::swap(efb_depth, efb_depth_between), std::swap(efb_depth_rt, efb_depth_between_rt);
+        std::swap(efb_ms, efb_ms_between), std::swap(efb_depth_ms, efb_depth_ms_between), std::swap(efb_depth_ms_rt, efb_depth_ms_between_rt);
+    }
     const Image* draw_picture(float phase, Image& picture) {
         const uint64_t cost0 = gx::now_ns();
         ++cost_pictures;
@@ -2239,9 +2529,11 @@ struct Renderer::Impl {
         if (!efb_between.image) {
             efb_between = Image::create(gpu, efb.width, efb.height, kColor, kEfbUsage);
             efb_depth_between = make_depth(efb.width, efb.height, efb_depth_between_rt);
+            make_samples(efb_ms_between, efb_depth_ms_between, efb_depth_ms_between_rt);
             one_time([&](VkCommandBuffer c) {
                 host::transition(c, efb_between.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
                 host::transition(c, efb_depth_between.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, depth_aspects());
+                clear_samples(c, efb_ms_between, efb_depth_ms_between, nullptr);
             });
         }
         check(vkResetFences(gpu.device, 1, &s.fence), "vkResetFences");
@@ -2264,8 +2556,13 @@ struct Renderer::Impl {
         vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
         // The frame's vertices and indices are where its own drawing left them.
         const Slot& drawn = slots[slot];
-        std::swap(efb, efb_between), std::swap(efb_depth, efb_depth_between), std::swap(efb_depth_rt, efb_depth_between_rt);  // (copies and clears go by these)
+        swap_between();  // (copies and clears go by these)
         barrier(cmd);
+        // With multisampling, only the copies to the frame buffer read the EFB: each pass before one
+        // resolves its colour.
+        size_t xfb_left = 0;
+        for (const gx::Packet& pk : f.packets) xfb_left += pk.kind == gx::Packet::kCopy && f.copies[pk.index].to_xfb;
+        efb_resolve = xfb_left ? kResolveColor : 0;
         stencil_ref = 0;
         begin_efb(cmd);
         {
@@ -2283,6 +2580,7 @@ struct Renderer::Impl {
         const float sc = float(scale);
         for (const gx::Packet& pk : f.packets) {
             if (pk.kind == gx::Packet::kCopy) {
+                if (f.copies[pk.index].to_xfb) efb_resolve = --xfb_left ? kResolveColor : 0;  // (for the pass the copy begins)
                 copy(cmd, s, f.copies[pk.index], &picture);
                 bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
                 continue;
@@ -2335,7 +2633,8 @@ struct Renderer::Impl {
             if (db.second_pass) constant_alpha_pass(cmd, static_cast<const gx::State*>(s.states.mapped), d, r), bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
         }
         vkCmdEndRendering(cmd);
-        std::swap(efb, efb_between), std::swap(efb_depth, efb_depth_between), std::swap(efb_depth_rt, efb_depth_between_rt);
+        efb_resolve = 0;
+        swap_between();
         if (timestamps) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamps, q + 1);
             between_timed[between_slot] = true;
@@ -2370,7 +2669,7 @@ struct Renderer::Impl {
         stop_specialization();
         for (auto& [k, p] : pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
         for (auto& [k, p] : clear_pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
-        if (copy_pipeline) vkDestroyPipeline(gpu.device, copy_pipeline, nullptr);
+        for (auto& [k, p] : copy_pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         vkDestroySampler(gpu.device, efb_sampler, nullptr);
         for (VkPipelineLayout l : {gx_layout, clear_layout, copy_layout}) vkDestroyPipelineLayout(gpu.device, l, nullptr);
@@ -2378,10 +2677,19 @@ struct Renderer::Impl {
         for (VkShaderModule m : {gx_vert, gx_frag, gx_frag_depth, fs_vert, clear_frag, copy_frag}) vkDestroyShaderModule(gpu.device, m, nullptr);
         for (VkShaderModule m : gx_frag_stages) vkDestroyShaderModule(gpu.device, m, nullptr);
         vkDestroyShaderModule(gpu.device, gx_frag_early, nullptr);
+        vkDestroyShaderModule(gpu.device, gx_frag_cover, nullptr);
+        vkDestroyShaderModule(gpu.device, gx_frag_cover_early, nullptr);
+        for (VkShaderModule m : gx_frag_cover_stages) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : gx_frag_cover_stages_early) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : {gx_frag_ms, gx_frag_depth_ms, gx_frag_early_ms}) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : gx_frag_stages_ms) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : gx_frag_stages_early_ms) vkDestroyShaderModule(gpu.device, m, nullptr);
         for (VkShaderModule m : gx_frag_stages_early) vkDestroyShaderModule(gpu.device, m, nullptr);
         if (timestamps) vkDestroyQueryPool(gpu.device, timestamps, nullptr);
         efb.destroy(gpu);
         if (efb_between.image) efb_between.destroy(gpu), destroy_depth(efb_depth_between, efb_depth_between_rt);
+        destroy_samples(efb_ms, efb_depth_ms, efb_depth_ms_rt);
+        destroy_samples(efb_ms_between, efb_depth_ms_between, efb_depth_ms_between_rt);
         for (Image& x : between_xfb)
             if (x.image) x.destroy(gpu);
         if (efb_other.image) efb_other.destroy(gpu);
@@ -2391,7 +2699,8 @@ struct Renderer::Impl {
 };
 
 void Renderer::set_specialization(bool on) { impl_->specialize_on = on; }
-Renderer::Renderer(host::Gpu& gpu, unsigned scale, unsigned anisotropy) : impl_(std::make_unique<Impl>(gpu, scale)) {
+Renderer::Renderer(host::Gpu& gpu, unsigned scale, unsigned anisotropy, unsigned msaa) : impl_(std::make_unique<Impl>(gpu, scale)) {
+    impl_->wanted_samples = msaa;  // (create keeps what the device has of it)
     impl_->create();
     impl_->set_anisotropy(anisotropy);
 }
@@ -2403,6 +2712,9 @@ unsigned Renderer::scale() const { return impl_->scale; }
 void Renderer::request_widening(float times) { impl_->widening = std::clamp(times, 1.0f, 3.0f); }
 unsigned Renderer::width_scale() const { return impl_->xscale; }
 void Renderer::set_true_color(bool on) { impl_->true_color = on; }
+void Renderer::set_msaa(unsigned samples) { impl_->wanted_samples = impl_->supported_samples(samples); }
+unsigned Renderer::msaa() const { return impl_->wanted_samples; }
+unsigned Renderer::max_msaa() const { return impl_->max_samples; }
 void Renderer::save_now() {
     std::vector<uint8_t> keys;
     {

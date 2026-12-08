@@ -69,6 +69,11 @@ uint32_t frame_count() { return 0; }
 namespace {
 
 int g_failures = 0;
+// MKDD_MSAA=n: the renderers here multisample (Renderer::set_msaa), as the setting would.
+unsigned env_msaa() {
+    const char* e = std::getenv("MKDD_MSAA");
+    return e ? unsigned(std::clamp(std::atoi(e), 1, 8)) : 1u;
+}
 
 void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
@@ -202,7 +207,7 @@ void quad(Gx& g, float x0, float y0, float x1, float y1, float z, uint8_t r, uin
 struct Target {
     host::Gpu& gpu;
     mkdd::Renderer renderer;
-    Target(host::Gpu& g, unsigned scale = 1) : gpu(g), renderer(g, scale) {}
+    Target(host::Gpu& g, unsigned scale = 1) : gpu(g), renderer(g, scale, 1, env_msaa()) {}
 
     std::vector<uint8_t> finish(Gx& g, bool clear_after = true) {
         g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
@@ -310,6 +315,134 @@ bool vulkan_13_device() {
 }
 
 // ---- the scenarios
+
+// Multisampling (Renderer::set_msaa): 4x mixes the pixels along a diagonal edge, which 1x never
+// does, and along an alpha test's edge; a quad on pixel edges is the same either way. A change
+// carries the EFB's picture over, both ways (from the samples, into the samples); a texture copy
+// made from the samples (resolved) reads as the picture does.
+void multisampling(Target& t, Gx& g) {
+    const unsigned before = t.renderer.msaa();
+    t.renderer.set_msaa(4);
+    const unsigned four = t.renderer.msaa();
+    check(four == std::min(4u, t.renderer.max_msaa()) && four <= 4, "multisampling: 4x, or the device's most below it (" + std::to_string(four) + ")");
+    t.renderer.set_msaa(16);
+    check(t.renderer.msaa() == std::min(8u, t.renderer.max_msaa()), "multisampling: more than 8 is the device's most up to 8 (" + std::to_string(t.renderer.msaa()) + ")");
+    const auto drawn = [&](unsigned n, int& mixed) {
+        t.renderer.set_msaa(n);
+        quad(g, 100, 100, 300, 300, -0.5f, 255, 255, 255);  // (on pixel edges)
+        draw(g, 0x90, {{400, 100, -0.5f, 255, 255, 255, 255}, {600, 300, -0.5f, 255, 255, 255, 255}, {400, 300, -0.5f, 255, 255, 255, 255}});
+        const auto px = t.finish(g);
+        mixed = 0;
+        for (int y = 90; y < 310; ++y)
+            for (int x = 390; x < 610; ++x) mixed += at(px, x, y)[0] > 0 && at(px, x, y)[0] < 255;
+        return px;
+    };
+    int mixed1 = 0, mixed4 = 0;
+    const auto one = drawn(1, mixed1), more = drawn(4, mixed4);
+    bool same = true;
+    for (int y = 90; y < 310; ++y)
+        for (int x = 90; x < 310; ++x) same = same && std::memcmp(at(one, x, y), at(more, x, y), 3) == 0;
+    check(mixed1 == 0, "multisampling off: no pixel between the colours on a diagonal edge (" + std::to_string(mixed1) + ")");
+    if (four > 1) {
+        check(mixed4 >= 150 && mixed4 <= 260, "multisampling: a 200-pixel diagonal edge's pixels mixed (" + std::to_string(mixed4) + ")");
+        // The middle of a mixed pixel: about half (at 4x a pixel the edge crosses through its centre has 2 of 4, or 1 or 3).
+        check(at(more, 500, 200)[0] > 40 && at(more, 500, 200)[0] < 215, "multisampling: a pixel on the edge is between the colours (" + rgb(at(more, 500, 200)) + ")");
+    }
+    check(same, "multisampling: a quad on pixel edges is the same as without");
+    // A cut-out's edge (the alpha test, gx.frag's COVERAGE): a band whose alpha rises 10.75 a line down
+    // and 40 across its 500 columns (from 0 at its top left), drawn where it passes "greater than 128":
+    // a shallow slope. Without multisampling the edge is hard; with it, the pixels it crosses between
+    // their samples are mixed (the test made for each sample), and nothing else is.
+    const auto cut = [&](unsigned n, int& mixed) {
+        t.renderer.set_msaa(n);
+        g.BP(0xF3, 128u | (4u << 16) | (7u << 19));
+        draw(g, 0x80, {{100, 200, -0.5f, 255, 255, 255, 0}, {600, 200, -0.5f, 255, 255, 255, 40}, {600, 220, -0.5f, 255, 255, 255, 255},
+                       {100, 220, -0.5f, 255, 255, 255, 215}});
+        g.BP(0xF3, (7u << 16) | (7u << 19));
+        const auto px = t.finish(g);
+        mixed = 0;
+        for (int y = 190; y < 230; ++y)
+            for (int x = 90; x < 610; ++x) mixed += at(px, x, y)[0] > 0 && at(px, x, y)[0] < 255;
+        return px;
+    };
+    int cut1 = 0, cut4 = 0;
+    const auto hard = cut(1, cut1), soft = cut(4, cut4);
+    check(cut1 == 0 && near(at(hard, 300, 203), 0, 0, 0) && near(at(hard, 300, 217), 255, 255, 255),
+          "multisampling off: the alpha test's edge is hard (" + std::to_string(cut1) + " pixels mixed)");
+    if (four > 1)
+        check(cut4 >= 200 && cut4 <= 1000 && near(at(soft, 300, 203), 0, 0, 0) && near(at(soft, 300, 217), 255, 255, 255),
+              "multisampling: the alpha test's edge is smoothed, one pixel deep (" + std::to_string(cut4) + " pixels mixed)");
+    // An EFB copy to a texture reads the resolved samples: the triangle copied, then drawn back
+    // textured over the EFB's left half, matches what the frame buffer copy shows on the right.
+    const auto copied = [&](unsigned n) {
+        t.renderer.set_msaa(n);
+        draw(g, 0x90, {{400, 100, -0.5f, 255, 255, 255, 255}, {600, 300, -0.5f, 255, 255, 255, 255}, {400, 300, -0.5f, 255, 255, 255, 255}});
+        // A texture copy (RGBA8) of 400,100 200x200 to `scratch`, then that texture drawn at 0,100.
+        g.BP(0x49, 400u | (100u << 10)), g.BP(0x4A, 199u | (199u << 10));
+        g.BP(0x4B, g.scratch >> 5), g.BP(0x4D, 200 / 8);
+        const uint32_t cmd = 3u << 3;  // RGBA8, no clear
+        g.BP(0x52, cmd);
+        gx::record_copy(g.regs(), cmd);
+        g.texture(g.scratch, 200, 200, 6);
+        g.color_from(8, 4);  // texture colour
+        quad(g, 0, 100, 200, 300, -0.5f, 255, 255, 255, true);
+        g.no_texture();
+        g.color_from(10, 5);
+        return t.finish(g);
+    };
+    if (four > 1) {
+        const auto px = copied(4);
+        int differ = 0, mixed = 0;
+        for (int y = 100; y < 300; ++y)
+            for (int x = 0; x < 200; ++x) {
+                differ += std::abs(int(at(px, x, y)[0]) - int(at(px, x + 400, y)[0])) > 3;
+                mixed += at(px, x, y)[0] > 0 && at(px, x, y)[0] < 255;
+            }
+        check(differ <= 4 && mixed >= 150, "multisampling: a texture copy reads the samples resolved (" + std::to_string(differ) + " pixels differ, " +
+                                               std::to_string(mixed) + " mixed)");
+    }
+    // Centroid inputs (renderer.cpp's with_centroid): two triangles sharing a diagonal edge, both white,
+    // the first from a texture whose texture coordinate reaches the black half's border at the edge, steeply,
+    // and would cross it a little way past. A pixel whose centre is past the edge but some of whose
+    // samples are inside is shaded from inside: no grey along the edge, at 1x or at 4x.
+    const auto seam = [&](unsigned n) {
+        t.renderer.set_msaa(n);
+        constexpr uint32_t kSeamTex = 0x00680000u;
+        uint8_t* tile = rt::guest_ptr(0x80000000u | kSeamTex);  // I8, one 8x4 tile: white left of u 0.5, black right
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 8; ++x) tile[y * 8 + x] = x < 4 ? 255 : 0;
+        g.texture(kSeamTex, 8, 4, 1);
+        g.color_from(8, 4);  // texture colour
+        draw(g, 0x90, {{100, 100, -0.5f, 255, 255, 255, 255, -60.0f, 0.5f}, {300, 100, -0.5f, 255, 255, 255, 255, 0.49f, 0.5f},
+                       {100, 300, -0.5f, 255, 255, 255, 255, 0.49f, 0.5f}}, true);
+        draw(g, 0x90, {{300, 100, -0.5f, 255, 255, 255, 255, 0.25f, 0.5f}, {300, 300, -0.5f, 255, 255, 255, 255, 0.25f, 0.5f},
+                       {100, 300, -0.5f, 255, 255, 255, 255, 0.25f, 0.5f}}, true);
+        g.no_texture();
+        g.color_from(10, 5);
+        const auto px = t.finish(g);
+        int grey = 0;
+        for (int y = 102; y < 298; ++y)
+            for (int x = 102; x < 298; ++x) grey += at(px, x, y)[0] < 250;
+        return grey;
+    };
+    const int seam1 = seam(1), seam4 = four > 1 ? seam(4) : 0;
+    check(seam1 == 0 && seam4 == 0, "multisampling: no colour from past a triangle's edge along a shared edge (" + std::to_string(seam1) + " at 1x, " +
+                                         std::to_string(seam4) + " at 4x)");
+    // Carried over: a frame left in the EFB (not cleared), the samples changed, half of it drawn over.
+    const auto carried = [&](unsigned to, const char* how) {
+        quad(g, 0, 0, 640, 528, -0.5f, 200, 40, 90);
+        t.finish(g, false);
+        t.renderer.set_msaa(to);
+        quad(g, 0, 0, 320, 528, -0.5f, 10, 220, 30);
+        const auto px = t.finish(g);
+        check(near(at(px, 160, 264), 10, 220, 30) && near(at(px, 480, 264), 200, 40, 90) && near(at(px, 639, 527), 200, 40, 90),
+              std::string("multisampling: the EFB's picture is carried over ") + how + " (" + rgb(at(px, 480, 264)) + ")");
+    };
+    t.renderer.set_msaa(1);
+    carried(4, "into the samples");
+    carried(1, "from the samples");
+    t.renderer.set_msaa(before);
+}
 
 void sanity(Target& t, Gx& g) {
     quad(g, 0, 0, 640, 528, -0.5f, 200, 40, 90);
@@ -1704,7 +1837,7 @@ int bench_dff(const char* path, unsigned times) {
 // waits for every one of them (texture.hpp); the times from the start of drawing to the last
 // copy in memory, to the end of the renderer's recording, and to the GPU's end of the frame.
 int zwait_dff(host::Gpu& gpu, const char* path, unsigned loops) {
-    mkdd::Renderer renderer(gpu, 1);
+    mkdd::Renderer renderer(gpu, 1, 1, env_msaa());
     std::vector<double> answer, recorded, finished;
     size_t copies = 0, full = 0, small = 0, tiny = 0;
     mkdd::replay_dff(path, loops, [&](gx::Frame& f) {
@@ -1819,7 +1952,7 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     host::Display display(o);
     unsigned scale = 1;
     if (const char* e = std::getenv("MKDD_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
-    mkdd::Renderer renderer(display.gpu(), scale, 1);
+    mkdd::Renderer renderer(display.gpu(), scale, 1, env_msaa());
     renderer.set_true_color(std::getenv("MKDD_TRUE_COLOR") != nullptr);
     uint32_t shown_w = 0, shown_h = 0;
     mkdd::replay_dff(path, loops, [&](gx::Frame& f) {
@@ -2126,6 +2259,7 @@ int main(int argc, char** argv) {
         g.setup();
         sanity(t, g);
         scale_change(t, g);
+        multisampling(t, g);
         presented_phases();
         copy_filter(t, g);
         if (gpu.logic_op) logic_ops(t, g, false, "the GPU's");

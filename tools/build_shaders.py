@@ -41,6 +41,15 @@ SHADERS = [
     # A shader that writes depth turns off the GPU's early depth test, so only
     # the draws that need it use this one.
     ("gx.frag", "kGxFragDepth", ["-DZTEX_DEPTH"]),
+    # The alpha test made for each sample (multisampling: renderer.cpp's
+    # cover modules), for draws whose test can fail: the ubershader's, and
+    # specialised to 1-4 TEV stages (more: the ubershader's, specialised by
+    # its constants).
+    ("gx.frag", "kGxFragCoverage", ["-DCOVERAGE"]),
+    ("gx.frag", "kGxFragCoverStages1", ["-DSTAGES=1", "-DCOVERAGE"]),
+    ("gx.frag", "kGxFragCoverStages2", ["-DSTAGES=2", "-DCOVERAGE"]),
+    ("gx.frag", "kGxFragCoverStages3", ["-DSTAGES=3", "-DCOVERAGE"]),
+    ("gx.frag", "kGxFragCoverStages4", ["-DSTAGES=4", "-DCOVERAGE"]),
     # Specialised to a draw's shape (renderer.cpp), one per TEV stage count, so
     # a driver compiles only the stages the draw has.
     ("gx.frag", "kGxFragStages1", ["-DSTAGES=1"]),
