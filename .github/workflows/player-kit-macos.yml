@@ -1,4 +1,4 @@
-name: macOS download
+name: macOS download recovery
 
 # Builds the macOS download (tools/player-kit/package-macos.sh), as Toy
 # Commander's and Punch-Out's: one universal disk image,
@@ -12,18 +12,10 @@ name: macOS download
 # main.dol from their own disc image, and compile it with Apple's clang
 # (the Command Line Tools), which the launcher offers to install.
 on:
-  push:
-    branches: ['**']
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write   # to create the release and attach the download
-
-# A newer push to a branch replaces the build before it; a version tag's build is never cancelled.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  contents: read
 
 env:
   # MoltenVK (Apache-2.0, KhronosGroup): its macOS release, pinned and checked.
@@ -54,12 +46,13 @@ jobs:
   # Xcode project (unsigned), with qilin-dsp's output among the stand-ins
   # for the lifted code, and the Simulator's run there in its self test.
   ios-kit:
-    runs-on: macos-15   # Apple silicon, Xcode 16 with the iOS SDK and Simulator
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0   # the tags, for the version of an untagged build
+          ref: 6ebf0252d1cd23d0715f3fba4d6b5543a82bf02f
       - name: Get MoltenVK for iOS and the Simulator (pinned, checked)
         run: |
           set -eu
@@ -97,12 +90,13 @@ jobs:
 
   package:
     needs: ios-kit
-    runs-on: macos-15   # Apple silicon, Xcode 16
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0   # the tags, for the version of an untagged build
+          ref: 6ebf0252d1cd23d0715f3fba4d6b5543a82bf02f
       - name: Get MoltenVK and the licences (pinned, checked)
         run: |
           set -eu
@@ -154,6 +148,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: 6ebf0252d1cd23d0715f3fba4d6b5543a82bf02f
       - uses: actions/download-artifact@v4
         with:
           pattern: ${{ env.PACKAGE }}-*-macos
@@ -169,45 +165,3 @@ jobs:
           clang++ --version
           tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
 
-  # On a version tag: attached to its release, after both checks.
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [package, check-intel]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: ${{ env.PACKAGE }}-*-macos
-          merge-multiple: true
-      - name: Which download
-        run: |
-          set -- "$PACKAGE"-*-macos.dmg
-          [ $# = 1 ] && [ -f "$1" ] || { echo "expected one $PACKAGE dmg, found: $*" >&2; exit 1; }
-          version="${1#"$PACKAGE"-}"; version="${version%-macos.dmg}"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: Attach to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          dmg="$PACKAGE-$VERSION-macos.dmg"
-          mac="On a Mac (macOS 14.5 or newer, Apple silicon or Intel): download $dmg, open it and drag $TITLE.app onto Applications, then open it. The app isn't signed by an Apple developer account, so the first time macOS stops it: open System Settings, Privacy & Security, click Open Anyway beside \"$TITLE was blocked\" and confirm; macOS asks only once. The game is compiled with Apple's own compiler: if the Mac doesn't have Apple's command line tools yet, the app offers Apple's installer. On an iPad (or iPhone, iOS 16 or newer): through the Mac download. Once the game is built there, the app's Play on iPad builds it for the iPad with Xcode (free, from the App Store), signs it with your own Apple ID and installs it over a cable, with a copy of your disc image; with a free Apple ID it must be reinstalled every 7 days (Reinstall on iPad). Play with a controller."
-          attach() {
-            # The Windows and Linux workflows attach theirs to the same release:
-            # whichever comes first creates it.
-            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber || return 1
-              # Another workflow wrote the notes: add the Mac's steps once.
-              body=$(gh release view "$GITHUB_REF_NAME" --json body --jq .body) || return 1
-              case "$body" in
-                *"Open Anyway"*) ;;
-                *) gh release edit "$GITHUB_REF_NAME" --notes "$body"$'\n\n'"$mac" || return 1 ;;
-              esac
-            else
-              gh release create "$GITHUB_REF_NAME" "$dmg" --title "Mario Kart: Double Dash!! QilinRecomp $VERSION" \
-                --notes "$mac You need your own copy of the game, $DISC: choose its image in the app (or drag it onto the window), and the first start builds the game from it in a few minutes. Changes: CHANGELOG.md."
-            fi
-          }
-          # One retry: another workflow may have created the release meanwhile.
-          attach || { sleep 20; attach; }
