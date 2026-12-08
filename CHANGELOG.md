@@ -8,6 +8,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - HUD placement: Custom moves the HUD in from the screen's edges in a race, its parts at the sides by a horizontal inset and those also at the top or bottom by a vertical one (0-25% of the picture each; `hud_placement`, `hud_inset_x`, `hud_inset_y` in `[display]`), as Simpsons Road Rage QilinRecomp has it. At 4:3 and on wider pictures; the middle, menus and movies stay as the game lays them out.
 
+### Fixed
+
+- Function discovery: a pointer to a function built from a register set before a loop (CodeWarrior hoists the `lis` out of the loop that uses it) is followed, as in Wii Sports QilinRecomp. Double Dash's own disc finds the same functions as before.
+
 ## [0.6.2] - 2026-12-08
 
 ### Fixed
