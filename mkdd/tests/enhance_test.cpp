@@ -472,6 +472,89 @@ void test_hud() {
     check(!hud::anchor_of(hud::Place::stretched, 0, 608, 100, 200, false, a), "stretched: nothing is placed");
 }
 
+// Where draw `i` lands down the EFB, in pixels (as hud.cpp finds a flat draw's extent).
+Span span_down(const gx::Frame& f, size_t i) {
+    Span s;
+    const gx::Draw& d = f.draws[i];
+    const gx::State st = f.states[d.state];
+    const float* row = st.projection[1];
+    const float flip = st.pixel_center[1] < 0 ? 1.0f : -1.0f;
+    for (uint32_t k = 0; k < d.index_count; ++k) {
+        const uint32_t v = d.direct ? d.first_index + k : f.indices[d.first_index + k];
+        const float* pos = d.pipeline.small_vertices == gx::kLayoutTiny ? f.tiny[v].pos : d.pipeline.small_vertices ? f.small[v].pos : f.vertices[v].pos;
+        const float py = d.viewport[1] + (1 - flip * (row[1] * pos[1] + row[3])) * 0.5f * d.viewport[3];
+        s.x0 = std::min(s.x0, py), s.x1 = std::max(s.x1, py);
+    }
+    return s;
+}
+
+// The HUD moved in from the screen's edges (a custom placement): the rule, then frames in play at
+// 4:3 and widened, and not in play.
+bool g_test_play = true;
+void test_insets() {
+    float dx = 0, dy = 0;
+    check(hud::inset_of(0, 608, 0, 448, 20, 120, 20, 60, 0.1f, 0.05f, dx, dy) && close(dx, 60.8f) && close(dy, 22.4f),
+          "insets: a part at the top left moves right and down");
+    check(hud::inset_of(0, 608, 0, 448, 480, 580, 400, 440, 0.1f, 0.05f, dx, dy) && close(dx, -60.8f) && close(dy, -22.4f),
+          "insets: a part at the bottom right moves left and up");
+    check(hud::inset_of(0, 608, 0, 448, 20, 120, 200, 240, 0.1f, 0.05f, dx, dy) && close(dx, 60.8f) && dy == 0,
+          "insets: a part at the left halfway down moves across only");
+    check(!hud::inset_of(0, 608, 0, 448, 254, 354, 20, 60, 0.1f, 0.05f, dx, dy), "insets: a part in the middle third stays");
+    check(!hud::inset_of(0, 608, 0, 448, 80, 306, 20, 60, 0.1f, 0.05f, dx, dy), "insets: a part reaching the middle from a side stays");
+    check(!hud::inset_of(0, 608, 0, 448, 0, 608, 0, 40, 0.1f, 0.05f, dx, dy), "insets: a bar across the view stays");
+    check(!hud::inset_of(0, 608, 0, 448, 20, 120, 20, 60, 0, 0, dx, dy), "insets: none, nothing moves");
+
+    hud::set_widening_source([] { return g_test_widening; });
+    hud::set_play_source([] { return g_test_play; });
+    hud::set_follows_world(nullptr);
+    const auto parts = [](Gx& g) {
+        g.quad(20, 20, 120, 60);     // 0: top left
+        g.quad(480, 400, 580, 440);  // 1: bottom right
+        g.quad(254, 20, 354, 60);    // 2: top middle
+        g.quad(20, 200, 120, 240);   // 3: the left, halfway down
+    };
+    for (const hud::Place place : {hud::Place::edges, hud::Place::stretched})
+        for (const float aspect : {4.0f / 3.0f, 16.0f / 9.0f})
+            for (const bool play : {true, false}) {
+                hud::set_place(place);
+                g_test_widening = aspect / (4.0f / 3.0f);
+                g_test_play = play;
+                Gx g;
+                hud::set_insets(0, 0);
+                g.setup(), parts(g);
+                auto plain = g.end();
+                hud::set_insets(0.1f, 0.05f);
+                g.setup(), parts(g);
+                auto moved = g.end();
+                hud::set_insets(0, 0);
+                const std::string at = std::string("insets ") + (place == hud::Place::edges ? "edges" : "stretched") + " at " +
+                                       std::to_string(aspect).substr(0, 4) + (play ? ", in play: " : ", not in play: ");
+                if (!plain || !moved || plain->draws.size() != 4 || moved->draws.size() != 4) {
+                    check(false, at + "the scene records 4 draws");
+                    continue;
+                }
+                const struct {
+                    size_t draw;
+                    float dx, dy;
+                    const char* what;
+                } expects[] = {{0, 60.8f, 22.4f, "the top left part"}, {1, -60.8f, -22.4f, "the bottom right part"},
+                               {2, 0, 0, "the top middle part"}, {3, 60.8f, 0, "the left part halfway down"}};
+                for (const auto& e : expects) {
+                    const float ex = play ? e.dx : 0, ey = play ? e.dy : 0;
+                    const Span ox = span_of(*plain, e.draw), nx = span_of(*moved, e.draw);
+                    const Span oy = span_down(*plain, e.draw), ny = span_down(*moved, e.draw);
+                    check(close(nx.x0 - ox.x0, ex, 0.05f) && close(nx.x1 - ox.x1, ex, 0.05f) && close(ny.x0 - oy.x0, ey, 0.05f) &&
+                              close(ny.x1 - oy.x1, ey, 0.05f),
+                          at + e.what + " moves by " + std::to_string(ex) + ", " + std::to_string(ey) + " (is " + std::to_string(nx.x0 - ox.x0) +
+                              ", " + std::to_string(ny.x0 - oy.x0) + ")");
+                }
+                gx::recycle_frame(std::move(plain));
+                gx::recycle_frame(std::move(moved));
+            }
+    hud::set_play_source(nullptr);
+    g_test_widening = 1.0f;
+}
+
 unsigned shape_calls = 0;
 void test_confirming_shape() {
     if (!gx::early_frame_end()) return;
@@ -536,6 +619,7 @@ int main() {
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
     test_game_side();
     test_hud();
+    test_insets();
     test_confirming_shape();
     test_partial_matrix();
     if (g_failures) {

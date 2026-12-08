@@ -10,7 +10,7 @@ A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 200
 
 **Picture**
 
-- **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides rather than a stretched picture, with the HUD at the edges, in the middle or stretched.
+- **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides rather than a stretched picture, with the HUD at the edges, in the middle or stretched. In a race the HUD can also be moved in from the screen's edges (HUD placement Custom: 0-25% across and down, at any shape).
 - **Higher resolution:** the game drawn at 1x to 8x the GameCube's 640x480, or at whatever fills the window line for line.
 - **Anti-aliasing and upscaling:** SMAA, and AMD FSR 1 upscaling with adjustable sharpening.
 - **Sharper textures and colour:** anisotropic filtering up to 16x, and 24-bit colour in place of the console's 18-bit dither.

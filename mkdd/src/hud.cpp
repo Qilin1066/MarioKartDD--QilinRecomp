@@ -28,6 +28,13 @@
 // out to a part at a side, inside that part's height, carries the part with it
 // (the end-of-race menu's stars, each at the outer end of its trail from the
 // menu: on their own they went to the screen's edges, far from the text).
+//
+// The HUD moved in from the screen's edges (the settings' custom placement,
+// as Simpsons Road Rage QilinRecomp has it): in play (a race, at 4:3 or
+// wider), a part at a side of its view (not reaching its middle) is moved
+// toward the middle by a share of the view's width, and one also in the top
+// or bottom third by a share of its height, through the same copy of the
+// projection (a translation added to rows 0 and 1).
 #include "hud.hpp"
 
 #include <algorithm>
@@ -44,6 +51,8 @@ using WideningSource = float (*)();
 using FollowsSource = bool (*)(const gx::Frame&, const gx::Draw&);
 std::atomic<WideningSource> g_widening{nullptr};
 std::atomic<FollowsSource> g_follows{nullptr};
+std::atomic<bool (*)()> g_play{nullptr};
+std::atomic<float> g_inset_across{0.0f}, g_inset_down{0.0f};  // fractions of the view (set_insets)
 
 constexpr float kFills = 0.9f;     // of the view's width: not a part of the HUD
 constexpr float kLineGap = 0.03f;  // of the view's width: pieces of one line
@@ -73,6 +82,7 @@ struct Flat {
     float left, right, top, bottom;  // the clipped view, EFB pixels
     float x0, x1, y0, y1;  // the draw's extent (inside its clip, if its scissor is one), EFB pixels
     float sign;            // the vertex shader's flip of x (the viewport's width negative)
+    float flip;            // and of y (as the extent's y is found)
     bool follows;
     bool clip;             // its scissor clips a pane: squeezed with it
     int lane;              // left, centre or right anchor; overlays cannot join another lane
@@ -118,6 +128,28 @@ void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* 
 void set_place(Place p) { g_place.store(p, std::memory_order_relaxed); }
 void set_widening_source(float (*source)()) { g_widening.store(source, std::memory_order_relaxed); }
 void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&)) { g_follows.store(source, std::memory_order_relaxed); }
+void set_play_source(bool (*source)()) { g_play.store(source, std::memory_order_relaxed); }
+void set_insets(float across, float down) {
+    g_inset_across.store(std::clamp(across, 0.0f, 0.25f), std::memory_order_relaxed);
+    g_inset_down.store(std::clamp(down, 0.0f, 0.25f), std::memory_order_relaxed);
+}
+
+bool inset_of(float left, float right, float top, float bottom, float x0, float x1, float y0, float y1, float across, float down,
+              float& dx, float& dy) {
+    dx = dy = 0;
+    const float width = right - left, height = bottom - top;
+    if (!(width > 0) || !(height > 0) || !(across > 0 || down > 0)) return false;
+    if (std::min(x1, right) - std::max(x0, left) >= kFills * width) return false;
+    const float centre = 0.5f * (x0 + x1), middle = 0.5f * (left + right), reach = kReaches * width;
+    // At a side, and not reaching the middle (anchor_of keeps such a part about the middle).
+    if (centre < left + width / 3 && x1 < middle - reach) dx = across * width;
+    else if (centre > right - width / 3 && x0 > middle + reach) dx = -across * width;
+    else return false;
+    const float level = 0.5f * (y0 + y1);
+    if (level < top + height / 3) dy = down * height;
+    else if (level > bottom - height / 3) dy = -down * height;
+    return dx != 0 || dy != 0;
+}
 
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor) {
     const float width = right - left;
@@ -142,7 +174,13 @@ void place(gx::Frame& f) {
     const float w = source ? source() : 1.0f;  // one snapshot of each callback for the whole frame
     f.widening = w;  // presentation must use this frame's shape, even with no HUD or a stretched HUD
     const Place p = g_place.load(std::memory_order_relaxed);
-    if (!(w > 1.001f) || p == Place::stretched) return;
+    // Squeezed back to their proportions on a wider picture; moved in by the insets in play.
+    const bool squeezing = w > 1.001f && p != Place::stretched;
+    const float across = g_inset_across.load(std::memory_order_relaxed), down = g_inset_down.load(std::memory_order_relaxed);
+    const auto play = g_play.load(std::memory_order_relaxed);
+    const bool insets = (across > 0 || down > 0) && (play ? play() : w > 1.001f);
+    if (!squeezing && !insets) return;
+    const Place lanes = squeezing ? p : Place::edges;  // (the parts' sides, for joining them into lines)
 
     // The frame's views: what any draw's scissor bounds when it covers most of its viewport.
     thread_local std::vector<Box> ports;
@@ -178,6 +216,7 @@ void place(gx::Frame& f) {
         const float a = vx + (fl.sign * lo[0] + 1) * 0.5f * vw, b = vx + (fl.sign * hi[0] + 1) * 0.5f * vw;
         fl.x0 = std::min(a, b), fl.x1 = std::max(a, b);
         const float flip = s.pixel_center[1] < 0 ? 1.0f : -1.0f;  // (the shader's, then Vulkan's y down)
+        fl.flip = flip;
         const float ya = d.viewport[1] + (1 - flip * lo[1]) * 0.5f * d.viewport[3], yb = d.viewport[1] + (1 - flip * hi[1]) * 0.5f * d.viewport[3];
         fl.y0 = std::min(ya, yb), fl.y1 = std::max(ya, yb);
         Box view = cut(viewport_of(d), d);
@@ -211,7 +250,7 @@ void place(gx::Frame& f) {
         if (copied) continue;
         fl.follows = follows && follows(f, d);
         float anchor;
-        if (!anchor_of(p, fl.left, fl.right, fl.x0, fl.x1, fl.follows, anchor)) continue;
+        if (!anchor_of(lanes, fl.left, fl.right, fl.x0, fl.x1, fl.follows, anchor)) continue;
         fl.lane = anchor == fl.left ? -1 : anchor == fl.right ? 1 : 0;
         flats.push_back(fl);
     }
@@ -239,35 +278,45 @@ void place(gx::Frame& f) {
             if (gap > kLineGap * (a.right - a.left)) continue;
             part[root(i)] = root(j);
         }
-    thread_local std::vector<float> x0, x1;
+    thread_local std::vector<float> x0, x1, y0, y1;
     x0.assign(flats.size(), 1e30f), x1.assign(flats.size(), -1e30f);
+    y0.assign(flats.size(), 1e30f), y1.assign(flats.size(), -1e30f);
     for (uint32_t i = 0; i < flats.size(); ++i) {
         const uint32_t r = root(i);
         x0[r] = std::min(x0[r], flats[i].x0), x1[r] = std::max(x1[r], flats[i].x1);
+        y0[r] = std::min(y0[r], flats[i].y0), y1[r] = std::max(y1[r], flats[i].y1);
     }
 
     struct Made {
         uint32_t from, to;
-        float anchor;
+        float anchor, dx, dy;
     };
     thread_local std::vector<Made> made;  // states already copied for an anchor, this frame
     made.clear();
-    const float k = 1.0f / w;
+    const float k = squeezing ? 1.0f / w : 1.0f;
     for (uint32_t i = 0; i < flats.size(); ++i) {
         const Flat& fl = flats[i];
         const uint32_t r = root(i);
-        float at;
+        float at = 0.5f * (fl.left + fl.right);
         // Each individual draw already passed the full-width-effect check.
         // A group of small sprites spanning the view is still HUD, not a fade.
-        if (!anchor_of(p, fl.left, fl.right, x0[r], x1[r], fl.follows, at)) at = 0.5f * (fl.left + fl.right);
+        if (squeezing && !anchor_of(p, fl.left, fl.right, x0[r], x1[r], fl.follows, at)) at = 0.5f * (fl.left + fl.right);
+        float dx = 0, dy = 0;  // the insets' move, EFB pixels (a mark over the scene stays on what it marks)
+        const bool moved = insets && !fl.follows && inset_of(fl.left, fl.right, fl.top, fl.bottom, x0[r], x1[r], y0[r], y1[r], across, down, dx, dy);
+        if (!squeezing && !moved) continue;
         gx::Draw& d = f.draws[fl.draw];
         if (fl.clip) {  // the pane's clip goes with it (to whole EFB pixels, the scissor's unit)
-            const int32_t sl = int32_t(std::lround(at + (float(d.scissor[0]) - at) * k));
-            const int32_t sr = int32_t(std::lround(at + (float(d.scissor[0] + d.scissor[2]) - at) * k));
+            const int32_t sl = int32_t(std::lround(at + (float(d.scissor[0]) - at) * k + dx));
+            const int32_t sr = int32_t(std::lround(at + (float(d.scissor[0] + d.scissor[2]) - at) * k + dx));
             d.scissor[0] = sl, d.scissor[2] = std::max(int32_t(1), sr - sl);
+            d.scissor[1] += int32_t(std::lround(dy));
         }
         const float anchor = fl.sign * ((at - d.viewport[0]) / d.viewport[2] * 2 - 1);  // in clip space, before the flip
-        const auto same = std::find_if(made.begin(), made.end(), [&](const Made& m) { return m.from == d.state && m.anchor == anchor; });
+        // The move in clip space: x = vx + (sign c + 1) vw / 2, y = vy + (1 - flip c) vh / 2.
+        const float cdx = fl.sign * 2 * dx / d.viewport[2], cdy = -fl.flip * 2 * dy / d.viewport[3];
+        const auto same = std::find_if(made.begin(), made.end(), [&](const Made& m) {
+            return m.from == d.state && m.anchor == anchor && m.dx == cdx && m.dy == cdy;
+        });
         if (same != made.end()) {
             d.state = same->to;
             continue;
@@ -276,7 +325,8 @@ void place(gx::Frame& f) {
         gx::State placed = f.states[d.state];
         float* row = placed.projection[0];
         for (unsigned c = 0; c < 4; ++c) row[c] *= k;
-        row[3] += anchor * (1 - k);
+        row[3] += anchor * (1 - k) + cdx;  // (flat drawing: orthographic, w is 1)
+        placed.projection[1][3] += cdy;
         f.states.push(placed);
         // A placed HUD state is still the same recorded state, with only its
         // projection changed. Keep the parallel metadata complete: the blender
@@ -285,7 +335,7 @@ void place(gx::Frame& f) {
             const gx::StateInfo info = f.state_info[d.state];
             f.state_info.push_back(info);
         }
-        made.push_back({d.state, to, anchor});
+        made.push_back({d.state, to, anchor, cdx, cdy});
         d.state = to;
     }
 }

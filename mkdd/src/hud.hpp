@@ -27,6 +27,24 @@ void set_widening_source(float (*source)());
 // nothing does.
 void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&));
 
+// Whether the frame now ending is play (a race, the award scene, the staff
+// roll: enhance.cpp's in_race), where the HUD's insets apply. Asked once per
+// frame, on the thread that records; without a source, frames shown wider are.
+void set_play_source(bool (*source)());
+
+// The HUD moved in from the screen's edges (the settings' custom placement):
+// parts at a side of their view moved toward its middle by `across` of the
+// view's width, and those also in its top or bottom third by `down` of its
+// height (fractions, 0 to 0.25; 0, 0: where the game puts them). In play
+// only, at any shape (4:3 too).
+void set_insets(float across, float down);
+// The rule for that, in EFB pixels: the move (dx, dy) of a part spanning
+// [x0, x1] and [y0, y1] in a view spanning [left, right] and [top, bottom];
+// false if it stays (it fills the view's width, is in the middle third across,
+// or reaches the middle from a side, as anchor_of keeps it about the middle).
+bool inset_of(float left, float right, float top, float bottom, float x0, float x1, float y0, float y1, float across, float down,
+              float& dx, float& dy);
+
 // A finished frame, before it goes to the renderer: its flat draws placed.
 void place(gx::Frame& frame);
 

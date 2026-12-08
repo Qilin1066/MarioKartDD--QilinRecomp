@@ -98,6 +98,7 @@ void set_aspect(float aspect, Hud hud) {
     g_wanted.store(std::clamp(aspect / kOriginal, 1.0f, 3.0f), std::memory_order_relaxed);  // 4:1 over 4:3 is 3
     hud::set_place(hud == Hud::edges ? hud::Place::edges : hud == Hud::middle ? hud::Place::middle : hud::Place::stretched);
     hud::set_widening_source(end_frame);
+    hud::set_play_source(in_race);
 }
 
 float shown_aspect() { return kOriginal * g_shown.load(std::memory_order_relaxed); }
