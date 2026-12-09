@@ -319,6 +319,7 @@ struct Alarm {
     uint32_t handler = 0;
     uint64_t generation = 0;
     uint64_t order = 0;  // when it went into the OS's alarm queue (g_order)
+    bool posted = false;  // periodic: a firing waits for its interrupt, out of the queue till then
 };
 std::map<uint32_t, Alarm> g_alarms;
 uint64_t g_generation = 0, g_order = 0;
@@ -334,22 +335,34 @@ void poll_alarms() {
     };
     std::vector<Due> due;
     for (auto& [a, al] : g_alarms) {
-        if (al.handler == 0 || al.fire > now) continue;
+        if (al.handler == 0 || al.posted || al.fire > now) continue;
         const uint64_t gen = al.generation;
         const uint32_t handler = al.handler, alarm = a;
         due.push_back({al.fire, al.order, {}});
+        // A periodic alarm goes back into the queue when its interrupt is taken, as the OS's
+        // DecrementerExceptionCallback reinserts it (InsertAlarm) after the time then, just before
+        // the handler: so a firing still waiting (interrupts off) is the only one, however many
+        // periods pass meanwhile.
         if (al.period) {
-            al.fire += al.period * ((now - al.fire) / al.period + 1);
-            al.order = ++g_order;
-            rt::poke32(a + 8, static_cast<uint32_t>(al.fire >> 32));
-            rt::poke32(a + 12, static_cast<uint32_t>(al.fire));
+            al.posted = true;
         } else {
             al.handler = 0;  // one-shot: disarmed before its handler runs
         }
         due.back().work = [alarm, handler, gen](Cpu& c) {
             const auto it = g_alarms.find(alarm);
             if (it == g_alarms.end() || it->second.generation != gen) return;  // cancelled or set again since
-            if (!it->second.period) rt::poke32(alarm, 0);
+            Alarm& al = it->second;
+            if (al.period) {
+                const uint64_t t = time_base();
+                if (al.fire <= t) al.fire += al.period * ((t - al.fire) / al.period + 1);
+                al.order = ++g_order;
+                al.posted = false;
+                note_deadline(al.fire);
+                rt::poke32(alarm + 8, static_cast<uint32_t>(al.fire >> 32));
+                rt::poke32(alarm + 12, static_cast<uint32_t>(al.fire));
+            } else {
+                rt::poke32(alarm, 0);
+            }
             guest_callback(c, handler, alarm, g_current ? g_current->guest : 0);
         };
     }
@@ -359,13 +372,13 @@ void poll_alarms() {
 uint64_t alarm_deadline() {
     uint64_t t = UINT64_MAX;
     for (const auto& [a, al] : g_alarms)
-        if (al.handler) t = std::min(t, al.fire);
+        if (al.handler && !al.posted) t = std::min(t, al.fire);
     return t;
 }
 
 void arm(uint32_t a, uint64_t fire, uint64_t period, uint32_t handler) {
     Alarm& al = g_alarms[a];
-    al = {fire, period, handler, ++g_generation, ++g_order};
+    al = {fire, period, handler, ++g_generation, ++g_order, false};
     note_deadline(fire);  // for a lifted loop running when it comes (the poll clock)
     rt::poke32(a, handler);
     rt::poke32(a + 8, static_cast<uint32_t>(fire >> 32));

@@ -616,6 +616,35 @@ void test_periodic_alarm(Cpu& c) {
     expect("a periodic alarm fires each period until OSCancelAlarm", {"fired again", "armed", "on the period", "stopped"});
 }
 
+
+// A periodic alarm whose firing waits (interrupts off) while more periods pass fires once when
+// they're back on, its next time after then: the OS's DecrementerExceptionCallback takes it off
+// the queue and reinserts it (InsertAlarm) only when its interrupt is taken.
+void test_periodic_backlog(Cpu& c) {
+    const uint64_t period = mkdd::kTimerHz / 1000;  // 1 ms
+    g_periodic = 0;
+    os(c, kCreateAlarm, kAlarm);
+    const uint32_t was = os(c, kDisableInterrupts);
+    rt::call(c, kGetTime);
+    const uint64_t start = (uint64_t{c.r[3]} << 32 | c.r[4]) + period;
+    c.r[3] = kAlarm, c.r[5] = static_cast<uint32_t>(start >> 32), c.r[6] = static_cast<uint32_t>(start);
+    c.r[7] = static_cast<uint32_t>(period >> 32), c.r[8] = static_cast<uint32_t>(period), c.r[9] = kFnPeriodic;
+    rt::call(c, kSetPeriodicAlarm);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
+    while (std::chrono::steady_clock::now() < until) mkdd::poll_loop(c);  // periods pass; delivery waits
+    note(g_periodic == 0 ? "held" : "ran with interrupts off");
+    os(c, kRestoreInterrupts, was);  // the firing arrives here
+    const int fired = g_periodic;
+    rt::call(c, kGetTime);
+    const uint64_t now = uint64_t{c.r[3]} << 32 | c.r[4];
+    const uint64_t next = uint64_t{rt::peek32(kAlarm + 8)} << 32 | rt::peek32(kAlarm + 12);
+    note("fired " + std::to_string(fired));
+    note(next > now - period && (next - start) % period == 0 ? "next after then" : "next behind");
+    os(c, kCancelAlarm, kAlarm);
+    expect("a periodic alarm held by interrupts off fires once, then goes on from then",
+           {"held", "fired 1", "next after then"});
+}
+
 // Interrupts by the OS's numbers: a handler runs with interrupts off at the
 // next safe point; while the CPU has them off it waits; one the OS has masked
 // is held until it's unmasked, as the hardware's line stays up.
@@ -810,6 +839,7 @@ int main(int argc, char** argv) {
     test_alarm_and_sleep(c);
     test_alarm_order(c);
     test_periodic_alarm(c);
+    test_periodic_backlog(c);
     test_interrupts(c);
     test_safe_points(c);
     test_sram(c);
