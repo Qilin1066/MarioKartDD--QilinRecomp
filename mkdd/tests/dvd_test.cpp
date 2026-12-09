@@ -186,6 +186,19 @@ int main() {
           "a cancel's callbacks run with interrupts off, as the SDK's DVDCancelAsync calls them; on again after");
     advance(cpu, ms(500));
     check(callbacks.size() == 2 && callbacks[1].a0 == 0xFFFFFFFDu, "and nothing more comes of either");
+    // ---- the next read starts after the finished one's callback, as the SDK's stateReady comes after
+    // it (800AD6F0): a better read queued from the callback runs before one that was waiting.
+    callbacks.clear();
+    harness::on_callback = [&](rt::Cpu&, Callback done) {
+        if (done.fn == cb + 28) dvd("DVDReadAsyncPrio", file3, buffer2 + 0x50000, 96, 0, cb + 8, 1);
+    };
+    dvd("DVDReadAsyncPrio", file1, buffer, 0x1000, 0, cb + 28, 2);
+    dvd("DVDReadAsyncPrio", file2, buffer2, 0x1000, 0, cb + 4, 3);
+    advance(cpu, ms(500));
+    harness::on_callback = nullptr;
+    check(callbacks.size() == 3 && callbacks[0].fn == cb + 28 && callbacks[1].fn == cb + 8 && callbacks[2].fn == cb + 4 &&
+              holds(buffer2 + 0x50000, kA, 96),
+          "a read queued from a finished read's callback, with the better priority, runs before the one waiting");
     check(dvd("DVDCheckDisk") == 1 && dvd("DVDGetCurrentDiskID") == 0x80000000u, "the disc is in; its ID is where the boot ROM read it");
 
     disc.reset();
