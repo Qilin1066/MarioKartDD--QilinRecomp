@@ -44,6 +44,15 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
+# Symbols for MKDD_PROFILE's report on Windows (tools/analysis/profile_report.py): with MSVC,
+# everything is compiled with /Zi and linked with /DEBUG, beside the executable's PDB. /OPT:REF
+# and /OPT:ICF, which /DEBUG would turn off, are kept, so the code is the release build's. Off:
+# the builds that are shipped have none.
+option(QILIN_PROFILE_SYMBOLS "MSVC: a PDB for the profiler's report (/Zi, /DEBUG; the same code)" OFF)
+if(MSVC AND QILIN_PROFILE_SYMBOLS)
+    add_compile_options(/Zi)
+    add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+endif()
 if(ANDROID)
     if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
         message(FATAL_ERROR "the experimental Android kit supports arm64-v8a only")
