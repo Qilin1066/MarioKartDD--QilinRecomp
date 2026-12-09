@@ -141,10 +141,14 @@ int main() {
         mkdd::Settings s = mkdd::default_settings(), back;
         s.players[0].controls[mkdd::kCtlA] = {Binding{Binding::kKey, 0, ","}, Binding{Binding::kPad, host::kPadB, {}}};
         s.players[0].controls[mkdd::kCtlB] = {Binding{Binding::kPad, host::kPadA, {}}, Binding{Binding::kKey, 0, ","}};
+        s.players[0].controls[mkdd::kCtlX] = {Binding{Binding::kKey, 0, "Keypad ,"}, Binding{Binding::kPad, host::kPadX, {}}};  // the keypad's
+        s.players[0].controls[mkdd::kCtlY] = {Binding{Binding::kPad, host::kPadY, {}}, Binding{Binding::kKey, 0, "Keypad ,"}};
         std::string e;
         check(mkdd::parse_settings(mkdd::settings_text(s), back, e) &&
                   back.players[0].controls[mkdd::kCtlA] == s.players[0].controls[mkdd::kCtlA] &&
-                  back.players[0].controls[mkdd::kCtlB] == s.players[0].controls[mkdd::kCtlB],
+                  back.players[0].controls[mkdd::kCtlB] == s.players[0].controls[mkdd::kCtlB] &&
+                  back.players[0].controls[mkdd::kCtlX] == s.players[0].controls[mkdd::kCtlX] &&
+                  back.players[0].controls[mkdd::kCtlY] == s.players[0].controls[mkdd::kCtlY],
               "the comma key reads back from the file, first or last in a list");
         check(error_has("[player1]\na = key:, pad:B\n", "needs a key's name"), "but key: followed by another input is still a key without a name");
     }
