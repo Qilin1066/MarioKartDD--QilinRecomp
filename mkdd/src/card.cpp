@@ -715,7 +715,7 @@ Outcome do_rename(Cpu& c, uint32_t slot, uint32_t old_at, uint32_t new_at) {
         std::error_code ec;
         if (!fs::exists(to, ec)) {
             const fs::path from = entry->host;
-            fs::rename(from, to, ec);
+            rt::rename_file(from, to, ec);  // (waits a moment for the file just rewritten, held by a scanner)
             if (!ec) {
                 entry->host = to;
                 std::string error;

@@ -162,7 +162,10 @@ bool move_save_history(const fs::path& folder, const fs::path& from, const fs::p
     for (const fs::path& backup : moving) {
         const fs::path destination = dir / backup.filename();
         if (fs::exists(destination, ec)) continue;
-        fs::rename(backup, destination, ec);
+        // Waiting a moment for a copy that is held (rename_file): the newest was made just before
+        // the rename (keep), and a virus scanner or the indexer reading it failed the move halfway,
+        // the history split between the two names.
+        qilin::rt::rename_file(backup, destination, ec);
         if (ec) return fail(error, "cannot move a backup to the save's new name", ec);
     }
     fs::remove(source, ec);  // (only if empty; anything else in it stays)

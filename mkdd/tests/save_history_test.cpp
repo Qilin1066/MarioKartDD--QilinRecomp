@@ -4,7 +4,10 @@
 #include <fstream>
 #include <iterator>
 #include <cstdio>
+#include <memory>
 #include <random>
+#include <thread>
+#include <vector>
 namespace fs = std::filesystem;
 int main() {
     fs::path folder = fs::temp_directory_path() / u8"mkdd-history-セーブ-é-";  // a name outside the code page
@@ -112,6 +115,31 @@ int main() {
         check(mkdd::backup_save(folder, save, error), "a backup where a crash left a copy under its name");
         check(!fs::exists(folder / "save-backups" / "card-a/GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp"), "the leftover is gone");
     }
+#if defined(_WIN32)
+    {
+        // A renamed file's history moves with it while its newest copy, made just before, is held for
+        // a moment (a virus scanner reading it): the move waits, and none is left under the old name.
+        const fs::path before = folder / "card-a" / "GM4E01-before.gci", after = folder / "card-a" / "GM4E01-after.gci";
+        std::ofstream(before, std::ios::binary) << "one";
+        check(mkdd::backup_save(folder, before, error), "a copy of the save to be renamed");
+        std::ofstream(before, std::ios::binary) << "two";
+        check(mkdd::backup_save(folder, before, error), "and a second");
+        const fs::path old_history = folder / "save-backups/card-a/GM4E01-before.gci.history";
+        std::vector<fs::path> copies;
+        for (const auto& e : fs::directory_iterator(old_history)) copies.push_back(e.path());
+        std::sort(copies.begin(), copies.end());
+        auto held = std::make_unique<std::ifstream>(copies.back(), std::ios::binary);  // (shared for reading and writing, not for renaming)
+        std::thread release([&held] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            held.reset();
+        });
+        const bool moved = mkdd::move_save_history(folder, before, after, error);
+        release.join();
+        check(copies.size() == 2 && moved && fs::exists(folder / "save-backups/card-a/GM4E01-after.gci.history" / copies.back().filename()) &&
+                  !fs::exists(old_history),
+              "a renamed save's history moves whole while its newest copy is held for a moment");
+    }
+#endif
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }
