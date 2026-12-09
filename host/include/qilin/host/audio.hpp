@@ -240,6 +240,7 @@ private:
     SDL_AudioStream* stream_ = nullptr;
     bool started_ = false;            // SDL's audio subsystem is up (the constructor's try, or keep_playing's)
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
+    std::atomic<bool> lost_{false};   // SDL failed on the stream (lose): keep_playing opens a device again
     uint64_t feeds_seen_ = 0, checked_ns_ = 0, retry_ns_ = 0;  // keep_playing's own
     unsigned silent_ = 0;
     bool paused_ = false;  // (set_paused; under device_lock_ where it's changed)

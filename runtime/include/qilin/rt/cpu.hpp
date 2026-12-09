@@ -665,7 +665,13 @@ inline uint32_t quantize(unsigned type, unsigned scale, double value) {
 // the reference interpreter (qilin_difftest).
 QILIN_INLINE uint32_t fbits(float f) { return std::bit_cast<uint32_t>(f); }
 QILIN_INLINE float ffrom(uint32_t b) { return std::bit_cast<float>(b); }
-QILIN_INLINE double to_d(float f) { return f == f ? static_cast<double>(f) : load_single_nan(fbits(f)); }  // (load_single's rule)
+QILIN_INLINE double to_d(float f) {
+    // Test the original bits: a floating-point comparison can quiet a signaling NaN
+    // (load_single's rule for a NaN; from Billy Hatcher).
+    const uint32_t b = fbits(f);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) [[unlikely]] return load_single_nan(b);
+    return static_cast<double>(f);
+}
 QILIN_INLINE float to_f(double d) { return ffrom(store_single(d)); }
 // A register's double as a float, and whether that loses nothing (it holds a single-precision value).
 QILIN_COLD_OUTLINE bool to_f_exact_bits(double d, float& f) {  // the manual's conversion, bit for bit
