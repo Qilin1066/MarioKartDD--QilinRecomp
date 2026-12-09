@@ -193,7 +193,7 @@ public:
     static constexpr double kTargetMs = 40.0;
 
     AudioOut();  // the system's default device, stereo
-    explicit AudioOut(const Options& options);  // fails loudly if there's no playback device
+    explicit AudioOut(const Options& options);  // silent while audio is unavailable; keep_playing retries
     ~AudioOut();
     AudioOut(const AudioOut&) = delete;
     AudioOut& operator=(const AudioOut&) = delete;
