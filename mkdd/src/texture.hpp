@@ -20,10 +20,11 @@ void load_tlut(uint32_t source, uint32_t tmem_address, uint32_t bytes);
 // out. -1 if the map has no address.
 int32_t texture_for(const uint32_t* bp, unsigned map, Frame& frame, uint32_t& width, uint32_t& height);
 
-// An EFB copy to a texture at `address`: the id it becomes. Later reads of
+// An EFB copy to a texture at `address` in copy format `format` (Copy::format, for the bytes it
+// covers): the id it becomes. Later reads of
 // a texture of that size at that address get the copy, until the game
 // writes that memory.
-int32_t texture_from_copy(uint32_t address, uint32_t width, uint32_t height, Frame& frame);
+int32_t texture_from_copy(uint32_t address, uint32_t width, uint32_t height, uint32_t format, Frame& frame);
 
 // Once per frame: forget what hasn't been used for a while.
 void textures_end_frame(Frame& frame);

@@ -628,8 +628,8 @@ void test_texture_expiry() {
     };
     constexpr uint32_t kBase = 0x54000;
     const int32_t idle = use(kBase), active = use(kBase + 64);
-    const int32_t idle_copy = gx::texture_from_copy(kBase + 128, 4, 4, frame);
-    const int32_t active_copy = gx::texture_from_copy(kBase + 192, 4, 4, frame);
+    const int32_t idle_copy = gx::texture_from_copy(kBase + 128, 4, 4, 6, frame);
+    const int32_t active_copy = gx::texture_from_copy(kBase + 192, 4, 4, 6, frame);
     for (unsigned i = 0; i < 300; ++i) gx::textures_end_frame(frame);
     check(use(kBase + 64) == active && use(kBase + 192) == active_copy, "a later cache hit refreshes both kinds of texture");
     for (unsigned i = 0; i < 300; ++i) gx::textures_end_frame(frame);
