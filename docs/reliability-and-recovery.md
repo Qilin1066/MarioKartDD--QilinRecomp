@@ -30,6 +30,10 @@ A controller's identity is its GUID with its serial number where it has one, oth
 
 **Scripts.** `MKDD_INPUT` (and `MKDD_INPUT2` to `MKDD_INPUT4`) play a port in runs without a player: `Start@12,A@14.5,Stick:-100:0@20+3,R@20+3` (a button, a stick position, a trigger value or `Reset`, the console's reset button, from a time in seconds of the game's own frames, for 0.2 s or the seconds after `+`).
 
+## Sound
+
+Nothing about the sound device stops the game. With no device at all, or no sound system, it plays silently and looks for one every few seconds. A device chosen in the settings that isn't connected, or is connected but won't open (held by another program in exclusive mode, say), gives the system's default. A device that stops asking for sound for a second while the game runs (unplugged, a Bluetooth headset gone, the driver restarted) is given up for the system's default, which SDL itself follows as the system's changes. An error from SDL on the running stream (queuing samples, a change of rate, speed or volume) counts as the device lost: the sound goes nowhere until a device is opened again, within half a second. Each change is said in the log.
+
 ## Updates and checks
 
 The launchers check the disc with `qilin-disc` before building (the game's id and revision, and the SHA-256 of its `main.dol`), take `main.dol` from it, and remember a changed disc only after a successful build. The Windows kit's build stamp includes hashes of the kit archive, the recompiler, the disc reader, the plan and the flags, so an update using the same version number still rebuilds. Executable copies are staged; replacing an existing Windows executable keeps its previous copy in `Double Dash.exe.previous`.
