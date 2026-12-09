@@ -17,6 +17,7 @@
 #include "idle.hpp"
 #include "qilin/rt/cpu.hpp"
 #include "qilin/rt/memory.hpp"
+#include "qilin/rt/native_memory.hpp"
 #include "sha256.hpp"
 
 using namespace qilin;
@@ -45,6 +46,35 @@ std::vector<uint8_t> pattern(size_t n) {
     std::vector<uint8_t> v(n);
     for (size_t i = 0; i < n; ++i) v[i] = static_cast<uint8_t>(i * 7 + 3);
     return v;
+}
+
+void test_native_memory() {
+    constexpr uint32_t base = 0x80010000u;
+    rt::GuestMemory mem;
+    const bool mapped = mem.reserve() && mem.commit(base, 4096);
+    CHECK(mapped);
+    if (!mapped) return;
+    rt::Cpu c{};
+    c.mem = mem.base();
+    auto* bytes = c.mem + base;
+    c.r[3] = base + 3;
+    c.r[4] = 0xFFBC;
+    c.r[5] = 65;
+    CHECK(rt::try_native_fill_mem(c));
+    CHECK(c.r[6] == base + 67 && c.r[7] == 0xBCBCBCBCu);
+    CHECK(c.r[0] == 0xBCBCBC00u && c.r[3] == 0 && c.r[4] == base + 64);
+    CHECK(std::all_of(bytes + 3, bytes + 68, [](uint8_t v) { return v == 0xBC; }));
+    CHECK(bytes[2] == 0 && bytes[68] == 0);
+    for (unsigned i = 0; i < 64; ++i) bytes[i] = static_cast<uint8_t>(i);
+    c.r[3] = base + 8;
+    c.r[4] = base;
+    c.r[5] = 48;
+    CHECK(rt::try_native_memcpy_2007(c));
+    CHECK(c.r[3] == base + 8 && bytes[8] == 0 && bytes[55] == 47 && bytes[56] == 56);
+    c.r[3] = 0x90010000u;
+    c.r[4] = base;
+    c.r[5] = 64;
+    CHECK(!rt::try_native_memcpy_2007(c));  // GameCube has no MEM2.
 }
 
 void test_sha256() {
@@ -1306,6 +1336,7 @@ void test_poll_loops() {
 
 int main() {
     test_sha256();
+    test_native_memory();
     test_dol();
     test_decoder();
     test_cfg();

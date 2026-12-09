@@ -23,6 +23,15 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - At a render resolution above 1x the frame buffer copy's deflicker filter keeps to the line itself instead of blurring across several rows of the sharper picture (as Wii Sports QilinRecomp does); effect copies with other weights and texture copies keep theirs.
 - Function discovery: a pointer to a function built from a register set before a loop (CodeWarrior hoists the `lis` out of the loop that uses it) is followed, as in Wii Sports QilinRecomp. Double Dash's own disc finds the same functions as before.
 
+### Performance
+
+- **Performance**: GX RGB565 and RGB5A3 texture decoding uses vector rows for full tiles on x86-64.
+- **Performance**: GX CMPR decompression blends packed colours and writes pixel rows in blocks.
+- **Performance**: skip GX texture-cache sweeps until an idle entry can expire.
+- **Performance**: GX C4 and C8 textures expand the palette once before decoding large mip levels.
+- **Performance**: full GX RGBA8 texture tiles interleave their colour planes in vector rows on x86-64 and AArch64.
+- **Performance**: verified SDK routines now use native host memory operations in cached guest RAM (`memcpy`, `__fill_mem`). Transfers that need the original interrupt or hardware behaviour use the lifted routines.
+
 ## [0.6.2] - 2026-12-08
 
 ### Fixed
