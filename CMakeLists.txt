@@ -893,6 +893,13 @@ target_link_libraries(mkdd_ar_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_ar_test)
 add_test(NAME mkdd_ar_test COMMAND mkdd_ar_test)
 
+# The video interface's frame-buffer bookkeeping (vi.cpp), with the rest of the runtime stood in for.
+add_executable(mkdd_vi_test mkdd/tests/vi_test.cpp mkdd/src/vi.cpp)
+target_include_directories(mkdd_vi_test PRIVATE mkdd/src)
+target_link_libraries(mkdd_vi_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(mkdd_vi_test)
+add_test(NAME mkdd_vi_test COMMAND mkdd_vi_test)
+
 # The DVD replacements over a small synthetic disc image.
 add_executable(mkdd_dvd_test mkdd/tests/dvd_test.cpp mkdd/src/dvd.cpp)
 target_include_directories(mkdd_dvd_test PRIVATE mkdd/src)

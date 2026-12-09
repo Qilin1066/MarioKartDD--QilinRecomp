@@ -240,7 +240,9 @@ void VISetNextFrameBuffer(Cpu& c) {
     ++g_frames;
     g_frames_seen.store(g_frames, std::memory_order_relaxed);
 }
-void VIGetNextFrameBuffer(Cpu& c) { c.r[3] = g_set.fb; }
+// The buffer VIFlush passed on (the SDK's NextBufAddr, stored at 800B0480 in VIFlush), not the
+// one set since: the frame buffer the next retrace shows.
+void VIGetNextFrameBuffer(Cpu& c) { c.r[3] = g_flushed.fb; }
 void VIGetCurrentFrameBuffer(Cpu& c) { c.r[3] = g_shown.fb; }
 void VISetBlack(Cpu& c) { g_set.black = c.r[3] != 0; }
 void VIGetRetraceCount(Cpu& c) { c.r[3] = g_retraces; }
