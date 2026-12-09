@@ -702,7 +702,8 @@ void OSSetAlarm(Cpu& c) { arm(c.r[3], time_base() + arg64(c, 5), 0, c.r[7]); }  
 void OSSetPeriodicAlarm(Cpu& c) {  // (alarm, start, period, handler)
     const uint64_t start = arg64(c, 5), period = arg64(c, 7), now = time_base();
     if (period == 0) rt::fatal(&c, "OSSetPeriodicAlarm with a period of 0");
-    const uint64_t fire = start > now ? start : start + period * ((now - start) / period + 1);
+    // As the OS's InsertAlarm: a start before now moves on to its first period after now.
+    const uint64_t fire = start >= now ? start : start + period * ((now - start) / period + 1);
     arm(c.r[3], fire, period, c.r[9]);
     rt::poke32(c.r[3] + 0x20, static_cast<uint32_t>(start >> 32));
     rt::poke32(c.r[3] + 0x24, static_cast<uint32_t>(start));
