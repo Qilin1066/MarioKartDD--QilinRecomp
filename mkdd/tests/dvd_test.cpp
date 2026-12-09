@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -91,7 +92,7 @@ int main() {
 #else
     setenv("MKDD_DVD_SPEED", "1", 1);
 #endif
-    const auto path = std::filesystem::temp_directory_path() / "mkdd_dvd_test.iso";
+    const auto path = std::filesystem::temp_directory_path() / ("mkdd_dvd_test-" + std::to_string(std::random_device{}()) + ".iso");  // this run's own
     {
         const Bytes image = build();
         std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(image.data()), static_cast<std::streamsize>(image.size()));
@@ -99,6 +100,8 @@ int main() {
     auto opened = qilin::disc::Disc::open(path);
     if (!opened) {
         std::fprintf(stderr, "FAIL the test's own disc doesn't open: %s\n", opened.error().c_str());
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
         return 1;
     }
     disc.emplace(std::move(*opened));

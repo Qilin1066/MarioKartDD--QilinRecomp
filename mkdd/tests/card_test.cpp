@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <random>
 #include <string>
 
 #include "boot.hpp"
@@ -39,7 +40,7 @@ int main() {
     // a player's own %LOCALAPPDATA% can be, and with no UTF-8 manifest in this
     // test: every card file and message goes through it.
     folder = fs::temp_directory_path() / u8"mkdd-card-メモリーカード-Ærø-";
-    folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
     fs::create_directories(folder);
     rt::init({kFunctions, {}});
     auto cpu = rt::new_cpu();
