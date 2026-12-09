@@ -1,13 +1,16 @@
 // The settings file (mkdd/src/settings.cpp): what it writes reads back
 // the same, edits are read, and mistakes are reported with their line.
+#include <chrono>
 #include <cstdio>
 #include <limits>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "settings.hpp"
@@ -477,6 +480,24 @@ int main() {
         const mkdd::Settings again = mkdd::save_settings(dir, changed) ? mkdd::load_settings(dir) : s;
         check(again.look == host::Look::crt && same(again, changed), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "mkdd.ini.tmp"), "the temporary file is gone");
+        {
+            // mkdd.ini held for a moment while it's replaced (a virus scanner or the search indexer reading
+            // it, as they do a file just written; the C runtime's open doesn't share deletion, as theirs
+            // don't): the save waits for it. (It failed at once.)
+            auto held = std::make_unique<std::ifstream>(dir / "mkdd.ini", std::ios::binary);
+            check(held->is_open(), "mkdd.ini is opened as a scanner would");
+            std::thread release([&held] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                held.reset();
+            });
+            mkdd::Settings held_change = changed;
+            held_change.volume = 37;
+            const bool saved = mkdd::save_settings(dir, held_change);
+            release.join();
+            check(saved && mkdd::load_settings(dir).volume == 37 && !std::filesystem::exists(dir / "mkdd.ini.tmp"),
+                  "a save over mkdd.ini held for a moment waits for it and is written");
+            check(mkdd::save_settings(dir, changed), "(and the change before it is written back)");
+        }
         // A folder nothing can be written in (here: "inside" a file): the defaults, and the game goes on.
         { std::ofstream(dir / "not-a-folder") << "x"; }
         const mkdd::Settings unwritable = mkdd::load_settings(dir / "not-a-folder");
