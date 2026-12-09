@@ -529,7 +529,7 @@ target_link_libraries(qilin_difftest_gen PRIVATE qilin_core qilin_warnings)
 qilin_tool(qilin_difftest_gen)
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp
-    COMMAND qilin_difftest_gen ${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp
+    COMMAND qilin_difftest_gen ${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp 96
     DEPENDS qilin_difftest_gen
     COMMENT "Generating the lifter's differential test cases")
 add_executable(qilin_difftest
@@ -541,7 +541,7 @@ target_link_libraries(qilin_difftest PRIVATE qilin_core qilin_rt qilin_warnings)
 qilin_tool(qilin_difftest)
 # Generated code: the lifter's output isn't held to our warning set (unused labels, locals).
 if(MSVC)
-    set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp PROPERTIES COMPILE_OPTIONS "/w")
+    set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp PROPERTIES COMPILE_OPTIONS "/w;/bigobj")
 else()
     set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp PROPERTIES COMPILE_OPTIONS "-w")
 endif()
