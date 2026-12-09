@@ -71,7 +71,7 @@ int usage() {
                "  qilin coverage <main.dol> [--list]\n"
                "  qilin suspects <main.dol>\n"
                "  qilin polls   <main.dol>\n"
-               "  qilin lift    <main.dol> -o <dir> [--plan plan.tsv] [--files n] [--leaf-single] [--full-sync]\n"
+               "  qilin lift    <main.dol> -o <dir> [--plan plan.tsv] [--files n] [--leaf-single] [--no-ps-vectors] [--full-sync]\n"
                "  qilin identify <disc image> --json [--build <title>]\n"
                "  qilin --version\n");
     return 2;
@@ -81,7 +81,7 @@ struct Args {
     std::string command, input;
     std::optional<std::string> out, json, plan;
     uint32_t base = 0, files = 0;
-    bool list = false, leaf_single = false, full_sync = false;
+    bool list = false, leaf_single = false, full_sync = false, no_ps_vectors = false;
 };
 
 uint32_t parse_u32(std::string_view s) {
@@ -112,6 +112,7 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--files") a.files = parse_u32(value());
         else if (arg == "--list") a.list = true;
         else if (arg == "--leaf-single") a.leaf_single = true;
+        else if (arg == "--no-ps-vectors") a.no_ps_vectors = true;
         else if (arg == "--full-sync") a.full_sync = true;
         else if (arg.starts_with("-")) throw Failure{std::format("unknown option {}", arg)};
         else if (a.input.empty()) a.input = arg;
@@ -458,6 +459,7 @@ int cmd_lift(const Args& a) {
         }
         LiftInput input = lift_input(cfg, f);
         input.single_leaf_only = a.leaf_single;  // (single mode as it was, to measure against)
+        input.paired_vectors = !a.no_ps_vectors;  // (paired singles as floats, to measure against)
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
         const char* native = a.full_sync ? nullptr : native_memory_helper(dol, f);
         if (native) input.native_entry = std::format("    if ({}(c)) return;\n", native);
