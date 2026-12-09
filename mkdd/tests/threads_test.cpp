@@ -15,6 +15,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "audio.hpp"
@@ -101,7 +102,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTa
                    kFnCancelled = 0x800040A0u, kFnWake = 0x800040B0u, kFnInterrupt = 0x800040C0u, kFnChain = 0x800040D0u,
                    kFnChainWaiter = 0x800040E0u, kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u,
                    kFnLoopingHandler = 0x80004110u, kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u;
-constexpr uint32_t kFnPeriodic = 0x80004140u, kFnWakeQuietly = 0x80004150u;
+constexpr uint32_t kFnPeriodic = 0x80004140u, kFnWakeQuietly = 0x80004150u, kFnWhichAlarm = 0x80004160u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -195,6 +196,9 @@ void fn_wake_quietly(Cpu& c) { os(c, kWakeupThread, kSleepQueue); }
 void fn_interrupt(Cpu& c) {  // an interrupt handler: (interrupt, context)
     note("interrupt " + std::to_string(c.r[3]) + (mkdd::interrupts_enabled() ? " on" : " off"));
 }
+void fn_which_alarm(Cpu& c) {  // an alarm handler that says which alarm fired
+    note(c.r[3] == kAlarm ? "alarm A" : "alarm B");
+}
 void fn_nothing(Cpu&) {}
 void fn_resume_a(Cpu& c) {  // an alarm handler that readies thread A
     os(c, kResumeThread, kThreadA);
@@ -259,6 +263,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnRanInReset, fn_ran_in_reset},
     {kFnPeriodic, fn_periodic},
     {kFnWakeQuietly, fn_wake_quietly},
+    {kFnWhichAlarm, fn_which_alarm},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
@@ -550,6 +555,24 @@ void test_donation_withdrawal(Cpu& c) {
            {"base-donation 12", "chain-donation 8", "suspended 12", "resumed 8", "cancelled 12", "restored 16"});
 }
 
+// Alarms due together (no safe point came between their times) fire in the order of their times,
+// as the OS's alarm queue has them, whatever their addresses.
+void test_alarm_order(Cpu& c) {
+    const uint64_t ms = mkdd::kTimerHz / 1000;
+    constexpr uint32_t kAlarmB = kAlarm + 0x40;
+    const auto set = [&](uint32_t alarm, uint64_t ticks) {
+        os(c, kCreateAlarm, alarm);
+        c.r[3] = alarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(ticks), c.r[7] = kFnWhichAlarm;
+        rt::call(c, kSetAlarm);
+    };
+    const uint32_t was = os(c, kDisableInterrupts);
+    set(kAlarm, 3 * ms);
+    set(kAlarmB, 2 * ms);  // the later address, the earlier time
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    os(c, kRestoreInterrupts, was);  // both arrive here
+    expect("alarms due together fire in their times' order", {"alarm B", "alarm A"});
+}
+
 void test_alarm_and_sleep(Cpu& c) {
     // An alarm in 5 ms wakes main, asleep on a thread queue with nothing else
     // to run: its handler runs while every thread waits, as an interrupt.
@@ -785,6 +808,7 @@ int main(int argc, char** argv) {
     test_cancellation(c);
     test_donation_withdrawal(c);
     test_alarm_and_sleep(c);
+    test_alarm_order(c);
     test_periodic_alarm(c);
     test_interrupts(c);
     test_safe_points(c);
