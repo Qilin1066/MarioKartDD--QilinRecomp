@@ -437,6 +437,20 @@ add_executable(qilin_tests recomp/tests/tests.cpp)
 target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# The crash handler's report, from a host thread that says what it is: a bad access, and a stack
+# overflow (which needs the handler's own stack). Judged by the report; not under the sanitizers,
+# which take these faults themselves.
+if(NOT QILIN_SANITIZE)
+    add_executable(qilin_crash_report_test runtime/tests/crash_report_test.cpp)
+    target_link_libraries(qilin_crash_report_test PRIVATE qilin_rt qilin_warnings)
+    qilin_tool(qilin_crash_report_test)
+    add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
+    set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
+    add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
+    set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
+endif()
 add_executable(qilin_frame_times_test host/tests/frame_times_test.cpp)
 target_include_directories(qilin_frame_times_test PRIVATE host/include)
 target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)
