@@ -16,6 +16,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- **A sound error no longer ends the game** (as Punch-Out!! QilinRecomp's host): SDL failing on a running stream (the callback queuing samples, a change of rate, speed or volume) stopped the game with a fatal error. The device now counts as lost, the sound goes nowhere meanwhile, and `keep_playing` opens a device again on its next look, within half a second.
+- **The settings' sound device, connected but refusing to open, gives the system's default at once** (as Billy Hatcher QilinRecomp's), instead of silence until the next retry.
+- **A signalling NaN keeps its bits when a single becomes a double** (from Billy Hatcher QilinRecomp): `to_d` tests the bits for a NaN instead of comparing the float with itself, which can quiet it.
+- **iPadOS and iOS: a Vulkan failure before the game's own fatal path is set is shown** (from Punch-Out!! QilinRecomp), not left to an app's stderr, which nobody sees.
 - At a render resolution above 1x the frame buffer copy's deflicker filter keeps to the line itself instead of blurring across several rows of the sharper picture (as Wii Sports QilinRecomp does); effect copies with other weights and texture copies keep theirs.
 - Function discovery: a pointer to a function built from a register set before a loop (CodeWarrior hoists the `lis` out of the loop that uses it) is followed, as in Wii Sports QilinRecomp. Double Dash's own disc finds the same functions as before.
 
