@@ -348,6 +348,8 @@ if(QILIN_HOST)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
+    # ... and from QILIN_SAVE_DIR, as the player kit's launcher names it.
+    add_test(NAME qilin_paths_launcher_test COMMAND qilin_paths_test launcher)
 
     # One copy of the game to a data folder (paths.hpp's lock).
     add_executable(qilin_folder_lock_test host/tests/folder_lock_test.cpp)
