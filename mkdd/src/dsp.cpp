@@ -166,8 +166,13 @@ bool g_threaded = false;
 std::mutex& g_dsp_mutex = *new std::mutex;
 std::condition_variable& g_dsp_wake = *new std::condition_variable;
 bool g_dsp_asleep = false;                // (under the mutex) the worker waits on g_dsp_wake
-std::atomic<bool> g_dsp_work{false};      // something for the microcode to look at
-std::atomic<bool> g_dsp_busy{false};      // work pending or the worker inside the microcode
+// The game's side counts its kicks; the worker, after each run, the kicks it had seen before it.
+// Work is pending, or the worker inside the microcode, while the two differ: only the worker
+// makes them equal, and only after a whole run begun after the last kick, so the game's thread
+// never sees the DSP idle while the worker is about to run (as a flag cleared and set again by
+// the worker could show it).
+std::atomic<uint64_t> g_dsp_kicks{0}, g_dsp_done{0};
+bool dsp_work() { return g_dsp_kicks.load() != g_dsp_done.load(); }
 std::atomic<bool> g_dsp_irq{false};       // the microcode asked for the CPU's interrupt
 std::atomic<uint64_t> g_dsp_ns{0}, g_dsp_runs{0}, g_dsp_mails_out{0};
 uint64_t g_settle_ns = 0, g_settle_worst_ns = 0, g_wakes = 0;  // (the game's thread's)
@@ -188,32 +193,29 @@ void dsp_thread() {
     set_this_thread_priority(Priority::high);
     rt::set_thread_role("the DSP worker (the sound microcode)");
     for (;;) {
-        if (g_dsp_work.exchange(false)) {
+        if (const uint64_t kicks = g_dsp_kicks.load(); kicks != g_dsp_done.load()) {
             run_core();
-            if (!g_dsp_work.load()) g_dsp_busy.store(false);
-            // (A kick between those two lines sets busy again after work: see kick().)
-            if (g_dsp_work.load()) g_dsp_busy.store(true);
+            g_dsp_done.store(kicks);  // (a kick during the run leaves them different: run again)
             continue;
         }
         // Nothing to do: stay awake for a quarter of a millisecond, then sleep.
         const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(250);
         bool found = false;
         while (std::chrono::steady_clock::now() < until) {
-            for (int i = 0; i < 64 && !found; ++i) found = g_dsp_work.load(std::memory_order_relaxed);
+            for (int i = 0; i < 64 && !found; ++i) found = dsp_work();
             if (found) break;
             std::this_thread::yield();
         }
         if (found) continue;
         std::unique_lock lock(g_dsp_mutex);
         g_dsp_asleep = true;
-        g_dsp_wake.wait(lock, [] { return g_dsp_work.load(); });
+        g_dsp_wake.wait(lock, [] { return dsp_work(); });
         g_dsp_asleep = false;
     }
 }
 // The game's side changed something the microcode may be waiting for.
 void kick() {
-    g_dsp_busy.store(true);
-    g_dsp_work.store(true);
+    g_dsp_kicks.fetch_add(1);
     bool asleep;
     {
         std::lock_guard lock(g_dsp_mutex);
@@ -227,9 +229,9 @@ void kick() {
 // Wait until `done()` or the DSP can do no more by itself.
 template <class Done>
 void settle_until(Done done) {
-    if (!g_threaded || done() || !g_dsp_busy.load()) return;
+    if (!g_threaded || done() || !dsp_work()) return;
     const auto t0 = g_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    for (unsigned spins = 0; !done() && g_dsp_busy.load(); ++spins)
+    for (unsigned spins = 0; !done() && dsp_work(); ++spins)
         if (spins > 200) std::this_thread::yield();
     if (g_trace) {
         const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());

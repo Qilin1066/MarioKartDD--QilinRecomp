@@ -45,6 +45,7 @@ constexpr uint32_t kCreateThread = 0x800EB780u, kResumeThread = 0x800EBCA8u, kSu
                    kGetSoundMode = 0x800EAAF8u, kSetSoundMode = 0x800EAB78u, kLockSram = 0x800EA6ACu, kUnlockSram = 0x800EAAA0u,
                    kOSInit = 0x800E5B8Cu, kEXIInit = 0x800C4B00u, kSIInit = 0x800EEFF4u, kDVDInit = 0x800ABE14u,
                    kInitAudioSystem = 0x800E6DD0u, kRegisterResetFunction = 0x800E9C28u;
+constexpr uint32_t kSetPeriodicAlarm = 0x800E66E4u, kCancelAlarm = 0x800E6760u;
 
 // Guest memory the tests use (MEM1, clear of the addresses the OS fixes).
 constexpr uint32_t kThreadC = 0x80100800u, kStackC = 0x80128000u;
@@ -100,6 +101,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTa
                    kFnCancelled = 0x800040A0u, kFnWake = 0x800040B0u, kFnInterrupt = 0x800040C0u, kFnChain = 0x800040D0u,
                    kFnChainWaiter = 0x800040E0u, kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u,
                    kFnLoopingHandler = 0x80004110u, kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u;
+constexpr uint32_t kFnPeriodic = 0x80004140u, kFnWakeQuietly = 0x80004150u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -185,6 +187,11 @@ void fn_wake(Cpu& c) {  // an alarm handler that wakes the sleep queue's threads
     note("alarm-wakes");
     os(c, kWakeupThread, kSleepQueue);
 }
+int g_periodic = 0;
+void fn_periodic(Cpu& c) {  // a periodic alarm's handler: counts, and wakes the sleepers at the third
+    if (++g_periodic == 3) os(c, kWakeupThread, kSleepQueue);
+}
+void fn_wake_quietly(Cpu& c) { os(c, kWakeupThread, kSleepQueue); }
 void fn_interrupt(Cpu& c) {  // an interrupt handler: (interrupt, context)
     note("interrupt " + std::to_string(c.r[3]) + (mkdd::interrupts_enabled() ? " on" : " off"));
 }
@@ -250,12 +257,16 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnLoopingHandler, fn_looping_handler},
     {kFnReset, fn_reset},
     {kFnRanInReset, fn_ran_in_reset},
+    {kFnPeriodic, fn_periodic},
+    {kFnWakeQuietly, fn_wake_quietly},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
     STUB(kOSInit),
     STUB(kCreateAlarm),
     STUB(kSetAlarm),
+    STUB(kSetPeriodicAlarm),
+    STUB(kCancelAlarm),
     STUB(kDisableInterrupts),
     STUB(kRestoreInterrupts),
     STUB(kSetInterruptHandler),
@@ -516,6 +527,31 @@ void test_alarm_and_sleep(Cpu& c) {
            {"armed", "alarm-wakes", "slept", "on time", "disarmed"});
 }
 
+// A periodic alarm (OSSetPeriodicAlarm) fires each period and stays armed, its next time a
+// whole number of periods from its start; OSCancelAlarm stops it, a firing already posted too.
+void test_periodic_alarm(Cpu& c) {
+    const uint64_t period = mkdd::kTimerHz / 200;  // 5 ms
+    os(c, kCreateAlarm, kAlarm);
+    rt::call(c, kGetTime);
+    const uint64_t start = (uint64_t{c.r[3]} << 32 | c.r[4]) + period;
+    c.r[3] = kAlarm, c.r[5] = static_cast<uint32_t>(start >> 32), c.r[6] = static_cast<uint32_t>(start);
+    c.r[7] = static_cast<uint32_t>(period >> 32), c.r[8] = static_cast<uint32_t>(period), c.r[9] = kFnPeriodic;
+    rt::call(c, kSetPeriodicAlarm);
+    os(c, kSleepThread, kSleepQueue);  // until the third firing
+    note(g_periodic >= 3 ? "fired again" : "fired " + std::to_string(g_periodic) + " times");
+    note(rt::peek32(kAlarm) == kFnPeriodic ? "armed" : "disarmed");
+    const uint64_t next = uint64_t{rt::peek32(kAlarm + 8)} << 32 | rt::peek32(kAlarm + 12);
+    note(next > start && (next - start) % period == 0 ? "on the period" : "off the period");
+    os(c, kCancelAlarm, kAlarm);
+    const int fired = g_periodic;
+    os(c, kCreateAlarm, kAlarm + 0x40);  // four periods on, a one-shot wakes main again
+    c.r[3] = kAlarm + 0x40, c.r[5] = static_cast<uint32_t>((4 * period) >> 32), c.r[6] = static_cast<uint32_t>(4 * period), c.r[7] = kFnWakeQuietly;
+    rt::call(c, kSetAlarm);
+    os(c, kSleepThread, kSleepQueue);
+    note(g_periodic == fired ? "stopped" : "fired after OSCancelAlarm");
+    expect("a periodic alarm fires each period until OSCancelAlarm", {"fired again", "armed", "on the period", "stopped"});
+}
+
 // Interrupts by the OS's numbers: a handler runs with interrupts off at the
 // next safe point; while the CPU has them off it waits; one the OS has masked
 // is held until it's unmasked, as the hardware's line stays up.
@@ -707,6 +743,7 @@ int main(int argc, char** argv) {
     test_cancellation(c);
     test_donation_withdrawal(c);
     test_alarm_and_sleep(c);
+    test_periodic_alarm(c);
     test_interrupts(c);
     test_safe_points(c);
     test_sram(c);

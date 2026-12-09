@@ -194,7 +194,11 @@ int main() {
     check(call("CARDFreeBlocks", 0, out, out + 4) == -1 && call("CARDReadAsync", info, buffer2, 0x200, 0, cb) == -1, "the card is busy meanwhile");
     fs::create_directories(folder / "card-b");
     check(call("CARDProbeEx", 1, out, out + 4) == 0 && call("CARDMountAsync", 1, buffer, detach_cb, cb2) == 0, "a card put in slot B mounts while A writes");
-    advance(cpu, ms(299));
+    check(call("CARDProbeEx", 1, out, out + 4) == -1, "a probe as the mount starts: BUSY");
+    advance(cpu, ms(2));
+    check(call("CARDProbeEx", 1, out, out + 4) == 0 && callbacks.empty(),
+          "once the mount has read the card's ID, a probe answers READY while the mount goes on, as the SDK's");
+    advance(cpu, ms(297));
     check(callbacks.empty(), "nothing is done before its time");
     advance(cpu, ms(2));
     check(callbacks.size() == 2 && callbacks[0] == Callback{cb, 0, 0, t + ms(300)} && callbacks[1] == Callback{cb2, 1, 0, t + ms(300)},
