@@ -384,7 +384,8 @@ std::map<Key, Entry> g_cache;
 struct CopyEntry {
     int32_t id;
     uint32_t width, height;
-    uint64_t ram;  // a hash of the memory under it when it was made
+    uint32_t bits;  // its texels' (copy_bits)
+    uint64_t ram;   // a hash of the memory under it when it was made
     uint64_t used;
 };
 std::map<uint32_t, CopyEntry> g_copies;
@@ -406,9 +407,24 @@ void forget_memo() {
 int32_t g_next_id = 1;
 uint64_t g_frame = 0;
 
-uint64_t ram_hash(uint32_t address, uint32_t w, uint32_t h) {
-    const uint32_t n = std::min<uint32_t>(texture_bytes(6, w, h), 4096);  // its first 4 KB says enough
-    return hash_bytes(guest(address, n, 9), n);
+// The bits a texel a copy of format `format` (Copy::format) writes to memory: R4 4; R8, RA4,
+// A8, I8, G8, B8 8; RA8, RGB565, RGB5A3, RG8, GB8 16; RGBA8 32. 0: none known.
+uint32_t copy_bits(uint32_t format) {
+    switch (format & 0xFF) {
+        case 0: return 4;
+        case 1: case 2: case 7: case 8: case 9: case 10: return 8;
+        case 3: case 4: case 5: case 11: case 12: return 16;
+        case 6: return 32;
+        default: return 0;
+    }
+}
+
+// The memory under a copy of `bits` a texel (copy_bits; 0: as 32), all of it: a write anywhere in
+// it (the CPU's, a heap's reuse) is seen. Hashed as textures are (again after a cache invalidation
+// or a frame's end).
+uint64_t ram_hash(uint32_t address, uint32_t w, uint32_t h, uint32_t bits) {
+    const uint32_t n = texture_bytes(bits == 4 ? 0 : bits == 8 ? 1 : bits == 16 ? 3 : 6, w, h);
+    return hash_texture(address, guest(address, n, 9), n);
 }
 
 }  // namespace
@@ -992,7 +1008,7 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     if (address == 0) return -1;
 
     if (auto c = g_copies.find(address); c != g_copies.end()) {  // an EFB copy, if memory still holds what it did
-        if (c->second.width == w && c->second.height == h && c->second.ram == ram_hash(address, w, h)) {
+        if (c->second.width == w && c->second.height == h && c->second.ram == ram_hash(address, w, h, c->second.bits)) {
             c->second.used = g_frame;
             return c->second.id;
         }
@@ -1058,11 +1074,11 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     return g_cache[key].id;
 }
 
-int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, Frame& frame) {
+int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t format, Frame& frame) {
     forget_memo();
     auto& e = g_copies[address & 0x03FFFFFFu];
     if (e.id) frame.released.push_back(e.id);
-    e = {g_next_id++, w, h, ram_hash(address, w, h), g_frame};
+    e = {g_next_id++, w, h, copy_bits(format), ram_hash(address, w, h, copy_bits(format)), g_frame};
     return e.id;
 }
 

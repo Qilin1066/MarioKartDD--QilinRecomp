@@ -1912,7 +1912,7 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
         g_last_xfb_command = command;
         std::memcpy(g_bp_now, r.bp, sizeof g_bp_now);  // (the state the next one is foretold from starts here)
     } else {
-        c.texture = texture_from_copy(c.dest, c.dest_width, c.dest_height, f);
+        c.texture = texture_from_copy(c.dest, c.dest_width, c.dest_height, c.format, f);
         // A copy of one tile or less in the 32-bit layout (RGBA8, Z24X8) also
         // goes to guest memory, for the CPU: the game copies 2x2 pixels of
         // depth and reads them to see whether a player's mark or the sun is
