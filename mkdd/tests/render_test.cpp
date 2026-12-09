@@ -1276,6 +1276,28 @@ void wild_viewports(Target& t, Stream& st) {
                   " | " + rgb(at(px, 320, 264)) + " | " + rgb(at(px, 150, 150)));
 }
 
+// A vertex colour in format 6 or 7, which GX doesn't define: the command decoder takes four bytes for
+// it, as the recorder reads it (as RGBA8). The decoder took none, so the recorder read each vertex
+// past the last one's and the decoder lost its place in the commands after the primitive.
+void undefined_color_formats(Target& t, Stream& st) {
+    stream_begin(st);
+    const uint32_t colors[2] = {0xFF0000FFu, 0x0000FFFFu};
+    for (uint32_t i = 0; i < 2; ++i) {
+        st.cp(0x50, (1u << 9) | (1u << 13)), st.cp(0x60, 0);
+        st.cp(0x70, 1u | (4u << 1) | ((6u + i) << 14));
+        st.u8(0x80), st.u16(4);
+        const float x0 = 320.0f * float(i), x1 = x0 + 320.0f, xy[4][2] = {{x0, 0}, {x1, 0}, {x1, 528}, {x0, 528}};
+        for (const auto& p : xy) st.u32(f2u(p[0])), st.u32(f2u(p[1])), st.u32(f2u(-0.5f)), st.u32(colors[i]);
+    }
+    stream_quad(st, 300, 200, 340, 240, -0.4f, 0x00FF00FFu);
+    st.end_frame();
+    st.send();
+    const auto px = t.shown();
+    check(near(at(px, 100, 100), 255, 0, 0) && near(at(px, 500, 400), 0, 0, 255) && near(at(px, 320, 220), 0, 255, 0),
+          "vertex colours in the undefined formats 6 and 7 take four bytes (RGBA8), and the commands after them are found: " +
+              rgb(at(px, 100, 100)) + " | " + rgb(at(px, 500, 400)) + " | " + rgb(at(px, 320, 220)));
+}
+
 // Four players: each view's viewport and scissor take a quarter of the 608x448
 // picture, and a quad larger than the view stays inside it.
 void split_screen(Target& t, Stream& st) {
@@ -2454,6 +2476,7 @@ int main(int argc, char** argv) {
         if (gpu.dual_src_blend) constant_alpha(t, st, "dual-source blending");
         split_screen(t, st);
         wild_viewports(t, st);
+        undefined_color_formats(t, st);
         indexed_matrices(t, st);
         lod_bias(t, st);
         z_before_alpha_test(t, st);
