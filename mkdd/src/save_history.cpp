@@ -73,6 +73,19 @@ bool backup_paths(const fs::path& folder, const fs::path& backup, fs::path& rela
     if (!fs::is_regular_file(backup, ec)) return fail(error, "backup is missing", ec);
     return true;
 }
+bool prune(const fs::path& dir, std::string& error) {
+    std::error_code ec;
+    std::vector<fs::path> backups;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_regular_file(ec) && it->path().extension() == ".bak") backups.push_back(it->path());
+    if (ec) return fail(error, "cannot list the save's backups to prune them", ec);
+    std::sort(backups.begin(), backups.end());
+    for (size_t i = 0; i + kKeep < backups.size(); ++i) {
+        fs::remove(backups[i], ec);
+        if (ec) return fail(error, "cannot remove an expired backup", ec);
+    }
+    error.clear(); return true;
+}
 }  // namespace
 
 bool backup_save(const fs::path& folder, const fs::path& file, std::string& error) {
@@ -101,16 +114,36 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     if (!copy_flushed(file, temporary, error)) return false;
     fs::rename(temporary, destination, ec);
     if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot commit save backup", reason); }
-    std::vector<fs::path> backups;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
-        if (it->is_regular_file(ec) && it->path().extension() == ".bak") backups.push_back(it->path());
-    if (ec) return fail(error, "cannot list the save's backups to prune them", ec);
-    std::sort(backups.begin(), backups.end());
-    for (size_t i = 0; i + kKeep < backups.size(); ++i) {
-        fs::remove(backups[i], ec);
-        if (ec) return fail(error, "cannot remove an expired backup", ec);
+    return prune(dir, error);
+}
+
+bool move_save_history(const fs::path& folder, const fs::path& from, const fs::path& to, std::string& error) {
+    const fs::path old_relative = from.lexically_relative(folder), new_relative = to.lexically_relative(folder);
+    if (!on_a_card(old_relative) || !on_a_card(new_relative) || !plain_path(folder, old_relative) || !plain_path(folder, new_relative))
+        return fail(error, "invalid save path");
+    const fs::path history_root = folder / "save-backups";
+    fs::path old_history = old_relative, new_history = new_relative;
+    old_history += kSuffix;
+    new_history += kSuffix;
+    if (!plain_path(history_root, old_history) || !plain_path(history_root, new_history)) return fail(error, "invalid history path");
+    const fs::path source = history_root / old_history, dir = history_root / new_history;
+    std::error_code ec;
+    if (!fs::is_directory(source, ec)) { error.clear(); return true; }  // nothing kept yet
+    fs::create_directories(dir, ec);
+    if (ec) return fail(error, "cannot create save history", ec);
+    // One by one: the new name may have a history of its own (a file of that name deleted before).
+    std::vector<fs::path> moving;
+    for (fs::directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_regular_file(ec) && it->path().extension() == ".bak") moving.push_back(it->path());
+    if (ec) return fail(error, "cannot list the save's backups to move them", ec);
+    for (const fs::path& backup : moving) {
+        const fs::path destination = dir / backup.filename();
+        if (fs::exists(destination, ec)) continue;
+        fs::rename(backup, destination, ec);
+        if (ec) return fail(error, "cannot move a backup to the save's new name", ec);
     }
-    error.clear(); return true;
+    fs::remove(source, ec);  // (only if empty; anything else in it stays)
+    return prune(dir, error);
 }
 
 std::vector<SaveBackup> save_backups(const fs::path& folder) {
