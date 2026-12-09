@@ -15,7 +15,8 @@ bool backup_save(const std::filesystem::path& folder, const std::filesystem::pat
 bool move_save_history(const std::filesystem::path& folder, const std::filesystem::path& from, const std::filesystem::path& to,
                        std::string& error);
 std::vector<SaveBackup> save_backups(const std::filesystem::path& folder);
-// A restore is applied on the next start, before any guest file is opened.
+// A restore is applied on the next start, before any guest file is opened; apply_save_restore also
+// removes backup copies a crash cut short (<name>.bak.tmp untouched for ten minutes).
 bool request_save_restore(const std::filesystem::path& folder, const std::filesystem::path& backup, std::string& error);
 bool apply_save_restore(const std::filesystem::path& folder, std::string& error);
 }  // namespace mkdd
