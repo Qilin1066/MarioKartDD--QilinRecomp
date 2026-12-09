@@ -351,15 +351,15 @@ void poll_alarms() {
         due.back().work = [alarm, handler, gen](Cpu& c) {
             const auto it = g_alarms.find(alarm);
             if (it == g_alarms.end() || it->second.generation != gen) return;  // cancelled or set again since
-            Alarm& al = it->second;
-            if (al.period) {
+            Alarm& armed = it->second;
+            if (armed.period) {
                 const uint64_t t = time_base();
-                if (al.fire <= t) al.fire += al.period * ((t - al.fire) / al.period + 1);
-                al.order = ++g_order;
-                al.posted = false;
-                note_deadline(al.fire);
-                rt::poke32(alarm + 8, static_cast<uint32_t>(al.fire >> 32));
-                rt::poke32(alarm + 12, static_cast<uint32_t>(al.fire));
+                if (armed.fire <= t) armed.fire += armed.period * ((t - armed.fire) / armed.period + 1);
+                armed.order = ++g_order;
+                armed.posted = false;
+                note_deadline(armed.fire);
+                rt::poke32(alarm + 8, static_cast<uint32_t>(armed.fire >> 32));
+                rt::poke32(alarm + 12, static_cast<uint32_t>(armed.fire));
             } else {
                 rt::poke32(alarm, 0);
             }
