@@ -95,6 +95,10 @@
 #include "qilin/rt/memory.hpp"
 #endif
 
+#ifndef MKDD_VERSION  // (CMake's project version)
+#define MKDD_VERSION "?"
+#endif
+
 // The lifted code's tables (qilin lift's table.cpp and replaced.cpp), declared
 // here rather than through its functions.hpp, so this file builds without the
 // lifted code (the Windows download's prebuilt part, tools/player-kit).
@@ -412,6 +416,10 @@ static int run(int argc, char** argv) {
         }
     }
 #endif
+    // The build, first in the log and named again in a fatal error's or a crash's report (which may
+    // be sent on its own, or be all that is left of a log past its 64 MiB).
+    rt::set_build("Mario Kart: Double Dash!! QilinRecomp " MKDD_VERSION);
+    rt::log("Mario Kart: Double Dash!! QilinRecomp %s", MKDD_VERSION);
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount),
               std::span(qilin::gen::kWrapped, qilin::gen::kWrappedCount)});
