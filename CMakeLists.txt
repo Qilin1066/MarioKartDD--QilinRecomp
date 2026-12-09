@@ -339,7 +339,7 @@ if(QILIN_HOST)
     # The Vulkan layer's own test: a device, an offscreen frame, read back. Skips
     # (exit 77) where there's no Vulkan 1.3 device, as on CI runners.
     add_executable(qilin_vktest host/tests/vktest.cpp)
-    target_link_libraries(qilin_vktest PRIVATE qilin_host qilin_warnings)
+    target_link_libraries(qilin_vktest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
 
