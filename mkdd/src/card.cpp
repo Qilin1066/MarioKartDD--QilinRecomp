@@ -99,7 +99,7 @@ struct Entry {
 };
 struct Card {
     bool mounted = false, busy = false;
-    uint64_t mount_ends = 0;  // while it mounts, a probe says BUSY; busy with anything else, it answers
+    uint64_t probe_busy_until = 0;  // a probe says BUSY until the mount has read the card's ID; then it answers
     uint32_t detach = 0;
     std::array<std::optional<Entry>, kMaxFiles> dir;
 };
@@ -380,7 +380,7 @@ Outcome do_probe(uint32_t slot, uint32_t mem_size, uint32_t sector_size) {
         if (g_cards[slot].mounted) detach(slot);
         return refuse(kNoCard);
     }
-    if (g_cards[slot].busy && time_base() < g_cards[slot].mount_ends) return refuse(kBusy);
+    if (g_cards[slot].busy && time_base() < g_cards[slot].probe_busy_until) return refuse(kBusy);
     if (mem_size) rt::poke32(mem_size, kCardMegabits);
     if (sector_size) rt::poke32(sector_size, kCardSectorSize);
     return refuse(kReady);
@@ -396,7 +396,9 @@ Outcome do_mount(uint32_t slot, uint32_t detach_cb) {
     scan(slot);
     k.mounted = true;
     k.detach = detach_cb;
-    k.mount_ends = time_base() + mount_ticks();
+    // The SDK's probe is BUSY only until the mount's first step has read the card's ID (a
+    // fraction of a millisecond), not for the whole mount (Billy Hatcher's card.cpp).
+    k.probe_busy_until = time_base() + ms(1);
     return after(mount_ticks());
 }
 Outcome do_unmount(uint32_t slot) {
