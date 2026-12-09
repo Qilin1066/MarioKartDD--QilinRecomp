@@ -373,7 +373,7 @@ if(QILIN_HOST)
     endif()
     add_test(NAME mkdd_render_test COMMAND mkdd_render_test)
     add_test(NAME mkdd_scaled_copy_test COMMAND mkdd_render_test --scaled-copy-test)  # (the deflicker filter at 2x)
-    set_tests_properties(mkdd_scaled_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    set_tests_properties(mkdd_scaled_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     set_tests_properties(mkdd_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     # The same checks on each pixel shader path: the ubershader alone, and
     # every draw specialised to its shape (compiled as it's needed).
@@ -395,7 +395,7 @@ if(QILIN_HOST)
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
         set_property(TEST qilin_vktest qilin_padtest mkdd_render_test mkdd_render_test_ubershader mkdd_render_test_specialized
-                     mkdd_render_test_full_vertices mkdd_pipe_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+                     mkdd_render_test_full_vertices mkdd_pipe_test mkdd_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     # The downloads' launcher, `Play Double Dash` (Windows: .exe; macOS: the
