@@ -600,6 +600,9 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // Controllers work whichever window has the focus (the game is often
         // started from a console, which may keep it).
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        // What the system's sound mixer and the like call the game (before the sound starts: it
+        // comes after the display), as Punch-Out!!'s and Billy Hatcher's: else "SDL Application".
+        SDL_SetHint(SDL_HINT_APP_NAME, options.title);
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
         d.log_input = std::getenv("MKDD_INPUT_LOG") != nullptr;
         list_controllers();
