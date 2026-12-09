@@ -53,7 +53,14 @@ AudioOut::AudioOut(const Options& options) : options_(options) {
     // the game, as in Toy Commander QilinRecomp's host: it plays silent, and keep_playing tries
     // again every few seconds, as it does once the last device is unplugged.
     started_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
-    if (!started_ || !open(false)) {
+    // The settings' device is connected but won't open (taken by another program in exclusive
+    // mode, say): the system's default, as for one that isn't connected (from Billy Hatcher).
+    if (started_ && !open(false) && !options_.device.empty() && device_name_ == options_.device) {
+        std::fprintf(stderr, "mkdd: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n",
+                     options_.device.c_str(), SDL_GetError());
+        (void)open(true);
+    }
+    if (!started_ || !stream_) {
         std::fprintf(stderr, "mkdd: no sound output (%s: %s): silent until a device is connected\n",
                      started_ ? "no sound output device" : "SDL audio can't start", SDL_GetError());
         device_name_ = "none";
