@@ -462,8 +462,10 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 s.sound_output = host::SoundOutput(pick);
             } else if (name == "device") {
                 s.sound_device = value;
+            } else if (name == "latency") {
+                if (!number(s.sound_latency_ms, host::AudioOut::kLeastLatencyMs, host::AudioOut::kMostLatencyMs)) return false;
             } else {
-                return fail("[sound] has no '" + name + "' (volume mute_unfocused output device)");
+                return fail("[sound] has no '" + name + "' (volume mute_unfocused output device latency)");
             }
             return true;
         }
@@ -664,6 +666,10 @@ std::string settings_text(const Settings& s) {
         "# default, followed when it changes).\n"
         "output = " + kOutputs[unsigned(s.sound_output)] + "\n"
         "device = " + q(s.sound_device) + "\n"
+        "# latency: the sound queued ahead of the device, in milliseconds, 10 to 200 (from the next start).\n"
+        "# Less: sound closer to the picture; too little for the PC: gaps (the log's 5-second report counts\n"
+        "# them as \"ran dry\"). A device that can't be kept fed with that little gets what it needs.\n"
+        "latency = " + std::to_string(s.sound_latency_ms) + "\n"
         "\n"
         "[controls]\n"
         "# stick_deadzone: how much of a stick's travel from its centre reads as the centre, 0-50 percent.\n"
