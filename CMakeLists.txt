@@ -386,6 +386,9 @@ if(QILIN_HOST)
     # And with every vertex in the full layout (the compact one is the default).
     add_test(NAME mkdd_render_test_full_vertices COMMAND mkdd_render_test)
     set_tests_properties(mkdd_render_test_full_vertices PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "MKDD_FULL_VERTICES=1")
+    # And with every renderer multisampled 4x (the menu's setting), as players may have it.
+    add_test(NAME mkdd_render_test_msaa COMMAND mkdd_render_test)
+    set_tests_properties(mkdd_render_test_msaa PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "MKDD_MSAA=4")
     # The write-gather pipe: stores of every size reach the FIFO as their bytes (cpu.hpp's inline gathering).
     add_test(NAME mkdd_pipe_test COMMAND mkdd_render_test --pipe)
     set_tests_properties(mkdd_pipe_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
@@ -397,7 +400,7 @@ if(QILIN_HOST)
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
         set_property(TEST qilin_vktest qilin_padtest mkdd_render_test mkdd_render_test_ubershader mkdd_render_test_specialized
-                     mkdd_render_test_full_vertices mkdd_pipe_test mkdd_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+                     mkdd_render_test_full_vertices mkdd_render_test_msaa mkdd_pipe_test mkdd_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     # The downloads' launcher, `Play Double Dash` (Windows: .exe; macOS: the
