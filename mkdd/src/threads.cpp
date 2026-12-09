@@ -270,20 +270,38 @@ bool wake_waiters(uint32_t queue) {
     return true;
 }
 
-void sleep_on(Cpu& c, uint32_t queue) {
+void leave_queue(Thread* t) {
+    if (!t->waiting_on) return;
+    auto& q = g_waiters[t->waiting_on];
+    for (auto it = q.begin(); it != q.end(); ++it)
+        if (*it == t) {
+            q.erase(it);
+            break;
+        }
+}
+
+// The running thread waits on `queue`; it leaves the CPU only if `block_now`.
+void enqueue_self(Cpu& c, uint32_t queue, bool block_now) {
     Thread* me = g_current;
+    unready(me);     // woken earlier while the scheduler was off, and so on the run queue
+    leave_queue(me);
     me->state = kWaiting;
     me->waiting_on = queue;
     store(me);
     g_waiters[queue].push_back(me);
     if (g_owned.contains(queue)) recompute_priorities();
-    block(c);
+    if (block_now) block(c);
 }
+void sleep_on(Cpu& c, uint32_t queue) { enqueue_self(c, queue, true); }
 
 // Switch to a thread readied by the running one, if it outranks it.
 void reschedule(Cpu& c) {
     if (in_interrupt() || g_scheduler_off > 0) return;  // the interrupt's end switches (preempt)
     Thread* me = g_current;
+    if (me->state != kRunning) {  // it slept or suspended itself while the scheduler was off
+        block(c);
+        return;
+    }
     Thread* best = best_ready();
     if (best && best->priority < me->priority) {
         make_ready(me);
@@ -410,9 +428,11 @@ void OSSuspendThread(Cpu& c) {  // (thread) -> the suspend count before
     c.r[3] = static_cast<uint32_t>(was);
     if (was == 0) {
         if (t == g_current) {
-            t->state = kReady;  // ready, but held until resumed
+            if (t->state == kReady) unready(t);    // resumed while the scheduler was off
+            if (t->state != kWaiting) t->state = kReady;  // ready, but held until resumed
             store(t);
             recompute_priorities();
+            if (g_scheduler_off > 0) return;  // SelectThread (800EB4EC) returns at once: it runs on
             block(c);
             c.r[3] = static_cast<uint32_t>(was);
             return;
@@ -429,6 +449,10 @@ void OSYieldThread(Cpu& c) {
     // interrupt (a read finishing, the retrace) can arrive, as it would mid-loop.
     deliver_interrupts(c);
     Thread* me = g_current;
+    if (me->state != kRunning && g_scheduler_off <= 0) {  // asleep or suspended while the scheduler was off
+        block(c);
+        return;
+    }
     Thread* best = best_ready();
     if (best && best->priority <= me->priority && g_scheduler_off <= 0) {
         make_ready(me);
@@ -450,14 +474,7 @@ void OSCancelThread(Cpu& c) {
     if (t->state == kMoribund) return;
     if (t == g_current) throw ThreadExit{0};
     if (t->state == kReady) unready(t);
-    if (t->waiting_on) {
-        auto& q = g_waiters[t->waiting_on];
-        for (auto it = q.begin(); it != q.end(); ++it)
-            if (*it == t) {
-                q.erase(it);
-                break;
-            }
-    }
+    leave_queue(t);
     // Unlock and wake without switching until cancellation is fully recorded.
     for (uint32_t m : std::vector(t->mutexes)) {
         release_mutex(t, m);
@@ -498,7 +515,10 @@ void OSIsThreadTerminated(Cpu& c) {  // moribund, or finished and detached (0)
 void OSDisableScheduler(Cpu& c) { c.r[3] = static_cast<uint32_t>(g_scheduler_off++); }
 void OSEnableScheduler(Cpu& c) { c.r[3] = static_cast<uint32_t>(g_scheduler_off--); }
 
-void OSSleepThread(Cpu& c) { sleep_on(c, c.r[3]); }
+// With the scheduler off, SelectThread (800EB4EC) returns at once (Reschedule > 0, 800EB50C):
+// a thread that sleeps or suspends itself runs on in that state until the scheduler, on again,
+// next selects (RunQueueHint stays set), unless it is woken or resumed first.
+void OSSleepThread(Cpu& c) { enqueue_self(c, c.r[3], g_scheduler_off <= 0); }
 void OSWakeupThread(Cpu& c) { wake_all(c, c.r[3]); }
 void OSInitThreadQueue(Cpu& c) {
     rt::poke32(c.r[3], 0);
@@ -794,6 +814,10 @@ void run_on_host_thread(void (*fn)(void*), void* arg) {
 
 void preempt(Cpu& c) {
     if (!g_current || g_scheduler_off > 0) return;
+    if (g_current->state != kRunning) {  // it slept or suspended itself while the scheduler was off
+        block(c);
+        return;
+    }
     Thread* best = best_ready();
     if (best && best->priority < g_current->priority) {
         make_ready(g_current);
@@ -811,6 +835,9 @@ void finish_thread(Cpu& c, uint32_t value) {
         release_mutex(me, m);
         wake_waiters(m);
     }
+    unready(me);  // (asleep or readied while the scheduler was off)
+    leave_queue(me);
+    me->waiting_on = 0;
     me->state = kMoribund;
     if (me->detached) active_remove(me->guest);
     store(me);
