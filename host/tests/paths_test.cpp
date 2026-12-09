@@ -17,14 +17,21 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 
-int main() {
+// With "launcher": the folder named by QILIN_SAVE_DIR alone, as the player kit's launcher passes
+// it; without, MKDD_SAVE_DIR's, which wins over QILIN_SAVE_DIR when both are set.
+int main(int argc, char** argv) {
     namespace fs = std::filesystem;
+    const bool launcher = argc > 1 && std::string(argv[1]) == "launcher";
     fs::path want = fs::temp_directory_path() / u8"qilin-paths-データ-Ærøskøbing-";
     want += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    fs::path other = want;
+    other += "-not-this-one";
 #if defined(_WIN32)
-    if (_wputenv_s(L"MKDD_SAVE_DIR", want.c_str()) != 0) return 2;
+    if (_wputenv_s(L"MKDD_SAVE_DIR", launcher ? L"" : want.c_str()) != 0) return 2;
+    if (_wputenv_s(L"QILIN_SAVE_DIR", launcher ? want.c_str() : other.c_str()) != 0) return 2;
 #else
-    if (setenv("MKDD_SAVE_DIR", want.c_str(), 1) != 0) return 2;
+    if ((launcher ? unsetenv("MKDD_SAVE_DIR") : setenv("MKDD_SAVE_DIR", want.c_str(), 1)) != 0) return 2;
+    if (setenv("QILIN_SAVE_DIR", launcher ? want.c_str() : other.c_str(), 1) != 0) return 2;
 #endif
     int failures = 0;
     const auto check = [&](bool ok, const char* what) {
@@ -32,8 +39,10 @@ int main() {
         if (!ok) ++failures;
     };
     const fs::path got = qilin::host::user_folder();
-    check(got == want, "the data folder is the one MKDD_SAVE_DIR names");
+    check(got == want, launcher ? "the data folder is the one QILIN_SAVE_DIR names, MKDD_SAVE_DIR unset"
+                                : "the data folder is the one MKDD_SAVE_DIR names, over QILIN_SAVE_DIR");
     std::error_code ec;
+    check(!fs::exists(other, ec), "the other folder isn't made");
     check(fs::is_directory(want, ec), "and it is created");
     const fs::path file = got / u8"セーブ.gci";
     if (FILE* f = qilin::rt::open_file(file, "wb")) {

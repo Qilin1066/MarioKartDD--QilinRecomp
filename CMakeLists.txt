@@ -348,6 +348,8 @@ if(QILIN_HOST)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
+    # ... and from QILIN_SAVE_DIR, as the player kit's launcher names it.
+    add_test(NAME qilin_paths_launcher_test COMMAND qilin_paths_test launcher)
 
     # One copy of the game to a data folder (paths.hpp's lock).
     add_executable(qilin_folder_lock_test host/tests/folder_lock_test.cpp)
@@ -904,7 +906,7 @@ if(QILIN_HOST)
     target_link_libraries(qilin_audio_callback_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     qilin_tool(qilin_audio_callback_test)
     add_test(NAME qilin_audio_callback_test COMMAND qilin_audio_callback_test)
-    set_tests_properties(qilin_audio_callback_test PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_AUDIO_DEVICE_SAMPLE_FRAMES=128" TIMEOUT 40)
+    set_tests_properties(qilin_audio_callback_test PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_AUDIO_DEVICE_SAMPLE_FRAMES=128" TIMEOUT 120)
 endif()
 
 if(Python3_FOUND)

@@ -389,7 +389,10 @@ void Menu::finish_capture() {
     const std::filesystem::path dir = folder_ / "captures";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    const std::string name = std::string("capture-") + stamp;
+    // A second capture within the same second gets a name of its own instead of replacing the first.
+    const std::string base = std::string("capture-") + stamp;
+    std::string name = base;
+    for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = base + "-" + std::to_string(n);
     const std::filesystem::path file = dir / (name + ".tar");
     host::TarWriter tar(file);
     for (size_t i = 0; i < frames_.size(); ++i)
@@ -945,6 +948,11 @@ void Menu::game_page() {
             if (ImGui::Selectable(name.c_str(), s_.sound_device == name)) s_.sound_device = name;
         ImGui::EndCombo();
     }
+    int latency = int(s_.sound_latency_ms);
+    if (ImGui::SliderInt("Sound latency (from the next start)", &latency, int(host::AudioOut::kLeastLatencyMs), int(host::AudioOut::kMostLatencyMs),
+                         "%d ms", ImGuiSliderFlags_AlwaysClamp))
+        s_.sound_latency_ms = unsigned(latency);
+    ImGui::TextDisabled("Sound queued ahead of the device: less is closer to the picture; too little for the PC, gaps (the log says).");
     if (ImGui::BeginCombo("Language (from the next start)", "English")) {
         ImGui::Selectable("English", true);  // the only one on the USA disc
         ImGui::EndCombo();

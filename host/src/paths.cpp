@@ -59,11 +59,17 @@ std::filesystem::path user_folder() {
     static const std::filesystem::path folder = [] {
         std::filesystem::path p;
         std::error_code ec;
+        // MKDD_SAVE_DIR, or QILIN_SAVE_DIR, which the player kit's launcher takes for the same folder
+        // (tools/player-kit/launcher/kit.hpp) and passes to the game with data_folder = beside: its disc
+        // choice and build cache stay beside the saves. (As Billy Hatcher QilinRecomp's.)
 #if defined(_WIN32)
-        if (const wchar_t* env = _wgetenv(L"MKDD_SAVE_DIR"); env && *env) {
+        const wchar_t* env = _wgetenv(L"MKDD_SAVE_DIR");  // (wide, as LOCALAPPDATA above)
+        if (!env || !*env) env = _wgetenv(L"QILIN_SAVE_DIR");
 #else
-        if (const char* env = std::getenv("MKDD_SAVE_DIR"); env && *env) {
+        const char* env = std::getenv("MKDD_SAVE_DIR");
+        if (!env || !*env) env = std::getenv("QILIN_SAVE_DIR");
 #endif
+        if (env && *env) {
             p = env;
         } else {
             const std::filesystem::path base = user_data_base();

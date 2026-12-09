@@ -64,6 +64,7 @@ namespace {
 // The app's name under its icon and in the Files app (the iOS kit's
 // Game.xcconfig, QILIN_DISPLAY_NAME), for the messages.
 constexpr const char* kTitle = "Double Dash";
+std::filesystem::path g_log_file;  // stderr's file (start), if it was moved there
 }  // namespace
 
 bool self_test() {
@@ -111,6 +112,7 @@ std::filesystem::path start() {
     const bool moved = dup2(fd, STDERR_FILENO) >= 0;
     close(fd);
     if (!moved) return {};  // (stderr is unbuffered already: the same stream, a new file under it)
+    g_log_file = file;
     return file;
 }
 
@@ -147,8 +149,10 @@ void show_fatal(const char* message) {
     static bool showing = false;  // a stop while showing one: the first is enough
     if (showing) return;
     showing = true;
-    const std::string text =
-        std::string(message) + "\n\nThe log is in the Files app: On My iPad, " + kTitle + ", qilin, mkdd, mkdd.log.";
+    // (Pointed to only where there is one: QILIN_LOG=console, or a log that couldn't be made, left stderr as it was.
+    // As Punch-Out!! QilinRecomp's.)
+    std::string text = message;
+    if (!g_log_file.empty()) text += std::string("\n\nThe log is in the Files app: On My iPad, ") + kTitle + ", qilin, mkdd, mkdd.log.";
     const std::string title = std::string(kTitle) + " stopped";
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), text.c_str(), nullptr))
         std::fprintf(stderr, "mkdd: can't show the message: %s\n", SDL_GetError());
