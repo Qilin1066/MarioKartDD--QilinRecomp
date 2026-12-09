@@ -16,6 +16,7 @@
 #include "lift.hpp"
 #include "idle.hpp"
 #include "qilin/rt/cpu.hpp"
+#include "qilin/rt/memory.hpp"
 #include "sha256.hpp"
 
 using namespace qilin;
@@ -691,6 +692,11 @@ void test_fp() {
     // frC's 25-bit rounding.
     CHECK(b(fp::round25(d(0x3FF0000004000000ull))) == 0x3FF0000000000000ull);
     CHECK(b(fp::round25(d(0x3FF0000008000000ull))) == 0x3FF0000010000000ull);
+    CHECK(b(fp::round25(d(0xFFFFFFFFFFFFFFFFull))) == 0xFFFFFFFFFFFFFFFFull);  // a NaN's fraction doesn't carry into its exponent
+    CHECK(b(fp::round25(d(0x7FF7FFFFFFFFFFFFull))) == 0x7FF7FFFFFFFFFFFFull);
+    CHECK(b(fp::round25(std::numeric_limits<double>::infinity())) == 0x7FF0000000000000ull);
+    CHECK(b(fp::single(fp::mul(2.0, fp::round25(d(0xFFFFFFFFFFFFFFFFull))))) == 0xFFFFFFFFE0000000ull);  // fmuls keeps frC's NaN
+    CHECK(b(fp::madd_single(2.0, d(0xFFFFFFFFFFFFFFFFull), 1.0, false)) == 0xFFFFFFFFFFFFFFFFull);  // and fmadds
     // fctiw / fctiwz.
     CHECK(b(fp::to_int(3.7, true)) == 0xFFF8000000000003ull);
     CHECK(b(fp::to_int(2.5, false)) == 0xFFF8000000000002ull);  // ties to even
@@ -1220,6 +1226,53 @@ void test_cfg_data() {
     CHECK(cfg2.coverage()[0].data == 0 && cfg2.coverage()[0].unknown == 4);
 }
 
+// Single mode's psq_l and psq_st of the integer types (cpu.hpp: the s16 load and the u8 pair
+// store inline, the rest out of line) against the double helpers, bit for bit: random bytes,
+// every type and scale, one element and two, plain memory and the uncached mirror.
+void test_psq_single_mode() {
+    namespace fp = qilin::rt::fp;
+    qilin::rt::GuestMemory memory;
+    if (!memory.reserve() || !memory.commit(0x80000000u, 0x01800000u)) {
+        CHECK(!"guest memory for the psq test");
+        return;
+    }
+    qilin::rt::Cpu c;
+    c.mem = memory.base();
+    const qilin::rt::Mem m{c.mem, c};
+    int bad = 0, mirrored = 0;
+    uint32_t seed = 0x2468ACE1u;
+    const auto rnd = [&] { return seed = seed * 1664525u + 1013904223u; };
+    const auto same = [](float a, double want) { return fp::fbits(a) == fp::store_single(want); };
+    for (unsigned type : {4u, 5u, 6u, 7u}) {
+        for (unsigned scale = 0; scale < 64; ++scale) {
+            c.gqr[3] = type << 16 | scale << 24 | type | scale << 8;
+            for (unsigned n = 0; n < 400; ++n) {
+                const bool w = n % 4 == 3, mirror = n % 8 == 5;
+                const uint32_t at = 0x80100000u + rnd() % 4096, ea = mirror ? at + 0x40000000u : at;
+                mirrored += mirror;
+                for (uint32_t k = 0; k < 8; ++k) c.mem[at + k] = static_cast<uint8_t>(rnd() >> 13);
+                // Loads: the double helper's values, from the same bytes.
+                float s0 = -7.0f, s1 = -7.0f;
+                qilin::rt::psq_load_s(m, ea, 3, w, s0, s1);
+                double d0, d1;
+                qilin::rt::psq_load_quantized(c, at, 3, w, d0, d1);
+                bad += !same(s0, d0) || !same(s1, d1);
+                // Stores: values in and around the type's range, NaNs, infinities and a negative zero;
+                // the bytes the double helper writes.
+                const float sv[] = {fp::ffrom(rnd()), static_cast<float>(static_cast<int32_t>(rnd()) >> (rnd() % 31)) / 4.0f,
+                                    std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity(), -0.0f};
+                const float v0 = sv[rnd() % 5], v1 = sv[rnd() % 5];
+                qilin::rt::psq_store_s(m, ea, 3, w, v0, w ? 0.0f : v1);
+                uint8_t got[8];
+                std::memcpy(got, c.mem + at, 8);
+                qilin::rt::psq_store_quantized(c, at, 3, w, fp::to_d(v0), w ? 0.0 : fp::to_d(v1));
+                bad += std::memcmp(got, c.mem + at, 8) != 0;
+            }
+        }
+    }
+    CHECK(bad == 0 && mirrored > 10000);
+}
+
 }  // namespace
 
 
@@ -1263,6 +1316,7 @@ int main() {
     test_fp();
     test_fp_single_mode();
     test_poll_loops();
+    test_psq_single_mode();
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
         return 1;
