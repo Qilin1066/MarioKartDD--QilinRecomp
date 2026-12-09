@@ -144,7 +144,7 @@ bool replace_file(const fs::path& target, const std::vector<uint8_t>& image) {
     bool ok = std::fwrite(image.data(), 1, image.size(), f) == image.size();
     ok = rt::sync_file(f) && ok;
     ok = std::fclose(f) == 0 && ok;
-    if (ok) fs::rename(temporary, target, ec);
+    if (ok) rt::rename_file(temporary, target, ec);
     if (!ok || ec) {
         fs::remove(temporary, ec);
         return false;
@@ -688,13 +688,20 @@ Outcome do_rename(Cpu& c, uint32_t slot, uint32_t old_at, uint32_t new_at) {
     return after(write_ticks(1), [slot, no = static_cast<uint32_t>(no), e = next.e] {
         Entry* entry = entry_at(slot, no);
         if (!entry) return kNoCard;
-        if (!rewrite(*entry, e)) return kIoError;
+        if (!keep(*entry) || !rewrite(*entry, e)) return kIoError;
         // The host file's name follows; it is only a label, so failing to change it loses nothing.
+        // Its history goes with it: left under the old name, a restore would bring the save back
+        // beside the renamed one, two copies of it on the card.
         const fs::path to = card_folder(slot) / (host_name(*entry) + kSuffix);
         std::error_code ec;
         if (!fs::exists(to, ec)) {
-            fs::rename(entry->host, to, ec);
-            if (!ec) entry->host = to;
+            const fs::path from = entry->host;
+            fs::rename(from, to, ec);
+            if (!ec) {
+                entry->host = to;
+                std::string error;
+                if (!move_save_history(user(), from, to, error)) rt::log("saves: %s", error.c_str());
+            }
         }
         return kReady;
     });

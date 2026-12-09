@@ -2,6 +2,7 @@
 // temporary user folder: the card's file system as the SDK presents it
 // (results, free blocks, permissions), the time calls take, the order
 // asynchronous calls finish in, safe writes and the save history.
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -171,9 +172,17 @@ int main() {
 
     // ---- renaming and deleting
     set(name2, "Other");
+    const std::string renamed_before = bytes(save);
     check(call("CARDRename", 0, name2, name) == -4 && call("CARDRename", 0, name, name2) == 0 && call("CARDOpen", 0, name, info) == -4 &&
           call("CARDOpen", 0, name2, info) == 0 && fs::exists(folder / "card-a" / "GM4E01-Other.gci") && !fs::exists(save),
           "a renamed file answers to its new name, and its host file follows");
+    {
+        const auto renamed = mkdd::save_backups(folder);
+        check(renamed.size() == 2 && std::all_of(renamed.begin(), renamed.end(), [](const auto& b) {
+                  return b.label.starts_with("Card A: GM4E01-Other / ");
+              }) && bytes(renamed[0].file) == renamed_before,
+              "the rename keeps the file as it was, and the save's history goes with it: a restore replaces it, not a copy beside it");
+    }
     check(call("CARDCreate", 0, name, 8192, info2) == 0 && call("CARDRename", 0, name2, name) == -7, "renaming onto an existing name: exists");
     check(call("CARDDelete", 0, name) == 0 && call("CARDDelete", 0, name) == -4 && !fs::exists(save), "deleting, once");
     const std::string other_save = bytes(folder / "card-a" / "GM4E01-Other.gci");
