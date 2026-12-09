@@ -54,6 +54,8 @@ uint16_t g_pe[0x40] = {};  // pixel engine, at 0xCC001000
 uint32_t g_pi[0x40] = {};  // processor interface, 32-bit, at 0xCC003000
 uint16_t g_token = 0;
 bool g_finish_pending = false, g_token_pending = false;
+// An interrupt raised for each and not yet acknowledged (poll_pe).
+bool g_finish_raised = false, g_token_raised = false;
 
 constexpr unsigned kPeCtrl = 0x0A / 2, kPeToken = 0x0E / 2;
 constexpr unsigned kPiFifoBase = 0x0C / 4, kPiFifoEnd = 0x10 / 4, kPiFifoWrite = 0x14 / 4, kPiFifoReset = 0x18 / 4;
@@ -209,14 +211,17 @@ void poll_pe() {
             continue;
         }
         g_pe_events.erase(g_pe_events.begin() + static_cast<long>(i));
+        // Each interrupt is a level (its status bit) until GX acknowledges it, as on the console:
+        // draw-dones or tokens that arrive before then make one interrupt, whose handler reads the
+        // last token, not one each that all read it and call the game's callback again.
         if (e.finish) {
             g_finish_pending = true;
-            if (g_pe[kPeCtrl] & 2) raise_interrupt(19);  // __OS_INTERRUPT_PI_PE_FINISH
+            if ((g_pe[kPeCtrl] & 2) && !g_finish_raised) g_finish_raised = true, raise_interrupt(19);  // __OS_INTERRUPT_PI_PE_FINISH
         } else {
             g_token = e.token;
             if (e.interrupt) {
                 g_token_pending = true;
-                if (g_pe[kPeCtrl] & 1) raise_interrupt(18);  // __OS_INTERRUPT_PI_PE_TOKEN
+                if ((g_pe[kPeCtrl] & 1) && !g_token_raised) g_token_raised = true, raise_interrupt(18);  // __OS_INTERRUPT_PI_PE_TOKEN
             }
         }
     }
@@ -971,8 +976,8 @@ void write_reg(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
     if (a >= 0xCC001000u && a < 0xCC001080u && size == 2) {
         const unsigned i = (off & 0x7F) / 2;
         if (i == kPeCtrl) {  // bits 2 and 3 acknowledge the token and finish interrupts
-            if (v & 4) g_token_pending = false;
-            if (v & 8) g_finish_pending = false;
+            if (v & 4) g_token_pending = g_token_raised = false;
+            if (v & 8) g_finish_pending = g_finish_raised = false;
             g_pe[i] = static_cast<uint16_t>(v & 3);
             return;
         }

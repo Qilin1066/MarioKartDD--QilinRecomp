@@ -392,6 +392,9 @@ if(QILIN_HOST)
     # The write-gather pipe: stores of every size reach the FIFO as their bytes (cpu.hpp's inline gathering).
     add_test(NAME mkdd_pipe_test COMMAND mkdd_render_test --pipe)
     set_tests_properties(mkdd_pipe_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # The pixel engine's token and draw-done interrupts, one per acknowledgement (no GPU needed).
+    add_test(NAME mkdd_pe_test COMMAND mkdd_render_test --pe)
+    set_tests_properties(mkdd_pe_test PROPERTIES TIMEOUT 60)
     add_test(NAME mkdd_pack_test COMMAND mkdd_render_test --pack-test)  # (texture packs: names, PNG files, dumps, replacements; no GPU)
     set_tests_properties(mkdd_pack_test PROPERTIES TIMEOUT 60)
     # More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer
