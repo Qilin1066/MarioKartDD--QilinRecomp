@@ -97,6 +97,11 @@ struct Command {
 std::deque<Command> g_waiting;
 Command g_executing{};
 bool g_busy = false, g_completion_posted = false;
+// While the finished command's callback runs, the SDK's executing block is its dummy (a read's end:
+// cbForStateBusy, 800AD6C8, its callback at 800AD6EC): a read queued from it waits (issueCommand
+// starts one only with the drive idle), and the best one waiting starts after it (stateReady,
+// 800ACE74, at 800AD6F0).
+bool g_finishing = false;
 uint64_t g_serial = 0;   // of the command running: a completion posted for one cancelled since finds another
 uint64_t g_done_at = 0;  // time base
 uint64_t g_head = 0;     // where the last read ended on the disc
@@ -124,7 +129,7 @@ uint64_t read_ticks(uint64_t offset, uint32_t length) {
 }
 
 void start_next() {
-    if (g_busy || g_waiting.empty()) return;
+    if (g_busy || g_finishing || g_waiting.empty()) return;
     g_executing = g_waiting.front();
     g_waiting.pop_front();
     g_busy = true;
@@ -137,7 +142,9 @@ void start_next() {
     wake_idle();
 }
 
-void finish(Cpu& c, const Command& cmd, uint32_t state, int32_t result) {
+// `drive`: the command the drive was running, whose end starts the next one after the callback,
+// as the SDK's stateReady comes after it.
+void finish(Cpu& c, const Command& cmd, uint32_t state, int32_t result, bool drive) {
     rt::poke32(cmd.block + kState, state);
     if (cmd.callback) {
         // The SDK calls it from the drive's interrupt, interrupts off. A cancel
@@ -145,9 +152,12 @@ void finish(Cpu& c, const Command& cmd, uint32_t state, int32_t result) {
         // too, so nothing is delivered (and no thread switched to) inside it.
         const bool enabled = interrupts_enabled();
         set_interrupts_enabled(false);
+        g_finishing = drive;
         guest_callback(c, cmd.callback, static_cast<uint32_t>(result), cmd.block);
+        g_finishing = false;
         set_interrupts_enabled(enabled);
     }
+    if (drive) start_next();
     wake_all(c, kSyncQueue);
 }
 
@@ -172,8 +182,7 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     g_head = uint64_t{offset} + length;
     rt::poke32(b + kTransferred, length);
     g_busy = false;
-    start_next();  // before the callback, which may queue more behind it
-    finish(c, cmd, kEnd, static_cast<int32_t>(length));
+    finish(c, cmd, kEnd, static_cast<int32_t>(length), true);
 }
 
 void poll_drive() {
@@ -250,14 +259,13 @@ void cancel(Cpu& c, uint32_t block) {
             if (it->block == block) {
                 const Command cmd = *it;
                 g_waiting.erase(it);
-                finish(c, cmd, kCancelled, -3);
+                finish(c, cmd, kCancelled, -3, false);
                 return;
             }
     } else if (state == kBusy && g_busy && g_executing.block == block) {
         const Command cmd = g_executing;
         g_busy = false;
-        start_next();
-        finish(c, cmd, kCancelled, -3);
+        finish(c, cmd, kCancelled, -3, true);
     }
 }
 void DVDCancel(Cpu& c) {  // (block) -> 0
