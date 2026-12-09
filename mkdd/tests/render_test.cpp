@@ -600,6 +600,21 @@ void lines_and_points(Target& t, Gx& g, bool wide, const char* how) {
     }
 }
 
+// A copy's clear of the colour without the alpha (RGB8: no alpha to clear) is drawn by the clear
+// pipeline, whose topology is dynamic as the draws' is: after lines or points it still covers
+// its whole rectangle (left as theirs, it drew a line, or three points).
+void clear_after_lines(Target& t, Gx& g) {
+    for (const uint8_t opcode : {uint8_t(0xA8), uint8_t(0xB8)}) {
+        quad(g, 0, 0, 640, 528, -0.5f, 255, 255, 255);
+        draw(g, opcode, {{100.0f, 200.0f, -0.5f, 255, 255, 255, 255}, {540.0f, 200.0f, -0.5f, 255, 255, 255, 255}});
+        g.clear();
+        const auto px = t.finish(g);
+        const int left = lit(px, 0, 0, 640, 528);
+        check(left == 0, std::string("a clear after ") + (opcode == 0xA8 ? "lines" : "points") + " covers the frame buffer: " +
+                             std::to_string(left) + " pixels left lit");
+    }
+}
+
 // Triangle strips and lists are drawn as Vulkan strips and lists, without
 // indices: a strip's alternate triangles must keep GX's winding (with culling
 // on, all of the strip shows, or none), and a list's triangles all show.
@@ -646,6 +661,24 @@ void z_textures(Target& t, Gx& g) {
         if (!early) check(near(p, 0, 255, 0), "a Z texture (replace, Z after texturing) writes depth: " + rgb(p));
         else check(near(p, 255, 0, 0), "a Z texture with the Z test before texturing leaves depth alone: " + rgb(p));
     }
+}
+
+// A frame with more textures than a pool of descriptor sets holds (4096 and some): drawn, not
+// fatal. 4500 I8 textures, each one tile; the last one drawn is white over the middle.
+void many_textures(Target& t, Gx& g) {
+    constexpr uint32_t kMany = 0x00700000u, kCount = 4500;
+    uint8_t* tiles = rt::guest_ptr(0x80000000u | kMany);
+    std::memset(tiles, 0x00, size_t{kCount} * 32);
+    std::memset(tiles + size_t{kCount - 1} * 32, 0xFF, 32);
+    g.color_from(8, 4);  // the texture's colour
+    for (uint32_t i = 0; i < kCount; ++i) {
+        g.texture(kMany + i * 32, 8, 4, 1);
+        quad(g, 300, 250, 340, 280, -0.5f, 255, 255, 255, true);
+    }
+    g.color_from(10, 5);
+    g.no_texture();
+    const auto px = t.finish(g);
+    check(near(at(px, 320, 264), 255, 255, 255), "a frame of 4500 textures is drawn, the last one over the rest: " + rgb(at(px, 320, 264)));
 }
 
 void depth_copy(Target& t, Gx& g) {
@@ -1081,6 +1114,26 @@ void z_on_time(Target& t, Stream& st) {
     stop.store(true);
     drawer.join();
     check(gx::await_cpu_copy(kZTile), "... and a read with nothing on its way doesn't wait");
+}
+
+// A copy for the CPU that half scale leaves without a pixel (1x1 halved): nothing to copy back
+// (Vulkan takes no copy of no regions), nothing written, and a read of it doesn't wait.
+void empty_cpu_copy(Target& t, Stream& st) {
+    constexpr uint32_t kZTile = 0x00992000u;
+    std::memset(guest(kZTile), 0xAB, 64);
+    stream_begin(st);
+    stream_quad(st, 0, 0, 640, 528, -0.3f, 0x000000FFu);
+    st.bp(0x43, 3);
+    st.bp(0x49, 100u | (200u << 10)), st.bp(0x4A, 0), st.bp(0x4B, kZTile >> 5), st.bp(0x4D, 1);
+    st.bp(0x52, (12u << 3) | (1u << 9));  // Z24X8, 1x1 at half scale
+    st.bp(0x43, 0);
+    st.end_frame();
+    st.send();
+    t.shown();
+    t.renderer.finish_copies();
+    const uint8_t* m = guest(kZTile);
+    check(gx::await_cpu_copy(kZTile) && m[0] == 0xAB && m[1] == 0xAB && m[63] == 0xAB,
+          "a 1x1 copy for the CPU at half scale writes nothing and isn't waited for");
 }
 
 // GX's constant destination alpha (BP 0x42) beside a blend by the pixel's own alpha: the colour
@@ -2264,8 +2317,10 @@ int main(int argc, char** argv) {
         copy_filter(t, g);
         if (gpu.logic_op) logic_ops(t, g, false, "the GPU's");
         lines_and_points(t, g, gpu.wide_lines && gpu.large_points, "the GPU's");
+        clear_after_lines(t, g);
         strips_and_lists(t, g);
         z_textures(t, g);
+        many_textures(t, g);
         depth_copy(t, g);
         rg8_gb8(t, g);
         t.finish(g, false);  // everything this renderer's textures are in, drawn by it
@@ -2275,6 +2330,7 @@ int main(int argc, char** argv) {
         clear_by_z_texture(t, st);
         depth_copies(t, st);
         z_on_time(t, st);
+        empty_cpu_copy(t, st);
         cpu_frame_buffer(t, st);
         if (gpu.dual_src_blend) constant_alpha(t, st, "dual-source blending");
         split_screen(t, st);
