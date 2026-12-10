@@ -63,7 +63,7 @@ std::function<void()> g_poll_pe;     // gpu.cpp's timer source (--pe)
 uint64_t time_base() { return g_time; }
 void wake_idle() {}
 void raise_interrupt(uint32_t n) { g_raised.push_back(n); }
-void add_timer_source(std::function<void()> poll, std::function<uint64_t()>) { g_poll_pe = std::move(poll); }
+void add_timer_source(std::function<void()> poll, std::function<uint64_t()>, bool) { g_poll_pe = std::move(poll); }
 void on_wpar_write(void (*)()) {}
 std::vector<MmioRange> g_mapped;  // (--mtxtag writes the FIFO's registers through these)
 void map_mmio(const MmioRange& range) { g_mapped.push_back(range); }

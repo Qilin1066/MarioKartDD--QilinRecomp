@@ -258,6 +258,7 @@ std::deque<std::function<void(Cpu&)>> g_pending;
 struct Timer {
     std::function<void()> poll;
     std::function<uint64_t()> deadline;
+    bool exact;
 };
 std::vector<Timer> g_timers;
 bool g_in_interrupt = false;
@@ -662,10 +663,23 @@ void park_if_requested() {
     if (froze) g_clock.thaw(host_ns());
 }
 
-void add_timer_source(std::function<void()> poll, std::function<uint64_t()> deadline) {
-    g_timers.push_back({std::move(poll), std::move(deadline)});
+void add_timer_source(std::function<void()> poll, std::function<uint64_t()> deadline, bool exact) {
+    g_timers.push_back({std::move(poll), std::move(deadline), exact});
 }
 void on_wpar_write(void (*reset)()) { g_wpar_reset = reset; }
+
+namespace {
+// The yielding before an exact deadline, timed for the report (idle_spin_ns).
+std::atomic<uint64_t> g_spin_ns{0};
+struct Spin {
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~Spin() {
+        g_spin_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                            std::memory_order_relaxed);
+    }
+};
+}  // namespace
+uint64_t idle_spin_ns() { return g_spin_ns.load(std::memory_order_relaxed); }
 
 #if defined(_WIN32)
 // Windows: an event for wakes and, per thread, a high-resolution waitable
@@ -708,6 +722,7 @@ static void idle_sleep_for(uint64_t ns, bool on_time) {
         // The event without the flag: a wake already taken. Wait on.
     }
     if (!on_time) return;
+    const Spin spin;
     while (clock::now() < end) {  // the last stretch, as below
         if (g_idle_woken.exchange(false, std::memory_order_acq_rel)) return;
         std::this_thread::yield();
@@ -740,6 +755,7 @@ static void idle_sleep_for(uint64_t ns, bool on_time) {
     // The last stretch: yield until the deadline or a wake. A retrace posted
     // a millisecond late is a frame paced a millisecond late; this costs at
     // most kSleepSlack of a core per deadline.
+    const Spin spin;
     while (clock::now() < end) {
         if (g_idle_woken.load(std::memory_order_relaxed)) {
             std::lock_guard l(g_idle_lock);
@@ -813,11 +829,22 @@ void note_deadline(uint64_t t) {
     if (t < g_due_at.load(std::memory_order_relaxed)) publish_deadline(t, time_base());
 }
 
-uint64_t next_timer_deadline() {
-    uint64_t t = UINT64_MAX;
-    for (const auto& timer : g_timers) t = std::min(t, timer.deadline());
+uint64_t next_timer_deadline(bool& exact) {
+    uint64_t t = UINT64_MAX, t_exact = UINT64_MAX;
+    for (const auto& timer : g_timers) {
+        const uint64_t d = timer.deadline();
+        t = std::min(t, d);
+        if (timer.exact) t_exact = std::min(t_exact, d);
+    }
+    // An inexact one just before an exact one is met on time too: a wake as late as the OS's
+    // slack (up to a couple of milliseconds) would make the exact one late with it.
+    exact = t_exact != UINT64_MAX && t_exact - t <= kTimerHz / 500;
     publish_deadline(t, time_base());
     return t;
+}
+uint64_t next_timer_deadline() {
+    bool exact;
+    return next_timer_deadline(exact);
 }
 bool has_pending_interrupts() { return !g_pending.empty(); }
 void set_interrupts_enabled(bool on) { g_enabled = on; }
@@ -857,7 +884,10 @@ void poll_loop(Cpu& c) {
         for (const auto& timer : g_timers) timer.poll();  // the hardware's state moves on; delivery waits
     }
     // Nothing came: wait for the next timed event, a millisecond at most, rather than spin.
-    // Only a timer's own deadline needs meeting on time; the millisecond is a bound.
+    // Only a timer's own deadline needs meeting on time; the millisecond is a bound. Every
+    // timer's, exact or not: a loop polling the hardware may be timing it (the SDK's AI
+    // initialisation measures the sample counter's steps, and retries for seconds while
+    // they come late).
     const uint64_t now = time_base(), timer = next_timer_deadline(), next = std::min(timer, now + kTimerHz / 1000);
     if (next > now) idle_sleep((next - now) * 2000 / 81, next == timer);
 }

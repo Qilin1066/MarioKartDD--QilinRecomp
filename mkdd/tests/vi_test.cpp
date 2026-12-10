@@ -31,8 +31,9 @@ Stats gpu_stats() { return {}; }
 uint64_t fifo_wait_ns() { return 0; }
 void show_frame(uint32_t, uint32_t, uint32_t) {}
 void post_interrupt(std::function<void(rt::Cpu&)>) {}
-void add_timer_source(std::function<void()>, std::function<uint64_t()>) {}
+void add_timer_source(std::function<void()>, std::function<uint64_t()>, bool) {}
 uint64_t idle_time_ns() { return 0; }
+uint64_t idle_spin_ns() { return 0; }
 uint64_t time_base() { return 0; }
 uint64_t steady_ns_at(uint64_t) { return 0; }
 void park_if_requested() {}
