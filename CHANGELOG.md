@@ -4,11 +4,17 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
 ### Added
 
 - HUD placement: Custom moves the HUD in from the screen's edges in a race, its parts at the sides by a horizontal inset and those also at the top or bottom by a vertical one (0-25% of the picture each; `hud_placement`, `hud_inset_x`, `hud_inset_y` in `[display]`), as Simpsons Road Rage QilinRecomp has it. At 4:3 and on wider pictures; the middle, menus and movies stay as the game lays them out.
 - Multisample anti-aliasing (MSAA), as Billy Hatcher QilinRecomp has it: `[display] msaa = off, 2, 4 or 8` (the desktop preset 4x; original and low-end off) and "Anti-aliasing (MSAA)" on the Display page, applied between two frames as it changes and kept to what the GPU has. Polygons' edges are smoothed, and cut-outs' too (the alpha test made for each sample, `gx.frag`'s COVERAGE modules, chosen only with `msaa` above off). The draws go into multisampled twins of the EFB; a pass that an EFB copy, a pixel-format conversion or `MKDD_PROBE` reads after resolves into the EFB at its end (colour averaged, depth from sample 0), so every copy, the 2×2 depth copies the CPU reads (`ZCaptureNode`) and the blur, ghost, shimmer and shadow effects read the EFB as without. Multisampled draws interpolate the colours and texture coordinates at the centroid, so no wrong-coloured pixels appear along a mesh's texture seams (seen on Sherbet Land without it). Off, the default, draws exactly as before. `mkdd_render_test` checks a diagonal edge (exact at 1x, mixed at 4x), an alpha-tested edge, a texture copy of the samples, a texture seam and the picture carried over a change both ways.
 - A texture LOD bias (`texture_lod_bias`, -2 to 2 in quarters, and a slider on the Display page) added to each mipmapped texture's own, as Billy Hatcher QilinRecomp's: below 0 sharper in the distance. 0, the default, leaves the pictures as they were.
+- Sound latency setting (`[sound] latency`, 10-200 ms, and a slider in the menu; 40 ms the default, as before), as Billy Hatcher QilinRecomp has it.
+- Controllers: a `gamecontrollerdb.txt` next to the program gives SDL layouts for pads it doesn't know (`SDL_GAMECONTROLLERCONFIG_FILE` still wins).
+- `MKDD_PROFILE` on Windows: a sampling profiler (1 kHz of each thread's CPU time, `MKDD_PROFILE_WALL=1` for waits too), named from the PDB that `-DQILIN_PROFILE_SYMBOLS=ON` gives by `tools/analysis/profile_report.py`.
+- The log starts with the game and its version, and a fatal error's or crash's report names the build. The system is told the game's name (not "SDL Application").
 
 ### Changed
 
@@ -22,6 +28,22 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - **iPadOS and iOS: a Vulkan failure before the game's own fatal path is set is shown** (from Punch-Out!! QilinRecomp), not left to an app's stderr, which nobody sees.
 - At a render resolution above 1x the frame buffer copy's deflicker filter keeps to the line itself instead of blurring across several rows of the sharper picture (as Wii Sports QilinRecomp does); effect copies with other weights and texture copies keep theirs.
 - Function discovery: a pointer to a function built from a register set before a loop (CodeWarrior hoists the `lis` out of the loop that uses it) is followed, as in Wii Sports QilinRecomp. Double Dash's own disc finds the same functions as before.
+- Data folder: `QILIN_SAVE_DIR`, the launcher's name for it, is honoured where `MKDD_SAVE_DIR` isn't set, so a launcher download's saves and settings are kept in the folder the launcher uses.
+- SDK behaviour checked against the game's own code: a periodic alarm started at the current time fires then, and one held back fires once and goes on from then; alarms due together fire in their times' order; with the scheduler off, a thread that sleeps or suspends itself runs on; the next DVD read starts after the finished read's callback; `VIGetNextFrameBuffer` answers the buffer flushed, not the one set; `CARDProbeEx` answers BUSY only as a mount starts; the pixel engine's token and draw-done interrupts are one per acknowledgement. With `MKDD_DSP_THREAD=1` the game's side never sees the DSP worker idle as it starts a run.
+- Memory card: a renamed file takes its save history with it, and the rename waits a moment for a file another program holds; a full host disk is a full card, not an I/O error.
+- GX and renderer: vertex colours in formats 6 and 7 are four bytes for the decoder as for the recorder; a fractional maximum LOD keeps the mip level above it; an EFB copy is checked against all the memory under it; a copy's partial clear stays inside the EFB and sets its own topology; the EFB's depth can be cleared whole; a CPU copy with no pixel copies nothing; a draw whose viewport the device can't take is skipped; a frame with more than 4096 textures takes another pool of descriptor sets instead of stopping the game; demote to helper invocation is enabled where the device has it; frC's 25-bit rounding leaves a NaN or an infinity as it is.
+- Textures: the cache is bounded in count and size, not only in time (a palette changed every frame no longer fills memory). Texture packs: a picture too large is refused by its PNG header before it is decoded, and a replacement larger than the GPU's textures is halved to fit.
+- Renderer: saved pipelines are only used on the device and driver that made them; pipelines that can't be saved (a read-only or full data folder) are said once and not retried.
+- Display: a window whose images stop coming costs the wait once, not each picture; presents are fenced where the driver can; the swapchain keeps within the surface's limits; a surface lost while the swapchain is rebuilt is made again; a window with no height isn't drawn into and the picture is never placed at zero size; two monitors of one model can each be chosen; on a display without 8-bit UNORM the window's format is never an sRGB-encoding one.
+- Sound: a volume change or the background mute fades over 10 ms instead of clicking; the queue follows the device's period after SDL moves the stream to a new default.
+- Saves: the rename that swaps in a new file reaches the disk too, and on macOS and iOS saves are synced to the drive itself (`F_FULLFSYNC`); a replacement held for a moment by another program (a virus scanner, the indexer, a sync client) is tried again for up to a second, for saves, settings and cache files.
+- Save history: a read-only save is kept, not refused; an old copy that can't be removed, or one cut short under the next backup's name, doesn't refuse the save; copies cut short are removed at the start; a copy made with the clock set back isn't pruned at once; a restore request is on the disk before the game restarts.
+- Reset: the old run's log is kept (it was emptied), files the game opened aren't kept open across it on Linux and macOS, and the save restore waits once.
+- Menu and settings: keys are shown as the keyboard's layout labels them; the comma and the keypad's comma can be bound; a controller plugged in while the menu is closed works the menu; the menu follows the display's scale when the window moves and the window's pixel format; Close and Quit get a line of their own in a narrow window.
+- Controllers: identical controllers keep their places when plugged in again.
+- The log stops taking lines at 64 MiB, but for a crash or fatal error. `MKDD_AUDIO_DUMP` takes any file name and says when a dump can't go on. A capture that fails to be written isn't left half made, and a second one within the same second doesn't replace the first. On iOS a fatal error points to the log only where there is one.
+- Tests and CI: the crash handler's report is tested; the native SDK memory paths are checked against step-by-step models of the routines; the lifter's difftest runs four times the encodings and the sequence test 1000 more programs, mostly floating-point and `psq_l`/`psq_st`; `render_test` passes multisampled; new `mkdd_vi_test` and periodic-alarm tests; temporary files are named for the run; the GCC and Clang `-Werror` builds pass.
+- Recompiler (from Wii Sports QilinRecomp): two switches sharing one loop are proven, and a switch's bound check is looked for further back (38 instructions).
 
 ### Performance
 
@@ -32,6 +54,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - **Performance**: full GX RGBA8 texture tiles interleave their colour planes in vector rows on x86-64 and AArch64.
 - **Performance**: on Windows the game runs at above-normal priority (as Grabbed by the Ghoulies QilinRecomp's), so another program's busy threads (a build) don't take the cores the game's threads, the GPU thread and the drawing wait for. `MKDD_PRIORITY=normal` leaves it normal.
 - **Performance**: verified SDK routines now use native host memory operations in cached guest RAM (`memcpy`, `__fill_mem`). Transfers that need the original interrupt or hardware behaviour use the lifted routines.
+- **Performance**: paired singles in vector registers (from Billy Hatcher QilinRecomp). A single-mode function with paired-single work keeps each FPR as one vector (`ps::V`: SSE2/SSE4.1/FMA, NEON or plain pairs), bit for bit the scalar helpers' results, `psq_l`/`psq_st` of the integer types included; `qilin lift --no-ps-vectors` lifts as before.
+- **Performance**: a fused vertex decoder's steps are forced inline (a four-view frame's recording 4.50 to 4.17 ms; one view 1.78 to 1.64), pictures identical byte for byte.
+- **Performance**: while every guest thread waits, only the retrace and alarms are waited for to the microsecond, so audio DMA and other completions no longer spin a core (up to 6% of a core while the game idles).
+- **Performance**: input is read with one look at the keyboard a pass and controllers found without copies.
 
 ## [0.6.2] - 2026-12-08
 
