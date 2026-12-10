@@ -19,9 +19,11 @@ enum class Priority { background, high };
 // thread isn't held back behind background work.
 bool set_this_thread_priority(Priority p);
 
-// Once, at start: Windows 11 throttles a process whose window is hidden or
-// covered (slower cores, its timer request ignored); the game's clock runs
-// regardless, so opt out. Elsewhere nothing.
+// Once, at start, on Windows: the process at above-normal priority
+// (MKDD_PRIORITY=normal leaves it normal), so other programs' busy threads
+// don't hold the game's back; and no throttling when the window is hidden or
+// covered (Windows 11: slower cores, its timer request ignored; the game's
+// clock runs regardless). Elsewhere nothing.
 void tune_process();
 
 // The display's last vblank and refresh period, on the steady clock (ns), from

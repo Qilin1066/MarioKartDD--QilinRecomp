@@ -11,6 +11,9 @@
 #include <windows.h>
 #include <dwmapi.h>  // the types only: the function is looked up at run time
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #elif defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -53,6 +56,15 @@ bool set_this_thread_priority(Priority p) {
 }
 
 void tune_process() {
+#if defined(_WIN32)
+    // Above normal (MKDD_PRIORITY=normal: not), so that a busy machine's other programs at
+    // normal priority (a build, say) don't take the core from the game's threads: their
+    // threads at normal or above outrank anything of a normal process, and the retrace or a
+    // frame then waits for them. The background threads stay below the high ones as before.
+    const char* e = std::getenv("MKDD_PRIORITY");
+    if (!(e && std::strcmp(e, "normal") == 0) && !SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
+        std::fprintf(stderr, "mkdd: the process's priority stays normal (error %lu)\n", static_cast<unsigned long>(GetLastError()));
+#endif
 #if defined(_WIN32) && defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION)
     PROCESS_POWER_THROTTLING_STATE t{};
     t.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;

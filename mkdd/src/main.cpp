@@ -337,7 +337,7 @@ static int run(int argc, char** argv) {
     // sleep to a retrace could end a whole frame late. Ended with the process.
     timeBeginPeriod(1);
 #endif
-    mkdd::tune_process();  // Windows 11: no throttling when the window is hidden or covered
+    mkdd::tune_process();  // Windows: above-normal priority; no throttling when the window is hidden or covered
     // The main loop presents frames: ahead of shader compiles and cache saves.
     mkdd::set_this_thread_priority(mkdd::Priority::high);
     bool headless = false, offscreen = false;

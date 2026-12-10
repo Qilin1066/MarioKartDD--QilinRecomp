@@ -30,6 +30,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - **Performance**: skip GX texture-cache sweeps until an idle entry can expire.
 - **Performance**: GX C4 and C8 textures expand the palette once before decoding large mip levels.
 - **Performance**: full GX RGBA8 texture tiles interleave their colour planes in vector rows on x86-64 and AArch64.
+- **Performance**: on Windows the game runs at above-normal priority (as Grabbed by the Ghoulies QilinRecomp's), so another program's busy threads (a build) don't take the cores the game's threads, the GPU thread and the drawing wait for. `MKDD_PRIORITY=normal` leaves it normal.
 - **Performance**: verified SDK routines now use native host memory operations in cached guest RAM (`memcpy`, `__fill_mem`). Transfers that need the original interrupt or hardware behaviour use the lifted routines.
 
 ## [0.6.2] - 2026-12-08
