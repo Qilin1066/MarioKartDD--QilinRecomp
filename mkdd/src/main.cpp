@@ -656,6 +656,13 @@ static int run(int argc, char** argv) {
     uint8_t trigger_clicks[mkdd::kPlayers] = {};
     bool wait_control_release = false;
     uint64_t sequence = 0, shown = 0;
+    // The wait for a frame to draw ends at VI's next retrace too, which is then shown at once: a
+    // retrace while the main thread waited showed its picture only when a frame came or the wait
+    // ran out (4 ms, or the input's time before the next retrace), as Punch-Out!! Wii
+    // QilinRecomp's did before the same change.
+    static const uint64_t* vi_seen = nullptr;
+    vi_seen = &sequence;
+    const auto vi_ahead = +[] { return mkdd::xfb_sequence() != *vi_seen; };
     uint64_t taken = 0;                                // frames taken from the recorder, numbered as it hands them over
     std::unordered_map<uint32_t, uint64_t> xfb_frame;  // the frame that last copied to each XFB (MKDD_LATENCY)
     std::unordered_map<uint32_t, float> xfb_aspects;  // each buffer keeps the shape of its recorded picture
@@ -890,7 +897,7 @@ static int run(int argc, char** argv) {
                     const uint64_t now = clock_ns();
                     if (vi_pending) return confirm_by > now ? (confirm_by - now) / 1000 : 0;
                     return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
-                }() : 0)) {
+                }() : 0, vi_ahead)) {
                 if (!f->confirming) ++taken;  // (MKDD_LATENCY numbers the passes' frames)
                 for (const auto& c : f->copies)
                     if (c.to_xfb) {
