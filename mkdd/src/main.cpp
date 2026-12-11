@@ -779,7 +779,6 @@ static int run(int argc, char** argv) {
         if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
         if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         if (renderer) renderer->set_true_color(settings.true_color);
-        if (renderer) renderer->set_msaa(settings.msaa);  // (applied between two frames, when changed)
         apply_texture_packs();
         if (display && mkdd::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
             int ww = 0, wh = 0;
@@ -870,6 +869,14 @@ static int run(int argc, char** argv) {
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
         const bool between = mkdd::interp::between_frames() && (mkdd::interp::unlimited() || present_hz > 60.5);
+        {
+            // AMD FSR 3 (renderer.hpp): at the game's own frame rate and a render resolution high
+            // enough for its mode (settings.hpp's fsr3_in_effect), in MSAA's place; frame generation
+            // with a display of twice the game's rate or more.
+            const mkdd::Fsr3 fsr3 = between ? mkdd::Fsr3::off : mkdd::fsr3_in_effect(settings, renderer->scale());
+            renderer->set_fsr3(mkdd::fsr3_ratio(fsr3), settings.fsr3_frame_generation && present_hz > 90.0, float(settings.sharpness) / 100.0f);
+            renderer->set_msaa(fsr3 != mkdd::Fsr3::off ? 1 : settings.msaa);  // (applied between two frames, when changed)
+        }
         if (between != was_between) {
             renderer->discard_held();
             arrived_ns = next_present_ns = 0;
@@ -939,7 +946,7 @@ static int run(int argc, char** argv) {
                             }
                         }
                 }
-                mkdd::gx::recycle_frame(std::move(f));
+                renderer->keep_for_motion(std::move(f));  // (FSR 3 pairs the next frame's matrices with its; else recycled)
             }
             else break;
         // Every second: the retrace rate follows the display (it may have moved, or changed mode).
@@ -1057,6 +1064,12 @@ static int run(int argc, char** argv) {
             const bool cpu_wrote = xfb && renderer->cpu_wrote_xfb(xfb);
             if (xfb && newest_xfb && !newest_foretold && mkdd::gx::early_frame_end() && !cpu_wrote) xfb = newest_xfb;
             if (const qilin::host::Image* x = xfb && !cpu_wrote ? renderer->xfb(xfb) : nullptr) {
+                // FSR 3's frame generation: the frame made between the last one and this, a refresh before it.
+                if (const qilin::host::Image* m = renderer->take_made(xfb)) {
+                    renderer->set_shown(m);
+                    display->present_image(m->image, m->view, m->width, m->height, aspect_for(xfb), h);
+                    g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                }
                 renderer->set_shown(x);
                 display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h);
                 if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); it != xfb_frame.end()) mkdd::latency::presented(it->second);

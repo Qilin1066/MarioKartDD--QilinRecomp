@@ -67,6 +67,11 @@ bool unlimited();
 // whole multiple n of the game's, phases are the n even steps k/n.
 double phase(uint64_t arrived_ns, uint64_t now_ns);
 
+// Whether state `state` of `f` draws the 3D scene (FSR 3's, renderer.cpp): a perspective
+// projection, the one first drawn under its camera's view where the frame has views (not a
+// separate perspective pass's, such as the countdown's).
+bool scene_state(const gx::Frame& f, size_t state);
+
 // ---- blending (renderer.cpp)
 
 class Blender {

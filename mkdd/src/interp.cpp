@@ -28,6 +28,17 @@ bool scene_projection(const float p[4][4], const gx::Frame& f, uint16_t view) {
     return std::memcmp(values, v.projection, sizeof values) == 0;
 }
 
+}  // namespace
+
+bool scene_state(const gx::Frame& f, size_t state) {
+    float projection[4][4];
+    f.states.read(state, offsetof(gx::State, projection), sizeof projection, projection);
+    if (f.views.empty() || state >= f.state_info.size()) return projection[3][2] == -1.0f;
+    return scene_projection(projection, f, f.state_info[state].view);
+}
+
+namespace {
+
 // ---- small matrix maths
 
 void multiply(const float a[12], const float b[12], float out[12]) {  // a after b

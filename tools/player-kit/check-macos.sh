@@ -32,7 +32,7 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$kit/plan.tsv" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$contents/Resources/LICENSES/$PACKAGE/LICENSE.txt" "$contents/Resources/LICENSES/SDL3/LICENSE.txt" \
          "$contents/Resources/LICENSES/mkdd-decomp/LICENSE.txt" "$contents/Resources/LICENSES/SMAA/LICENSE.txt" \
-         "$contents/Resources/LICENSES/FidelityFX-FSR/license.txt" \
+         "$contents/Resources/LICENSES/FidelityFX-FSR/license.txt" "$contents/Resources/LICENSES/FidelityFX-SDK/LICENSE.txt" \
          "$contents/Resources/LICENSES/MoltenVK/LICENSE.txt" "$contents/Resources/LICENSES/MoltenVK/SPIRV-Cross-LICENSE.txt" \
          "$contents/Resources/LICENSES/MoltenVK/cereal-LICENSE.txt" \
          "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/include/qilin/rt/system.hpp" "$ios_kit/include/dsp_core.hpp" \

@@ -227,6 +227,9 @@ include(tools/player-kit/launcher/launcher.cmake)
 # Fetched at configure time, pinned, built statically: SDL3, the Vulkan headers
 # and volk (which loads Vulkan at run time, so no SDK is needed to build or run).
 option(QILIN_HOST "Build the host platform layer (window, Vulkan, input, audio)" ON)
+# AMD FSR 3 (FidelityFX SDK v2.4.0, MIT; third_party/fsr3): the renderer's upscaler, frame generation and motion vectors.
+set(mkdd_fsr3_sources mkdd/src/fsr3/fsr3_upscale.cpp mkdd/src/fsr3/fsr3_fg.cpp mkdd/src/fsr3/fsr3_inputs.cpp)
+
 if(QILIN_HOST)
     include(FetchContent)
     set(FETCHCONTENT_QUIET ON)
@@ -374,7 +377,7 @@ if(QILIN_HOST)
     # The game's renderer end to end, without the game: GX register writes through
     # the recorder and renderer, the frame read back (skipped without Vulkan 1.3).
     add_executable(mkdd_render_test mkdd/tests/render_test.cpp mkdd/src/recorder.cpp mkdd/src/latency.cpp mkdd/src/texture.cpp
-                   mkdd/src/renderer.cpp mkdd/src/priority.cpp mkdd/src/gpu.cpp mkdd/src/interp.cpp mkdd/src/mtxtag.cpp)
+                   mkdd/src/renderer.cpp mkdd/src/priority.cpp mkdd/src/gpu.cpp mkdd/src/interp.cpp mkdd/src/mtxtag.cpp ${mkdd_fsr3_sources})
     target_include_directories(mkdd_render_test PRIVATE mkdd/src)
     target_sources(mkdd_render_test PRIVATE mkdd/src/hud.cpp)  # (the recorder places the HUD)
     target_link_libraries(mkdd_render_test PRIVATE qilin_host qilin_rt qilin_warnings)
@@ -646,6 +649,7 @@ set(mkdd_runtime_sources mkdd/src/save_history.cpp mkdd/src/latency.cpp mkdd/src
 list(APPEND mkdd_runtime_sources mkdd/src/dsp_trace.cpp)  # (MKDD_AUDIO_DUMP, MKDD_AUDIO_TRACE)
 list(APPEND mkdd_runtime_sources mkdd/src/input.cpp)  # the controller ports (input.hpp)
 list(APPEND mkdd_runtime_sources mkdd/src/enhance.cpp mkdd/src/hud.cpp)  # the widened picture (enhance.hpp)
+list(APPEND mkdd_runtime_sources ${mkdd_fsr3_sources})  # AMD FSR 3 (renderer.cpp)
 # Windows: the game's manifest (UTF-8 for every narrow path and string, long paths): MSVC's linker
 # takes the .manifest, MinGW links the resource (where there is a resource compiler: the option
 # QILIN_WINDOWS_RESOURCES, launcher.cmake's, which enables RC; zig has none).
