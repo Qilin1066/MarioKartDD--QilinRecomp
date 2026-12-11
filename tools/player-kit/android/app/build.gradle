@@ -15,6 +15,10 @@ android {
         externalNativeBuild {
             cmake {
                 arguments '-DANDROID_STL=c++_static'
+                // The Android plugin runs ninja without -j: a compile pool keeps
+                // to build-apk.py's --jobs (about 1.5 GB of RAM each).
+                if (providers.gradleProperty('qilinJobs').isPresent())
+                    arguments "-DCMAKE_JOB_POOLS=compile=${providers.gradleProperty('qilinJobs').get()}", '-DCMAKE_JOB_POOL_COMPILE=compile'
                 targets 'main'
             }
         }

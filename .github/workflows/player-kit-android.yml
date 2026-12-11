@@ -70,7 +70,7 @@ jobs:
           mkdir "$kit/generated"
           cp tools/player-kit/link_check.cpp mkdd/src/dsp_no_ucode.cpp "$kit/generated/"
           chmod +x "$kit/gradlew"
-          (cd "$kit" && ./gradlew --no-daemon --max-workers 2 assembleRelease)
+          (cd "$kit" && ./gradlew --no-daemon --max-workers 2 -PqilinJobs=2 assembleRelease)
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$kit/app/build/outputs/apk/release/app-release.apk"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$kit/app/build/outputs/apk/release/app-release.apk"
       - uses: actions/upload-artifact@v4

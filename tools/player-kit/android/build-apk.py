@@ -143,7 +143,8 @@ def main():
     # containing spaces, ampersands or non-ASCII characters: no shell/.bat.
     command = [java, "-Dfile.encoding=UTF-8", "-Dorg.gradle.appname=gradlew", "-classpath",
                work / "gradle/wrapper/gradle-wrapper.jar", "org.gradle.wrapper.GradleWrapperMain",
-               "--no-daemon", "--max-workers", str(a.jobs), "-PqilinVersion=" + version]
+               "--no-daemon", "--max-workers", str(a.jobs), "-PqilinJobs=" + str(a.jobs),
+               "-PqilinVersion=" + version]
     if a.ndk:
         command.append("-PqilinNdk=" + str(a.ndk.resolve()))
     run(command + ["assembleRelease"], cwd=work, env=env)
