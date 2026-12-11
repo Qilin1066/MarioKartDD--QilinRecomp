@@ -161,7 +161,7 @@ void test_fetch() {
 
 // psq_l and psq_st of a vector against psq_load_s and psq_store_s: GQR0 and GQR3 (the inline
 // integer forms are for GQRs other than 0), each type (float, u8, u16, s8, s16) and scale, w,
-// plain memory and the uncached mirror (the slow way).
+// plain memory, the uncached mirror (the slow way), and the stack's forms.
 void test_psq() {
     qilin::rt::GuestMemory memory;
     if (!memory.reserve() || !memory.commit(0x80000000u, 0x01800000u)) {
@@ -178,7 +178,7 @@ void test_psq() {
                 const uint32_t g = type << 16 | scale << 24 | type | scale << 8;
                 c.gqr[i] = g;
                 for (unsigned n = 0; n < 120; ++n, ++runs) {
-                    const bool w = n % 4 == 3, mirror = n % 8 == 5;
+                    const bool w = n % 4 == 3, mirror = n % 8 == 5, stack = n % 8 == 2;
                     const uint32_t at = 0x80100000u + rnd() % 4096, ea = mirror ? at + 0x40000000u : at;
                     uint8_t bytes[8];
                     for (uint8_t& k : bytes) k = static_cast<uint8_t>(rnd() >> 13);
@@ -188,9 +188,10 @@ void test_psq() {
                     }
                     std::memcpy(c.mem + at, bytes, 8);
                     float s0 = -7.0f, s1 = -7.0f;
-                    qilin::rt::psq_load_s(m, ea, i, w, s0, s1);
+                    qilin::rt::psq_load_s(m, ea, i, g, w, s0, s1);
                     V q = ps::make(-9.0f, -9.0f);
-                    qilin::rt::psq_load_v(m, ea, i, w, q);
+                    if (stack) qilin::rt::psq_load_v_stack(m, at, i, g, w, q);
+                    else qilin::rt::psq_load_v(m, ea, i, g, w, q);
                     bad += !same(q, s0, s1);
                     // Stores: any floats, values in and around the integer types' ranges, NaNs,
                     // infinities, zeros, denormals.
@@ -198,11 +199,12 @@ void test_psq() {
                                         std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity(), -0.0f, fp::ffrom(rnd() & 0x807FFFFFu)};
                     const float v0 = sv[rnd() % std::size(sv)], v1 = sv[rnd() % std::size(sv)];
                     std::memcpy(c.mem + at, bytes, 8);
-                    qilin::rt::psq_store_s(m, ea, i, w, v0, w ? 0.0f : v1);
+                    qilin::rt::psq_store_s(m, ea, i, g, w, v0, w ? 0.0f : v1);
                     uint8_t want[8];
                     std::memcpy(want, c.mem + at, 8);
                     std::memcpy(c.mem + at, bytes, 8);
-                    qilin::rt::psq_store_v(m, ea, i, w, ps::make(v0, v1));
+                    if (stack) qilin::rt::psq_store_v_stack(m, at, i, g, w, ps::make(v0, v1));
+                    else qilin::rt::psq_store_v(m, ea, i, g, w, ps::make(v0, v1));
                     bad += std::memcmp(want, c.mem + at, 8) != 0;
                 }
             }
@@ -245,9 +247,9 @@ void test_psq_ints() {
                 if (n == 1) p[0] = static_cast<uint8_t>(r0), p[1] = static_cast<uint8_t>(r1);
                 else p[0] = static_cast<uint8_t>(r0 >> 8), p[1] = static_cast<uint8_t>(r0), p[2] = static_cast<uint8_t>(r1 >> 8), p[3] = static_cast<uint8_t>(r1);
                 float s0 = -7.0f, s1 = -7.0f;
-                qilin::rt::psq_load_s(m, at, 5, w, s0, s1);
+                qilin::rt::psq_load_s(m, at, 5, g, w, s0, s1);
                 V q = ps::make(-9.0f, -9.0f);
-                qilin::rt::psq_load_v(m, at, 5, w, q);
+                qilin::rt::psq_load_v(m, at, 5, g, w, q);
                 bad_load += !same(q, s0, s1);
                 bad_model += fp::bits(fp::to_d(ps::lo(q))) != fp::bits(fp::dequantize(type, scale, r0)) ||
                              fp::bits(fp::to_d(ps::hi(q))) != fp::bits(w ? 1.0 : fp::dequantize(type, scale, r1));
@@ -274,11 +276,11 @@ void test_psq_ints() {
                 uint8_t bytes[8];
                 for (uint8_t& b : bytes) b = static_cast<uint8_t>(rnd());
                 std::memcpy(c.mem + at, bytes, 8);
-                qilin::rt::psq_store_s(m, at, 5, w, v0, w ? 0.0f : v1);
+                qilin::rt::psq_store_s(m, at, 5, g, w, v0, w ? 0.0f : v1);
                 uint8_t want[8];
                 std::memcpy(want, c.mem + at, 8);
                 std::memcpy(c.mem + at, bytes, 8);
-                qilin::rt::psq_store_v(m, at, 5, w, ps::make(v0, v1));
+                qilin::rt::psq_store_v(m, at, 5, g, w, ps::make(v0, v1));
                 bad_store += std::memcmp(want, c.mem + at, 8) != 0;
                 // The double helper, element by element.
                 uint8_t model[8];
@@ -315,17 +317,17 @@ void test_psq_ints() {
                         for (uint8_t& b : bytes) b = static_cast<uint8_t>(rnd());
                         std::memcpy(c.mem + plain, bytes, 4);
                         float s0 = -7.0f, s1 = -7.0f;
-                        qilin::rt::psq_load_s(m, base, 2, w, s0, s1);
+                        qilin::rt::psq_load_s(m, base, 2, g, w, s0, s1);
                         V q = ps::make(-9.0f, -9.0f);
-                        qilin::rt::psq_load_v(m, base, 2, w, q);
+                        qilin::rt::psq_load_v(m, base, 2, g, w, q);
                         bad_path += !same(q, s0, s1);
                         const float v0 = r % 2 ? operand() : static_cast<float>(static_cast<int32_t>(rnd()) >> (rnd() % 31)),
                                     v1 = r % 3 ? operand() : static_cast<float>(static_cast<int32_t>(rnd()) >> (rnd() % 31));
-                        qilin::rt::psq_store_s(m, base, 2, w, v0, w ? 0.0f : v1);
+                        qilin::rt::psq_store_s(m, base, 2, g, w, v0, w ? 0.0f : v1);
                         uint8_t want[4];
                         std::memcpy(want, c.mem + plain, 4);
                         std::memcpy(c.mem + plain, bytes, 4);
-                        qilin::rt::psq_store_v(m, base, 2, w, ps::make(v0, v1));
+                        qilin::rt::psq_store_v(m, base, 2, g, w, ps::make(v0, v1));
                         bad_path += std::memcmp(want, c.mem + plain, 4) != 0;
                     }
                 }

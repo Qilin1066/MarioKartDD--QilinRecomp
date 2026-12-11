@@ -906,6 +906,15 @@ void test_lift() {
     CHECK(pl.ok && pl.code.contains("const double t0 = fp::single(fp::add(f1, f2)); const double t1 = fp::single(fp::add(p1, p2)); f1 = t0; p1 = t1;"));
     std::string why;
     CHECK(!in_slice(ppc::decode(0x7C632614u), &why) && why.contains("overflow-enable"));  // addo r3,r3,r4
+    // Single mode with fmr to itself (a no-op, naming no register): it isn't a read of the
+    // register, which would check a float the function never declares (qilin_seqtest found it).
+    LiftInput self;
+    self.start = 0x80003000;
+    self.insns = {{0x80003000, ppc::decode(0xFCA02890u)},   // fmr f5,f5
+                  {0x80003004, ppc::decode(0xEC22182Au)},   // fadds f1,f2,f3
+                  {0x80003008, ppc::decode(0x4E800020u)}};  // blr
+    const Lifted sl = lift(self);
+    CHECK(sl.ok && sl.code.contains("fp::add_s(f2, f3)") && !sl.code.contains("c.ps0[5]"));
 }
 
 // The floating-point primitives lifted code and the differential test's
@@ -1014,6 +1023,41 @@ void test_fp() {
     CHECK(b(fp::single(d(0xB800000000000000ull))) == 0x8000000000000000ull);  // -2^-127: a subnormal single
     CHECK(fp::single(d(0x3810000000000000ull)) == d(0x3810000000000000ull));   // 2^-126: the smallest normal single
     CHECK(fp::compare(1.0, d(fp::kDefaultNan)) == 1 && fp::compare(1.0, 2.0) == 8 && fp::compare(-0.0, 0.0) == 2);
+    // single_to_f: to_f(single(v)) bit for bit, on edges and on doubles of every exponent and
+    // around the single range's ends (where the host's rounding reaches the smallest normal or
+    // infinity), random mantissas.
+    unsigned bad = 0;
+    auto check_single_to_f = [&](double v) { bad += fp::fbits(fp::single_to_f(v)) != fp::fbits(fp::to_f(fp::single(v))); };
+    for (const uint64_t x : std::initializer_list<uint64_t>{0x0ull, fp::kSign, 0x3810000000000000ull, 0x380FFFFFFFFFFFFFull, 0x380FFFFFF0000000ull, 0x380FFFFFE0000000ull,
+                             0x47EFFFFFE0000000ull, 0x47EFFFFFF0000000ull, 0x47EFFFFFEFFFFFFFull, 0x7FF0000000000000ull, 0xFFF0000000000000ull,
+                             0x7FF0000000000001ull, 0x7FF8000000000000ull, 0xFFF4000000000000ull, 0x0000000000000001ull, 0x36A0000000000000ull})
+        check_single_to_f(d(x)), check_single_to_f(d(x ^ fp::kSign));
+    uint64_t state = 0xD1B54A32D192ED03ull;
+    for (unsigned n = 0; n < 2000000; ++n) {
+        state ^= state >> 12, state ^= state << 25, state ^= state >> 27;
+        const uint64_t r = state * 0x2545F4914F6CDD1Dull;
+        uint64_t e;
+        switch (n % 4) {
+        case 0: e = (r >> 52) & 0x7FF; break;                          // any exponent
+        case 1: e = 0x380 - 2 + (r >> 60) % 5; break;                  // around the smallest normal single
+        case 2: e = 0x47F - 2 + (r >> 60) % 5; break;                  // around the largest
+        default: e = 0x3F0 + (r >> 59) % 32; break;                    // ordinary
+        }
+        check_single_to_f(d((r & (fp::kSign | fp::kFrac)) | e << 52));
+    }
+    CHECK(bad == 0);
+    // to_int's inline fctiwz against the whole rule, around the ends of the range and zero.
+    bad = 0;
+    for (const double v : {2147483647.999, 2147483648.0, -2147483648.0, -2147483648.999, -2147483649.0, -0.0, -0.75, 0.75,
+                           std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(), d(fp::kDefaultNan)})
+        bad += fp::bits(fp::to_int(v, true)) != fp::bits(fp::to_int_any(v, true));
+    for (unsigned n = 0; n < 1000000; ++n) {
+        state ^= state >> 12, state ^= state << 25, state ^= state >> 27;
+        const uint64_t r = state * 0x2545F4914F6CDD1Dull;
+        const double v = d((r & (fp::kSign | fp::kFrac)) | uint64_t{n % 2 ? 0x3F0 + (r >> 59) % 48 : (r >> 52) & 0x7FF} << 52);
+        bad += fp::bits(fp::to_int(v, true)) != fp::bits(fp::to_int_any(v, true));
+    }
+    CHECK(bad == 0);
 }
 
 // Single mode (cpu.hpp): each float operation against the double helpers it
@@ -1096,8 +1140,8 @@ void test_fp_single_mode() {
         const float by_double = fp::madd_by_double(a, c, b, sub, fast);
         if (fast) bad += !same(by_double, madd), ++fast_double;
 #if defined(QILIN_FUSED_FLOAT)
-        const float fused = fp::madd_fused(a, c, b, sub, fast);
-        if (fast) bad += !same(fused, madd), ++fast_fused;
+        const float fused = fp::madd_fused(a, c, b, sub);
+        if (fp::ordinary(fused)) bad += !same(fused, madd), ++fast_fused;
 #endif
         bad += !same(fp::single_s(a), fp::single(da));
         bad += !same(fp::res_s(a), fp::estimate_reciprocal(da));
@@ -1128,7 +1172,7 @@ void test_fp_single_mode() {
     // NaN payloads through every single-mode operation: each float NaN (quiet and signalling,
     // both signs, payloads at the top, the bottom and all of the fraction) as each operand, against
     // the double helpers; and the rounding of a double NaN with payload below a single's
-    // (the mixed path's) keeps the top 23 bits.
+    // (single_to_f, the mixed path's) keeps the top 23 bits.
     bad = 0;
     unsigned nans = 0;
     for (const uint32_t frac : {0x400000u, 0x000001u, 0x7FFFFFu, 0x3FFFFFu, 0x400001u, 0x155555u, 0x600000u}) {
@@ -1161,7 +1205,8 @@ void test_fp_single_mode() {
             // A double NaN with payload below the float's: rounded, the top 23 bits, quiet.
             for (const uint64_t low : {0x1ull, 0x1FFFFFFFull, 0x10000000ull}) {
                 const double wide = fp::from_bits(fp::bits(dx) | low);
-                bad += fp::fbits(fp::to_f(fp::single(wide))) != (fp::fbits(x) | 0x400000u);
+                bad += fp::fbits(fp::single_to_f(wide)) != (fp::fbits(x) | 0x400000u);
+                bad += fp::fbits(fp::single_to_f(wide)) != fp::fbits(fp::to_f(fp::single(wide)));
             }
         }
     }
@@ -1179,6 +1224,31 @@ void test_fp_single_mode() {
     const Lifted leaf = fn({0xC0230000u, 0xC0430004u, 0xEC2100B2u, 0xD0230008u, 0x4E800020u});
     CHECK(leaf.ok && leaf.code.contains("float f1 = 0.0f;") && leaf.code.contains("fp::mul_s(f1, f2)") && !leaf.code.contains("_d(c)"));
     CHECK(leaf.code.contains("c.ps0[1] = fp::to_d(f1); c.ps0[2] = fp::to_d(f2);") && leaf.code.contains("c.ps1[2] = fp::to_d(p2);"));
+    // mtspr GQR3,r4; psq_l f1,0(r3),0,3; psq_st f1,8(r3),0,3; blr: the GQR in a local, read on
+    // entry, written through to the Cpu and the local, and passed to both.
+    const Lifted gqr = fn({0x7C93E3A6u, 0xE0233000u, 0xF0233008u, 0x4E800020u});
+    CHECK(gqr.ok && gqr.code.contains("uint32_t gqr3 = c.gqr[3];") && gqr.code.contains("c.gqr[3] = r4; gqr3 = r4;"));
+    CHECK(gqr.code.contains("psq_load_v(m, ea, 3, gqr3, false, q1);") && gqr.code.contains("psq_store_v(m, ea, 3, gqr3, false, q1);"));
+    // mtspr GQR3,r4; blr (a setter): written to the Cpu, and no local that nothing reads.
+    const Lifted setter = fn({0x7C93E3A6u, 0x4E800020u});
+    CHECK(setter.ok && setter.code.contains("c.gqr[3] = r4;") && !setter.code.contains("gqr3"));
+    // lwz r3,8(r1); stw r3,12(r1); lwz r5,-16(r1); lwz r4,0(r3); lwzx r6,r1,r4; blr: the stack's
+    // accesses go without the slow range's test; through any other register, or indexed, with it.
+    const Lifted stack = fn({0x80610008u, 0x9061000Cu, 0x80A1FFF0u, 0x80830000u, 0x7CC1202Eu, 0x4E800020u});
+    CHECK(stack.ok && stack.code.contains("r3 = read32_stack(m, r1 + 8u);") && stack.code.contains("write32_stack(m, r1 + 12u, r3);"));
+    CHECK(stack.code.contains("r5 = read32_stack(m, r1 - 16u);") && stack.code.contains("r4 = read32(m, r3") &&
+          stack.code.contains("r6 = read32(m, r1 + r4);"));
+    // lwz r3,-100(r13); stw r3,4(r13); lwz r4,8(r2); lwz r5,8(r20); blr: the small data bases' too,
+    // and not a register whose name starts the same.
+    const Lifted sda = fn({0x806DFF9Cu, 0x906D0004u, 0x80820008u, 0x80B40008u, 0x4E800020u});
+    CHECK(sda.ok && sda.code.contains("r3 = read32_stack(m, r13 - 100u);") && sda.code.contains("write32_stack(m, r13 + 4u, r3);"));
+    CHECK(sda.code.contains("r4 = read32_stack(m, r2 + 8u);") && sda.code.contains("r5 = read32(m, r20 + 8u);"));
+    // stwu r1,-288(r1); stfd f31,272(r1); psq_st f31,280(r1),0,0; stmw r29,20(r1); lfd f31,272(r1); blr:
+    // a prologue's saves, the address named first, go the stack's way too.
+    const Lifted saves = fn({0x9421FEE0u, 0xDBE10110u, 0xF3E10118u, 0xBFA10014u, 0xCBE10110u, 0x4E800020u});
+    CHECK(saves.ok && saves.code.contains("ea = r1 - 288u; write32_stack(m, ea, r1);") && saves.code.contains("ea = r1 + 272u; write64_stack(m, ea,"));
+    CHECK(saves.code.contains("ea = r1 + 280u; psq_store_stack(m, ea,") || saves.code.contains("ea = r1 + 280u; psq_store_s_stack(m, ea,"));
+    CHECK(saves.code.contains("if (is_slow_stack(ea, 12u))") && saves.code.contains("read64_stack(m, ea)") && !saves.code.contains("write32(c, ea"));
     // Paired-single work keeps each FPR as one vector (cpu.hpp, ps::V): psq_l f1,0(r3),0,3;
     // psq_l f2,8(r3),0,3; ps_madd f3,f1,f2,f1; ps_merge10 f4,f3,f1; ps_nmsub f5,f1,f2,f3;
     // ps_muls1 f6,f1,f2; fadds f7,f1,f2; fneg f4,f4; psq_st f3,0(r4),0,3; blr.
@@ -1186,10 +1256,10 @@ void test_fp_single_mode() {
                                                           0x10C1009Au, 0xECE1102Au, 0xFC802050u, 0xF0643000u, 0x4E800020u};
     const Lifted paired = fn(paired_words);
     CHECK(paired.ok && paired.code.contains("ps::V q1 = ps::zero();") && !paired.code.contains("float f1"));
-    CHECK(paired.code.contains("psq_load_v(m, ea, 3, false, q1);") && paired.code.contains("q3 = ps::madd(q1, q2, q1, false);"));
+    CHECK(paired.code.contains("psq_load_v(m, ea, 3, gqr3, false, q1);") && paired.code.contains("q3 = ps::madd(q1, q2, q1, false);"));
     CHECK(paired.code.contains("q4 = ps::merge10(q3, q1);") && paired.code.contains("q5 = ps::neg_unless_nan(ps::madd(q1, q2, q3, true));"));
     CHECK(paired.code.contains("q6 = ps::mul(q1, ps::dup_hi(q2));") && paired.code.contains("q7 = ps::splat(fp::add_s(ps::lo(q1), ps::lo(q2)));"));
-    CHECK(paired.code.contains("q4 = ps::set_lo(q4, fp::neg_s(ps::lo(q4)));") && paired.code.contains("psq_store_v(m, ea, 3, false, q3);"));
+    CHECK(paired.code.contains("q4 = ps::set_lo(q4, fp::neg_s(ps::lo(q4)));") && paired.code.contains("psq_store_v(m, ea, 3, gqr3, false, q3);"));
     CHECK(paired.code.contains("c.ps0[3] = fp::to_d(ps::lo(q3)); ") && paired.code.contains("c.ps1[7] = fp::to_d(ps::hi(q7)); "));
     // As two floats each where asked (qilin lift --no-ps-vectors, to measure against).
     LiftInput two;
@@ -1197,7 +1267,7 @@ void test_fp_single_mode() {
     for (uint32_t a = two.start; uint32_t w : paired_words) two.insns.emplace_back(a, ppc::decode(w)), a += 4;
     two.paired_vectors = false;
     const Lifted floats = lift(two);
-    CHECK(floats.ok && floats.code.contains("float f1 = 0.0f;") && floats.code.contains("psq_load_s(m, ea, 3, false, f1, p1);"));
+    CHECK(floats.ok && floats.code.contains("float f1 = 0.0f;") && floats.code.contains("psq_load_s(m, ea, 3, gqr3, false, f1, p1);"));
     CHECK(floats.code.contains("const float t0 = fp::madd_s(f1, f2, f1, false); const float t1 = fp::madd_s(p1, p2, p1, false);"));
     // Halves read first are fetched into the vector's lanes: ps_add f1,f1,f2; blr.
     const Lifted fetched = fn({0x1021102Au, 0x4E800020u});
@@ -1245,9 +1315,9 @@ void test_fp_single_mode() {
     const Lifted saved = with_calls({0xDBE10008u, 0xC3E30000u, 0x48000101u, 0xEC3FF82Au, 0xCBE10008u, 0x4E800020u});
     CHECK(saved.ok && saved.code.contains("static void fn_80003000_d(Cpu& c, unsigned resume)"));
     CHECK(saved.code.contains("switch (resume) { case 1: goto R_1; default: break; }") && saved.code.contains("R_1:\n"));
-    CHECK(saved.code.contains("write64(m, ea, fp::bits(c.ps0[31]));"));
+    CHECK(saved.code.contains("write64_stack(m, ea, fp::bits(c.ps0[31]));"));
     CHECK(saved.code.contains("if (!(int(fp::to_f_exact(c.ps0[31], f31)))) [[unlikely]] { ") && saved.code.contains("fn_80003000_d(c, 1); return; }"));
-    CHECK(saved.code.contains("c.ps0[31] = fp::from_bits(read64(m, ea));"));
+    CHECK(saved.code.contains("c.ps0[31] = fp::from_bits(read64_stack(m, ea));"));
     CHECK(saved.code.contains("c.ps0[1] = fp::to_d(f1); c.ps1[1] = fp::to_d(p1);  return;") && !saved.code.contains("written"));
     // stfs f1,0(r3); lfs f2,4(r3); fadds f2,f2,f2; stfs f2,8(r3); blr: f1 is stored as the register
     // stands (the Cpu's: a prologue's save is the same), so nothing checks it on entry.
@@ -1259,7 +1329,7 @@ void test_fp_single_mode() {
     // helpers, the rest is floats, and the way out doesn't write f0 back over it.
     const Lifted rsqrt = fn({0xC0230000u, 0xFC000834u, 0xEC400032u, 0xD0430004u, 0x4E800020u});
     CHECK(rsqrt.ok && rsqrt.code.contains("float f1") && rsqrt.code.contains("c.ps0[0] = fp::estimate_rsqrt(fp::to_d(f1));"));
-    CHECK(rsqrt.code.contains("const float t = fp::to_f(fp::single(fp::mul(c.ps0[0], fp::round25(c.ps0[0])))); f2 = t; p2 = t;"));
+    CHECK(rsqrt.code.contains("const float t = fp::single_to_f(fp::mul(c.ps0[0], fp::round25(c.ps0[0]))); f2 = t; p2 = t;"));
     CHECK(!rsqrt.code.contains("c.ps0[0] = fp::to_d(f0)") && !rsqrt.code.contains("_d(c)"));
     // lfs f1,0(r3); fctiwz f2,f1; fres f4,f2; stfs f4,4(r3); blr: fres of a double in the Cpu (here
     // always a NaN). Its estimate goes to floats where a float holds it; where it doesn't (a NaN
@@ -1272,7 +1342,7 @@ void test_fp_single_mode() {
     // lfs f1,0(r3); lfd f0,8(r3); fmuls f1,f1,f0; stfs f1,0(r3); blr: a double constant, read from the Cpu.
     const Lifted constant = fn({0xC0230000u, 0xC8030008u, 0xEC210032u, 0xD0230000u, 0x4E800020u});
     CHECK(constant.ok && constant.code.contains("c.ps0[0] = fp::from_bits(read64(m, ea));"));
-    CHECK(constant.code.contains("fp::to_f(fp::single(fp::mul(fp::to_d(f1), fp::round25(c.ps0[0]))))"));
+    CHECK(constant.code.contains("fp::single_to_f(fp::mul(fp::to_d(f1), fp::round25(c.ps0[0])))"));
     // cmpwi r3,0; beq +8; lfd f1,0(r4); fadds f2,f1,f1; blr: f1 a double on one path and the
     // caller's (a float) on the other: no single mode.
     CHECK(!fn({0x2C030000u, 0x41820008u, 0xC8240000u, 0xEC41082Au, 0x4E800020u}).code.contains("float"));
@@ -1627,7 +1697,7 @@ void test_psq_single_mode() {
                 for (uint32_t k = 0; k < 8; ++k) c.mem[at + k] = static_cast<uint8_t>(rnd() >> 13);
                 // Loads: the double helper's values, from the same bytes.
                 float s0 = -7.0f, s1 = -7.0f;
-                qilin::rt::psq_load_s(m, ea, 3, w, s0, s1);
+                qilin::rt::psq_load_s(m, ea, 3, c.gqr[3], w, s0, s1);
                 double d0, d1;
                 qilin::rt::psq_load_quantized(c, at, 3, w, d0, d1);
                 bad += !same(s0, d0) || !same(s1, d1);
@@ -1636,7 +1706,7 @@ void test_psq_single_mode() {
                 const float sv[] = {fp::ffrom(rnd()), static_cast<float>(static_cast<int32_t>(rnd()) >> (rnd() % 31)) / 4.0f,
                                     std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity(), -0.0f};
                 const float v0 = sv[rnd() % 5], v1 = sv[rnd() % 5];
-                qilin::rt::psq_store_s(m, ea, 3, w, v0, w ? 0.0f : v1);
+                qilin::rt::psq_store_s(m, ea, 3, c.gqr[3], w, v0, w ? 0.0f : v1);
                 uint8_t got[8];
                 std::memcpy(got, c.mem + at, 8);
                 qilin::rt::psq_store_quantized(c, at, 3, w, fp::to_d(v0), w ? 0.0 : fp::to_d(v1));
@@ -1678,6 +1748,76 @@ void test_poll_loops() {
     CHECK(!loop({0x800DC7B8, 0x4200FFF8}));
 }
 
+// The int-to-float idiom (lift.cpp, find_forwards): lfd of a stack slot whose words stw has
+// just stored takes the double from the stored values, and only where nothing can come between.
+// (qilin_seqtest runs such sequences, with stores, branches and register changes mixed in,
+// against the reference interpreter.)
+void test_int_to_float() {
+    auto fn = [](std::initializer_list<uint32_t> words) {
+        LiftInput in;
+        in.start = 0x80003000;
+        uint32_t a = in.start;
+        for (uint32_t w : words) in.insns.emplace_back(a, ppc::decode(w)), a += 4;
+        in.is_function = [](uint32_t) { return true; };
+        return lift(in);
+    };
+    constexpr uint32_t kLis = 0x3C004330u, kXoris = 0x6C638000u, kStwLo = 0x9061000Cu, kStwHi = 0x90010008u, kLfd = 0xC8210008u;
+    constexpr uint32_t kFsub = 0xFC211028u, kFsubs = 0xEC211028u, kBlr = 0x4E800020u;
+    const std::string kForwarded = "f1 = fp::from_bits((uint64_t{stk0} << 32) | stk1);";
+    // lis r0,0x4330; xoris r3,r3,0x8000; stw r3,12(r1); stw r0,8(r1); lfd f1,8(r1); fsub f1,f1,f2; blr:
+    // the stores stay, each value kept, the load goes.
+    const Lifted plain = fn({kLis, kXoris, kStwLo, kStwHi, kLfd, kFsub, kBlr});
+    CHECK(plain.ok && plain.code.contains("write32_stack(m, r1 + 12u, r3); stk1 = r3;") && plain.code.contains("write32_stack(m, r1 + 8u, r0); stk0 = r0;"));
+    CHECK(plain.code.contains(kForwarded) && !plain.code.contains("read64") && plain.code.contains("uint32_t stk1 = 0;"));
+    // The register stored changes after its stw (lis r0; stw r0,8(r1); xoris r0,r3,0x8000; stw r0,12(r1)):
+    // the kept value is the one stored.
+    const Lifted reused = fn({kLis, kStwHi, 0x6C608000u, 0x9001000Cu, kLfd, kFsub, kBlr});
+    CHECK(reused.ok && reused.code.contains("write32_stack(m, r1 + 8u, r0); stk0 = r0;") && reused.code.contains("write32_stack(m, r1 + 12u, r0); stk1 = r0;"));
+    CHECK(reused.code.contains(kForwarded));
+    // The slot's words in the other order, the slot not 8-aligned, and any high word:
+    // stw r0,4(r1); stw r3,8(r1); lfd f1,4(r1).
+    const Lifted odd = fn({0x90610008u, 0x90010004u, 0xC8210004u, kFsub, kBlr});
+    CHECK(odd.ok && odd.code.contains(kForwarded) && odd.code.contains("stk0 = r0;") && odd.code.contains("stk1 = r3;"));
+    // Other stores next to the slot, and loads, between: stw r4,16(r1); stw r4,4(r1); lwz r5,8(r1).
+    const Lifted near = fn({kStwLo, 0x90810010u, kStwHi, 0x90810004u, 0x80A10008u, kLfd, kFsub, kBlr});
+    CHECK(near.ok && near.code.contains(kForwarded));
+    // A word stored twice: the later store's value.
+    const Lifted twice = fn({0x9081000Cu, kStwHi, kStwLo, kLfd, kFsub, kBlr});
+    CHECK(twice.ok && twice.code.contains(kForwarded) && twice.code.contains("write32_stack(m, r1 + 12u, r3); stk1 = r3;") &&
+          !twice.code.contains("r4); stk"));
+    // Single mode (lfs f2,0(r4) first; fsubs on the loaded double): the double goes to the Cpu's
+    // register as lfd's would.
+    const Lifted single = fn({0xC0440000u, kLis, kXoris, kStwLo, kStwHi, kLfd, kFsubs, kBlr});
+    CHECK(single.ok && single.code.contains("c.ps0[1] = fp::from_bits((uint64_t{stk0} << 32) | stk1);") && !single.code.contains("read64") &&
+          single.code.contains("float f1"));
+    // Where something can come between, a word is read from memory at the lfd as a word of its
+    // own (or, with neither word kept, the slot as before); where nothing can, it's the kept one.
+    enum Words { kNone, kBoth, kHighRead, kLowRead, kOther };
+    auto words = [&](std::initializer_list<uint32_t> program) {
+        const Lifted l = fn(program);
+        if (!l.ok) return kOther;
+        if (l.code.contains(kForwarded)) return kBoth;
+        if (l.code.contains("f1 = fp::from_bits((uint64_t{read32_stack(m, r1 + 8u)} << 32) | stk0);")) return kHighRead;
+        if (l.code.contains("f1 = fp::from_bits((uint64_t{stk0} << 32) | read32_stack(m, r1 + 12u));")) return kLowRead;
+        return l.code.contains("f1 = fp::from_bits(read64_stack(m, r1 + 8u));") && !l.code.contains("stk") ? kNone : kOther;
+    };
+    CHECK(words({kStwLo, kStwHi, 0x9881000Du, kLfd, kFsub, kBlr}) == kNone);                 // stb r4,13(r1): into the slot
+    CHECK(words({kStwLo, kStwHi, 0xD8410008u, kLfd, kFsub, kBlr}) == kNone);                 // stfd f2,8(r1): over it
+    CHECK(words({kStwLo, kStwHi, 0xB0810006u, kLfd, kFsub, kBlr}) == kBoth);                 // sth r4,6(r1): next to it
+    CHECK(words({kStwLo, 0xB081000Eu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // sth r4,14(r1) into the low word
+    CHECK(words({kStwLo, kStwHi, 0x90850000u, kLfd, kFsub, kBlr}) == kNone);                 // stw r4,0(r5): may be the slot
+    CHECK(words({kStwLo, 0x90850000u, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // ... before the high word's stw
+    CHECK(words({kStwLo, kStwHi, 0x38210000u, kLfd, kFsub, kBlr}) == kNone);                 // addi r1,r1,0: r1 written
+    CHECK(words({kStwLo, kStwHi, 0x48000101u, kLfd, kFsub, kBlr}) == kNone);                 // bl: a call
+    CHECK(words({kStwLo, kLfd, kFsub, kBlr}) == kHighRead);                                  // the low word alone
+    CHECK(words({kStwLo, 0x90610008u, kLfd, kFsub, kBlr}) == kBoth);                         // both words from r3
+    CHECK(words({0x2C050000u, 0x41820008u, kStwLo, kStwHi, kLfd, kFsub, kBlr}) == kLowRead); // cmpwi r5,0; beq to the second stw
+    CHECK(words({0x2C050000u, 0x4182000Cu, kStwLo, kStwHi, kLfd, kFsub, kBlr}) == kNone);    // ... or to the lfd
+    CHECK(words({0x2C050000u, 0x41820008u, 0x60000000u, kStwLo, kStwHi, kLfd, kFsub, kBlr}) == kBoth);  // ... or to the first stw
+    CHECK(words({kStwLo, 0x7C0004ACu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // sync
+    CHECK(words({kStwLo, 0x7C0B1FECu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // dcbz r11,r3
+}
+
 int main() {
     test_sha256();
     test_native_memory();
@@ -1693,6 +1833,7 @@ int main() {
     test_fp_single_mode();
     test_poll_loops();
     test_psq_single_mode();
+    test_int_to_float();
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
         return 1;

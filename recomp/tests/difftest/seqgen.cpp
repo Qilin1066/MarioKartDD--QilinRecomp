@@ -5,8 +5,9 @@
 // instruction's wiring but none of what the lifter does across instructions: the
 // registers kept in locals and written back only where dirty, a call's write-backs cut
 // down to what the callee may touch (RegSet), single mode's floats with their "written"
-// flags and the double version taking over after a call, CTR loops and their safe
-// points. Each case here is a small program (as Billy Hatcher QilinRecomp's test): a
+// flags and the double version taking over after a call, the stack's plain accesses,
+// the GQR locals, CTR loops and their safe points. Each case here is a small program
+// (as Billy Hatcher QilinRecomp's test): a
 // caller of random slice instructions with forward branches, conditional returns, a CTR
 // loop and calls (or a tail call) to a callee of random instructions, lifted as the
 // lifter lifts a game's functions, and run against the reference interpreter.
