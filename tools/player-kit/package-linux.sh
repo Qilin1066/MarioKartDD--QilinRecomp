@@ -59,6 +59,7 @@ cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher m
 cmake --install "$build" --component "$game" --prefix "$pkg"
 
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"
+cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
 chmod 755 "$pkg/Play $TITLE" "$pkg/kit/qilin" "$pkg/kit/qilin-disc" "$pkg/kit/qilin-dsp"
 
 # zig, without the C libraries and headers of systems it won't compile for

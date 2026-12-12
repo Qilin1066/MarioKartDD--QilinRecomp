@@ -1,0 +1,114 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Mario Kart: Double Dash!!",
+  "repo": "Qilin1066/MarioKartDD--QilinRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Mario Kart: Double Dash!! (GM4E01, revision 0) — USA",
+      "help": "Select your GameCube disc image. Keep it for play and updates.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "gcm",
+            "ciso"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "GM4E01"
+        ]
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "Play Double Dash.exe",
+      "Play Double Dash",
+      "Double Dash.app"
+    ],
+    "args": [
+      "--recomplauncher-play",
+      "--save-env=MKDD_SAVE_DIR"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "Play Double Dash.exe",
+      "Play Double Dash",
+      "Double Dash.app"
+    ],
+    "args": [
+      "--recomplauncher-prepare",
+      "--save-env=MKDD_SAVE_DIR",
+      "--disc=game:{input:game}"
+    ],
+    "label": "Build the recomp from your game files",
+    "done": [
+      "{data}/work/built-with.txt",
+      "{data}/launcher-disc.txt"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/mkdd.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "in": "main",
+      "defaults": {
+        "display/fullscreen": "false"
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display/fullscreen": "false"
+          }
+        },
+        {
+          "label": "Fullscreen",
+          "set": {
+            "display/fullscreen": "true"
+          }
+        }
+      ]
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "in": "main",
+      "slider": {
+        "key": "sound/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    }
+  ],
+  "saves": [
+    "{data}/card-a",
+    "{data}/card-b"
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{data}"
+      }
+    ]
+  }
+}
