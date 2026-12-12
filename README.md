@@ -31,6 +31,8 @@ A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 200
 - **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
 - **Platforms:** Windows, Linux on x86-64 and ARM64 (Raspberry Pi 4 and 5 included), macOS on Apple silicon and Intel, and iPad or iPhone through the Mac download.
 
+In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
+
 ## Status
 
 The game plays from the disc through the opening movie, the title and every menu into races, a whole cup, time trials with ghosts, split screen and battle, with sound and memory cards. Besides play, the project checks itself with runs without a window (`--headless`) or drawing without one (`--offscreen`), with input played by a script (`docs/input.md`, "Runs without a player"), read from logs, frame dumps and sound dumps.
@@ -156,7 +158,7 @@ The console's reset button has no key by default (a stray press loses the race b
 The menu has three pages, as in the author's other recompilations.
 
 - **Controls:** which controller plays which port, rumble for each, every control's inputs (keys, a pad's buttons, sticks and triggers, the mouse), the console's reset button, the sticks' dead zone, where the triggers click, rumble strength.
-- **Display:** full screen and on which display; the picture's size (whole multiples, fit, fill); render resolution (following the window, or 1x to 8x of 640x480); MSAA and SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; AMD FSR 3 (native, quality, balanced, performance) and its frame generation; a plain or CRT look; vsync and low latency; presets; anisotropic filtering; texture LOD bias; true colour; the graphics device; frame times; texture packs (below).
+- **Display:** full screen and on which display; the picture's size (whole multiples, fit, fill); render resolution (following the window, or 1x to 8x of 640x480); MSAA and SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; AMD FSR 3 (native, quality, balanced, performance) and its frame generation; a plain or CRT look; vsync and low latency; anisotropic filtering; texture LOD bias; the graphics device; frame times; texture packs (below). 24-bit colour is enabled by default.
 - **Game:** volume, sound output (stereo, or 5.1 decoded from the game's Dolby Surround) and device; the console's own settings (sound, progressive scan, whether a component cable is plugged in); previous saves.
 
 Two groups of options go beyond the console: a picture wider than 4:3 (aspect ratio, HUD placement; `docs/enhancements.md`) and frame rates above the game's own 59.94, which are pictures drawn between its frames (`docs/graphics.md`, `docs/runtime.md`).
