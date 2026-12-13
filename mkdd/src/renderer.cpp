@@ -1750,7 +1750,8 @@ struct Renderer::Impl {
         if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0)
             return {keys_written, false};
         std::vector<char> data(size);
-        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data()) != VK_SUCCESS)
+        const VkResult result = vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data());
+        if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || size == 0 || size > data.size())
             return {keys_written, false};
         return {keys_written, host::cache_file::write(cache_path, {data.data(), size})};
     }

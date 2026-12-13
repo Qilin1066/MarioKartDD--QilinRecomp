@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <utility>
 
 #include "input_map.hpp"
 #include "qilin/host/analog.hpp"
@@ -131,7 +132,11 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         uint16_t bit;
     } kNames[] = {{"A", kGcA}, {"B", kGcB}, {"X", kGcX}, {"Y", kGcY}, {"Z", kGcZ}, {"L", kGcL}, {"R", kGcR}, {"Start", kGcStart},
                   {"Up", kGcUp}, {"Down", kGcDown}, {"Left", kGcLeft}, {"Right", kGcRight}};
-    out.clear();
+    if (text.contains('\0')) {
+        error = "input script contains an embedded NUL";
+        return false;
+    }
+    std::vector<ScriptStep> parsed;
     size_t at = 0;
     while (at < text.size()) {
         const size_t end = std::min(text.find(',', at), text.size());
@@ -189,15 +194,16 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         } else {
             return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n or Reset");
         }
-        out.push_back(step);
+        parsed.push_back(step);
     }
+    out = std::move(parsed);
     error.clear();
     return true;
 }
 
 void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad) {
     for (const ScriptStep& s : script) {
-        if (now < s.at || now >= s.at + s.duration) continue;
+        if (!(now >= s.at && now < s.at + s.duration)) continue;
         pad.buttons |= s.buttons;
         if (s.buttons & kGcL) pad.l = 255;
         if (s.buttons & kGcR) pad.r = 255;
