@@ -423,16 +423,10 @@ void Menu::take_capture_frame() {
 void Menu::finish_capture() {
     frames_wanted_ = 0;
     std::fflush(nullptr);  // the log, as far as it has got
-    char stamp[32] = "unknown";
-    const std::time_t now = std::time(nullptr);
-    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
     const std::filesystem::path dir = folder_ / "captures";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    // A second capture within the same second gets a name of its own instead of replacing the first.
-    const std::string base = std::string("capture-") + stamp;
-    std::string name = base;
-    for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = base + "-" + std::to_string(n);
+    const std::string name = qilin::host::capture_archive_name();
     const std::filesystem::path file = dir / (name + ".tar");
     host::TarWriter tar(file);
     for (size_t i = 0; i < frames_.size(); ++i)
