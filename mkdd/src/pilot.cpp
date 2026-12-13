@@ -30,10 +30,15 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "input_map.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace mkdd {
@@ -44,13 +49,15 @@ constexpr uint32_t kRaceManager = 0x803CB7E8u, kKartCtrl = 0x803CC588u, kBodies 
 constexpr uint32_t kRaceCourse = 0x803CB6A8u;  // GameAudio::Parameters::sRaceCourse: the race's ECourseID
 
 bool kart_position(uint32_t kart, float& x, float& z) {
+    constexpr uint32_t first = 0x80000000u, end = 0x81800000u;
     const uint32_t ctrl = rt::peek32(kKartCtrl);
-    if (rt::peek32(kRaceManager) == 0 || ctrl < 0x80000000u || ctrl >= 0x81800000u) return false;
-    const uint32_t body = rt::peek32(ctrl + kBodies + 4 * kart);
-    if (body < 0x80000000u || body >= 0x81800000u) return false;
+    const uint64_t slot = uint64_t{ctrl} + kBodies + 4 * uint64_t{kart};
+    if (rt::peek32(kRaceManager) == 0 || ctrl < first || slot + 4 > end) return false;
+    const uint32_t body = rt::peek32(static_cast<uint32_t>(slot));
+    if (body < first || body > end - kBodyPosition - 12) return false;
     const auto f = [](uint32_t a) { return std::bit_cast<float>(rt::peek32(a)); };
     x = f(body + kBodyPosition), z = f(body + kBodyPosition + 8);
-    return true;
+    return std::isfinite(x) && std::isfinite(z);
 }
 }  // namespace
 
@@ -67,7 +74,7 @@ struct Step {
 bool holds(const Step& s, uint32_t frames) {
     if (s.path.empty()) return frames >= s.wait * 60.0;
     uint32_t a = s.path[0];
-    const auto in_memory = [](uint32_t x) { return x >= 0x80000000u && x < 0x81800000u - 4; };
+    const auto in_memory = [](uint32_t x) { return x >= 0x80000000u && x <= 0x81800000u - 4; };
     if (!in_memory(a)) return false;
     for (size_t i = 1; i < s.path.size(); ++i) {
         a = rt::peek32(a) + s.path[i];
@@ -83,29 +90,35 @@ std::vector<Step> parse_steps(std::string text) {
         text = semi == std::string::npos ? "" : text.substr(semi + 1);
         if (item.empty()) continue;
         const auto bad = [&](const char* why) { rt::fatal(nullptr, "MKDD_PILOT_STEPS: \"%s\": %s", item.c_str(), why); };
+        const std::string_view expression(item);
         Step step;
         step.text = item;
-        const char* at = item.c_str();
-        if (*at == '+') {
-            char* rest = nullptr;
-            step.wait = std::strtod(at + 1, &rest);
-            if (rest == at + 1 || *rest != ':') bad("expected +seconds:presses");
-            at = rest + 1;
+        const size_t colon = expression.find(':');
+        if (expression.starts_with('+')) {
+            if (colon == expression.npos) bad("expected +seconds:presses");
+            const auto wait = rt::parse_finite_real(expression.substr(1, colon - 1));
+            if (!wait || *wait < 0.0) bad("expected nonnegative seconds");
+            step.wait = *wait;
+        } else {
+            const size_t condition = expression.find_first_of("=!");
+            if (condition == expression.npos || colon == expression.npos || condition >= colon)
+                bad("expected address[>offset...]=value:presses, in hexadecimal");
+            std::string_view path = expression.substr(0, condition);
+            for (;;) {
+                const size_t next = path.find('>');
+                const auto part = path.substr(0, next);
+                const auto value = step.path.empty() ? rt::parse_integer<uint32_t>(part, 16) : rt::parse_hex_offset(part);
+                if (!value) bad("expected an address or offset in hexadecimal");
+                step.path.push_back(*value);
+                if (next == path.npos) break;
+                path.remove_prefix(next + 1);
+            }
+            const auto value = rt::parse_hex_offset(expression.substr(condition + 1, colon - condition - 1));
+            if (!value) bad("expected a hexadecimal value, then : and the presses");
+            step.differs = expression[condition] == '!';
+            step.value = *value;
         }
-        while (step.wait == 0) {
-            char* rest = nullptr;
-            step.path.push_back(static_cast<uint32_t>(std::strtoul(at, &rest, 16)));
-            if (rest == at) bad("expected address[>offset...]=value:presses, in hexadecimal");
-            at = rest + 1;
-            if (*rest == '>') continue;
-            if (*rest != '=' && *rest != '!') bad("expected = or ! and a value");
-            step.differs = *rest == '!';
-            step.value = static_cast<uint32_t>(std::strtoul(at, &rest, 16));
-            if (rest == at || *rest != ':') bad("expected a value, then : and the presses");
-            at = rest + 1;
-            break;
-        }
-        std::string presses = at;
+        std::string presses(expression.substr(colon + 1));
         if (!presses.empty() && (presses.back() == '*' || presses.back() == '~')) step.mode = presses.back(), presses.pop_back();
         if (presses != "-") {
             std::string script, error;
@@ -140,10 +153,10 @@ bool pilot_pad(GcPad& pad) {
         ++next;
         frames = 0;
     }
+    const double t = frames++ / 60.0 - 0.5;
     if (next == 0) return true;
     const Step& s = steps[next - 1];
     g_driving = s.mode == '~';
-    const double t = frames++ / 60.0 - 0.5;
     if (s.presses.empty() || t < 0) return true;
     const double last = s.presses.back().at;
     if (t < last || !s.mode) {
@@ -156,16 +169,18 @@ bool pilot_pad(GcPad& pad) {
 }
 
 void pilot_frame() {
-    static const char* spec = std::getenv("MKDD_PILOT_RECORD");
-    if (!spec) return;
+    static const std::string spec = qilin::utf8_path(rt::environment_path("MKDD_PILOT_RECORD"));
+    if (spec.empty()) return;
     static uint32_t kart = 0, frame = 0;
     static FILE* out = [] {
         std::string name = spec;
         if (const size_t colon = name.rfind(':'); colon != std::string::npos && colon > 1 && name.find_first_not_of("0123456789", colon + 1) == std::string::npos) {
-            kart = static_cast<uint32_t>(std::atoi(name.c_str() + colon + 1));
+            const auto index = rt::parse_integer<uint32_t>(std::string_view(name).substr(colon + 1));
+            if (!index) rt::fatal(nullptr, "MKDD_PILOT_RECORD: invalid kart index in %s", name.c_str());
+            kart = *index;
             name.resize(colon);
         }
-        FILE* f = std::fopen(name.c_str(), "w");
+        FILE* f = rt::open_file(qilin::native_path(name), "w");
         if (!f) rt::fatal(nullptr, "MKDD_PILOT_RECORD: can't write %s", name.c_str());
         return f;
     }();
@@ -180,8 +195,8 @@ void pilot_frame() {
 }
 // The first port's stick, if the pilot has it: set in the status PADRead has just written.
 void pilot_status(uint32_t status) {
-    static const char* name = std::getenv("MKDD_PILOT");
-    if (!name) return;
+    static const std::string name = qilin::utf8_path(rt::environment_path("MKDD_PILOT"));
+    if (name.empty()) return;
     struct Point {
         float x, z;
     };
@@ -198,14 +213,37 @@ void pilot_status(uint32_t status) {
             const std::string one = names.substr(0, comma);
             names = comma == std::string::npos ? "" : names.substr(comma + 1);
             if (one == "follow") continue;  // (no file: follow kart 1 on every course)
-            Path out;
-            FILE* f = std::fopen(one.c_str(), "r");
+            std::ifstream f(qilin::native_path(one), std::ios::binary);
             if (!f) rt::fatal(nullptr, "MKDD_PILOT: can't read %s", one.c_str());
-            if (std::fscanf(f, " # course %x", &out.course) != 1) out.course = 0, std::rewind(f);
-            for (Point p; std::fscanf(f, "%f %f", &p.x, &p.z) == 2;) out.points.push_back(p);
-            std::fclose(f);
-            if (out.points.size() < 8) rt::fatal(nullptr, "MKDD_PILOT: %s holds no path", one.c_str());
-            all.push_back(std::move(out));
+            const size_t start = all.size();
+            Path out;
+            const auto save_path = [&] {
+                if (out.points.size() >= 8) all.push_back(std::move(out));
+                out = {};
+            };
+            std::string line;
+            for (size_t n = 1; std::getline(f, line); ++n) {
+                const std::string_view text = rt::trim_number(line);
+                if (text.empty()) continue;
+                constexpr std::string_view header = "# course ", recorded = "# race course ";
+                if (text.starts_with(header) || text.starts_with(recorded)) {
+                    const auto prefix = text.starts_with(header) ? header : recorded;
+                    const auto course = rt::parse_integer<uint32_t>(text.substr(prefix.size()), 16);
+                    if (!course) rt::fatal(nullptr, "MKDD_PILOT: %s:%zu has an invalid course ID", one.c_str(), n);
+                    save_path();
+                    out.course = *course;
+                } else if (!text.starts_with('#')) {
+                    std::istringstream fields{std::string(text)};
+                    Point p{};
+                    std::string extra;
+                    if (!(fields >> p.x >> p.z) || (fields >> extra) || !std::isfinite(p.x) || !std::isfinite(p.z))
+                        rt::fatal(nullptr, "MKDD_PILOT: %s:%zu needs two finite coordinates", one.c_str(), n);
+                    out.points.push_back(p);
+                }
+            }
+            if (!f.eof() || f.bad()) rt::fatal(nullptr, "MKDD_PILOT: can't finish reading %s", one.c_str());
+            save_path();
+            if (all.size() == start) rt::fatal(nullptr, "MKDD_PILOT: %s holds no complete path", one.c_str());
         }
         return all;
     }();
@@ -218,6 +256,8 @@ void pilot_status(uint32_t status) {
     static float last_x = 0, last_z = 0, heading_x = 0, heading_z = 0;
     static size_t nearest = 0;
     static uint32_t reversing = 0;  // frames left of backing out
+    static float mark_x = 0, mark_z = 0;
+    static uint32_t since_mark = 0;
     static bool racing = false;
     float x, z;
     if (!g_driving || !kart_position(0, x, z)) {
@@ -234,9 +274,12 @@ void pilot_status(uint32_t status) {
         for (size_t c = 0; c < paths.size() && best > 0; ++c)
             for (const Point& p : paths[c].points)
                 if (const float d = (p.x - x) * (p.x - x) + (p.z - z) * (p.z - z); !paths[c].course && d < best) best = d, course = c;
-        if (best > 0 && best < 800.0f * 800.0f) following = false;
+        if (best < 800.0f * 800.0f) following = false;
         trail.clear();
         trail_frames = 0;
+        reversing = since_mark = 0;
+        mark_x = x;
+        mark_z = z;
         rt::log("pilot: a race on course %X: %s", id, following ? "no path for it, following kart 1" : "along a recorded path");
     }
     if (following && trail_frames++ % 10 == 0) {
@@ -266,8 +309,6 @@ void pilot_status(uint32_t status) {
     last_x = x, last_z = z;
     // Stuck (against a wall, in the scenery): hardly moved in a second with A held. Back out for a
     // second and a half with B, then go on.
-    static float mark_x = 0, mark_z = 0;
-    static uint32_t since_mark = 0;
     const uint16_t buttons = rt::peek16(status);
     if (reversing) {
         --reversing;
@@ -285,6 +326,7 @@ void pilot_status(uint32_t status) {
     const float tx = target.x - x, tz = target.z - z;
     if (heading_x == 0 && heading_z == 0) return;  // not moving yet: straight on
     const float angle = std::atan2(heading_x * tz - heading_z * tx, heading_x * tx + heading_z * tz);
+    if (!std::isfinite(angle)) return;
     const long stick = std::lround(std::clamp(sign * angle * 200.0f, -100.0f, 100.0f));
     rt::poke8(status + 2, static_cast<uint8_t>(static_cast<int8_t>(stick)));
 }

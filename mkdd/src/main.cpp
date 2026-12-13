@@ -55,6 +55,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 #include "texture.hpp"
@@ -341,13 +342,21 @@ static int run(int argc, char** argv) {
     // The main loop presents frames: ahead of shader compiles and cache saves.
     mkdd::set_this_thread_priority(mkdd::Priority::high);
     bool headless = false, offscreen = false;
+    const auto scale_override = rt::env_integer<int>("MKDD_SCALE");
     const char* folder = nullptr;
     // --bench-record <file.dff> [times]: time the recorder on a captured frame (gpu.hpp).
     const char* bench_dff = nullptr;
     unsigned bench_times = 200;
     if (argc >= 3 && std::strcmp(argv[1], "--bench-record") == 0) {
         bench_dff = argv[2];
-        if (argc >= 4) bench_times = unsigned(std::max(1, std::atoi(argv[3])));
+        if (argc >= 4) {
+            const auto times = rt::parse_integer<int>(argv[3]);
+            if (!times) {
+                std::fprintf(stderr, "--bench-record: invalid count: %s\n", argv[3]);
+                return 2;
+            }
+            bench_times = static_cast<unsigned>(std::max(1, *times));
+        }
         folder = argv[2];
         argc = 1;  // nothing else to read
     }
@@ -357,7 +366,14 @@ static int run(int argc, char** argv) {
     unsigned render_loops = 1;
     if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0) {
         render_dff = argv[2], render_out = argv[3];
-        if (argc >= 5) render_loops = unsigned(std::max(1, std::atoi(argv[4])));
+        if (argc >= 5) {
+            const auto loops = rt::parse_integer<int>(argv[4]);
+            if (!loops) {
+                std::fprintf(stderr, "--render-dff: invalid count: %s\n", argv[4]);
+                return 2;
+            }
+            render_loops = static_cast<unsigned>(std::max(1, *loops));
+        }
         folder = argv[2];
         argc = 1;
     }
@@ -457,7 +473,7 @@ static int run(int argc, char** argv) {
         o.picture.smooth = false;
         qilin::host::Display display(o);
         unsigned scale = 1;
-        if (const char* e = std::getenv("MKDD_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+        if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
         mkdd::Renderer renderer(display.gpu(), scale, 1);
         renderer.set_true_color(std::getenv("MKDD_TRUE_COLOR") != nullptr);  // (the console's 18 bits unless asked)
         // Shown at its own size, a pixel for a pixel (this game's 608x448, in the middle of the
@@ -477,13 +493,8 @@ static int run(int argc, char** argv) {
         if (shown_w > kReadW || shown_h > kReadH)
             rt::fatal(nullptr, "--render-dff: a %ux%u picture doesn't fit the %ux%u read back", shown_w, shown_h, kReadW, kReadH);
         const std::vector<uint8_t> px = display.read_back();
-        FILE* fp = std::fopen(render_out, "wb");
-        if (!fp) rt::fatal(nullptr, "--render-dff: %s can't be written", render_out);
-        std::fprintf(fp, "P6\n%u %u\n255\n", shown_w, shown_h);
-        const uint32_t x0 = (kReadW - shown_w) / 2, y0 = (kReadH - shown_h) / 2;
-        for (uint32_t y = 0; y < shown_h; ++y)
-            for (uint32_t x = 0; x < shown_w; ++x) std::fwrite(&px[(size_t(y0 + y) * kReadW + x0 + x) * 4], 1, 3, fp);
-        std::fclose(fp);
+        if (!rt::write_ppm(qilin::native_path(render_out), px, kReadW, kReadH, shown_w, shown_h))
+            rt::fatal(nullptr, "--render-dff: %s can't be written", render_out);
         std::fflush(nullptr);
         std::_Exit(0);
     }
@@ -544,7 +555,7 @@ static int run(int argc, char** argv) {
         }
         if (mkdd::enhance::frame_rate_supported()) mkdd::enhance::set_frame_rate(settings.frame_rate, 0);
         else rt::log("frame rate: the game's own (pictures between frames aren't in this build)");
-        if (const char* e = std::getenv("MKDD_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+        if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
         renderer = std::make_unique<mkdd::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
         if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         static mkdd::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
@@ -624,27 +635,25 @@ static int run(int argc, char** argv) {
         if (text && !mkdd::parse_input_script(text, scripts[p], error)) rt::fatal(nullptr, "%s: %s", variable.c_str(), error.c_str());
     }
 
-    const char* dump = offscreen ? std::getenv("MKDD_DUMP") : nullptr;
+    const auto dump = offscreen ? rt::environment_path("MKDD_DUMP") : std::filesystem::path{};
     std::ofstream dump_index;
-    if (dump) {
+    if (!dump.empty()) {
         std::filesystem::create_directories(dump);
-        dump_index.open(std::filesystem::path(dump) / "frames.csv", std::ios::trunc);
+        dump_index.open(dump / "frames.csv", std::ios::trunc);
         if (!dump_index) rt::fatal(nullptr, "cannot write capture frame index");
         dump_index << "file,vi_retrace\n";
     }
-    const char* every_text = std::getenv("MKDD_DUMP_EVERY");
-    const uint64_t every = every_text ? std::max<uint64_t>(1, std::strtoull(every_text, nullptr, 10)) : 60;
+    const uint64_t every = std::max<uint64_t>(1, rt::env_integer<uint64_t>("MKDD_DUMP_EVERY").value_or(60));
     const uint32_t dump_w = 1280, dump_h = 960;  // the offscreen target's size (above)
     const uint32_t dump_burst = [] {  // MKDD_DUMP_BURST=n: see the dump, at the end of the loop
-        const char* t = std::getenv("MKDD_DUMP_BURST");
-        return t ? uint32_t(std::clamp(std::atoi(t), 1, 16)) : 1u;
+        return static_cast<uint32_t>(std::clamp(rt::env_integer<int>("MKDD_DUMP_BURST").value_or(1), 1, 16));
     }();
     // Pictures between frames (interp.hpp): when the newest frame came, what VI shows, and the
     // clock for presents that nothing else paces. MKDD_PRESENT_HZ stands in for a display's
     // refresh where there is none (--offscreen), for tests.
     const double present_hz_override = [] {
-        const char* t = std::getenv("MKDD_PRESENT_HZ");
-        return t ? std::clamp(std::atof(t), 1.0, 1000.0) : 0.0;
+        const auto hz = rt::env_finite_real("MKDD_PRESENT_HZ");
+        return hz ? std::clamp(*hz, 1.0, 1000.0) : 0.0;
     }();
     const auto clock_ns = [] {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -678,8 +687,7 @@ static int run(int argc, char** argv) {
     uint64_t confirm_by = 0;
     bool window_closed = false;                        // (seen by a look at the input between passes)
     const uint64_t input_lead_ns = [] {
-        const char* t = std::getenv("MKDD_INPUT_LEAD_US");
-        return t ? uint64_t(std::max(0, std::atoi(t))) * 1000 : uint64_t{2000} * 1000;
+        return uint64_t(std::max(0, rt::env_integer<int>("MKDD_INPUT_LEAD_US").value_or(2000))) * 1000;
     }();
     std::vector<uint8_t> rgba;
     if (display) start_watchdog();
@@ -857,8 +865,7 @@ static int run(int argc, char** argv) {
         // MKDD_SPECIALIZE_FROM=<seconds of game time>: the ubershader until
         // then (for comparing the two on the same scene).
         static const double specialize_from = [] {
-            const char* t = std::getenv("MKDD_SPECIALIZE_FROM");
-            return t ? std::atof(t) : -1.0;
+            return rt::env_finite_real("MKDD_SPECIALIZE_FROM").value_or(-1.0);
         }();
         if (specialize_from >= 0) renderer->set_specialization(mkdd::frame_count() / 60.0 >= specialize_from);
         // The frame rate (enhance.hpp): the game's own, or pictures between its frames at the
@@ -936,14 +943,12 @@ static int run(int argc, char** argv) {
                             renderer->set_shown(x);
                             display->present_image(x->image, x->view, x->width, x->height, f->aspect(), x->height / renderer_scale);
                             const std::vector<uint8_t> px = display->read_back();
-                            std::string name = std::getenv("MKDD_DFF");
+                            std::string name = qilin::utf8_path(rt::environment_path("MKDD_DFF"));
                             name = name.substr(0, name.rfind('@')) + ".ppm";
-                            if (FILE* fp = std::fopen(name.c_str(), "wb")) {
-                                std::fprintf(fp, "P6\n%u %u\n255\n", dump_w, dump_h);
-                                for (size_t k = 0; k + 3 < px.size(); k += 4) std::fwrite(&px[k], 1, 3, fp);
-                                std::fclose(fp);
+                            if (rt::write_ppm(qilin::native_path(name), px, dump_w, dump_h, dump_w, dump_h))
                                 rt::log("MKDD_DFF: our picture of the frame: %s", name.c_str());
-                            }
+                            else
+                                rt::log("MKDD_DFF: can't write %s", name.c_str());
                         }
                 }
                 renderer->keep_for_motion(std::move(f));  // (FSR 3 pairs the next frame's matrices with its; else recycled)
@@ -958,7 +963,7 @@ static int run(int argc, char** argv) {
                 // And the render resolution follows the settings and, on auto, the window (looked at
                 // once a second, so a window being dragged to a new size settles first).
                 renderer->request_widening(mkdd::enhance::widening());  // (the EFB's columns follow the picture's shape)
-                if (!std::getenv("MKDD_SCALE")) {
+                if (!scale_override) {
                     int ww = 0, wh = 0;
                     if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
                     const unsigned want = wh > 0 || settings.scale ? mkdd::render_scale(settings, wh) : renderer->scale();
@@ -1046,7 +1051,7 @@ static int run(int argc, char** argv) {
             mkdd::latency::presented(taken);  // (blended or whole, the newest frame is in it)
             if ((mkdd::latency::checking() || mkdd::latency::hashing()) && !display->sdl_window()) {
                 const std::vector<uint8_t> px = display->read_back();
-                if (mkdd::latency::checking()) mkdd::latency::check_picture(px.data(), dump_w, dump_h);
+                if (mkdd::latency::checking()) mkdd::latency::check_picture(px, dump_w, dump_h);
                 if (mkdd::latency::hashing()) mkdd::latency::hash_picture(px, mkdd::frame_count() / 60.0, "shown");
             }
             g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
@@ -1075,7 +1080,7 @@ static int run(int argc, char** argv) {
                 if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); it != xfb_frame.end()) mkdd::latency::presented(it->second);
                 if ((mkdd::latency::checking() || mkdd::latency::hashing()) && !display->sdl_window()) {
                     const std::vector<uint8_t> px = display->read_back();
-                    if (mkdd::latency::checking()) mkdd::latency::check_picture(px.data(), dump_w, dump_h);
+                    if (mkdd::latency::checking()) mkdd::latency::check_picture(px, dump_w, dump_h);
                     if (mkdd::latency::hashing()) mkdd::latency::hash_picture(px, mkdd::frame_count() / 60.0, "shown");
                 }
                 g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
@@ -1091,22 +1096,18 @@ static int run(int argc, char** argv) {
                 }
             }
         }
-        if (dump && ++shown % every == 0) {
+        if (!dump.empty() && ++shown % every == 0) {
             const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
-                FILE* fp = std::fopen(name, "wb");
-                if (!fp) return;
-                std::fprintf(fp, "P6\n%u %u\n255\n", dump_w, dump_h);
-                std::vector<uint8_t> rgb(px.size() / 4 * 3);
-                for (size_t n = 0; n < px.size() / 4; ++n) std::memcpy(&rgb[n * 3], &px[n * 4], 3);
-                std::fwrite(rgb.data(), 1, rgb.size(), fp);
-                std::fclose(fp);
-                dump_index << std::filesystem::path(name).filename().string() << ',' << sequence << '\n';
+                const auto path = dump / name;
+                if (!rt::write_ppm(path, px, dump_w, dump_h, dump_w, dump_h))
+                    rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(path).c_str());
+                dump_index << name << ',' << sequence << '\n';
                 dump_index.flush();
                 if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
                 rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, mkdd::frame_count() / 60.0, phase);
             };
-            char name[512];
-            std::snprintf(name, sizeof name, "%s/frame%05llu.ppm", dump, static_cast<unsigned long long>(shown / every));
+            char name[80];
+            std::snprintf(name, sizeof name, "frame%05llu.ppm", static_cast<unsigned long long>(shown / every));
             write(name, display->read_back(), shown_phase);
             // MKDD_DUMP_BURST=n, with pictures between frames: the same two frames at phases 1/n to
             // n/n as well (whatever the clock says), for comparing a picture between with its
@@ -1126,7 +1127,7 @@ static int run(int argc, char** argv) {
                     renderer->set_shown(x);
                     display->present_image(x->image, x->view, x->width, x->height, held->aspect(),
                                            vi_h ? vi_h : x->height / renderer->scale());
-                    std::snprintf(name, sizeof name, "%s/frame%05llu_%uof%u%s.ppm", dump, static_cast<unsigned long long>(shown / every), k,
+                    std::snprintf(name, sizeof name, "frame%05llu_%uof%u%s.ppm", static_cast<unsigned long long>(shown / every), k,
                                   dump_burst, blended || k == dump_burst ? "" : "_unblended");
                     write(name, display->read_back(), phase);
                 }

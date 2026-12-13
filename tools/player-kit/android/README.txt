@@ -38,6 +38,22 @@ Install dependencies, a custom build-folder option and the build-job limit.
 Use one build job on a low-memory PC (about 2.4 GB RAM per compiler job).
 If reporting a problem, include the log and say which step stopped.
 
+WINLATOR TROUBLESHOOTING (EXPERIMENTAL)
+If the Windows builder stops during SDK installation with
+NoClassDefFoundError for com/android/repository/Revision$Precision, there
+is an interpreter-mode workaround to try. Close the builder. Open Command
+Prompt inside the Winlator container, change to the extracted setup folder,
+then run:
+
+   set "JAVA_TOOL_OPTIONS=-Xint"
+   start "" "Set up Double Dash for Android.exe"
+
+Click Create Android app again. Java should log "Picked up JAVA_TOOL_OPTIONS:
+-Xint". The option applies to this launch and its child processes. Java
+build steps will take longer. This workaround still needs a Winlator test.
+If setup stops again, include the full builder.log, the Winlator version
+and the phone model in your report.
+
 PLAYING ON YOUR PHONE
 Use touch controls or connect a controller. Touch driving auto-accelerates;
 hold B during the countdown to release the accelerator, then let B go at your

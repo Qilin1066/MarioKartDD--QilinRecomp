@@ -678,7 +678,7 @@ std::string controller_key(const std::string& family, const char* path, const st
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
     Impl& d = *impl_;
     d.options = options;
-    d.picture = options.picture;
+    set_picture(options.picture);
     if (options.headless) {
         d.gpu = Gpu::create({}, false);
         d.target = Image::create(d.gpu, options.width, options.height, kFrameFormat,
@@ -796,7 +796,9 @@ bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
     SDL_Event e;
+    const SDL_WindowID window_id = SDL_GetWindowID(d.window);
     while (SDL_PollEvent(&e)) {
+        if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST && e.window.windowID != window_id) continue;
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain.
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
@@ -1194,7 +1196,16 @@ bool Display::fsr_available() const { return impl_->post.fsr_available(); }
 
 const std::string& Display::device_name() const { return impl_->gpu.name; }
 
-void Display::set_picture(const Picture& p) { impl_->picture = p; }
+void Display::set_picture(const Picture& p) {
+    const Picture defaults;
+    const auto strength = [](float value, float fallback) {
+        return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : fallback;
+    };
+    impl_->picture = p;
+    impl_->picture.scanlines = strength(p.scanlines, defaults.scanlines);
+    impl_->picture.mask = strength(p.mask, defaults.mask);
+    impl_->picture.sharpness = strength(p.sharpness, defaults.sharpness);
+}
 const Picture& Display::picture() const { return impl_->picture; }
 
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)

@@ -147,13 +147,14 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         ScriptStep step;
         char* rest = nullptr;
         step.at = std::strtod(item.c_str() + sep + 1, &rest);
-        if (rest == item.c_str() + sep + 1 || step.at < 0) return fail("expected a time in seconds after @");
+        if (rest == item.c_str() + sep + 1 || !std::isfinite(step.at) || step.at < 0) return fail("expected a time in seconds after @");
         if (*rest == '+') {
             const char* from = rest + 1;
             step.duration = std::strtod(from, &rest);
-            if (rest == from || step.duration <= 0) return fail("expected a duration in seconds after +");
+            if (rest == from || !std::isfinite(step.duration) || step.duration <= 0) return fail("expected a duration in seconds after +");
         }
         if (*rest) return fail("unexpected text after the time");
+        if (!std::isfinite(step.at + step.duration)) return fail("the press must end at a finite time");
         const std::string what = item.substr(0, sep);
         // A whole number in a range, from `from` up to a ':' or the end.
         const auto number = [&](size_t from, long lo, long hi, long& value, size_t& next) {

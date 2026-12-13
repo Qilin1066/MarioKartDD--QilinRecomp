@@ -192,6 +192,9 @@ int main() {
         check(mkdd::parse_input_script("", script, e) && script.empty(), "an empty script is no presses");
         check(!mkdd::parse_input_script("Jump@3", script, e) && e.find("isn't a button") != std::string::npos, "an unknown button is named");
         check(!mkdd::parse_input_script("A", script, e) && e.find("what@seconds") != std::string::npos, "a press needs a time");
+        check(!mkdd::parse_input_script("A@nan", script, e) && !mkdd::parse_input_script("A@1+inf", script, e) &&
+                  !mkdd::parse_input_script("A@1e308+1e308", script, e),
+              "scripted input times and their end points must be finite");
         check(!mkdd::parse_input_script("A@soon", script, e) && !mkdd::parse_input_script("A@3+", script, e) &&
                   !mkdd::parse_input_script("A@3x", script, e) && !mkdd::parse_input_script("A@-1", script, e),
               "times and durations must be numbers");

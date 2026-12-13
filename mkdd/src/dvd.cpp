@@ -24,6 +24,7 @@
 
 #include "boot.hpp"
 #include "qilin/disc/disc.hpp"
+#include "qilin/rt/options.hpp"
 #include "os.hpp"
 #include "threads.hpp"
 
@@ -114,18 +115,27 @@ uint64_t g_head = 0;     // where the last read ended on the disc
 // tests; 0: no time at all).
 double drive_speed() {
     static const double speed = [] {
-        const char* e = std::getenv("MKDD_DVD_SPEED");
-        return e ? std::max(0.0, std::atof(e)) : 1.0;
+        const auto value = rt::env_finite_real("MKDD_DVD_SPEED");
+        return value && *value >= 0.0 ? *value : 1.0;
     }();
     return speed;
 }
-uint64_t read_ticks(uint64_t offset, uint32_t length) {
-    if (drive_speed() == 0.0) return 0;
+uint64_t read_deadline(uint64_t now, uint64_t offset, uint32_t length) {
+    const double speed = drive_speed();
+    if (speed == 0.0) return now;
     constexpr double kFullDisc = double(qilin::disc::kDiscSize), kMiB = 1048576.0;
     const double rate = (2.0 + 1.125 * std::min(1.0, double(offset) / kFullDisc)) * kMiB;
     const double distance = offset > g_head ? double(offset - g_head) : double(g_head - offset);
     const double seek = distance < 32768.0 ? 0.0 : 0.020 + 0.100 * std::min(1.0, distance / kFullDisc);
-    return static_cast<uint64_t>((seek + double(length) / rate) / drive_speed() * double(kTimerHz));
+    const double normal_ticks = (seek + double(length) / rate) * double(kTimerHz);
+    const double adjusted_ticks = normal_ticks / speed;
+    const uint64_t available = UINT64_MAX - now;  // UINT64_MAX means no pending timer.
+    if (adjusted_ticks < 0x1p64) {
+        const auto ticks = static_cast<uint64_t>(adjusted_ticks);
+        if (ticks < available) return now + ticks;
+    }
+    const auto fallback = static_cast<uint64_t>(normal_ticks);
+    return fallback < available ? now + fallback : UINT64_MAX - 1;
 }
 
 void start_next() {
@@ -137,7 +147,7 @@ void start_next() {
     ++g_serial;
     const uint32_t b = g_executing.block;
     rt::poke32(b + kState, kBusy);
-    g_done_at = time_base() + read_ticks(rt::peek32(b + kOffset), rt::peek32(b + kLength));
+    g_done_at = read_deadline(time_base(), rt::peek32(b + kOffset), rt::peek32(b + kLength));
     note_deadline(g_done_at);  // the poll clock
     wake_idle();
 }

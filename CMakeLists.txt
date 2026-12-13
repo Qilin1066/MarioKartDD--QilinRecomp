@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/pinned_sources.cmake")
 # macOS: what players run (the runtime) is built for macOS 10.15, the oldest
 # macOS a Vulkan 1.3 MoltenVK runs on; so runtime code avoids std::format,
 # which Apple's libc++ only has from 13.3. The developer tools (qilin, the
@@ -306,14 +307,7 @@ if(QILIN_HOST)
     # picture is shown (host/src/post.cpp): the files named in host/shaders/post/third_party.txt,
     # each fetched once and checked against its SHA-256.
     set(QILIN_POST_SOURCES ${CMAKE_BINARY_DIR}/_deps/qilin_post)
-    file(STRINGS host/shaders/post/third_party.txt post_pins REGEX "^[0-9a-f]")
-    foreach(pin IN LISTS post_pins)
-        separate_arguments(pin)
-        list(GET pin 0 pin_hash)
-        list(GET pin 1 pin_path)
-        list(GET pin 2 pin_url)
-        file(DOWNLOAD ${pin_url} ${QILIN_POST_SOURCES}/${pin_path} EXPECTED_HASH SHA256=${pin_hash} TLS_VERIFY ON)
-    endforeach()
+    qilin_fetch_pinned_sources("${CMAKE_CURRENT_SOURCE_DIR}/host/shaders/post/third_party.txt" "${QILIN_POST_SOURCES}")
 
     # A GLSL compiler for tools/build_shaders.py (the SPIR-V is committed: only
     # someone changing a shader needs one). Off by default; with it on, the
@@ -386,6 +380,8 @@ if(QILIN_HOST)
         set_source_files_properties(mkdd/tests/render_test.cpp mkdd/src/renderer.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()
     add_test(NAME mkdd_render_test COMMAND mkdd_render_test)
+    add_test(NAME mkdd_shader_journal_test COMMAND mkdd_render_test --shader-journal-test)
+    set_tests_properties(mkdd_shader_journal_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "MKDD_SPECIALIZE_SYNC=1")
     add_test(NAME mkdd_scaled_copy_test COMMAND mkdd_render_test --scaled-copy-test)  # (the deflicker filter at 2x)
     set_tests_properties(mkdd_scaled_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     set_tests_properties(mkdd_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
@@ -414,7 +410,7 @@ if(QILIN_HOST)
     # the leak check, which then can't name (or suppress) what the driver keeps.
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
-        set_property(TEST qilin_vktest qilin_padtest mkdd_render_test mkdd_render_test_ubershader mkdd_render_test_specialized
+        set_property(TEST qilin_vktest qilin_padtest mkdd_render_test mkdd_shader_journal_test mkdd_render_test_ubershader mkdd_render_test_specialized
                      mkdd_render_test_full_vertices mkdd_render_test_msaa mkdd_pipe_test mkdd_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 

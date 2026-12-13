@@ -1,7 +1,9 @@
 // The settings file (mkdd/src/settings.cpp): what it writes reads back
 // the same, edits are read, and mistakes are reported with their line.
+#include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <filesystem>
 #include <fstream>
@@ -16,6 +18,8 @@
 
 #include "settings.hpp"
 #include "qilin/host/pad.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace {
 
@@ -66,14 +70,26 @@ int main() {
         mkdd::Settings display;
         display.scale = 3;
         display.anisotropy = 8;
+        display.scaling = qilin::host::Scaling::stretch;
         const std::string saved = mkdd::settings_text(display);
         mkdd::set_original_display(display, true);
+        check(display.scaling == qilin::host::Scaling::fit, "Original keeps the console picture's shape");
         check(display.scale == 1 && display.anisotropy == 1, "Original uses native resolution and filtering");
         check(mkdd::settings_text(display) == saved, "Original does not change the saved picture settings");
         mkdd::set_original_display(display, false);
+        check(display.scaling == qilin::host::Scaling::stretch, "leaving Original restores stretch scaling");
         check(display.scale == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
     }
     test_cross_game_settings();
+    {
+        std::vector<std::string> errors;
+        const auto settings = mkdd::parse_settings_keeping_going("[display]\nvsync = invalid\nvsync = false\nvsync = true\n", errors);
+        check(!settings.vsync && errors.size() == 2 && errors.back().find("set twice") != std::string::npos,
+              "settings recovery keeps the first valid declaration of a key");
+        errors.clear();
+        const auto recovered = mkdd::parse_settings_keeping_going("[old]\nfuture = \"unterminated\n  [display]\nvsync = false\n", errors);
+        check(!recovered.vsync && errors.size() == 1, "recovery skips unknown section contents until the next header");
+    }
     using mkdd::Binding;
     namespace host = qilin::host;
     const mkdd::Settings d = mkdd::default_settings();
@@ -496,6 +512,19 @@ int main() {
               "white space other than a space at a name's ends reads back");
     }
     {
+        using qilin::rt::parse_finite_real;
+        using qilin::rt::parse_integer;
+        check(parse_integer<int>(" +8\t") == 8 && parse_integer<int>("-10") == -10 &&
+                  !parse_integer<int>("8frames") && !parse_integer<int>("99999999999999999999"),
+              "runtime integers require a complete value within their type's range");
+        check(parse_integer<uint32_t>("4294967295") == UINT32_MAX &&
+                  !parse_integer<uint32_t>("4294967296") && !parse_integer<uint32_t>("-1"),
+              "runtime unsigned indices preserve the maximum and reject overflow and negative values");
+        check(parse_finite_real(" 59.94 ") == 59.94 && !parse_finite_real("nan") &&
+                  !parse_finite_real("inf") && !parse_finite_real("60Hz") && !parse_finite_real("1e999"),
+              "runtime timing overrides accept only complete, finite values");
+    }
+    {
         // The data folder's file: written with the defaults, then kept.
         // (Named outside the code page, as a Japanese or accented user name makes
         // %LOCALAPPDATA%; this test has no UTF-8 manifest.)
@@ -503,6 +532,51 @@ int main() {
         dir += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
+        {
+            std::string bytes = "old";
+            check(!qilin::rt::read_file(dir, bytes) && bytes == "old",
+                  "a read failure preserves the output string");
+            const auto test_file = dir / "read-test";
+            { std::ofstream(test_file, std::ios::binary); }
+            check(qilin::rt::read_file(test_file, bytes) && bytes.empty(), "an empty file reads successfully");
+            const std::string input = std::string(8192, 'x') + '\0' + "after the first blocks";
+            { std::ofstream(test_file, std::ios::binary) << input; }
+            check(qilin::rt::read_file(test_file, bytes) && bytes == input,
+                  "reading past full blocks preserves all binary content");
+        }
+        {
+            std::array<uint8_t, 36> rgba{};
+            rgba[16] = 0x11;
+            rgba[17] = 0x22;
+            rgba[18] = 0x33;
+            rgba[19] = 0x44;
+            const auto image = dir / u8"capture_画像.ppm";
+            std::string ppm;
+            check(qilin::rt::write_ppm(image, rgba, 3, 3, 1, 1) && qilin::rt::read_file(image, ppm) &&
+                      ppm == "P6\n1 1\n255\n\x11\x22\x33",
+                  "PPM output writes the centered RGB pixels to a Unicode path");
+            check(!qilin::rt::write_ppm(image, {}, 3, 3, 1, 1) &&
+                      !qilin::rt::write_ppm(image, rgba, 3, 3, 4, 1) && qilin::rt::read_file(image, ppm) &&
+                      ppm == "P6\n1 1\n255\n\x11\x22\x33",
+                  "invalid readbacks and crops leave existing captures intact");
+            check(!qilin::rt::write_ppm(dir, rgba, 3, 3, 1, 1) && std::filesystem::is_directory(dir),
+                  "a failed PPM replacement is reported to the caller");
+#if defined(_WIN32)
+            std::filesystem::path long_root(std::wstring(L"\\\\?\\") + std::filesystem::absolute(dir).make_preferred().native());
+            long_root /= L"capture-output";
+            std::filesystem::path dump = long_root;
+            for (int part = 0; part < 3; ++part) dump /= std::wstring(180, L'\u753b');
+            std::filesystem::create_directories(dump);
+            const bool env_set = _wputenv_s(L"QILIN_PPM_TEST_DIR", dump.c_str()) == 0;
+            const auto from_environment = qilin::rt::environment_path("QILIN_PPM_TEST_DIR");
+            check(env_set && from_environment == dump &&
+                      qilin::rt::write_ppm(from_environment / "frame00001.ppm", rgba, 3, 3, 1, 1) &&
+                      std::filesystem::exists(dump / "frame00001.ppm"),
+                  "offscreen captures preserve long Unicode environment paths");
+            _wputenv_s(L"QILIN_PPM_TEST_DIR", L"");
+            std::filesystem::remove_all(long_root);
+#endif
+        }
         const mkdd::Settings s = mkdd::load_settings(dir);
         check(same(s, d) && std::filesystem::exists(dir / "mkdd.ini"), "a missing mkdd.ini is written with the defaults");
         mkdd::Settings changed = s;
@@ -511,6 +585,13 @@ int main() {
         const mkdd::Settings again = mkdd::save_settings(dir, changed) ? mkdd::load_settings(dir) : s;
         check(again.look == host::Look::crt && same(again, changed), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "mkdd.ini.tmp"), "the temporary file is gone");
+        {
+            const auto old_temporary = dir / "mkdd.ini.tmp";
+            std::filesystem::create_directory(old_temporary);
+            check(mkdd::save_settings(dir, changed) && std::filesystem::is_directory(old_temporary),
+                  "saving uses a fresh temporary without consuming an existing .tmp path");
+            std::filesystem::remove(old_temporary);
+        }
         {
             // mkdd.ini held for a moment while it's replaced (a virus scanner or the search indexer reading
             // it, as they do a file just written; the C runtime's open doesn't share deletion, as theirs
