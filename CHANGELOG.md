@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-13
+
 ### Added
 
 - **AMD FSR 3** (FidelityFX Super Resolution 3.1.6, from AMD's FidelityFX SDK v2.4.0, MIT): temporal anti-aliasing and upscaling of the 3D scene, before the effects that copy the EFB and the HUD, which are drawn whole after it (`fsr3 = native | quality | balanced | performance`, and the settings menu's AMD FSR 3 list; off by default), and frame generation (`fsr3_frame_generation = on`: a frame made between each two, for a display of 120 Hz). The scene is drawn with AMD's sub-pixel jitter, and smaller in the upscaling modes (1.5, 1.7 or 2 times). A mode is offered only where the scene it is given has twice the console's resolution or more: render resolution 2x for native, 3x for quality, 4x for balanced and performance; below that the menu greys it and says how far to raise the render resolution, and MSAA is used as before. FSR 3 takes MSAA's place and works at the game's own frame rate (with pictures between frames, MSAA is used). The projection comes from GX's projection registers; the motion vectors from the position matrices, which hold the camera's view: each draw of the scene that writes depth is drawn again into the motion image with this frame's matrices and last frame's, paired as for the pictures between frames, so the karts, their drivers and the camera's turns move alike (`mkdd/src/fsr3/`, docs/graphics.md, "FSR 3"). The shaders are AMD's HLSL compiled once with DXC by `tools/fsr3_sdk.py` (pinned files and SHA-256s; the `.inc` files are committed).
