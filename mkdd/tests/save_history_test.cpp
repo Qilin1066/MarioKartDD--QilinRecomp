@@ -100,6 +100,7 @@ int main() {
     check(mkdd::apply_save_restore(folder, error) && read(save) == second_data, "request with a byte-order mark and CR LF applied");
     { std::ofstream huge(folder / "restore-save.txt", std::ios::binary); huge << std::string(2000, 'a') << '\n'; }
     check(!mkdd::apply_save_restore(folder, error), "oversized request refused");
+#if !defined(__APPLE__)
     {
         fs::path long_root = folder / "long-restore";
 #if defined(_WIN32)
@@ -116,6 +117,7 @@ int main() {
               "queueing refuses a backup path the startup reader cannot accept");
         fs::remove_all(long_root);
     }
+#endif  // The path limit on macOS is shorter than a restore request line.
 #if defined(_WIN32)
     { std::ofstream malformed(folder / "restore-save.txt", std::ios::binary); malformed << "\xC3\x28\n"; }
     check(!mkdd::apply_save_restore(folder, error) && !fs::exists(folder / "restore-save.txt"),
