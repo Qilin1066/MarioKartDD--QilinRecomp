@@ -56,13 +56,31 @@ int main() {
     const auto selected = backups.back().file; // oldest retained: exercises pruning during restore
     const std::string selected_data = read(selected);
     write("current save");
+    const fs::path old_temporary = folder / "restore-save.txt.tmp";
+    fs::create_directory(old_temporary);
     check(mkdd::request_save_restore(folder, selected, error), "restore request queued");
     check(read(save) == "current save", "queued restore leaves running game's save untouched");
+    fs::path neighboring_save = save;
+    neighboring_save += ".restore.tmp";
+    std::ofstream(neighboring_save, std::ios::binary) << "another save";
+    fs::path occupied_stage = save;
+    occupied_stage += ".stage0";
+    fs::create_directory(occupied_stage);
+    std::ofstream(occupied_stage / "save", std::ios::binary) << "already there";
+    fs::path occupied_file = save;
+    occupied_file += ".stage1";
+    std::ofstream(occupied_file, std::ios::binary) << "also there";
     check(mkdd::apply_save_restore(folder, error) && read(save) == selected_data, "restore applied before next boot");
+    fs::path owned_stage = save;
+    owned_stage += ".stage2";
+    check(read(neighboring_save) == "another save" && read(occupied_stage / "save") == "already there" &&
+              read(occupied_file) == "also there" && !fs::exists(owned_stage),
+          "restore preserves neighboring files and removes only its own stage");
     bool current_preserved = false;
     for (const auto& item : mkdd::save_backups(folder)) current_preserved |= read(item.file) == "current save";
     check(current_preserved, "pre-restore save can be recovered");
     check(!fs::exists(folder / "restore-save.txt"), "completed restore request removed");
+    check(fs::is_directory(old_temporary), "queueing a restore leaves a pre-existing staging path alone");
     check(!mkdd::request_save_restore(folder, folder / "../outside.bak", error), "outside path rejected");
     { std::ofstream invalid(folder / "restore-save.txt"); invalid << "../../outside.bak\n"; }
     check(!mkdd::apply_save_restore(folder, error) && read(save) == selected_data, "bad request cannot modify current save");
@@ -82,6 +100,27 @@ int main() {
     check(mkdd::apply_save_restore(folder, error) && read(save) == second_data, "request with a byte-order mark and CR LF applied");
     { std::ofstream huge(folder / "restore-save.txt", std::ios::binary); huge << std::string(2000, 'a') << '\n'; }
     check(!mkdd::apply_save_restore(folder, error), "oversized request refused");
+    {
+        fs::path long_root = folder / "long-restore";
+#if defined(_WIN32)
+        long_root = std::wstring(L"\\\\?\\") + fs::absolute(long_root).make_preferred().native();
+#endif
+        fs::path history = long_root / "save-backups" / "card-a";
+        for (char part = 'a'; part < 'g'; ++part) history /= std::string(190, part);
+        history /= "long.gci.history";
+        fs::create_directories(history);
+        const fs::path long_backup = history / "00000000000000000001-000000.bak";
+        { std::ofstream(long_backup, std::ios::binary) << "save"; }
+        check(!mkdd::request_save_restore(long_root, long_backup, error) &&
+                  error == "the backup path cannot fit on one restore request line" && !fs::exists(long_root / "restore-save.txt"),
+              "queueing refuses a backup path the startup reader cannot accept");
+        fs::remove_all(long_root);
+    }
+#if defined(_WIN32)
+    { std::ofstream malformed(folder / "restore-save.txt", std::ios::binary); malformed << "\xC3\x28\n"; }
+    check(!mkdd::apply_save_restore(folder, error) && !fs::exists(folder / "restore-save.txt"),
+          "a restore request with an invalid UTF-8 path is set aside");
+#endif
     fs::remove(folder / "restore-save.txt");
     // A stale staging file from an interrupted operation is never offered as a backup.
     { fs::path tmp = backups.front().file; tmp += ".tmp"; std::ofstream partial(tmp); partial << "partial"; }
@@ -100,6 +139,19 @@ int main() {
           "nor accepted");
     check(mkdd::save_backups(folder).front().label.starts_with("Card A: GM4E01-save / "), "labels name the card and the file");
     {
+        // Only regular backups count toward retention, even if a link's name looks like a backup.
+        const auto saved = mkdd::save_backups(folder);
+        const fs::path link = saved.front().file.parent_path() / "00007258118400001000-000000.bak";
+        std::error_code ec;
+        fs::create_symlink(saved.front().file, link, ec);
+        if (!ec) {
+            write("while a backup link exists");
+            check(mkdd::backup_save(folder, save, error) && mkdd::save_backups(folder).size() == 5 && fs::is_symlink(link),
+                  "links in the history do not count as real backups during retention");
+            fs::remove(link);
+        }
+    }
+    {
         // The clock set back: a new copy is named after the newest kept, so the pruning doesn't take it at once.
         for (int i = 0; i < 5; ++i)
             std::ofstream(folder / "save-backups" / "card-a/GM4E01-save.gci.history" /
@@ -114,6 +166,24 @@ int main() {
         write("after a copy was cut short");
         check(mkdd::backup_save(folder, save, error), "a backup where a crash left a copy under its name");
         check(!fs::exists(folder / "save-backups" / "card-a/GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp"), "the leftover is gone");
+    }
+    {
+        const fs::path before = folder / "card-a" / "GM4E01-merge-before.gci";
+        const fs::path after = folder / "card-a" / "GM4E01-merge-after.gci";
+        const fs::path old_history = folder / "save-backups/card-a/GM4E01-merge-before.gci.history";
+        const fs::path new_history = folder / "save-backups/card-a/GM4E01-merge-after.gci.history";
+        const auto name = "00000000000000000001-000000.bak";
+        fs::create_directories(old_history);
+        fs::create_directories(new_history);
+        std::ofstream(old_history / name, std::ios::binary) << "old name";
+        std::ofstream(new_history / name, std::ios::binary) << "new name";
+        check(mkdd::move_save_history(folder, before, before, error) && fs::exists(old_history / name),
+              "moving history to itself leaves its copy in place");
+        const bool merged = mkdd::move_save_history(folder, before, after, error);
+        const std::string renamed = "00000000000000000001-000000-1.bak";
+        check(merged && !fs::exists(old_history) && read(new_history / name) == "new name" &&
+                  read(new_history / renamed) == "old name",
+              "merging histories keeps both copies when their filenames match");
     }
 #if defined(_WIN32)
     {
@@ -155,6 +225,43 @@ int main() {
         check(fs::exists(recent), "a recent one stays (it may be being written)");
         check(fs::exists(other), "a file that isn't a backup copy stays");
         check(mkdd::save_backups(folder).size() == before, "the backups themselves stay");
+    }
+    {
+        const fs::path request = folder / "restore-save.txt";
+        const fs::path failed = folder / "restore-save.failed.txt";
+        const std::string earlier_failure = "previous failure";
+        std::ofstream(failed, std::ios::binary) << earlier_failure;
+        fs::create_directory(request);
+        std::ofstream(request / "notes", std::ios::binary) << "keep";
+        check(!mkdd::apply_save_restore(folder, error) && error == "restore request is not a regular file" &&
+                  read(request / "notes") == "keep" && read(failed) == earlier_failure,
+              "a directory at the request path stays in place");
+        fs::remove(request / "notes");
+        fs::remove(request);
+        fs::remove(failed);
+
+        fs::create_directory(failed);
+        std::ofstream(request, std::ios::binary) << "invalid request";
+        check(!mkdd::apply_save_restore(folder, error) && fs::is_directory(failed) && read(request) == "invalid request",
+              "a blocked quarantine preserves both paths");
+        fs::remove(request);
+        fs::remove(failed);
+
+        check(mkdd::apply_save_restore(folder, error) && error.empty(),
+              "a start with no request clears earlier restore errors");
+    }
+    {
+        const fs::path test_folder = folder / "ordering";
+        const fs::path history = test_folder / "save-backups" / "card-a";
+        const fs::path a = history / "a.history" / "00000000000000000001-000000.bak";
+        const fs::path z = history / "z.history" / a.filename();
+        fs::create_directories(a.parent_path());
+        fs::create_directories(z.parent_path());
+        std::ofstream(a, std::ios::binary) << "first";
+        std::ofstream(z, std::ios::binary) << "second";
+        const auto sorted = mkdd::save_backups(test_folder);
+        check(sorted.size() == 2 && sorted[0].file == z && sorted[1].file == a,
+              "backups with matching timestamps have a stable path order");
     }
     fs::remove_all(folder);
     return failures ? 1 : 0;

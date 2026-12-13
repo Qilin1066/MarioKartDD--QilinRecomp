@@ -21,11 +21,17 @@ bool call_interrupt_handler(qilin::rt::Cpu& c, uint32_t n) {
     return true;
 }
 }
-int main() {
+int main(int argc, char**) {
     using namespace harness;
     namespace rt = qilin::rt;
     rt::init({{}, {}});
     auto c = rt::new_cpu();
+    if (argc > 1) {
+        (void)mkdd::dsp::physical(&c, 0x80000004, UINT32_MAX);
+        return 1;
+    }
+    check(mkdd::dsp::physical(&c, 0x817FFFFF, 1) == rt::guest_ptr(0x817FFFFF),
+          "the DSP can read the last byte of main memory");
     mkdd::init_audio();
     mkdd::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void*) {
         check(rate == 32000 && frames == 160, "DMA delivers a 5 ms stereo buffer at 32 kHz");
@@ -78,5 +84,25 @@ int main() {
     ai_write(0x63); // restart and reset
     advance(c, ms(3));
     check(counter() == 144, "counter reset starts counting anew at the selected rate");
+    ai_write(0x63);
+    constexpr uint64_t long_seconds = 200ull * 24 * 60 * 60;
+    now += long_seconds * mkdd::kTimerHz;
+    check(counter() == static_cast<uint32_t>(long_seconds * 48000), "the AI sample counter tracks long runs modulo 32 bits");
+
+    mkdd::dsp::trace::take_lateness();
+    ai_write(0x40);
+    write(0x36, 0x8000 | 20);
+    deliver(c);
+    check(mkdd::dsp::trace::take_lateness().poll_gap_us == 0,
+          "the first poll after a DMA restart excludes the stopped interval");
+    now += ms(2 * 60 * 60 * 1000);
+    deliver(c);
+    const auto late = mkdd::dsp::trace::take_lateness();
+    check(late.poll_gap_us == UINT32_MAX && late.dma_late_us == UINT32_MAX,
+          "long timing diagnostics saturate instead of rolling over");
+    const auto remaining = [&] { return ranges[0].read(c, 0xCC00503A, 2); };
+    check(remaining() == 19, "the reloaded buffer starts with all blocks remaining");
+    now += uint64_t{1} << 58;
+    check(remaining() == 0, "a long unpolled interval cannot make DMA blocks reappear");
     return failures ? 1 : 0;
 }

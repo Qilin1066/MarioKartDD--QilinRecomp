@@ -185,7 +185,7 @@ Result<uint32_t> dol_size(std::span<const uint8_t> header) {
         const uint32_t length = be32(header.data() + 0x90 + 4 * slot);
         if (length) size = std::max(size, uint64_t{be32(header.data() + 4 * slot)} + length);
     }
-    if (size < kDolHeaderSize) return fail("the DOL has no sections beyond its header");
+    if (size <= kDolHeaderSize) return fail("the DOL has no sections beyond its header");
     if (size > uint64_t{kMemorySize} + kDolHeaderSize)
         return fail("the DOL's sections end at " + hex(size) + ": more than the console's memory");
     return static_cast<uint32_t>(size);
@@ -206,9 +206,14 @@ std::string lower(std::string_view text) {
 
 bool host_safe_name(std::string_view text) {
     if (text.empty() || text == "." || text == ".." || text.back() == ' ' || text.back() == '.') return false;
-    return std::ranges::none_of(text, [](char c) {
+    if (std::ranges::any_of(text, [](char c) {
         return c < 0x20 || c > 0x7E || std::string_view("/\\:*?\"<>|").contains(c);
-    });
+    })) return false;
+    std::string stem = lower(text.substr(0, text.find('.')));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") return false;
+    return !(stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+             stem.back() >= '1' && stem.back() <= '9');
 }
 
 std::string_view name(Format format) {
@@ -468,7 +473,10 @@ Result<Disc> Opener::folder(const fs::path& path) {
         return fail(fst_name + ": is " + std::to_string(impl->fst.size()) + " bytes, not the " + std::to_string(h.fst_size) +
                     " boot.bin gives the file system table");
 
-    const fs::path dol_file = path / "sys" / "main.dol";
+    // Folder segments may first be opened long after this call.
+    const fs::path absolute = fs::absolute(path, ec);
+    if (ec) return bad("cannot resolve the folder's path: " + ec.message());
+    const fs::path dol_file = absolute / "sys" / "main.dol";
     {
         auto dol = File::open(dol_file);
         if (!dol) return fail(std::move(dol.error()));
@@ -494,7 +502,7 @@ Result<Disc> Opener::folder(const fs::path& path) {
 
     auto parsed = parse_fst(impl->fst);
     if (!parsed) return fail(fst_name + ": " + parsed.error());
-    std::vector<fs::path> folders{path / "files"};  // by depth: the directory being walked
+    std::vector<fs::path> folders{absolute / "files"};  // by depth: the directory being walked
     std::vector<uint32_t> ends{static_cast<uint32_t>(parsed->size())};
     for (uint32_t i = 1; i < parsed->size(); ++i) {
         const Entry& e = (*parsed)[i];
@@ -573,6 +581,7 @@ Result<void> Disc::read(uint64_t offset, std::span<uint8_t> out) const {
     if (offset > impl_->size || out.size() > impl_->size - offset)
         return fail(show(impl_->path) + ": a read of " + std::to_string(out.size()) + " bytes at " + hex(offset) +
                     " runs past the end of the disc (" + hex(impl_->size) + ")");
+    if (out.empty()) return {};
     return impl_->source->read(offset, out);
 }
 

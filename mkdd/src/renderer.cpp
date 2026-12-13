@@ -1444,8 +1444,9 @@ struct Renderer::Impl {
             keys_new.insert(keys_new.end(), wb, wb + sizeof w);
         }
     }
-    // Queue every remembered pipeline (records after the header).
-    void queue_remembered(const uint8_t* p, size_t n, std::deque<Job>& uber, std::deque<Job>& spec) {
+    // Queue the valid prefix and return how much of the journal was complete.
+    size_t queue_remembered(const uint8_t* p, size_t n, std::deque<Job>& uber, std::deque<Job>& spec) {
+        const size_t total = n;
         const size_t one = 1 + sizeof(gx::PipelineKey);
         while (n >= one) {
             const uint8_t kind = p[0];
@@ -1458,7 +1459,7 @@ struct Renderer::Impl {
             if (k.topology >= 3 || k.blend > 1 || !known(k.src) || !known(k.dst) || !known(k.src_alpha) || !known(k.dst_alpha) ||
                 k.op > VK_BLEND_OP_MAX || k.op_alpha > VK_BLEND_OP_MAX || k.write_mask > 15 || k.logic > 16 || k.depth_out > 2 ||
                 k.small_vertices > gx::kLayoutTiny || k.no_clip > 1)
-                return;
+                break;
             k = base_key(k);
             const auto src1 = [](uint8_t factor) { return factor >= VK_BLEND_FACTOR_SRC1_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; };
             if (!dual && (src1(k.src) || src1(k.dst))) k.src = k.dst = VK_BLEND_FACTOR_ONE;  // (remembered on a GPU with dual-source blending: not buildable here)
@@ -1472,9 +1473,10 @@ struct Renderer::Impl {
                 if (k.depth_out != 1 && requested.insert(key).second) spec.push_back({false, key});
                 p += one + sizeof w, n -= one + sizeof w;
             } else {
-                return;  // damaged: keep what was read
+                break;
             }
         }
+        return total - n;
     }
     static bool keys_header_ok(const uint8_t* p, size_t n) {
         uint32_t key_size, words;
@@ -1492,21 +1494,33 @@ struct Renderer::Impl {
         std::deque<Job> uber, spec;
         if (keys_header_ok(kPipelineSeed, sizeof kPipelineSeed))
             queue_remembered(kPipelineSeed + kKeysHeader, sizeof kPipelineSeed - kKeysHeader, uber, spec);
-        std::vector<uint8_t> file;
-        if (FILE* f = rt::open_file(keys_path, "rb")) {
-            uint8_t buf[65536];
-            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
-            std::fclose(f);
-        }
-        if (keys_header_ok(file.data(), file.size())) {
-            queue_remembered(file.data() + kKeysHeader, file.size() - kKeysHeader, uber, spec);
-        } else {  // none yet, or from another build: start it again
-            std::error_code ec;
-            std::filesystem::remove(keys_path, ec);
-            keys_new.assign(kKeysMagic, kKeysMagic + sizeof kKeysMagic);
+        std::string file;
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(keys_path, ec);
+        const bool missing = ec == std::errc::no_such_file_or_directory ||
+                             (!ec && status.type() == std::filesystem::file_type::not_found);
+        const bool read = !ec && rt::read_file(keys_path, file);
+        const auto* data = reinterpret_cast<const uint8_t*>(file.data());
+        if (read && keys_header_ok(data, file.size())) {
+            const size_t valid = kKeysHeader + queue_remembered(data + kKeysHeader, file.size() - kKeysHeader, uber, spec);
+            if (valid != file.size() && !host::cache_file::write(keys_path, std::string_view(file).substr(0, valid))) {
+                rt::log("pipelines: cannot remove a damaged shader journal tail; new keys will not be saved");
+                keys_path.clear();
+            }
+        } else if (missing || read) {
+            std::string header(kKeysMagic, sizeof kKeysMagic);
             const uint32_t key_size = sizeof(gx::PipelineKey), words = gx::kShapeWords;
-            keys_new.insert(keys_new.end(), reinterpret_cast<const uint8_t*>(&key_size), reinterpret_cast<const uint8_t*>(&key_size) + 4);
-            keys_new.insert(keys_new.end(), reinterpret_cast<const uint8_t*>(&words), reinterpret_cast<const uint8_t*>(&words) + 4);
+            header.append(reinterpret_cast<const char*>(&key_size), sizeof key_size);
+            header.append(reinterpret_cast<const char*>(&words), sizeof words);
+            if (missing) {
+                keys_new.assign(header.begin(), header.end());
+            } else if (!host::cache_file::write(keys_path, header)) {
+                rt::log("pipelines: cannot replace an incompatible shader journal; new keys will not be saved");
+                keys_path.clear();
+            }
+        } else {
+            rt::log("pipelines: cannot read the shader journal; new keys will not be saved");
+            keys_path.clear();
         }
         if (gpu.dynamic_blend) {
             // Blend states are set per draw: the few pipelines left (each
@@ -1736,7 +1750,8 @@ struct Renderer::Impl {
         if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0)
             return {keys_written, false};
         std::vector<char> data(size);
-        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data()) != VK_SUCCESS)
+        const VkResult result = vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data());
+        if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || size == 0 || size > data.size())
             return {keys_written, false};
         return {keys_written, host::cache_file::write(cache_path, {data.data(), size})};
     }

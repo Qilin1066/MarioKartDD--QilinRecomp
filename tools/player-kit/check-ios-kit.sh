@@ -21,12 +21,14 @@ sim=
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
+. "$here/smoke-flags.sh"
 EXE=$(printf '%s' "${EXE%.exe}" | tr -d ' ')  # the app's program (package-ios-kit.sh's PRODUCT_NAME)
 fail() { echo "check-ios-kit: $*" >&2; exit 1; }
 scratch=$(mktemp -d)
 udid=
+booted_here=false
 cleanup() {
-    if [ -n "$udid" ]; then xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; fi
+    if $booted_here; then xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; fi
     rm -rf "$scratch"
 }
 trap cleanup EXIT
@@ -57,8 +59,8 @@ build_app() {  # <kit> <sdk> <destination> <name>
     # (A folder with a space: the player's work folder is in Application Support.)
     k=$1 sdk=$2 destination=$3 work="$scratch/$4 build"
     mkdir -p "$work"
-    set --
-    for f in $(sed -n 's/^cxxflags = //p' "$k/build-flags.txt"); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$k|g")"; done
+    ios_cxxflags=$(smoke_flag_value cxxflags "$k/build-flags.txt") || fail "build-flags.txt has no cxxflags"
+    ios_clang() { xcrun --sdk "$sdk" clang++ "$@"; }
     mkdir -p "$work/gen"
     cp "$here/link_check.cpp" "$work/gen/table.cpp"
     if [ -n "${QILIN_DSP:-}" ]; then
@@ -69,8 +71,8 @@ build_app() {  # <kit> <sdk> <destination> <name>
         cp "$root/mkdd/src/dsp_no_ucode.cpp" "$work/gen/dsp_ucode.cpp"
     fi
     for f in table dsp_ucode; do
-        echo "> xcrun --sdk $sdk clang++ $* -c $f.cpp"
-        (cd "$work/gen" && xcrun --sdk "$sdk" clang++ "$@" -c "$f.cpp" -o "$f.o")
+        echo "> xcrun --sdk $sdk clang++ $ios_cxxflags -c $f.cpp"
+        (cd "$work/gen" && smoke_build "$k" "$game" "$ios_cxxflags" '' ios_clang '' -c "$f.cpp" -o "$f.o")
     done
     xcrun --sdk "$sdk" libtool -static -o "$work/liblifted.a" "$work/gen/table.o" "$work/gen/dsp_ucode.o"
     cp -R "$k/xcode" "$work/xcode"  # as the launcher does: the app's own copy is read-only
@@ -107,8 +109,8 @@ udid=$(xcrun simctl list devices available -j | python3 -c '
 import json, re, sys
 devices = json.load(sys.stdin)["devices"]
 def version(runtime):
-    m = re.search(r"iOS-(\d+)-(\d+)", runtime)
-    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    m = re.search(r"iOS-(\d+)-(\d+)(?:-(\d+))?$", runtime)
+    return tuple(int(part or 0) for part in m.groups()) if m else (0, 0, 0)
 for runtime in sorted((r for r in devices if "iOS" in r), key=version, reverse=True):
     for d in devices[runtime]:
         if d["name"].startswith("iPad"):
@@ -117,7 +119,7 @@ for runtime in sorted((r for r in devices if "iOS" in r), key=version, reverse=T
 ')
 [ -n "$udid" ] || fail "no iPad Simulator here"
 xcrun simctl list devices | grep "$udid"
-xcrun simctl boot "$udid" 2>/dev/null || true
+if xcrun simctl boot "$udid" 2>/dev/null; then booted_here=true; fi
 xcrun simctl bootstatus "$udid" -b
 bundle="io.github.qilin1066.$game-check"
 xcrun simctl install "$udid" "$app"
@@ -125,9 +127,11 @@ xcrun simctl install "$udid" "$app"
 # folder's mkdd.log (Documents/qilin/mkdd), read here from the app's
 # container (a console attached by simctl was found to end before the app);
 # it ends by itself, or the check stops it after 3 minutes.
-SIMCTL_CHILD_QILIN_IOS_SELFTEST=1 xcrun simctl launch --terminate-running-process "$udid" "$bundle"
 container=$(xcrun simctl get_app_container "$udid" "$bundle" data)
+[ -n "$container" ] && [ -d "$container" ] || fail "could not find the self-test data container"
 log="$container/Documents/qilin/$game/mkdd.log"
+rm -f "$log"
+SIMCTL_CHILD_QILIN_IOS_SELFTEST=1 xcrun simctl launch --terminate-running-process "$udid" "$bundle"
 echo "check-ios-kit: the self test's log is $log"
 waited=0
 until [ -f "$log" ] && grep -qE '^QILIN_IOS_SELFTEST: (passed|ended by)' "$log"; do
@@ -143,7 +147,24 @@ cat "$scratch/run.txt"
 if ! grep -q '^QILIN_IOS_SELFTEST: passed' "$scratch/run.txt"; then
     # A crash: the Simulator's report is the Mac's (DiagnosticReports).
     sleep 5
-    for f in $(ls -t "$HOME"/Library/Logs/DiagnosticReports/"$EXE"*.ips "$HOME"/Library/Logs/DiagnosticReports/*/"$EXE"*.ips 2>/dev/null | head -1); do
+    f=$(python3 - "$HOME/Library/Logs/DiagnosticReports" "$EXE" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+latest = None
+for path in (*root.glob("*.ips"), *root.glob("*/*.ips")):
+    if path.name.startswith(sys.argv[2]):
+        try:
+            rank = (path.stat().st_mtime_ns, str(path))
+        except OSError:
+            continue
+        if latest is None or rank > latest:
+            latest = rank
+print(latest[1] if latest else "")
+PY
+)
+    if [ -n "$f" ]; then
         echo "check-ios-kit: crash report $f"
         python3 - "$f" <<'PY' || head -c 20000 "$f"
 import json, sys
@@ -156,7 +177,7 @@ for frame in thread["frames"][:40]:
     image = images[frame["imageIndex"]].get("name", "?") if frame.get("imageIndex", -1) < len(images) else "?"
     print(f'  {image}: {frame.get("symbol", "?")} +{frame.get("symbolLocation", frame.get("imageOffset"))}')
 PY
-    done
+    fi
     xcrun simctl spawn "$udid" log show --last 5m --style compact --predicate "process == \"$EXE\"" 2>/dev/null | tail -60 || true
 fi
 grep -q '^QILIN_IOS_SELFTEST: no disc: No disc image here yet' "$scratch/run.txt" || fail "the self test didn't reach the no-disc message"

@@ -2,6 +2,7 @@
 // a controller and the keyboard give the GameCube controller expected, the
 // ports hold what is put in them, and scripts read and play back.
 #include <cstdio>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -189,9 +190,21 @@ int main() {
         check(drift.stick_x == -100 && drift.stick_y == 50 && (drift.buttons & mkdd::kGcR) && drift.r == 255 && at(23.0).stick_x == 0,
               "a stick and a trigger held for a duration");
         check(at(1.1).c_y == -128 && at(2.2).l == 200 && !(at(2.2).buttons & mkdd::kGcL), "the C-stick, and a trigger without its click");
+        check(mkdd::parse_input_script("A@5", script, e), "install an existing script");
+        check(!mkdd::parse_input_script("B@2,invalid", script, e) && script.size() == 1 &&
+              at(5).buttons == mkdd::kGcA && at(2).buttons == 0,
+              "a malformed replacement keeps the installed script");
+        const std::string embedded_nul("B@2\0garbage", 11);
+        check(!mkdd::parse_input_script(embedded_nul, script, e) && at(5).buttons == mkdd::kGcA,
+              "numeric fields cannot hide trailing bytes after a NUL");
+        check(at(std::numeric_limits<double>::quiet_NaN()).buttons == 0,
+              "an invalid clock sample cannot activate scripted input");
         check(mkdd::parse_input_script("", script, e) && script.empty(), "an empty script is no presses");
         check(!mkdd::parse_input_script("Jump@3", script, e) && e.find("isn't a button") != std::string::npos, "an unknown button is named");
         check(!mkdd::parse_input_script("A", script, e) && e.find("what@seconds") != std::string::npos, "a press needs a time");
+        check(!mkdd::parse_input_script("A@nan", script, e) && !mkdd::parse_input_script("A@1+inf", script, e) &&
+                  !mkdd::parse_input_script("A@1e308+1e308", script, e),
+              "scripted input times and their end points must be finite");
         check(!mkdd::parse_input_script("A@soon", script, e) && !mkdd::parse_input_script("A@3+", script, e) &&
                   !mkdd::parse_input_script("A@3x", script, e) && !mkdd::parse_input_script("A@-1", script, e),
               "times and durations must be numbers");

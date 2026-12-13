@@ -44,8 +44,11 @@
 #include "texture.hpp"
 #include "video.hpp"
 #include "qilin/host/display.hpp"
+#include "qilin/host/cache_file.hpp"
 #include "qilin/host/image.hpp"
+#include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace rt = qilin::rt;
@@ -2465,6 +2468,44 @@ int pe_interrupts() {
     return g_failures ? 1 : 0;
 }
 
+int shader_journal_test(host::Gpu& gpu) {
+    namespace fs = std::filesystem;
+    const auto directory = fs::temp_directory_path() /
+        ("qilin-mkdd-journal-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(directory)) return 1;
+#ifdef _WIN32
+    if (_wputenv_s(L"MKDD_SAVE_DIR", directory.c_str()) != 0) return 1;
+#else
+    if (setenv("MKDD_SAVE_DIR", directory.c_str(), 1) != 0) return 1;
+#endif
+    if (host::user_folder() != directory) return 1;
+    std::string prefix("POPKEYS1");
+    const uint32_t key_size = sizeof(gx::PipelineKey), words = gx::kShapeWords;
+    prefix.append(reinterpret_cast<const char*>(&key_size), sizeof key_size);
+    prefix.append(reinterpret_cast<const char*>(&words), sizeof words);
+    gx::PipelineKey key{};
+    prefix.push_back(0);
+    prefix.append(reinterpret_cast<const char*>(&key), sizeof key);
+    const auto path = directory / "pipelines.keys";
+    check(host::cache_file::write(path, prefix + "\1"), "write a shader journal with a partial final record");
+    {
+        mkdd::Renderer renderer(gpu, 1, 1);
+        std::string repaired;
+        check(rt::read_file(path, repaired) && repaired == prefix, "warmup repairs the journal and preserves all valid records");
+    }
+    std::error_code ec;
+    fs::remove(path, ec);
+    check(fs::create_directory(path, ec), "place a directory where the shader journal normally lives");
+    {
+        mkdd::Renderer renderer(gpu, 1, 1);
+        check(fs::is_directory(path), "warmup leaves a non-file shader journal path alone");
+    }
+    fs::remove(path, ec);
+    fs::remove(directory / "pipelines.bin", ec);
+    fs::remove(directory, ec);
+    return g_failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--pe") == 0) {  // (no GPU needed)
         rt::init({kNoFunctions, {}});
@@ -2497,6 +2538,11 @@ int main(int argc, char** argv) {
     std::printf("device: %s (logic ops %s, wide lines %s, large points %s)\n", gpu.name.c_str(), gpu.logic_op ? "yes" : "no",
                 gpu.wide_lines ? "yes" : "no", gpu.large_points ? "yes" : "no");
     gx::set_rendering(true);
+    if (argc >= 2 && std::strcmp(argv[1], "--shader-journal-test") == 0) {
+        const int result = shader_journal_test(gpu);
+        gpu.destroy();
+        return result;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--scaled-copy-test") == 0) {  // (a renderer at 2x of its own, in its own run)
         scaled_copy_filter(gpu);
         gpu.destroy();

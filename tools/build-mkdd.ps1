@@ -31,14 +31,30 @@ trap {   # any failure: say what in one red line, and end with an error code
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build-game"
 $discFile = Join-Path $build "disc-folder.txt"
+
+function Read-GameSelection([string]$path) {
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        return ([string](Get-Content -LiteralPath $path -Raw)).Trim()
+    }
+    return ""
+}
+
+# Start-Process joins ArgumentList into one command line. Escape backslashes
+# before the closing quote so a directory root is passed intact.
+function Quote-GamePath([string]$path) {
+    '"' + [regex]::Replace($path, '(\\+)$', '$1$1') + '"'
+}
+
 $onWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or $IsWindows   # Windows PowerShell 5.1 has no $IsWindows
 
 if ($Play -and -not $Disc -and -not $ChooseDisc -and -not $Pull) {
-    $built = Join-Path $build "Release\mkdd.exe"
-    if ((Test-Path $built -PathType Leaf) -and (Test-Path $discFile -PathType Leaf)) {
-        $last = (Get-Content $discFile -Raw).Trim()
-        if (-not (Test-Path -LiteralPath $last)) { throw "The remembered disc has moved ($last): use -ChooseDisc to select it again." }
-        Start-Process -FilePath $built -ArgumentList "`"$last`"" -WorkingDirectory (Split-Path -Parent $built)
+    $extension = if ($onWindows) { ".exe" } else { "" }
+    $built = @((Join-Path $build "Release/mkdd$extension"), (Join-Path $build "mkdd$extension")) |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($built -and (Test-Path -LiteralPath $discFile -PathType Leaf)) {
+        $last = (Read-GameSelection $discFile)
+        if (-not $last -or -not (Test-Path -LiteralPath $last)) { throw "The remembered disc has moved ($last): use -ChooseDisc to select it again." }
+        Start-Process -FilePath $built -ArgumentList (Quote-GamePath $last) -WorkingDirectory (Split-Path -Parent $built)
         exit 0
     }
     Write-Host "Mario Kart: Double Dash!! isn't built yet: building it now. The first build takes 10 to 40 minutes."
@@ -139,7 +155,7 @@ $discTool = @((Join-Path $build "Release/qilin-disc$exe"), (Join-Path $build "qi
 if (-not $discTool) { throw "built, but qilin-disc$exe isn't where it should be" }
 
 # The disc: the one used last, else ask (until one is the supported game).
-if (-not $Disc -and -not $ChooseDisc -and (Test-Path $discFile)) { $Disc = (Get-Content $discFile -Raw).Trim() }
+if (-not $Disc -and -not $ChooseDisc) { $Disc = (Read-GameSelection $discFile) }
 while ($true) {
     $resolved = Resolve-Disc $Disc
     if ($resolved) {
@@ -171,7 +187,7 @@ Move-Item -LiteralPath "$discFile.tmp" -Destination $discFile -Force
 Write-Host "Built: $game" -ForegroundColor Green
 if ($Run) {
     Write-Host "Starting Mario Kart: Double Dash!!..."
-    Start-Process -FilePath $game -ArgumentList "`"$Disc`"" -WorkingDirectory (Split-Path -Parent $game)
+    Start-Process -FilePath $game -ArgumentList (Quote-GamePath $Disc) -WorkingDirectory (Split-Path -Parent $game)
 } else {
     Write-Host "Run it with:  & `"$game`" `"$Disc`""
 }

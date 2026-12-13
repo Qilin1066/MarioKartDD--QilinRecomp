@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "os.hpp"
+#include "qilin/rt/options.hpp"
 #include "video.hpp"
 
 namespace mkdd {
@@ -62,30 +63,39 @@ void watch_guest_values() {
             const std::string item = text.substr(0, comma);
             text = comma == std::string::npos ? "" : text.substr(comma + 1);
             Watch w{item, {}, 4, 0, false};
-            const char* at = item.c_str();
+            const size_t colon = item.find(':');
+            std::string_view path = std::string_view(item).substr(0, colon);
+            if (colon != item.npos) {
+                const auto format = rt::trim_number(std::string_view(item).substr(colon + 1));
+                w.size = rt::parse_integer<uint32_t>(format).value_or(0);
+            }
             for (;;) {
-                char* rest = nullptr;
-                w.path.push_back(static_cast<uint32_t>(std::strtoul(at, &rest, 16)));
-                if (rest == at) rt::fatal(nullptr, "MKDD_WATCH: \"%s\" isn't address[>offset...][:size], in hexadecimal", item.c_str());
-                at = rest + 1;
-                if (*rest == '>') continue;
-                if (*rest == ':') w.size = static_cast<uint32_t>(std::strtoul(at, nullptr, 10));
-                break;
+                const size_t next = path.find('>');
+                const auto part = path.substr(0, next);
+                const auto value = w.path.empty() ? rt::parse_integer<uint32_t>(part, 16) : rt::parse_hex_offset(part);
+                if (!value)
+                    rt::fatal(nullptr, "MKDD_WATCH: \"%s\" isn't address[>offset...][:size], in hexadecimal", item.c_str());
+                w.path.push_back(*value);
+                if (next == path.npos) break;
+                path.remove_prefix(next + 1);
             }
             if (w.size != 1 && w.size != 2 && w.size != 4) rt::fatal(nullptr, "MKDD_WATCH: \"%s\": a size is 1, 2 or 4", item.c_str());
             out.push_back(std::move(w));
         }
         return out;
     }();
-    const auto in_memory = [](uint32_t a) { return a >= 0x80000000u && a < 0x81800000u - 4; };
+    const auto in_memory = [](uint32_t a, uint32_t size) { return a >= 0x80000000u && a <= 0x81800000u - size; };
     for (Watch& w : watches) {
         uint32_t a = w.path[0], v = 0xDEAD0000u;  // (a path through a null or wild pointer reads as this)
-        bool ok = in_memory(a);
-        for (size_t i = 1; ok && i < w.path.size(); ++i) {
+        bool ok = true;
+        for (size_t i = 1; i < w.path.size(); ++i) {
+            if (!in_memory(a, 4)) {
+                ok = false;
+                break;
+            }
             a = rt::peek32(a) + w.path[i];
-            ok = in_memory(a);
         }
-        if (ok) v = w.size == 1 ? *rt::guest_ptr(a) : w.size == 2 ? rt::peek16(a) : rt::peek32(a);
+        if (ok && in_memory(a, w.size)) v = w.size == 1 ? *rt::guest_ptr(a) : w.size == 2 ? rt::peek16(a) : rt::peek32(a);
         if (w.seen && v == w.last) continue;
         rt::log("watch %.2f: [%s] = %08X", frame_count() / 60.0, w.text.c_str(), v);
         w.last = v, w.seen = true;

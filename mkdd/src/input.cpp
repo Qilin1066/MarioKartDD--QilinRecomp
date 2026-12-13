@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <utility>
 
 #include "input_map.hpp"
 #include "qilin/host/analog.hpp"
@@ -131,7 +132,11 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         uint16_t bit;
     } kNames[] = {{"A", kGcA}, {"B", kGcB}, {"X", kGcX}, {"Y", kGcY}, {"Z", kGcZ}, {"L", kGcL}, {"R", kGcR}, {"Start", kGcStart},
                   {"Up", kGcUp}, {"Down", kGcDown}, {"Left", kGcLeft}, {"Right", kGcRight}};
-    out.clear();
+    if (text.contains('\0')) {
+        error = "input script contains an embedded NUL";
+        return false;
+    }
+    std::vector<ScriptStep> parsed;
     size_t at = 0;
     while (at < text.size()) {
         const size_t end = std::min(text.find(',', at), text.size());
@@ -147,13 +152,14 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         ScriptStep step;
         char* rest = nullptr;
         step.at = std::strtod(item.c_str() + sep + 1, &rest);
-        if (rest == item.c_str() + sep + 1 || step.at < 0) return fail("expected a time in seconds after @");
+        if (rest == item.c_str() + sep + 1 || !std::isfinite(step.at) || step.at < 0) return fail("expected a time in seconds after @");
         if (*rest == '+') {
             const char* from = rest + 1;
             step.duration = std::strtod(from, &rest);
-            if (rest == from || step.duration <= 0) return fail("expected a duration in seconds after +");
+            if (rest == from || !std::isfinite(step.duration) || step.duration <= 0) return fail("expected a duration in seconds after +");
         }
         if (*rest) return fail("unexpected text after the time");
+        if (!std::isfinite(step.at + step.duration)) return fail("the press must end at a finite time");
         const std::string what = item.substr(0, sep);
         // A whole number in a range, from `from` up to a ':' or the end.
         const auto number = [&](size_t from, long lo, long hi, long& value, size_t& next) {
@@ -188,15 +194,16 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         } else {
             return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n or Reset");
         }
-        out.push_back(step);
+        parsed.push_back(step);
     }
+    out = std::move(parsed);
     error.clear();
     return true;
 }
 
 void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad) {
     for (const ScriptStep& s : script) {
-        if (now < s.at || now >= s.at + s.duration) continue;
+        if (!(now >= s.at && now < s.at + s.duration)) continue;
         pad.buttons |= s.buttons;
         if (s.buttons & kGcL) pad.l = 255;
         if (s.buttons & kGcR) pad.r = 255;
