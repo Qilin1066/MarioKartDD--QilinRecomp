@@ -22,6 +22,10 @@
 namespace qilin::host {
 
 namespace {
+
+bool valid_path(const std::filesystem::path& path) {
+    return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
 uint32_t crc32(const uint8_t* p, size_t n) {
     static const std::array<uint32_t, 256> table = [] {
         std::array<uint32_t, 256> t{};
@@ -119,7 +123,7 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
 }
 
 TarWriter::TarWriter(const std::filesystem::path& file) {
-    if (file.empty()) return;
+    if (!valid_path(file)) return;
     std::error_code ec;
     file_ = std::filesystem::absolute(file, ec);
     if (ec || std::filesystem::exists(file_, ec) || ec) return;
@@ -187,6 +191,7 @@ void TarWriter::add(const std::string& name, const void* data, size_t size) {
 }
 
 bool TarWriter::add_file(const std::string& name, const std::filesystem::path& file) {
+    if (!valid_path(file)) return false;
     if (!out_ || !ok_) return false;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) return false;
