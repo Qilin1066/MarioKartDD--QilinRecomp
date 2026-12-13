@@ -9,6 +9,7 @@
 
 #include "input_map.hpp"
 #include "qilin/host/analog.hpp"
+#include "qilin/host/script_timing.hpp"
 
 namespace mkdd {
 namespace host = qilin::host;
@@ -159,7 +160,8 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
             if (rest == from || !std::isfinite(step.duration) || step.duration <= 0) return fail("expected a duration in seconds after +");
         }
         if (*rest) return fail("unexpected text after the time");
-        if (!std::isfinite(step.at + step.duration)) return fail("the press must end at a finite time");
+        if (!qilin::input::valid_press_interval(step.at, step.duration))
+            return fail("the press must end at a finite time after it starts");
         const std::string what = item.substr(0, sep);
         // A whole number in a range, from `from` up to a ':' or the end.
         const auto number = [&](size_t from, long lo, long hi, long& value, size_t& next) {

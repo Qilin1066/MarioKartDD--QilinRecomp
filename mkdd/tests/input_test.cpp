@@ -199,6 +199,11 @@ int main() {
               "numeric fields cannot hide trailing bytes after a NUL");
         check(at(std::numeric_limits<double>::quiet_NaN()).buttons == 0,
               "an invalid clock sample cannot activate scripted input");
+
+        check(!mkdd::parse_input_script("A@1e20+0.01", script, e),
+              "a press whose end rounds to its start is rejected");
+        check(mkdd::parse_input_script("A@1e16+4", script, e) && script.size() == 1,
+              "a large start time still accepts a representable press");
         check(mkdd::parse_input_script("", script, e) && script.empty(), "an empty script is no presses");
         check(!mkdd::parse_input_script("Jump@3", script, e) && e.find("isn't a button") != std::string::npos, "an unknown button is named");
         check(!mkdd::parse_input_script("A", script, e) && e.find("what@seconds") != std::string::npos, "a press needs a time");
