@@ -529,6 +529,7 @@ static int run(int argc, char** argv) {
         qilin::host::Display::Options o;
         o.title = "Mario Kart: Double Dash!!";
         o.headless = offscreen;
+        if (!offscreen) o.controller_history = data / "controller-paths";
         if (offscreen) o.width = 1280, o.height = 960;  // what MKDD_DUMP saves: the picture as shown (4:3, the game's 608x448 EFB filling it), 960 lines
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
