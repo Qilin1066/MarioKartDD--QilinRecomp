@@ -158,7 +158,7 @@ bool AudioOut::try_preferred_device(uint64_t now) {
     return true;
 }
 
-bool AudioOut::open(bool fallback) {
+bool AudioOut::open(bool fallback, bool allow_default) {
     rate_ = requested_rate_;
     // The device asked for, if it's there; else the system's default, which SDL
     // moves to the new default device when the system's changes.
@@ -166,6 +166,7 @@ bool AudioOut::open(bool fallback) {
     device_name_ = "the system's default device";
     if (!options_.device.empty() && !fallback) {
         id = find_playback_device(options_.device);
+        if (!allow_default && id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) return false;
         if (id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) device_name_ = options_.device;
         if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)
             std::fprintf(stderr, "mkdd: the settings' sound device \"%s\" isn't connected: using the system's default\n", options_.device.c_str());
@@ -242,6 +243,7 @@ std::string AudioOut::keep_playing() {
     if (!started_) started_ = SDL_InitSubSystem(SDL_INIT_AUDIO);  // (it didn't start with the game)
     const bool default_first = !options_.device.empty() && was == options_.device;
     bool opened = started_ && open(default_first);
+    if (started_ && !opened && default_first) opened = open(false, false);
     if (started_ && !opened && !default_first && !options_.device.empty() && device_name_ == options_.device)
         opened = open(true);
     if (!opened) {
