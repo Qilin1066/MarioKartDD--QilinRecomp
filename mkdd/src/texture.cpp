@@ -565,6 +565,7 @@ public:
         std::shared_ptr<const PackFiles> files;  // null: loading off
         std::filesystem::path load;              // the folder they were read from
         std::filesystem::path dump;              // empty: dumping off
+        std::vector<PackId> failed_dumps;
     };
     struct Loaded {
         uint64_t generation;
@@ -578,6 +579,7 @@ public:
         std::lock_guard l(lock_);
         if (dump != wanted_dump_) {
             ++dump_generation_;
+            failed_dumps_.clear();
             for (const Dump& job : dumps_) dump_bytes_ -= job.rgba.capacity();
             dumps_.clear();
         }
@@ -591,6 +593,7 @@ public:
         std::lock_guard l(lock_);
         if (config_.generation == have) return false;
         out = config_;
+        if (out.dump_generation == dump_generation_) out.failed_dumps.swap(failed_dumps_);
         return true;
     }
     // A replacement wanted: the original's size and levels. False if it must be retried later.
@@ -612,12 +615,12 @@ public:
         return out;
     }
     // A texture to write (its first level). False if 64 MB are already waiting to be written.
-    bool dump(uint64_t generation, std::filesystem::path file, uint32_t width, uint32_t height, std::vector<uint8_t> rgba) {
+    bool dump(uint64_t generation, const PackId& id, std::filesystem::path file, uint32_t width, uint32_t height, std::vector<uint8_t> rgba) {
         if (!width || !height || rgba.size() % 4 || uint64_t(width) * height != rgba.size() / 4) return false;
         std::lock_guard l(lock_);
         const size_t bytes = rgba.capacity();
         if (generation != dump_generation_ || wanted_dump_.empty() || bytes > kDumpBacklog - dump_bytes_) return false;
-        dumps_.push_back({std::move(file), width, height, std::move(rgba)});
+        dumps_.push_back({id, std::move(file), width, height, std::move(rgba)});
         dump_bytes_ += bytes;
         cv_.notify_all();
         return true;
@@ -643,6 +646,7 @@ private:
         uint32_t width, height, levels;
     };
     struct Dump {
+        PackId id;
         std::filesystem::path file;
         uint32_t width, height;
         std::vector<uint8_t> rgba;
@@ -681,9 +685,11 @@ private:
                 loads_before_dump = 0;
                 Dump job = std::move(dumps_.front());
                 dumps_.pop_front();
+                const uint64_t generation = dump_generation_;
                 l.unlock();
-                write(job);
+                const bool saved = write(job);
                 l.lock();
+                if (!saved && generation == dump_generation_) failed_dumps_.push_back(job.id);
                 dump_bytes_ -= job.rgba.capacity();
             }
             busy_ = false;
@@ -782,19 +788,20 @@ private:
         return r;
     }
 
-    static void write(const Dump& job) {
+    static bool write(const Dump& job) {
         std::string error;
         const auto result = qilin::host::save_new_png(job.file, job.width, job.height, job.rgba.data(), error);
         if (result == qilin::host::NewPng::kept) {
             g_pack_kept.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return true;
         }
         if (result == qilin::host::NewPng::failed) {
             static std::atomic<unsigned> said{0};  // (a full disk would say it for every texture: the first few)
             if (said.fetch_add(1, std::memory_order_relaxed) < 5) rt::log("texture packs: cannot write %s: %s", utf8(job.file).c_str(), error.c_str());
-            return;
+            return false;
         }
         g_pack_dumped.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
 public:
@@ -809,6 +816,7 @@ private:
     Config config_;
     std::deque<Load> loads_;
     std::deque<Dump> dumps_;
+    std::vector<PackId> failed_dumps_;
     size_t dump_bytes_ = 0;
     std::vector<Loaded> loaded_;
     bool busy_ = false;
@@ -860,7 +868,7 @@ void dump_texture(const Texture& t, const PackId& id, unsigned format, uint32_t 
         }
     }
     std::vector<uint8_t> base(t.rgba.begin(), t.rgba.begin() + ptrdiff_t(size_t(t.width) * t.height * 4));
-    if (!g_worker.load(std::memory_order_acquire)->dump(g_packs.dump_generation, g_packs.dump / pack_name(id, format, t.width, t.height), t.width, t.height, std::move(base))) {
+    if (!g_worker.load(std::memory_order_acquire)->dump(g_packs.dump_generation, id, g_packs.dump / pack_name(id, format, t.width, t.height), t.width, t.height, std::move(base))) {
         g_pack_dropped.fetch_add(1, std::memory_order_relaxed);  // (not marked dumped: the next decode tries again)
         return;
     }
@@ -1016,7 +1024,7 @@ void packs_retry_deferred(PackWorker* w) {
 // The same folders read again (the menu's Reload): only the textures whose file is new, edited or
 // gone are made again, and those whose replacement was still being read (asked again under the new
 // generation); the replacements read and the textures drawn from them stay.
-void packs_reread(const PackFiles& now, Frame& frame) {
+void packs_reread(const PackFiles& now, const std::vector<PackId>& failed_dumps, Frame& frame) {
     std::unordered_set<PackId, PackIdHash> changed;
     size_t gone = 0;
     for (const auto& [id, file] : now)
@@ -1034,6 +1042,11 @@ void packs_reread(const PackFiles& now, Frame& frame) {
         }
     }
     std::erase_if(g_packs.order, [](const PackId& id) { return !g_packs.ready.contains(id); });
+    // The next draw decodes failed dumps again. Keep successful dumps and unchanged replacements.
+    for (const PackId& id : failed_dumps) {
+        g_packs.dumped.erase(id);
+        changed.insert(id);
+    }
     for (auto it = g_cache.begin(); it != g_cache.end();)
         if (changed.contains(it->second.pack)) {
             frame.released.push_back(it->second.id);
@@ -1054,7 +1067,7 @@ void packs_end_frame(Frame& frame) {
         const bool was = g_packs.active;
         if (was && g_packs.files && c.files && c.load == g_packs.load &&
             c.dump_generation == g_packs.dump_generation && c.dump == g_packs.dump) {
-            packs_reread(*c.files, frame);
+            packs_reread(*c.files, c.failed_dumps, frame);
             g_packs.generation = c.generation, g_packs.files = std::move(c.files);
             g_packs.active = !g_packs.files->empty() || !g_packs.dump.empty();
             if (!g_packs.active) {  // (nothing left to replace: textures are no longer hashed)
