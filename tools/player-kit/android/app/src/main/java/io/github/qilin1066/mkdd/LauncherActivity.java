@@ -17,8 +17,6 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 
 public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2;
@@ -26,6 +24,9 @@ public final class LauncherActivity extends Activity {
     private boolean copying;
     private TextView status;
     static File discFile(Context c) {
+        return DeviceBuild.importedImage(c, importDestination(c));
+    }
+    private static File importDestination(Context c) {
         File dir = c.getExternalFilesDir(null);
         return new File(dir != null ? dir : c.getFilesDir(), "disc.iso");
     }
@@ -132,27 +133,21 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {
             try {
                 if (request == IMPORT) {
-                    DeviceBuild.importImage(this, () -> {
-                        File temporary = new File(discFile(this).getParentFile(), "disc.importing");
-                        try {
-                            try (InputStream in = getContentResolver().openInputStream(uri);
-                                 OutputStream out = new FileOutputStream(temporary)) {
-                                if (in == null) throw new java.io.IOException("Cannot open the selected file.");
-                                byte[] buffer = new byte[1024 * 1024]; int n; long copied = 0, shown = -1;
-                                while ((n = in.read(buffer)) != -1) {
-                                    out.write(buffer, 0, n); copied += n;
-                                    long mb = copied / (1024 * 1024);
-                                    if (mb / 8 != shown) {
-                                        shown = mb / 8;
-                                        runOnUiThread(() -> status.setText("Preparing your game… " + mb + " MB copied"));
-                                    }
+                    DeviceBuild.importImage(this, importDestination(this), "disc.importing", temporary -> {
+                        try (InputStream in = getContentResolver().openInputStream(uri);
+                             OutputStream out = new FileOutputStream(temporary)) {
+                            if (in == null) throw new java.io.IOException("Cannot open the selected file.");
+                            byte[] buffer = new byte[1024 * 1024]; int n; long copied = 0, shown = -1;
+                            while ((n = in.read(buffer)) != -1) {
+                                out.write(buffer, 0, n); copied += n;
+                                long mb = copied / (1024 * 1024);
+                                if (mb / 8 != shown) {
+                                    shown = mb / 8;
+                                    runOnUiThread(() -> status.setText("Preparing your game… " + mb + " MB copied"));
                                 }
                             }
-                            if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
-                            Files.move(temporary.toPath(), discFile(this).toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                        } finally {
-                            temporary.delete();
                         }
+                        if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
                     });
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logFile());
