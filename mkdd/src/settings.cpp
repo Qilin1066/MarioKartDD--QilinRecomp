@@ -833,6 +833,7 @@ std::string settings_text(const Settings& s) {
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "mkdd.ini"; }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
+    if (!s.save_allowed) return false;
     return qilin::rt::write_file_atomically(settings_file(folder), settings_text(s));
 }
 
@@ -855,7 +856,8 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         const auto bad = qilin::settings_io::keep_bad_copy(file, text);
         const bool backed_up = !bad.empty();
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), e.c_str());
-        const bool kept = backed_up && save_settings(folder, s);
+        s.save_allowed = backed_up;
+        const bool kept = save_settings(folder, s);
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", qilin::utf8_path(file).c_str(),
                        kept ? " (the original is kept beside it; the rest is kept)" : "");
         if (problems) {
@@ -864,6 +866,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
             if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
             for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
             if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
+            if (!s.save_allowed) problems->push_back("  Settings changes won't be saved this run.");
         }
         return s;
     }

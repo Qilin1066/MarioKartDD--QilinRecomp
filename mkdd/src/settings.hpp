@@ -142,6 +142,10 @@ struct Settings {
     bool progressive = true;          // OSGetProgressiveMode: 480p rather than 480i (the game saves its own choice here)
     bool component_cable = true;      // VIGetDTVStatus: the game offers progressive scan only with one
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode: PAL consoles only; never set for this disc, and not in the file
+
+    // Session state, never written to the INI. A failed recovery must not
+    // let a later menu save or autosave discard the original file.
+    bool save_allowed = true;
 };
 
 Settings default_settings();
