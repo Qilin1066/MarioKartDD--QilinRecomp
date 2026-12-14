@@ -4,6 +4,7 @@
 #include <utility>
 #include <cstdint>
 #include <algorithm>
+#include <map>
 #include <atomic>
 #include <array>
 #include <charconv>
@@ -443,6 +444,20 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
         const auto b_name = b.file.filename();
         return a_name == b_name ? a.file > b.file : a_name > b_name;
     });
+    // Separate choices that have the same local time, including unknown dates.
+    struct Position {
+        size_t total = 0;
+        size_t newest_first = 0;
+    };
+    std::map<std::string, Position> labels;
+    for (const auto& backup : out) ++labels[backup.label].total;
+    for (auto& backup : out) {
+        auto& position = labels.at(backup.label);
+        if (position.total > 1) {
+            backup.label += " (" + std::to_string(++position.newest_first) + " of " +
+                            std::to_string(position.total) + ")";
+        }
+    }
     return out;
 }
 
