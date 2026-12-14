@@ -130,24 +130,30 @@ public final class LauncherActivity extends Activity {
         copying = true; update();
         status.setText(request == IMPORT ? "Copying disc imageâ€¦" : "Exporting logâ€¦");
         new Thread(() -> {
-            File temporary = new File(discFile(this).getParentFile(), "disc.importing");
             try {
                 if (request == IMPORT) {
-                    try (InputStream in = getContentResolver().openInputStream(uri);
-                         OutputStream out = new FileOutputStream(temporary)) {
-                        if (in == null) throw new java.io.IOException("Cannot open the selected file.");
-                        byte[] buffer = new byte[1024 * 1024]; int n; long copied = 0, shown = -1;
-                        while ((n = in.read(buffer)) != -1) {
-                            out.write(buffer, 0, n); copied += n;
-                            long mb = copied / (1024 * 1024);
-                            if (mb / 8 != shown) {
-                                shown = mb / 8;
-                                runOnUiThread(() -> status.setText("Preparing your game… " + mb + " MB copied"));
+                    DeviceBuild.importImage(this, () -> {
+                        File temporary = new File(discFile(this).getParentFile(), "disc.importing");
+                        try {
+                            try (InputStream in = getContentResolver().openInputStream(uri);
+                                 OutputStream out = new FileOutputStream(temporary)) {
+                                if (in == null) throw new java.io.IOException("Cannot open the selected file.");
+                                byte[] buffer = new byte[1024 * 1024]; int n; long copied = 0, shown = -1;
+                                while ((n = in.read(buffer)) != -1) {
+                                    out.write(buffer, 0, n); copied += n;
+                                    long mb = copied / (1024 * 1024);
+                                    if (mb / 8 != shown) {
+                                        shown = mb / 8;
+                                        runOnUiThread(() -> status.setText("Preparing your game… " + mb + " MB copied"));
+                                    }
+                                }
                             }
+                            if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
+                            Files.move(temporary.toPath(), discFile(this).toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                        } finally {
+                            temporary.delete();
                         }
-                    }
-                    if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
-                    Files.move(temporary.toPath(), discFile(this).toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    });
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logFile());
                          OutputStream out = getContentResolver().openOutputStream(uri)) {
@@ -158,7 +164,6 @@ public final class LauncherActivity extends Activity {
                 }
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
-                if (request == IMPORT) temporary.delete();
                 runOnUiThread(() -> { copying = false; update(); message("Could not complete the copy", e.toString()); });
             }
         }, "disc-copy").start();
