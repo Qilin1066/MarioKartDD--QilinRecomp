@@ -262,7 +262,7 @@ int main() {
         std::ofstream(folder / "save-backups" / "card-a/GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp", std::ios::binary) << "cut short";
         write("after a copy was cut short");
         check(mkdd::backup_save(folder, save, error), "a backup where a crash left a copy under its name");
-        check(!fs::exists(folder / "save-backups" / "card-a/GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp"), "the leftover is gone");
+        check(fs::exists(folder / "save-backups" / "card-a/GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp"), "a new snapshot leaves a recent legacy temporary alone");
     }
     {
         const fs::path before = folder / "card-a" / "GM4E01-merge-before.gci";
