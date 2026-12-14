@@ -1012,6 +1012,7 @@ static int run(int argc, char** argv) {
         if (newest) renderer->take_real_copy();  // (a wrong foretold copy's real one, once it has come)
         // A frame buffer the CPU wrote (the crash screen), copies having stopped: VI's, from memory.
         const bool cpu_xfb = vi_xfb && renderer->cpu_wrote_xfb(vi_xfb);
+        bool presented = false;
         if (newest && vi_xfb && !cpu_xfb) {
             const bool vsynced = display->sdl_window() && display->picture().vsync;
             uint64_t now = clock_ns(), seen = now;
@@ -1053,16 +1054,16 @@ static int run(int argc, char** argv) {
             }
             if (!x) continue;  // (no picture of it yet)
             renderer->set_shown(x);  // (kept for the menu and a capture: renderer.hpp)
-            const bool presented = display->present_image(x->image, x->view, x->width, x->height, picture_aspect,
+            presented = display->present_image(x->image, x->view, x->width, x->height, picture_aspect,
                                    vi_h ? vi_h : x->height / renderer->scale());
-            mkdd::latency::presented(taken);  // (blended or whole, the newest frame is in it)
-            if ((mkdd::latency::checking() || mkdd::latency::hashing()) && !display->sdl_window()) {
+            if (presented) mkdd::latency::presented(taken);  // (blended or whole, the newest frame is in it)
+            if (presented && (mkdd::latency::checking() || mkdd::latency::hashing()) && !display->sdl_window()) {
                 const std::vector<uint8_t> px = display->read_back();
                 if (mkdd::latency::checking()) mkdd::latency::check_picture(px, dump_w, dump_h);
                 if (mkdd::latency::hashing()) mkdd::latency::hash_picture(px, mkdd::frame_count() / 60.0, "shown");
             }
-            g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
-            if (frame_came) steer_to_vblank();
+            if (presented) g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+            if (presented && frame_came) steer_to_vblank();
             if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
         } else {
             if (!vi_new) {
@@ -1079,31 +1080,31 @@ static int run(int argc, char** argv) {
                 // FSR 3's frame generation: the frame made between the last one and this, a refresh before it.
                 if (const qilin::host::Image* m = renderer->take_made(xfb)) {
                     renderer->set_shown(m);
-                    display->present_image(m->image, m->view, m->width, m->height, aspect_for(xfb), h);
-                    g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                    if (display->present_image(m->image, m->view, m->width, m->height, aspect_for(xfb), h))
+                        g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
                 }
                 renderer->set_shown(x);
-                const bool presented = display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h);
-                if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); it != xfb_frame.end()) mkdd::latency::presented(it->second);
-                if ((mkdd::latency::checking() || mkdd::latency::hashing()) && !display->sdl_window()) {
+                presented = display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h);
+                if (const auto it = xfb_frame.find(xfb & 0x1FFFFFFFu); presented && it != xfb_frame.end()) mkdd::latency::presented(it->second);
+                if (presented && (mkdd::latency::checking() || mkdd::latency::hashing()) && !display->sdl_window()) {
                     const std::vector<uint8_t> px = display->read_back();
                     if (mkdd::latency::checking()) mkdd::latency::check_picture(px, dump_w, dump_h);
                     if (mkdd::latency::hashing()) mkdd::latency::hash_picture(px, mkdd::frame_count() / 60.0, "shown");
                 }
-                g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
-                steer_to_vblank();
+                if (presented) g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                if (presented) steer_to_vblank();
                 if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
             } else {
                 uint64_t s2 = sequence - 1;
                 if (mkdd::take_frame(&s2, 0, rgba, w, h)) {
                     renderer->set_shown(nullptr);
-                    const bool presented = display->present(w, h, rgba.data(), 4.0f / 3.0f, h);  // CPU-drawn console screens
-                    g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                    presented = display->present(w, h, rgba.data(), 4.0f / 3.0f, h);  // CPU-drawn console screens
+                    if (presented) g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
                     if (menu && presented) menu->frame_shown();
                 }
             }
         }
-        if (!dump.empty() && ++shown % every == 0) {
+        if (presented && !dump.empty() && ++shown % every == 0) {
             const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
                 const auto path = dump / name;
                 if (!rt::write_ppm(path, px, dump_w, dump_h, dump_w, dump_h))
@@ -1132,8 +1133,8 @@ static int run(int argc, char** argv) {
                     }
                     if (!x) break;
                     renderer->set_shown(x);
-                    display->present_image(x->image, x->view, x->width, x->height, held->aspect(),
-                                           vi_h ? vi_h : x->height / renderer->scale());
+                    if (!display->present_image(x->image, x->view, x->width, x->height, held->aspect(),
+                                                vi_h ? vi_h : x->height / renderer->scale())) continue;
                     std::snprintf(name, sizeof name, "frame%05llu_%uof%u%s.ppm", static_cast<unsigned long long>(shown / every), k,
                                   dump_burst, blended || k == dump_burst ? "" : "_unblended");
                     write(name, display->read_back(), phase);
