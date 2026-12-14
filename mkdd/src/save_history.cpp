@@ -7,6 +7,7 @@
 #include <atomic>
 #include <array>
 #include <charconv>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -397,6 +398,36 @@ void remove_cut_short_backups(const fs::path& folder) {
     }
     for (const fs::path& path : leftovers) fs::remove(path, ec);
 }
+// Reserve a distinct name before moving the failed request. The first
+// failure keeps the familiar name; later failures never replace it.
+std::string quarantine_request(const fs::path& request) {
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(request, ec))) return {};
+    for (unsigned version = 0; version < 10000; ++version) {
+        const std::string name = version ? "restore-save.failed." + std::to_string(version) + ".txt"
+                                         : "restore-save.failed.txt";
+        const auto destination = request.parent_path() / name;
+#if defined(_WIN32)
+        std::FILE* reserved = _wfopen(destination.c_str(), L"wbx");
+#else
+        std::FILE* reserved = std::fopen(destination.c_str(), "wbx");
+#endif
+        if (!reserved) {
+            const int reason = errno;
+            const auto status = fs::symlink_status(destination, ec);
+            if (reason == EEXIST || (!ec && fs::exists(status))) continue;
+            return {};
+        }
+        if (std::fclose(reserved) == 0) {
+            qilin::rt::rename_file(request, destination, ec);
+            if (!ec) return name;
+        }
+        fs::remove(destination, ec);
+        return {};
+    }
+    return {};
+}
+
 }  // namespace
 
 bool apply_save_restore(const fs::path& folder, std::string& error) {
@@ -407,12 +438,8 @@ bool apply_save_restore(const fs::path& folder, std::string& error) {
     }
     // A request that can't be carried out is set aside, so the next start plays the current save
     // rather than stopping at the same request every time.
-    std::error_code ec;
-    const fs::path request = folder / "restore-save.txt", failed = folder / "restore-save.failed.txt";
-    if (fs::is_regular_file(fs::symlink_status(request, ec))) {
-        qilin::rt::rename_file(request, failed, ec);
-        if (!ec) error += " (the request was set aside as restore-save.failed.txt; the next start plays the current save)";
-    }
+    const auto saved = quarantine_request(folder / "restore-save.txt");
+    if (!saved.empty()) error += " (the request was set aside as " + saved + "; the next start plays the current save)";
     return false;
 }
 }  // namespace mkdd

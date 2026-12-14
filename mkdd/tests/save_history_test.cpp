@@ -132,6 +132,22 @@ int main() {
               fs::is_directory(last_stage) && !leaked,
               "restore reserves a fresh stage without touching old staging paths");
     }
+    {
+        const auto fixture = folder / "failure-records";
+        const auto request = fixture / "restore-save.txt";
+        const auto first = fixture / "restore-save.failed.txt";
+        const auto second = fixture / "restore-save.failed.1.txt";
+        fs::create_directories(fixture);
+        std::ofstream(first, std::ios::binary) << "earlier failure";
+        fs::create_directory(second);
+        std::ofstream(second / "note", std::ios::binary) << "neighbor";
+        std::ofstream(request, std::ios::binary) << "next invalid request";
+        const bool failed = !mkdd::apply_save_restore(fixture, error);
+        check(failed && !fs::exists(request) && read(first) == "earlier failure" &&
+              read(second / "note") == "neighbor" &&
+              read(fixture / "restore-save.failed.2.txt") == "next invalid request",
+              "quarantine preserves prior failed requests and occupied paths");
+    }
     const auto selected = backups.back().file; // oldest retained: exercises pruning during restore
     const std::string selected_data = read(selected);
     write("current save");
@@ -323,8 +339,9 @@ int main() {
 
         fs::create_directory(failed);
         std::ofstream(request, std::ios::binary) << "invalid request";
-        check(!mkdd::apply_save_restore(folder, error) && fs::is_directory(failed) && read(request) == "invalid request",
-              "a blocked quarantine preserves both paths");
+        check(!mkdd::apply_save_restore(folder, error) && fs::is_directory(failed) &&
+                  (!fs::exists(request) || read(request) == "invalid request"),
+              "a directory at the first failure-record path stays in place");
         fs::remove(request);
         fs::remove(failed);
 
