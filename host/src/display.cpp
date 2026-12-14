@@ -187,6 +187,7 @@ struct Display::Impl {
     std::array<bool, SDL_SCANCODE_COUNT> consumed_keys{};
     SDL_MouseButtonFlags consumed_mouse = 0;
     SDL_MouseButtonFlags menu_mouse_buttons = 0;
+    uint32_t menu_pad_buttons = 0;
     std::array<bool, SDL_SCANCODE_COUNT> game_keys{};
 
     Options options;
@@ -243,6 +244,7 @@ struct Display::Impl {
         PadState state;
         bool awaiting_release = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
+        uint32_t consumed_buttons = 0, menu_tapped = 0;
     };
     std::vector<Pad> pads;                // every controller, as opened
     uint64_t next_pad_scan = 0;
@@ -1017,6 +1019,8 @@ Display::~Display() {
 bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
+    d.menu_pad_buttons = 0;
+    for (Impl::Pad& pad : d.pads) pad.menu_tapped = 0;
     d.menu_mouse_buttons = 0;
     d.tapped_keys.fill(false);
     SDL_MouseButtonFlags mouse_pressed = 0;
@@ -1039,6 +1043,7 @@ bool Display::poll() {
             d.tapped_keys.fill(false);
             d.menu_mouse_buttons = 0;
             mouse_pressed = 0;
+            for (Impl::Pad& pad : d.pads) pad.menu_tapped = 0;
             accepts_keys = false;
         } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND ||
                    (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID == keyboard_window)) {
@@ -1097,6 +1102,7 @@ bool Display::poll() {
                 for (Impl::Pad& pad : d.pads) {
                     if (pad.id != e.gdevice.which) continue;
                     // Buffered presses and hysteresis belong to the old mapping.
+                    pad.consumed_buttons = pad.menu_tapped = 0;
                     pad.tapped = pad.trigger_tap_l = pad.trigger_tap_r = 0;
                     pad.analog_held = 0;
                     break;
@@ -1133,7 +1139,22 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == keyboard_window)
             d.menu_mouse_buttons = 0;
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && accepts_keys) d.menu_mouse_buttons |= mouse_button;
-        if (d.hook && d.hook(&e)) {
+        const bool handled = d.hook && d.hook(&e);
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+            for (Impl::Pad& pad : d.pads) {
+                if (pad.id != e.gbutton.which) continue;
+                for (const auto& mapping : kGamepadButtons) {
+                    if (mapping.sdl != e.gbutton.button) continue;
+                    pad.consumed_buttons &= ~mapping.bit;
+                    if (handled && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                        pad.consumed_buttons |= mapping.bit;
+                        if (accepts_keys) pad.menu_tapped |= mapping.bit;
+                    }
+                }
+                break;
+            }
+        }
+        if (handled) {
             if (local_key && e.type == SDL_EVENT_KEY_DOWN) d.consumed_keys[e.key.scancode] = true;
             if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) d.consumed_mouse |= mouse_button;
             continue;
@@ -1173,8 +1194,12 @@ bool Display::poll() {
     for (Impl::Pad& pad : d.pads) {
         SDL_Gamepad* p = pad.pad;
         uint32_t held = pad.tapped;
+        uint32_t physical_buttons = 0;
         for (const auto& m : kGamepadButtons)
-            if (SDL_GetGamepadButton(p, m.sdl)) held |= m.bit;
+            if (SDL_GetGamepadButton(p, m.sdl)) physical_buttons |= m.bit;
+        pad.consumed_buttons &= physical_buttons;
+        d.menu_pad_buttons |= pad.menu_tapped | pad.consumed_buttons;
+        held |= physical_buttons & ~pad.consumed_buttons;
         uint32_t analog = 0;
         const auto axis_button = [&](int value, unsigned threshold, uint32_t bit) {
             if (axis_pressed(value, threshold, (pad.analog_held & bit) != 0)) analog |= bit;
@@ -1220,7 +1245,7 @@ bool Display::poll() {
 
 uint32_t Display::buttons() const { return impl_->buttons; }
 uint32_t Display::buttons_for_menu() const {
-    uint32_t buttons = impl_->buttons;
+    uint32_t buttons = impl_->buttons | impl_->menu_pad_buttons;
     if (impl_->menu_mouse_buttons & SDL_BUTTON_LMASK) buttons |= kPadClick;
     return buttons;
 }
