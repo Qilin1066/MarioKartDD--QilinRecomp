@@ -384,7 +384,7 @@ bool Menu::capture_ready() {
 }
 
 uint32_t Menu::capture_buttons() const {
-    const uint32_t all = display_.buttons();
+    const uint32_t all = display_.buttons_for_menu();
     if (capture_pad_ < 0) return all;
     // The mouse is shared. A pad explicitly assigned to this player supplies the rest.
     return (all & host::kPadClick) | display_.pad_state(capture_pad_).buttons;
