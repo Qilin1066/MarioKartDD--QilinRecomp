@@ -824,7 +824,7 @@ static int run(int argc, char** argv) {
                 const qilin::host::PadState pad = states[p] = display ? display->pad_state(int(p)) : qilin::host::PadState{};
                 pads[p] = mkdd::map_gc_pad(bound[p], pad, keys, settings.stick_deadzone, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
-                any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l || pads[p].r;
+                any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l > 25 || pads[p].r > 25;
             }
 #if defined(QILIN_ANDROID)
             any = any || mkdd::android_touch::manual_held();
@@ -834,16 +834,19 @@ static int run(int argc, char** argv) {
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) reset = reset || mkdd::script_reset(scripts[p], now);
             any = any || reset;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).
-            if (wait_control_release && !any) wait_control_release = false;
-            if (wait_control_release) reset = false;
+            const bool focused = !display || display->focused();
+            if (!focused) wait_control_release = true;
+            const bool block_controls = wait_control_release;
+            if (focused && !any) wait_control_release = false;
+            if (block_controls) reset = false;
             if (mkdd::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
-                if (wait_control_release) pads[p] = mkdd::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
+                if (block_controls) pads[p] = mkdd::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
                 mkdd::apply_input_script(scripts[p], now, pads[p]);
                 if (p == 0) mkdd::latency::sample(pads[p], now);  // MKDD_LATENCY: the probe's press
                 mkdd::set_gc_pad(int(p), pads[p]);
-                if (display) display->rumble_pad(int(p), settings.players[p].rumble && mkdd::gc_rumble_wanted(int(p)));
+                if (display) display->rumble_pad(int(p), !block_controls && settings.players[p].rumble && mkdd::gc_rumble_wanted(int(p)));
             }
         };
         sample_input();
