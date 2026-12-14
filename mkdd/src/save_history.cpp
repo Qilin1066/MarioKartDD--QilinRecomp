@@ -507,6 +507,15 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
 
     const auto finish_request = [&] {
         restored = true;
+        // Clear the superseded request before discarding the in-progress proof.
+        const auto queued = folder / "restore-save.txt";
+        const auto status = fs::symlink_status(queued, ec);
+        if (status.type() != fs::file_type::not_found) {
+            if (ec) return fail(error, "the save was restored, but the older request couldn't be inspected", ec);
+            if (!fs::is_regular_file(status)) return fail(error, "the save was restored, but the older request isn't a regular file");
+            fs::remove(queued, ec);
+            if (ec) return fail(error, "the save was restored, but the older request couldn't be removed", ec);
+        }
         fs::remove(request, ec);
         if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
         const SaveStage cleanup{std::move(stage)};
