@@ -9,10 +9,12 @@
 #include "recorder.hpp"
 
 #include <algorithm>
+#include <array>
 #include <new>
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -487,7 +489,33 @@ struct Replacement {
 
 std::atomic<uint32_t> g_largest_texture{0};  // (set_largest_texture)
 
-// Each level from the one before: 2x2 averages (an odd side's last row or column with itself).
+// For an odd extent, an output texel covers up to three input texels
+// on each axis. Weigh fractional overlaps so the last row and column count.
+void downsample_odd_level(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t nw, uint32_t nh) {
+    const uint64_t area = uint64_t{w} * h;
+    for (uint32_t y = 0; y < nh; ++y) {
+        const uint32_t top = y * h, bottom = top + h;
+        for (uint32_t x = 0; x < nw; ++x) {
+            const uint32_t left = x * w, right = left + w;
+            std::array<uint64_t, 4> rgba{};
+            for (uint32_t sy = top / nh; sy <= (bottom - 1) / nh; ++sy) {
+                const uint32_t height = std::min(bottom, (sy + 1) * nh) - std::max(top, sy * nh);
+                for (uint32_t sx = left / nw; sx <= (right - 1) / nw; ++sx) {
+                    const uint32_t width = std::min(right, (sx + 1) * nw) - std::max(left, sx * nw);
+                    const uint64_t weight = uint64_t{width} * height;
+                    const uint8_t* pixel = src + (size_t(sy) * w + sx) * 4;
+                    for (size_t channel = 0; channel < rgba.size(); ++channel)
+                        rgba[channel] += weight * pixel[channel];
+                }
+            }
+            uint8_t* pixel = dst + (size_t(y) * nw + x) * 4;
+            for (size_t channel = 0; channel < rgba.size(); ++channel)
+                pixel[channel] = static_cast<uint8_t>((rgba[channel] + area / 2) / area);
+        }
+    }
+}
+
+// Each level is sized as the GPU expects, halving each extent down to one.
 bool make_levels(Replacement& r) {
     size_t total = 0;
     for (uint32_t l = 0, w = r.width, h = r.height; l < r.levels; ++l, w = std::max(1u, w / 2), h = std::max(1u, h / 2)) total += size_t(w) * h * 4;
@@ -501,16 +529,20 @@ bool make_levels(Replacement& r) {
         const uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2);
         const uint8_t* src = r.rgba.data() + from;
         uint8_t* dst = r.rgba.data() + from + size_t(w) * h * 4;
-        for (uint32_t y = 0; y < nh; ++y)
-            for (uint32_t x = 0; x < nw; ++x) {
-                const uint32_t x0 = std::min(2 * x, w - 1), x1 = std::min(2 * x + 1, w - 1);
-                const uint32_t y0 = std::min(2 * y, h - 1), y1 = std::min(2 * y + 1, h - 1);
-                for (unsigned k = 0; k < 4; ++k) {
-                    const unsigned sum = src[(size_t(y0) * w + x0) * 4 + k] + src[(size_t(y0) * w + x1) * 4 + k] +
-                                         src[(size_t(y1) * w + x0) * 4 + k] + src[(size_t(y1) * w + x1) * 4 + k];
-                    dst[(size_t(y) * nw + x) * 4 + k] = uint8_t((sum + 2) / 4);
+        if ((w > 1 && w % 2) || (h > 1 && h % 2)) {
+            downsample_odd_level(src, dst, w, h, nw, nh);
+        } else {
+            for (uint32_t y = 0; y < nh; ++y)
+                for (uint32_t x = 0; x < nw; ++x) {
+                    const uint32_t x0 = std::min(2 * x, w - 1), x1 = std::min(2 * x + 1, w - 1);
+                    const uint32_t y0 = std::min(2 * y, h - 1), y1 = std::min(2 * y + 1, h - 1);
+                    for (unsigned k = 0; k < 4; ++k) {
+                        const unsigned sum = src[(size_t(y0) * w + x0) * 4 + k] + src[(size_t(y0) * w + x1) * 4 + k] +
+                                             src[(size_t(y1) * w + x0) * 4 + k] + src[(size_t(y1) * w + x1) * 4 + k];
+                        dst[(size_t(y) * nw + x) * 4 + k] = uint8_t((sum + 2) / 4);
+                    }
                 }
-            }
+        }
         from += size_t(w) * h * 4;
         w = nw, h = nh;
     }
@@ -533,6 +565,7 @@ public:
         std::shared_ptr<const PackFiles> files;  // null: loading off
         std::filesystem::path load;              // the folder they were read from
         std::filesystem::path dump;              // empty: dumping off
+        std::vector<PackId> failed_dumps;
     };
     struct Loaded {
         uint64_t generation;
@@ -546,6 +579,7 @@ public:
         std::lock_guard l(lock_);
         if (dump != wanted_dump_) {
             ++dump_generation_;
+            failed_dumps_.clear();
             for (const Dump& job : dumps_) dump_bytes_ -= job.rgba.capacity();
             dumps_.clear();
         }
@@ -559,6 +593,7 @@ public:
         std::lock_guard l(lock_);
         if (config_.generation == have) return false;
         out = config_;
+        if (out.dump_generation == dump_generation_) out.failed_dumps.swap(failed_dumps_);
         return true;
     }
     // A replacement wanted: the original's size and levels. False if it must be retried later.
@@ -580,12 +615,12 @@ public:
         return out;
     }
     // A texture to write (its first level). False if 64 MB are already waiting to be written.
-    bool dump(uint64_t generation, std::filesystem::path file, uint32_t width, uint32_t height, std::vector<uint8_t> rgba) {
+    bool dump(uint64_t generation, const PackId& id, std::filesystem::path file, uint32_t width, uint32_t height, std::vector<uint8_t> rgba) {
         if (!width || !height || rgba.size() % 4 || uint64_t(width) * height != rgba.size() / 4) return false;
         std::lock_guard l(lock_);
         const size_t bytes = rgba.capacity();
         if (generation != dump_generation_ || wanted_dump_.empty() || bytes > kDumpBacklog - dump_bytes_) return false;
-        dumps_.push_back({std::move(file), width, height, std::move(rgba)});
+        dumps_.push_back({id, std::move(file), width, height, std::move(rgba)});
         dump_bytes_ += bytes;
         cv_.notify_all();
         return true;
@@ -611,6 +646,7 @@ private:
         uint32_t width, height, levels;
     };
     struct Dump {
+        PackId id;
         std::filesystem::path file;
         uint32_t width, height;
         std::vector<uint8_t> rgba;
@@ -649,9 +685,11 @@ private:
                 loads_before_dump = 0;
                 Dump job = std::move(dumps_.front());
                 dumps_.pop_front();
+                const uint64_t generation = dump_generation_;
                 l.unlock();
-                write(job);
+                const bool saved = write(job);
                 l.lock();
+                if (!saved && generation == dump_generation_) failed_dumps_.push_back(job.id);
                 dump_bytes_ -= job.rgba.capacity();
             }
             busy_ = false;
@@ -750,19 +788,20 @@ private:
         return r;
     }
 
-    static void write(const Dump& job) {
+    static bool write(const Dump& job) {
         std::string error;
         const auto result = qilin::host::save_new_png(job.file, job.width, job.height, job.rgba.data(), error);
         if (result == qilin::host::NewPng::kept) {
             g_pack_kept.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return true;
         }
         if (result == qilin::host::NewPng::failed) {
             static std::atomic<unsigned> said{0};  // (a full disk would say it for every texture: the first few)
             if (said.fetch_add(1, std::memory_order_relaxed) < 5) rt::log("texture packs: cannot write %s: %s", utf8(job.file).c_str(), error.c_str());
-            return;
+            return false;
         }
         g_pack_dumped.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
 public:
@@ -777,6 +816,7 @@ private:
     Config config_;
     std::deque<Load> loads_;
     std::deque<Dump> dumps_;
+    std::vector<PackId> failed_dumps_;
     size_t dump_bytes_ = 0;
     std::vector<Loaded> loaded_;
     bool busy_ = false;
@@ -828,7 +868,7 @@ void dump_texture(const Texture& t, const PackId& id, unsigned format, uint32_t 
         }
     }
     std::vector<uint8_t> base(t.rgba.begin(), t.rgba.begin() + ptrdiff_t(size_t(t.width) * t.height * 4));
-    if (!g_worker.load(std::memory_order_acquire)->dump(g_packs.dump_generation, g_packs.dump / pack_name(id, format, t.width, t.height), t.width, t.height, std::move(base))) {
+    if (!g_worker.load(std::memory_order_acquire)->dump(g_packs.dump_generation, id, g_packs.dump / pack_name(id, format, t.width, t.height), t.width, t.height, std::move(base))) {
         g_pack_dropped.fetch_add(1, std::memory_order_relaxed);  // (not marked dumped: the next decode tries again)
         return;
     }
@@ -919,10 +959,15 @@ bool parse_pack_name(std::string_view name, PackId& id) {
             std::equal(parts[1].begin(), parts[1].end(), kFormatNames[f], [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); }))
             format = f;
     if (format == 16 || (parts.size() == 4) != has_palette(format)) return false;
-    unsigned w = 0, h = 0;
-    char x = 0, extra = 0;
-    const std::string size(parts[2]);
-    if (std::sscanf(size.c_str(), "%u%c%u%c", &w, &x, &h, &extra) != 3 || x != 'x' || w == 0 || h == 0 || w > 1024 || h > 1024) return false;
+    const auto dimension = [](std::string_view text) {
+        const char* end = text.data() + text.size();
+        unsigned value = 0;
+        const auto parsed = std::from_chars(text.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 && value <= 1024;
+    };
+    const std::string_view size = parts[2];
+    const auto x = size.find('x');
+    if (x == size.npos || !dimension(size.substr(0, x)) || !dimension(size.substr(x + 1))) return false;
     PackId parsed;
     if (!hex(parts[0], parsed.texture) || (parts.size() == 4 && !hex(parts[3], parsed.palette))) return false;
     id = parsed;
@@ -979,7 +1024,7 @@ void packs_retry_deferred(PackWorker* w) {
 // The same folders read again (the menu's Reload): only the textures whose file is new, edited or
 // gone are made again, and those whose replacement was still being read (asked again under the new
 // generation); the replacements read and the textures drawn from them stay.
-void packs_reread(const PackFiles& now, Frame& frame) {
+void packs_reread(const PackFiles& now, const std::vector<PackId>& failed_dumps, Frame& frame) {
     std::unordered_set<PackId, PackIdHash> changed;
     size_t gone = 0;
     for (const auto& [id, file] : now)
@@ -997,6 +1042,11 @@ void packs_reread(const PackFiles& now, Frame& frame) {
         }
     }
     std::erase_if(g_packs.order, [](const PackId& id) { return !g_packs.ready.contains(id); });
+    // The next draw decodes failed dumps again. Keep successful dumps and unchanged replacements.
+    for (const PackId& id : failed_dumps) {
+        g_packs.dumped.erase(id);
+        changed.insert(id);
+    }
     for (auto it = g_cache.begin(); it != g_cache.end();)
         if (changed.contains(it->second.pack)) {
             frame.released.push_back(it->second.id);
@@ -1017,7 +1067,7 @@ void packs_end_frame(Frame& frame) {
         const bool was = g_packs.active;
         if (was && g_packs.files && c.files && c.load == g_packs.load &&
             c.dump_generation == g_packs.dump_generation && c.dump == g_packs.dump) {
-            packs_reread(*c.files, frame);
+            packs_reread(*c.files, c.failed_dumps, frame);
             g_packs.generation = c.generation, g_packs.files = std::move(c.files);
             g_packs.active = !g_packs.files->empty() || !g_packs.dump.empty();
             if (!g_packs.active) {  // (nothing left to replace: textures are no longer hashed)

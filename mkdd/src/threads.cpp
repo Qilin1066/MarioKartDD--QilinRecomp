@@ -362,6 +362,7 @@ void poll_alarms() {
                 rt::poke32(alarm + 8, static_cast<uint32_t>(armed.fire >> 32));
                 rt::poke32(alarm + 12, static_cast<uint32_t>(armed.fire));
             } else {
+                g_alarms.erase(it);
                 rt::poke32(alarm, 0);
             }
             guest_callback(c, handler, alarm, g_current ? g_current->guest : 0);

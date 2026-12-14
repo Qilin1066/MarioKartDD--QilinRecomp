@@ -4,6 +4,7 @@
 #include <utility>
 #include <cstdint>
 #include <algorithm>
+#include <map>
 #include <atomic>
 #include <array>
 #include <charconv>
@@ -443,6 +444,20 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
         const auto b_name = b.file.filename();
         return a_name == b_name ? a.file > b.file : a_name > b_name;
     });
+    // Separate choices that have the same local time, including unknown dates.
+    struct Position {
+        size_t total = 0;
+        size_t newest_first = 0;
+    };
+    std::map<std::string, Position> labels;
+    for (const auto& backup : out) ++labels[backup.label].total;
+    for (auto& backup : out) {
+        auto& position = labels.at(backup.label);
+        if (position.total > 1) {
+            backup.label += " (" + std::to_string(++position.newest_first) + " of " +
+                            std::to_string(position.total) + ")";
+        }
+    }
     return out;
 }
 
@@ -507,6 +522,15 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
 
     const auto finish_request = [&] {
         restored = true;
+        // Clear the superseded request before discarding the in-progress proof.
+        const auto queued = folder / "restore-save.txt";
+        const auto status = fs::symlink_status(queued, ec);
+        if (status.type() != fs::file_type::not_found) {
+            if (ec) return fail(error, "the save was restored, but the older request couldn't be inspected", ec);
+            if (!fs::is_regular_file(status)) return fail(error, "the save was restored, but the older request isn't a regular file");
+            fs::remove(queued, ec);
+            if (ec) return fail(error, "the save was restored, but the older request couldn't be removed", ec);
+        }
         fs::remove(request, ec);
         if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
         const SaveStage cleanup{std::move(stage)};

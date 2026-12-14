@@ -190,6 +190,21 @@ int main() {
         check(drift.stick_x == -100 && drift.stick_y == 50 && (drift.buttons & mkdd::kGcR) && drift.r == 255 && at(23.0).stick_x == 0,
               "a stick and a trigger held for a duration");
         check(at(1.1).c_y == -128 && at(2.2).l == 200 && !(at(2.2).buttons & mkdd::kGcL), "the C-stick, and a trigger without its click");
+        check(mkdd::parse_input_script("L@2+1,LT:70@2+2,RT:90@2+2,R@2+1", script, e),
+              "overlapping analogue pulls and clicks parse");
+        const GcPad overlap = at(2.5);
+        check(overlap.l == 255 && overlap.r == 255 &&
+                  (overlap.buttons & (mkdd::kGcL | mkdd::kGcR)) == (mkdd::kGcL | mkdd::kGcR),
+              "scripted trigger clicks take priority over overlapping pulls in either order");
+        const GcPad partial = at(3.5);
+        check(partial.l == 70 && partial.r == 90 && partial.buttons == 0,
+              "the partial pull resumes when the overlapping click ends");
+        GcPad live{};
+        live.buttons = mkdd::kGcL;
+        live.l = 180;
+        mkdd::apply_input_script(script, 3.5, live);
+        check(live.l == 70 && live.buttons == mkdd::kGcL,
+              "an analogue-only script can still override live trigger travel");
         check(mkdd::parse_input_script("A@5", script, e), "install an existing script");
         check(!mkdd::parse_input_script("B@2,invalid", script, e) && script.size() == 1 &&
               at(5).buttons == mkdd::kGcA && at(2).buttons == 0,

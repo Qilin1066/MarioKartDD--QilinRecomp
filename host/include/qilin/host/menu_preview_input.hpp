@@ -1,5 +1,8 @@
-// Keep the controller press that dismisses picture preview out of the menu.
+// Keep presses that dismiss picture preview out of the settings menu.
 #pragma once
+
+#include <algorithm>
+#include <vector>
 
 #include <SDL3/SDL_events.h>
 
@@ -15,40 +18,65 @@ public:
     Result update(const SDL_Event& event, bool preview) {
         switch (event.type) {
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-            if (preview && !waiting()) {
-                controller_ = event.gbutton.which;
-                button_ = event.gbutton.button;
-            }
-            return {false, preview || waiting()};
+            return press({Device::gamepad, event.gbutton.which, event.gbutton.button}, preview);
         case SDL_EVENT_GAMEPAD_BUTTON_UP:
-            if (waiting() && controller_ == event.gbutton.which && button_ == event.gbutton.button) {
-                clear();
-                return {preview, true};
-            }
-            break;
+            return release({Device::gamepad, event.gbutton.which, event.gbutton.button}, preview);
         case SDL_EVENT_GAMEPAD_REMOVED:
         case SDL_EVENT_GAMEPAD_REMAPPED:
-            if (waiting() && controller_ == event.gdevice.which) {
-                clear();
-                return {preview, false};
-            }
-            break;
+            return forget(Device::gamepad, event.gdevice.which, preview);
         case SDL_EVENT_KEY_DOWN:
-            return {preview && !event.key.repeat, preview};
+            return press({Device::keyboard, event.key.which, event.key.scancode}, preview, event.key.repeat);
+        case SDL_EVENT_KEY_UP:
+            return release({Device::keyboard, event.key.which, event.key.scancode}, preview);
+        case SDL_EVENT_KEYBOARD_REMOVED:
+            return forget(Device::keyboard, event.kdevice.which, preview);
+        case SDL_EVENT_TEXT_INPUT:
+            return {false, preview || holding(Device::keyboard)};
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             return {preview, preview};
         default:
-            break;
+            return {};
         }
-        return {};
     }
 
-    bool waiting() const { return controller_ != 0; }
-    void clear() { controller_ = 0; }
+    bool waiting() const { return holding(Device::gamepad); }
+    void clear() { pressed_.clear(); }
 
 private:
-    SDL_JoystickID controller_ = 0;
-    Uint8 button_ = 0;
+    enum class Device { gamepad, keyboard };
+    struct Press {
+        Device device;
+        Uint32 id;
+        int button;
+        bool operator==(const Press&) const = default;
+    };
+
+    bool holding(Device device) const {
+        return std::any_of(pressed_.begin(), pressed_.end(), [device](const Press& p) {
+            return p.device == device;
+        });
+    }
+
+    Result press(Press input, bool preview, bool repeat = false) {
+        if (!preview && !holding(input.device)) return {};
+        if (!repeat && std::find(pressed_.begin(), pressed_.end(), input) == pressed_.end())
+            pressed_.push_back(input);
+        return {false, true};
+    }
+
+    Result release(Press input, bool preview) {
+        if (std::erase(pressed_, input)) return {preview && pressed_.empty(), true};
+        return {false, preview || holding(input.device)};
+    }
+
+    Result forget(Device device, Uint32 id, bool preview) {
+        const auto erased = std::erase_if(pressed_, [device, id](const Press& p) {
+            return p.device == device && p.id == id;
+        });
+        return {preview && erased && pressed_.empty(), false};
+    }
+
+    std::vector<Press> pressed_;
 };
 
 }  // namespace qilin
