@@ -56,6 +56,38 @@ void rename_file(const std::filesystem::path& from, const std::filesystem::path&
 #endif
 }
 
+std::filesystem::path open_frame_dump(const std::filesystem::path& root, std::error_code& ec) {
+    namespace fs = std::filesystem;
+    fs::create_directories(root, ec);
+    if (ec) return {};
+    const auto open_index = [&](const fs::path& folder) {
+        std::FILE* index = open_file(folder / "frames.csv", "wbx");
+        if (!index) {
+            ec = std::error_code(errno ? errno : EIO, std::generic_category());
+            return false;
+        }
+        const bool header = std::fputs("file,vi_retrace\n", index) >= 0 && std::fflush(index) == 0;
+        const bool closed = std::fclose(index) == 0;
+        if (!header || !closed) ec = std::make_error_code(std::errc::io_error);
+        return header && closed;
+    };
+    // An empty root keeps the traditional layout. Reserve its index exclusively, since
+    // two runs can observe the directory before either has produced its first file.
+    if (fs::is_empty(root, ec)) {
+        if (open_index(root)) return root;
+        if (ec != std::errc::file_exists) return {};
+    } else if (ec) {
+        return {};
+    }
+    for (uint64_t run = 2; run != 0; ++run) {
+        const auto folder = root / ("run-" + std::to_string(run));
+        if (fs::create_directory(folder, ec)) return open_index(folder) ? folder : fs::path{};
+        if (ec && ec != std::errc::file_exists) return {};
+    }
+    ec = std::make_error_code(std::errc::file_exists);
+    return {};
+}
+
 std::filesystem::path environment_path(const char* name) {
 #if defined(_WIN32)
     const std::wstring wide_name(name, name + std::char_traits<char>::length(name));

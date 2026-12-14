@@ -637,13 +637,18 @@ static int run(int argc, char** argv) {
         if (text && !mkdd::parse_input_script(text, scripts[p], error)) rt::fatal(nullptr, "%s: %s", variable.c_str(), error.c_str());
     }
 
-    const auto dump = offscreen ? rt::environment_path("MKDD_DUMP") : std::filesystem::path{};
+    const auto dump_root = offscreen ? rt::environment_path("MKDD_DUMP") : std::filesystem::path{};
+    std::filesystem::path dump;
     std::ofstream dump_index;
-    if (!dump.empty()) {
-        std::filesystem::create_directories(dump);
-        dump_index.open(dump / "frames.csv", std::ios::trunc);
-        if (!dump_index) rt::fatal(nullptr, "cannot write capture frame index");
-        dump_index << "file,vi_retrace\n";
+    if (!dump_root.empty()) {
+        std::error_code error;
+        dump = rt::open_frame_dump(dump_root, error);
+        if (error) rt::fatal(nullptr, "cannot prepare capture folder %s: %s", qilin::utf8_path(dump_root).c_str(),
+                             error.message().c_str());
+        const auto index = dump / "frames.csv";
+        dump_index.open(index, std::ios::app);
+        if (!dump_index) rt::fatal(nullptr, "cannot open capture frame index %s", qilin::utf8_path(index).c_str());
+        rt::log("writing frame dumps to %s", qilin::utf8_path(dump).c_str());
     }
     const uint64_t every = std::max<uint64_t>(1, rt::env_integer<uint64_t>("MKDD_DUMP_EVERY").value_or(60));
     const uint32_t dump_w = 1280, dump_h = 960;  // the offscreen target's size (above)
@@ -940,23 +945,32 @@ static int run(int argc, char** argv) {
                     for (const auto& c : f->copies)
                         if (const qilin::host::Image* x = c.to_xfb && &c == &f->copies.back() ? renderer->xfb(c.dest) : nullptr) {
                             renderer->set_shown(x);
-                            display->present_image(x->image, x->view, x->width, x->height, f->aspect(), x->height / renderer_scale);
+                            if (!display->present_image(x->image, x->view, x->width, x->height, f->aspect(), x->height / renderer_scale)) continue;
                             mkdd::latency::hash_picture(display->read_back(), mkdd::frame_count() / 60.0,
                                                         f->foretold ? "foretold" : f->confirming ? "real" : "frame");
                         }
-                if (f->captured && display) {  // MKDD_DFF: our picture of the captured frame, beside it
-                    for (const auto& c : f->copies)
-                        if (const qilin::host::Image* x = c.to_xfb ? renderer->xfb(c.dest) : nullptr) {
+                if (f->captured && display) {  // MKDD_DFF: write a companion PPM for offscreen captures
+                    if (display->sdl_window()) {
+                        rt::log("MKDD_DFF: the companion PPM requires --offscreen");
+                    } else {
+                        for (auto it = f->copies.rbegin(); it != f->copies.rend(); ++it) {
+                            const auto* x = it->to_xfb ? renderer->xfb(it->dest) : nullptr;
+                            if (!x) continue;
                             renderer->set_shown(x);
-                            display->present_image(x->image, x->view, x->width, x->height, f->aspect(), x->height / renderer_scale);
-                            const std::vector<uint8_t> px = display->read_back();
+                            if (!display->present_image(x->image, x->view, x->width, x->height, f->aspect(), x->height / renderer_scale)) {
+                                rt::log("MKDD_DFF: the captured frame could not be presented for readback");
+                                break;
+                            }
+                            const auto px = display->read_back();
                             std::string name = qilin::utf8_path(rt::environment_path("MKDD_DFF"));
                             name = name.substr(0, name.rfind('@')) + ".ppm";
                             if (rt::write_ppm(qilin::native_path(name), px, dump_w, dump_h, dump_w, dump_h))
                                 rt::log("MKDD_DFF: our picture of the frame: %s", name.c_str());
                             else
                                 rt::log("MKDD_DFF: can't write %s", name.c_str());
+                            break;
                         }
+                    }
                 }
                 renderer->keep_for_motion(std::move(f));  // (FSR 3 pairs the next frame's matrices with its; else recycled)
             }

@@ -59,6 +59,8 @@ inline int64_t tell_file(FILE* file) {
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec);
 // Read a complete file, changing bytes only on success.
 bool read_file(const std::filesystem::path& path, std::string& bytes);
+// Reserve a frame dump directory and initialize its CSV index. Occupied roots get numbered run folders.
+std::filesystem::path open_frame_dump(const std::filesystem::path& root, std::error_code& ec);
 // Read an environment variable as a native filesystem path.
 std::filesystem::path environment_path(const char* name);
 // Write a centered crop of a complete RGBA readback as PPM.
