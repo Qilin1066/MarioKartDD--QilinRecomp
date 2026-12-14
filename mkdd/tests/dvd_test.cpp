@@ -131,6 +131,7 @@ int main() {
     };
     dvd("DVDInit");
     dvd("DVDInit");  // the game calls it again after OSInit
+    rt::poke32(file1 + 0x20, 123);
 
     // ---- lookups
     check(entry("/a.bin") == 1 && entry("a.bin") == 1 && entry("/Course") == 2, "a path resolves to its entry number, from the root");
@@ -140,6 +141,7 @@ int main() {
     check(open("/Course/Luigi.arc", file1) == 1 && rt::peek32(file1 + 0x30) == kLuigi && rt::peek32(file1 + 0x34) == kLuigiSize &&
               rt::peek32(file1 + 0x0C) == 0,
           "DVDOpen fills the file's start (in bytes), its length and an idle state");
+    check(rt::peek32(file1 + 0x20) == 0, "opening a file clears the previous byte count");
     check(open("/nothing", file2) == 0 && dvd("DVDFastOpen", 2, file2) == 0 && dvd("DVDFastOpen", 99, file2) == 0,
           "there's no opening a missing file, a directory or a number past the table");
     check(dvd("DVDFastOpen", 4, file2) == 1 && rt::peek32(file2 + 0x30) == kBig && dvd("DVDFastOpen", 1, file3) == 1, "DVDFastOpen by entry number");
