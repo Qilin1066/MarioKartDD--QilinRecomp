@@ -204,16 +204,19 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
 }
 
 void apply_input_script(const std::vector<ScriptStep>& script, double now, GcPad& pad) {
+    uint16_t scripted_buttons = 0;
     for (const ScriptStep& s : script) {
         if (!(now >= s.at && now < s.at + s.duration)) continue;
-        pad.buttons |= s.buttons;
-        if (s.buttons & kGcL) pad.l = 255;
-        if (s.buttons & kGcR) pad.r = 255;
+        scripted_buttons |= s.buttons;
         if (s.stick) pad.stick_x = s.x, pad.stick_y = s.y;
         if (s.c) pad.c_x = s.x, pad.c_y = s.y;
         if (s.lt) pad.l = s.trigger;
         if (s.rt) pad.r = s.trigger;
     }
+    pad.buttons |= scripted_buttons;
+    // A scripted trigger click uses full travel even when a partial pull overlaps it.
+    if (scripted_buttons & kGcL) pad.l = 255;
+    if (scripted_buttons & kGcR) pad.r = 255;
 }
 
 bool script_reset(const std::vector<ScriptStep>& script, double now) {
