@@ -4,6 +4,7 @@
 #include <utility>
 #include <cstdint>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -97,9 +98,31 @@ bool prune(const fs::path& dir, std::string& error) {
     for (size_t i = 0; i + kKeep < backups.size(); ++i) fs::remove(backups[i], ec);
     error.clear(); return true;
 }
-}  // namespace
+// Compare in chunks because Wii saves can be much larger than a card entry.
+bool same_save(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    const auto size = fs::file_size(a, ec);
+    if (ec || fs::file_size(b, ec) != size || ec) return false;
+    std::ifstream left(a, std::ios::binary), right(b, std::ios::binary);
+    if (!left || !right) return false;
+    std::array<char, 16384> x, y;
+    for (;;) {
+        left.read(x.data(), x.size());
+        right.read(y.data(), y.size());
+        const auto count = left.gcount();
+        if (left.bad() || right.bad() || right.gcount() != count ||
+            !std::equal(x.begin(), x.begin() + count, y.begin())) return false;
+        if (left.eof() || right.eof()) return left.eof() && right.eof();
+        if (!left || !right) return false;
+    }
+}
 
-bool backup_save(const fs::path& folder, const fs::path& file, std::string& error) {
+struct Snapshot {
+    fs::path directory;
+    fs::path created;
+};
+
+bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snapshot, std::string& error) {
     const fs::path relative = file.lexically_relative(folder);
     if (!on_a_card(relative) || !plain_path(folder, relative)) return fail(error, "invalid save path");
     std::error_code ec;
@@ -116,8 +139,10 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     // ones kept, and the pruning below would take it at once: it is named after the newest instead.
     long long ticks = std::max<long long>(
         0, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    fs::path latest;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         if (!is_backup_entry(*it)) continue;
+        if (latest.empty() || it->path().filename() > latest.filename()) latest = it->path();
         const std::string kept = qilin::utf8_path(it->path().filename());
         long long stamp = 0;
         if (kept.size() <= 20) continue;
@@ -126,6 +151,8 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
             ticks = std::max(ticks, stamp + 1);
     }
     if (ec) return fail(error, "cannot list the save's backups", ec);
+    snapshot.directory = dir;
+    if (!latest.empty() && same_save(file, latest)) return true;
     fs::path destination, temporary;
     for (unsigned sequence = 0;; ++sequence) {
         if (sequence > 999999) return fail(error, "no free backup name");
@@ -145,7 +172,14 @@ bool backup_save(const fs::path& folder, const fs::path& file, std::string& erro
     if (!copy_flushed(file, temporary, error)) return false;
     qilin::rt::rename_file(temporary, destination, ec);
     if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot commit save backup", reason); }
-    return prune(dir, error);
+    snapshot.created = destination;
+    return true;
+}
+}  // namespace
+
+bool backup_save(const fs::path& folder, const fs::path& file, std::string& error) {
+    Snapshot snapshot;
+    return make_snapshot(folder, file, snapshot, error) && prune(snapshot.directory, error);
 }
 
 bool move_save_history(const fs::path& folder, const fs::path& from, const fs::path& to, std::string& error) {
@@ -316,8 +350,9 @@ bool apply_request(const fs::path& folder, std::string& error) {
     const RestoreStage cleanup{std::move(stage)};
     const fs::path temporary = cleanup.directory / "save";
     if (!copy_flushed(backup, temporary, error)) return false;
+    Snapshot snapshot;
     const bool target_exists = fs::exists(target, ec);
-    if (ec || (target_exists && !backup_save(folder, target, error))) {
+    if (ec || (target_exists && !make_snapshot(folder, target, snapshot, error))) {
         if (ec) fail(error, "cannot inspect the current save", ec);
         return false;
     }
@@ -325,7 +360,14 @@ bool apply_request(const fs::path& folder, std::string& error) {
     // rename_file waits up to a second for a save held open. (A loop here retried it 25 times
     // more, which with that wait could hold the start for 26 s over a save another program keeps.)
     qilin::rt::rename_file(temporary, target, ec);
-    if (ec) return fail(error, "cannot restore save", ec);
+    if (ec) {
+        const auto replacement_error = ec;
+        if (!snapshot.created.empty()) fs::remove(snapshot.created, ec);
+        return fail(error, "cannot restore save", replacement_error);
+    }
+    // Retention can remove the requested backup. Apply it only after the
+    // replacement succeeds so a failed restore leaves every old copy intact.
+    if (!snapshot.directory.empty()) prune(snapshot.directory, error);
     fs::remove(request, ec);
     if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
     error.clear(); return true;
