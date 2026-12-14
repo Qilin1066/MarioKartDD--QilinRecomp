@@ -128,7 +128,34 @@ bool backup_paths(const fs::path& folder, const fs::path& backup, fs::path& rela
     if (!fs::is_regular_file(backup, ec)) return fail(error, "backup is missing", ec);
     return true;
 }
-bool prune(const fs::path& dir, std::string& error) {
+bool read_restore_backup(const fs::path& folder, const fs::path& request, fs::path& backup, std::string& error) {
+    std::string name;
+    {
+        // Closed before the request is removed at the end: Windows won't
+        // delete a file that is still open. A request is one line of at most
+        // 1024 bytes; one saved by a Windows editor may start with a UTF-8
+        // byte-order mark and end with CR LF.
+        std::ifstream in(request, std::ios::binary);
+        if (!in) return fail(error, "cannot open the restore request");
+        name.resize(kRestoreRequestBytes + 1);
+        in.read(name.data(), std::streamsize(name.size()));
+        if (in.bad()) return fail(error, "cannot read the restore request");
+        name.resize(static_cast<size_t>(in.gcount()));
+        if (name.size() > kRestoreRequestBytes) return fail(error, "the restore request is longer than 1024 bytes");
+    }
+    if (name.starts_with("\xEF\xBB\xBF")) name.erase(0, 3);
+    if (name.ends_with('\n')) name.pop_back();
+    if (name.ends_with('\r')) name.pop_back();
+    if (name.empty() || name.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) return fail(error, "invalid restore request");
+    try {
+        backup = folder / "save-backups" / qilin::native_path(name);
+    } catch (const std::system_error& e) {
+        return fail(error, "invalid UTF-8 in restore request", e.code());
+    }
+    return true;
+}
+
+bool prune(const fs::path& folder, const fs::path& dir, std::string& error) {
     // The copies past the newest five go, as far as they can: the new copy is kept (or moved) already,
     // and an old one that can't be removed (held open by another program, say) mustn't refuse the
     // save it was made for (and every later one); it is tried again at the next.
@@ -137,7 +164,22 @@ bool prune(const fs::path& dir, std::string& error) {
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
         if (is_backup_entry(*it)) backups.push_back(it->path());
     std::sort(backups.begin(), backups.end());
-    for (size_t i = 0; i + kKeep < backups.size(); ++i) fs::remove(backups[i], ec);
+    if (backups.size() > kKeep) {
+        // A save can rotate history between selection and the next startup.
+        // Keep both requests while they wait to be consumed.
+        fs::path selected[2];
+        std::string ignored;
+        const fs::path pending = folder / "restore-save.txt";
+        const fs::path applying = folder / "restore-save.applying.txt";
+        if (fs::is_regular_file(fs::symlink_status(pending, ec)))
+            read_restore_backup(folder, pending, selected[0], ignored);
+        if (fs::is_regular_file(fs::symlink_status(applying, ec)))
+            read_restore_backup(folder, applying, selected[1], ignored);
+        for (size_t i = 0; i + kKeep < backups.size(); ++i) {
+            if (backups[i] != selected[0] && backups[i] != selected[1])
+                fs::remove(backups[i], ec);
+        }
+    }
     error.clear(); return true;
 }
 // Compare in chunks because Wii saves can be much larger than a card entry.
@@ -287,7 +329,7 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snaps
 
 bool backup_save(const fs::path& folder, const fs::path& file, std::string& error) {
     Snapshot snapshot;
-    return make_snapshot(folder, file, snapshot, error) && prune(snapshot.directory, error);
+    return make_snapshot(folder, file, snapshot, error) && prune(folder, snapshot.directory, error);
 }
 
 bool move_save_history(const fs::path& folder, const fs::path& from, const fs::path& to, std::string& error) {
@@ -326,7 +368,7 @@ bool move_save_history(const fs::path& folder, const fs::path& from, const fs::p
         }
     }
     fs::remove(source, ec);  // (only if empty; anything else in it stays)
-    return prune(dir, error);
+    return prune(folder, dir, error);
 }
 
 std::vector<SaveBackup> save_backups(const fs::path& folder) {
@@ -412,31 +454,8 @@ bool claim_restore(const fs::path& folder, fs::path& request, std::string& error
 
 bool apply_request(const fs::path& folder, const fs::path& request, bool& restored, std::string& error) {
     std::error_code ec;
-    std::string name;
-    {
-        // Closed before the request is removed at the end: Windows won't
-        // delete a file that is still open. A request is one line of at most
-        // 1024 bytes; one saved by a Windows editor may start with a UTF-8
-        // byte-order mark and end with CR LF.
-        std::ifstream in(request, std::ios::binary);
-        if (!in) return fail(error, "cannot open the restore request");
-        name.resize(kRestoreRequestBytes + 1);
-        in.read(name.data(), std::streamsize(name.size()));
-        if (in.bad()) return fail(error, "cannot read the restore request");
-        name.resize(static_cast<size_t>(in.gcount()));
-        if (name.size() > kRestoreRequestBytes) return fail(error, "the restore request is longer than 1024 bytes");
-    }
-    if (name.starts_with("\xEF\xBB\xBF")) name.erase(0, 3);
-    if (name.ends_with('\n')) name.pop_back();
-    if (name.ends_with('\r')) name.pop_back();
-    if (name.empty() || name.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) return fail(error, "invalid restore request");
-    fs::path relative, target;
-    fs::path backup;
-    try {
-        backup = folder / "save-backups" / qilin::native_path(name);
-    } catch (const std::system_error& e) {
-        return fail(error, "invalid UTF-8 in restore request", e.code());
-    }
+    fs::path backup, relative, target;
+    if (!read_restore_backup(folder, request, backup, error)) return false;
     if (!backup_paths(folder, backup, relative, target, error)) return false;
     const auto finish_request = [&] {
         restored = true;
@@ -446,7 +465,7 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
     // A crash after replacing the save may have left the active request.
     if (same_save(backup, target)) {
         if (!finish_request()) return false;
-        prune(backup.parent_path(), error);
+        prune(folder, backup.parent_path(), error);
         return true;
     }
     // Stage the selected backup before snapshotting the present save: retention
@@ -477,7 +496,7 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
     // replacement succeeds so a failed restore leaves every old copy intact.
     // Consume the active request before retention can remove its source backup.
     if (!finish_request()) return false;
-    if (!snapshot.directory.empty()) prune(snapshot.directory, error);
+    if (!snapshot.directory.empty()) prune(folder, snapshot.directory, error);
     error.clear(); return true;
 }
 // Clear interrupted stages left by this and older versions. Leave recent copies
