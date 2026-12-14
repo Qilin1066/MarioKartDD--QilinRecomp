@@ -153,9 +153,10 @@ void AudioOut::set_target() {
 // callback silent for a second while the program ran) was unplugged or lost
 // (a Bluetooth headset gone, a USB card pulled, the driver restarted): SDL
 // moves a stream on the default device by itself, but one on a device chosen
-// by name just goes quiet. Here it moves to the system's default, and with no
-// device at all it tries again every few seconds; nothing stops the game.
+// by name just goes quiet. Try the default after a named device is lost.
+// If no device can open, retry the configured device first.
 std::string AudioOut::keep_playing() {
+    const std::lock_guard lock(device_lock_);
     const uint64_t now = SDL_GetTicksNS();
     if (now - checked_ns_ < 500'000'000) return {};
     // A stream SDL failed on (lose): opened again now, paused or not.
@@ -182,18 +183,21 @@ std::string AudioOut::keep_playing() {
     }
     retry_ns_ = now;
     const std::string was = device_name_;
-    const std::lock_guard l(device_lock_);
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
     silent_ = 0;
     lost_.store(false, std::memory_order_release);  // (the old stream is gone: nothing more of it)
     if (!started_) started_ = SDL_InitSubSystem(SDL_INIT_AUDIO);  // (it didn't start with the game)
-    if (!started_ || !open(true)) {
+    const bool default_first = !options_.device.empty() && was == options_.device;
+    bool opened = started_ && open(default_first);
+    if (started_ && !opened && !default_first && !options_.device.empty() && device_name_ == options_.device)
+        opened = open(true);
+    if (!opened) {
         device_name_ = "none";
         return was == "none" ? std::string() : "sound: " + was + " stopped, and there is no other sound device: silent until one is connected";
     }
-    if (was == "none") return "sound: a device is connected: now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
-    return "sound: " + was + (lost ? " failed" : " stopped (unplugged?)") + ": now on " + device_name_ + (surround() ? ", 5.1" : ", stereo");
+    if (was == "none") return "sound: a device is connected: now on " + device_name_ + (channels_ == 6 ? ", 5.1" : ", stereo");
+    return "sound: " + was + (lost ? " failed" : " stopped (unplugged?)") + ": now on " + device_name_ + (channels_ == 6 ? ", 5.1" : ", stereo");
 }
 
 // SDL moves a stream on the system's default device to the new default when the system's
@@ -216,7 +220,6 @@ std::string AudioOut::follow_device_period() {
 
 // The queue's target and cap for a device period, without emptying it.
 void AudioOut::set_device_period(double period_ms) {
-    const std::lock_guard l(device_lock_);
     device_period_ms_ = period_ms;
     const AudioLimits limits = audio_limits(double(std::clamp(options_.latency_ms, kLeastLatencyMs, kMostLatencyMs)), period_ms);
     if (!stream_) {
@@ -227,7 +230,10 @@ void AudioOut::set_device_period(double period_ms) {
     target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
 }
-void AudioOut::set_device_period_for_test(double period_ms) { set_device_period(period_ms); }
+void AudioOut::set_device_period_for_test(double period_ms) {
+    const std::lock_guard lock(device_lock_);
+    set_device_period(period_ms);
+}
 
 void AudioOut::stop_device_for_test() {
     const std::lock_guard l(device_lock_);
@@ -263,7 +269,10 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         fail("invalid sound buffer or sample rate");
     const std::lock_guard device_lock(device_lock_);  // (before the stream's: keep_playing takes them in this order)
     // No device for now, or a lost one until keep_playing opens another: the sound goes nowhere.
-    if (!stream_ || lost_.load(std::memory_order_acquire)) return;
+    if (!stream_ || lost_.load(std::memory_order_acquire)) {
+        rate_ = rate;
+        return;
+    }
     const StreamLock stream_lock(stream_);
     size_t before, dropped;
     {
@@ -323,7 +332,7 @@ void AudioOut::set_paused(bool paused) {
     paused_ = paused;  // kept for a device opened again meanwhile (open)
     if (!stream_) return;
     if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_)))
-        std::fprintf(stderr, "mkdd: sound: can't %s the device: %s\n", paused ? "pause" : "resume", SDL_GetError());
+        lose(lost_, paused ? "cannot pause the device" : "cannot resume the device");
     if (!paused) silent_ = 0, checked_ns_ = SDL_GetTicksNS();  // (keep_playing starts its look again)
 }
 

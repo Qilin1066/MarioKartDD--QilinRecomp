@@ -282,14 +282,14 @@ public:
     // the stream to another device (keep_playing reads the device's own period again).
     void set_device_period_for_test(double period_ms);
 
-    double target_ms() const { return target_ms_; }
+    double target_ms() const { const std::lock_guard lock(device_lock_); return target_ms_; }
     // The device's own buffer, played after the queue: a period, the sound it takes at a time (0: not known).
-    double device_period_ms() const { return device_period_ms_; }
+    double device_period_ms() const { const std::lock_guard lock(device_lock_); return device_period_ms_; }
     // Asked for below what the device can be kept fed with: raised to target_ms() (for the log).
     bool latency_raised() const { return target_ms_ > double(options_.latency_ms); }
     // What was opened, for the log: the device's name, and whether it's given 5.1.
-    const std::string& device_name() const { return device_name_; }
-    bool surround() const { return channels_ == 6; }
+    std::string device_name() const { const std::lock_guard lock(device_lock_); return device_name_; }
+    bool surround() const { const std::lock_guard lock(device_lock_); return channels_ == 6; }
 
     // Since the last call (any thread): how much was queued on average and at
     // most, the playback speed, how often the queue ran dry, and how often and
@@ -310,7 +310,7 @@ private:
     Options options_;
     // Taken before the stream's lock by push and set_volume, and by
     // keep_playing while it replaces the stream (null: no device for now).
-    std::mutex device_lock_;
+    mutable std::mutex device_lock_;
     SDL_AudioStream* stream_ = nullptr;
     bool started_ = false;            // SDL's audio subsystem is up (the constructor's try, or keep_playing's)
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
