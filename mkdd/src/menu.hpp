@@ -85,7 +85,7 @@ private:
     bool capture_ready();
     uint32_t capture_buttons() const;
     void bind(const Binding& b);
-    void take_capture_frame();
+    bool take_capture_frame();
     void finish_capture();
 
     qilin::host::Display& display_;
@@ -119,7 +119,7 @@ private:
     unsigned frames_wanted_ = 0;
     std::vector<std::vector<uint8_t>> frames_;
     // When F9 was pressed or the most recent frame arrived.
-    uint64_t capture_last_frame_ms_ = 0;
+    uint64_t capture_last_frame_ms_ = 0, capture_last_picture_ms_ = 0;
     bool capture_stuck_ = false;
 };
 
