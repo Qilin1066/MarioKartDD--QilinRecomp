@@ -44,8 +44,7 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
     std::filesystem::path temporary;
     std::FILE* file = nullptr;
     for (unsigned attempt = 0; attempt < 32 && !file; ++attempt) {
-        temporary = path;
-        temporary += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
+        temporary = path.parent_path() / (".qilin.tmp.cache." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1)));
 #ifdef _WIN32
         file = _wfopen(temporary.c_str(), L"wbx");
 #else
