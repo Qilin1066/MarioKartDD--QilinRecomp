@@ -17,9 +17,9 @@ on:
 permissions:
   contents: write   # to create the release and attach the downloads
 
-# A newer push to a branch replaces the build before it; a version tag's build is never cancelled.
+# New runs supersede older automatic runs for the same ref. Tag and manual runs each have their own group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
