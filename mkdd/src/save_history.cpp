@@ -4,6 +4,7 @@
 #include <utility>
 #include <cstdint>
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -282,12 +283,15 @@ bool request_save_restore(const fs::path& folder, const fs::path& backup, std::s
 }
 
 namespace {
-// Keep the staged copy on the destination filesystem so the final rename
-// can be atomic. Reserve a private directory without touching existing files.
+// Keep the staged copy beside the destination so the final rename can be
+// atomic. A short, fresh name avoids old stages and long save filenames.
 fs::path reserve_restore_stage(const fs::path& target, std::string& error) {
-    for (unsigned sequence = 0; sequence < 64; ++sequence) {
-        fs::path stage = target;
-        stage += ".stage" + std::to_string(sequence);
+    static std::atomic<uint64_t> sequence{0};
+    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::string prefix = ".qilin-restore-" + std::to_string(ticks) + "-";
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+        const auto stage = target.parent_path() /
+            (prefix + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         if (fs::create_directory(stage, ec)) return stage;
         if (ec && ec != std::errc::file_exists) {
@@ -295,7 +299,7 @@ fs::path reserve_restore_stage(const fs::path& target, std::string& error) {
             return {};
         }
     }
-    fail(error, "no free restore staging directory");
+    fail(error, "cannot find an unused restore staging directory");
     return {};
 }
 

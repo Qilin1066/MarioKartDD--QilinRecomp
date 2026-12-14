@@ -103,6 +103,35 @@ int main() {
     check_retention("restore-fixture", true);
 #endif
 
+    {
+        const auto fixture = folder / "occupied-stages";
+        const auto root = fixture;
+        const auto live = root / "card-a/shared.gci";
+        fs::create_directories(live.parent_path());
+        std::ofstream(live, std::ios::binary) << "backup";
+        const bool backed_up = mkdd::backup_save(root, live, error);
+        const auto history = mkdd::save_backups(fixture);
+        std::ofstream(live, std::ios::binary) << "current";
+        auto old_stage = live;
+        old_stage += ".restore.tmp";
+        std::ofstream(old_stage, std::ios::binary) << "neighbor";
+        for (int i = 0; i < 64; ++i) {
+            auto occupied = live;
+            occupied += ".stage" + std::to_string(i);
+            fs::create_directory(occupied);
+        }
+        const bool restored = backed_up && history.size() == 1 &&
+            mkdd::request_save_restore(fixture, history.front().file, error) &&
+            mkdd::apply_save_restore(fixture, error);
+        auto last_stage = live;
+        last_stage += ".stage63";
+        bool leaked = false;
+        for (const auto& entry : fs::directory_iterator(live.parent_path()))
+            leaked |= entry.path().filename().string().starts_with(".qilin-restore-");
+        check(restored && read(live) == "backup" && read(old_stage) == "neighbor" &&
+              fs::is_directory(last_stage) && !leaked,
+              "restore reserves a fresh stage without touching old staging paths");
+    }
     const auto selected = backups.back().file; // oldest retained: exercises pruning during restore
     const std::string selected_data = read(selected);
     write("current save");
