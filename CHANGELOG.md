@@ -4,7 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
-## [0.7.7] - 2026-12-15
+## [0.7.8] - 2026-12-15
 
 - Keep DVD transfer counts in sync with file opens and reads.
 - Include the verified runtime and Windows launcher build fixes.

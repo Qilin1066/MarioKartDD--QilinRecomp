@@ -16,6 +16,7 @@
 #include <iterator>
 #include <limits>
 #include <string_view>
+#include <stdexcept>
 #include <system_error>
 #include <ctime>
 #if defined(_WIN32)
@@ -180,6 +181,8 @@ bool read_restore_backup(const fs::path& folder, const fs::path& request, fs::pa
         backup = folder / "save-backups" / qilin::native_path(name);
     } catch (const std::system_error& e) {
         return fail(error, "invalid UTF-8 in restore request", e.code());
+    } catch (const std::runtime_error&) {
+        return fail(error, "invalid UTF-8 in restore request");
     }
     return true;
 }
