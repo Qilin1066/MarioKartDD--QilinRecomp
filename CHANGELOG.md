@@ -4,8 +4,18 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.7.9] - 2026-12-16
+
 - Let the Controls page's *Add* take a controller's buttons for a player whose controller is chosen by name: the open menu kept those presses from the binding as well as the game, so only a stick or a trigger could be set. Keys, and players on Automatic, were unaffected.
 - Read a Switch Pro controller's and Joy-Cons' face buttons by their letters, so the button marked A plays the GameCube's A (and B, X, Y theirs) rather than the one at an Xbox pad's A (Qilin1066/RhythmHeavenFever--QilinRecomp#7). Xbox, PlayStation and GameCube-style pads are unchanged. Face-button bindings saved before with a Switch pad, whether set on the Controls page or by hand in the ini, now land on other buttons: set them again on the Controls page, or go back to the defaults there.
+- The settings menu now takes controller and keyboard input every time it is opened, not only the first time.
+- Keep a player's chosen controller when it comes back on another USB port or over Bluetooth, and say a controller that can't be opened once rather than every second (forgotten once it is unplugged).
+- Try a chosen sound device that refuses to open less and less often (up to every 32 seconds) instead of every second, which could hold up a frame.
+- Fix the disc check failing on Windows when the disc's path has characters outside the system's code page. A disc path that can't be reached no longer says "no such file or folder", and a remembered disc that has moved is explained clearly.
+- Copy the memory cards (`card-a/`, `card-b/`) with `--save` instead of a Wii-style `nand/` folder, and say why when a memory-card or settings save fails.
+- Fix `./mkdd.sh` running one compile per core on macOS with no memory limit, and printing script code after its `--help` text.
+- Point the README to the releases that have Android downloads (#1).
+- The build's version and platform are now the first line of every log and crash report.
 
 ## [0.7.8] - 2026-12-15
 
