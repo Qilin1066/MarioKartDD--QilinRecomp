@@ -95,6 +95,33 @@ int main() {
     const mkdd::Settings d = mkdd::default_settings();
 
     {
+        // The face buttons by their letters (pad.hpp, face_buttons): south, east, west, north.
+        using L = host::FaceLabel;
+        using Faces = std::array<uint32_t, 4>;
+        const Faces positional{host::kPadA, host::kPadB, host::kPadX, host::kPadY};
+        check(host::face_buttons({L::a, L::b, L::x, L::y}) == positional, "faces: an Xbox pad goes by position");
+        const Faces nintendo = host::face_buttons({L::b, L::a, L::y, L::x});
+        check(nintendo == Faces{host::kPadX, host::kPadA, host::kPadY, host::kPadB},
+              "faces: a Switch pad's letters are the GameCube's (its A east, B south, X north, Y west)");
+        check(host::face_buttons({L::a, L::x, L::b, L::y}) == positional,
+              "faces: a GameCube-style pad (A X B Y) is by position already");
+        check(host::face_buttons({L::other, L::other, L::other, L::other}) == positional &&
+                  host::face_buttons({L::unknown, L::unknown, L::unknown, L::unknown}) == positional &&
+                  host::face_buttons({L::a, L::b, L::unknown, L::y}) == positional,
+              "faces: a PlayStation pad, or one SDL can't say, goes by position");
+        check(host::face_buttons({L::a, L::a, L::x, L::y}) == positional, "faces: a letter twice goes by position");
+        // The defaults on a Switch pad: the buttons marked A, B, X, Y play the GameCube's.
+        const auto default_face = [&](mkdd::Control c) -> int {
+            for (const Binding& b : d.players[0].controls[c])
+                for (std::size_t i = 0; i < nintendo.size(); ++i)
+                    if (b.kind == Binding::kPad && b.pad == nintendo[i]) return static_cast<int>(i);
+            return -1;
+        };
+        check(default_face(mkdd::kCtlA) == 1 && default_face(mkdd::kCtlB) == 0 && default_face(mkdd::kCtlX) == 3 &&
+                  default_face(mkdd::kCtlY) == 2,
+              "faces: the defaults put A on a Switch pad's A (east), B on its B (south), X on X, Y on Y");
+    }
+    {
         mkdd::Settings s;
         std::string e;
         check(!mkdd::default_settings().texture_dump && mkdd::default_settings().texture_load &&

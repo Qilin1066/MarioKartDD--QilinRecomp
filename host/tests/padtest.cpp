@@ -19,14 +19,14 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_failures;
 }
 
-SDL_JoystickID attach_pad(const char* name) {
+SDL_JoystickID attach_pad(const char* name, Uint16 vendor = 0x045e /* Microsoft */, Uint16 product = 0x0b12 /* Xbox Series */) {
     SDL_VirtualJoystickDesc desc;
     SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
     desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
     desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
-    desc.vendor_id = 0x045e;  // Microsoft
-    desc.product_id = 0x0b12; // Xbox Series controller
+    desc.vendor_id = vendor;
+    desc.product_id = product;
     desc.name = name;
     const auto id = SDL_AttachVirtualJoystick(&desc);
     if (SDL_Joystick* joystick = SDL_OpenJoystick(id)) {
@@ -139,6 +139,25 @@ int main() {
     check(reaches(d, 0), "hysteresis releases at centre");
     SDL_CloseJoystick(j); SDL_DetachVirtualJoystick(returned);
     SDL_CloseJoystick(j2); SDL_DetachVirtualJoystick(second);
+
+    // A Switch Pro controller goes by its letters (pad.hpp, face_buttons): its A (east) is the
+    // GameCube's A, its B (south) the GameCube's B (kPadX, an Xbox pad's left button).
+    const SDL_JoystickID nintendo = attach_pad("Virtual Switch Pro controller", 0x057e, 0x2009);
+    SDL_Joystick* jn = SDL_OpenJoystick(nintendo);
+    SDL_Gamepad* gn = SDL_OpenGamepad(nintendo);
+    if (gn && SDL_GetGamepadButtonLabel(gn, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A) {
+        SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_EAST, true);
+        check(reaches(d, h::kPadA), "a Switch pad's A (east) is A");
+        SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_EAST, false);
+        SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        check(reaches(d, h::kPadX), "a Switch pad's B (south) is the GameCube's B");
+        SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        check(reaches(d, 0), "and let go");
+    } else {
+        std::puts("padtest: SDL gives this virtual pad no Nintendo letters: its check skipped");
+    }
+    if (gn) SDL_CloseGamepad(gn);
+    SDL_CloseJoystick(jn); SDL_DetachVirtualJoystick(nintendo);
 
     std::printf("padtest: %s\n", g_failures ? "FAILED" : "passed");
     return g_failures ? 1 : 0;

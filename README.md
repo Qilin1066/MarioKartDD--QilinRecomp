@@ -149,7 +149,7 @@ Four controller ports, each a GameCube controller. Controllers take the ports in
 | C-stick | Right stick | I, K, J, L |
 | D-pad | D-pad | T, G, F, H |
 
-The pad's buttons go by where they are, not by their letters: the GameCube's B is beside its large A, where an Xbox pad has X.
+The pad's buttons go by where they are, not by their letters: the GameCube's B is beside its large A, where an Xbox pad has X. A pad lettered like a Nintendo one (a Switch Pro controller, Joy-Cons, a GameCube-style pad) goes by its letters instead: its A, B, X and Y are the GameCube's A, B, X and Y. A PlayStation pad goes by position, like an Xbox pad.
 
 | Key | What |
 |---|---|
