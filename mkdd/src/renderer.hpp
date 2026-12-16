@@ -99,12 +99,6 @@ public:
     // frame buffer at `address` was drawn last, to be shown before that one's (TRANSFER_SRC_OPTIMAL,
     // as xfb()'s). Given once: null after, and when none was made.
     const qilin::host::Image* take_made(uint32_t address);
-    // What FSR 3 has done: frames with a scene, draws whose motion was drawn, history restarts,
-    // frames made between.
-    struct Fsr3Counts {
-        uint64_t frames = 0, motion_draws = 0, resets = 0, made = 0;
-    };
-    Fsr3Counts fsr3_counts() const;
     // Write the pipeline cache and the keys met since the last save, now (the
     // program is about to end without its destructors).
     void save_now();

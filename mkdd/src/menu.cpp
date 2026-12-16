@@ -22,6 +22,7 @@
 #include "qilin/host/capture.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 
 #ifndef MKDD_VERSION
@@ -207,7 +208,8 @@ bool Menu::take_reload_textures() {
 
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
+    if (std::string why; !save_settings(folder_, s_, &why))
+        qilin::rt::log("the settings can't be saved to %s: %s", qilin::utf8_path(settings_file(folder_)).c_str(), why.c_str());
 }
 
 bool Menu::handle(const void* event) {
@@ -529,7 +531,7 @@ void Menu::finish_capture(bool exiting) {
     const std::string settings = settings_text(s_);
     tar.add(name + "/mkdd.ini", settings.data(), settings.size());
     tar.add_file(name + "/mkdd.log", folder_ / "mkdd.log");  // (a run with MKDD_SAVE_DIR elsewhere has none here: left out)
-    std::string info = std::string("Mario Kart: Double Dash!! QilinRecomp ") + MKDD_VERSION + "\n";
+    std::string info = std::string("Mario Kart: Double Dash!! QilinRecomp ") + MKDD_VERSION + " (" + qilin::rt::platform() + ")\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "render resolution: " + std::to_string(running_scale_) + "x\n";
     char line[160];

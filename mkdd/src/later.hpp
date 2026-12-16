@@ -12,7 +12,7 @@
 namespace mkdd {
 
 void run_after(uint64_t ticks, std::function<void(qilin::rt::Cpu&)> work);
-// Milliseconds and microseconds of the guest's clock, in its ticks.
+// Microseconds of the guest's clock, in its ticks (rounded down).
 uint64_t ticks_from_us(uint64_t us);
 
 // MKDD_DEVICES_LOG=1: the devices log what the game asks of them (card calls

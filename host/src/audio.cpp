@@ -61,6 +61,7 @@ AudioOut::AudioOut(const Options& options) : options_(options) {
     if (started_ && !open(false) && !options_.device.empty() && device_name_ == options_.device) {
         std::fprintf(stderr, "mkdd: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n",
                      options_.device.c_str(), SDL_GetError());
+        preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);  // (try_preferred_device's wait)
         (void)open(true);
     }
     if (!started_ || !stream_) {
@@ -136,22 +137,32 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, u
     gain_ramp_.jump(gain_);
     discontinuity_ = false;
     silent_ = 0;
-    checked_ns_ = SDL_GetTicksNS();
+    opened_ns_ = checked_ns_ = SDL_GetTicksNS();
     feeds_seen_ = feeds_.load(std::memory_order_relaxed);
-    preferred_probe_ns_ = checked_ns_ + 1'000'000'000;
+    preferred_probe_ns_ = checked_ns_ + (uint64_t{1'000'000'000} << preferred_backoff_);
     callback_stream_.store(stream_, std::memory_order_release);
 }
 
 bool AudioOut::try_preferred_device(uint64_t now) {
     if (!stream_ || paused_ || options_.device.empty() || device_name_ != "the system's default device" || now < preferred_probe_ns_) return false;
     preferred_probe_ns_ = now + 1'000'000'000;
-    for (const auto id : playback_candidates(options_.device)) {
+    const auto candidates = playback_candidates(options_.device);
+    for (const auto id : candidates) {
         const unsigned channels = output_channels(id);
         if (SDL_AudioStream* candidate = start_shared_stream(id, channels, requested_rate_)) {
-            device_name_ = options_.device;
+            device_name_ = options_.device;  // (the wait is cleared once it has played: keep_playing)
             adopt_shared_stream(candidate, channels, requested_rate_);
             return true;
         }
+    }
+    // Listed but refusing to open (held by another program, say): each try is an open on the main
+    // thread, which can take long enough to hold up a frame, so the tries come further apart.
+    // Gone from the list: the next one listed is a fresh connection, looked for every second.
+    if (!candidates.empty()) {
+        preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);
+        preferred_probe_ns_ = now + (uint64_t{1'000'000'000} << preferred_backoff_);
+    } else {
+        preferred_backoff_ = 0;
     }
     return false;
 }
@@ -233,6 +244,10 @@ std::string AudioOut::keep_playing() {
         // A long time since the last look: this thread didn't run either (the PC asleep): not the device's fault.
         if (moved || (stream_ && since > 2'000'000'000)) {
             silent_ = 0;
+            // A named device that has played for kPreferredHealthyNs clears its wait (try_preferred_device).
+            if (moved && stream_ && !options_.device.empty() && device_name_ == options_.device &&
+                now - opened_ns_ >= kPreferredHealthyNs)
+                preferred_backoff_ = 0;
             return moved ? follow_device_format() : std::string();
         }
         if (stream_ && ++silent_ < 2) return {};
@@ -247,10 +262,15 @@ std::string AudioOut::keep_playing() {
     lost_.store(false, std::memory_order_release);  // (the old stream is gone: nothing more of it)
     if (!started_) started_ = SDL_InitSubSystem(SDL_INIT_AUDIO);  // (it didn't start with the game)
     const bool default_first = !options_.device.empty() && was == options_.device;
+    // A named device that opened but failed or went quiet waits longer before it is taken back
+    // (a listed device that never asks for sound would otherwise swap with the default every ~2 s).
+    if (default_first && now - opened_ns_ < kPreferredHealthyNs) preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);
     bool opened = started_ && open(default_first);
     if (started_ && !opened && default_first) opened = open(false, false);
-    if (started_ && !opened && !default_first && !options_.device.empty() && device_name_ == options_.device)
+    if (started_ && !opened && !default_first && !options_.device.empty() && device_name_ == options_.device) {
+        preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);  // (listed, but it won't open: try_preferred_device's wait)
         opened = open(true);
+    }
     if (!opened) {
         device_name_ = "none";
         return was == "none" ? std::string() : "sound: " + was + " stopped, and there is no other sound device: silent until one is connected";

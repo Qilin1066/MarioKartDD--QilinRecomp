@@ -31,6 +31,7 @@
 // files stay as they were (a real card would hold the sectors written so far).
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -118,16 +119,10 @@ const fs::path& user() {
     return g_user;
 }
 
-FILE* open_file(const fs::path& p, const char* mode) {
-#if defined(_WIN32)
-    const std::wstring wide(mode, mode + std::strlen(mode));
-    return _wfopen(p.c_str(), wide.c_str());
-#else
-    return std::fopen(p.c_str(), mode);
-#endif
-}
+// (The files through rt::open_file: UTF-16 names on Windows, and not left open in the copy of
+// the game a reset starts, restart.cpp.)
 bool read_whole(const fs::path& p, std::vector<uint8_t>& out) {
-    FILE* f = open_file(p, "rb");
+    FILE* f = rt::open_file(p, "rb");
     if (!f) return false;
     out.clear();
     uint8_t buf[65536];
@@ -135,19 +130,33 @@ bool read_whole(const fs::path& p, std::vector<uint8_t>& out) {
     const bool ok = !std::ferror(f);
     return std::fclose(f) == 0 && ok;
 }
-// `image` becomes the file at `target`: complete, or not at all.
-bool replace_file(const fs::path& target, const std::vector<uint8_t>& image) {
+// `image` becomes the file at `target`: complete, or not at all. `why` is the system's reason
+// when not (a full disk, a read-only or protected folder: what the player can put right).
+bool replace_file(const fs::path& target, const std::vector<uint8_t>& image, std::string& why) {
     fs::path temporary = target;
     temporary += kTempSuffix;
+    const auto os_error = [] { return std::error_code(errno ? errno : EIO, std::generic_category()); };
     std::error_code ec;
-    FILE* f = open_file(temporary, "wb");
-    if (!f) return false;
+    errno = 0;
+    FILE* f = rt::open_file(temporary, "wb");
+    if (!f) {
+        why = os_error().message();
+        return false;
+    }
+    errno = 0;
     bool ok = std::fwrite(image.data(), 1, image.size(), f) == image.size();
     ok = rt::sync_file(f) && ok;
-    ok = std::fclose(f) == 0 && ok;
+    if (!ok) ec = os_error();
+    errno = 0;
+    if (std::fclose(f) != 0 && ok) {
+        ok = false;
+        ec = os_error();
+    }
     if (ok) rt::rename_file(temporary, target, ec);
     if (!ok || ec) {
-        fs::remove(temporary, ec);
+        why = ec.message();
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
         return false;
     }
     return true;
@@ -209,7 +218,7 @@ void scan(uint32_t slot) {
         if (std::any_of(k.dir.begin(), k.dir.end(), [&](const auto& f) { return f && f->host == p; })) continue;
         Entry f;
         f.host = p;
-        FILE* in = open_file(p, "rb");
+        FILE* in = rt::open_file(p, "rb");
         const bool read = in && std::fread(f.e.data(), 1, kEntrySize, in) == kEntrySize;
         if (in) std::fclose(in);
         ec.clear();
@@ -303,8 +312,8 @@ bool rewrite(Entry& f, const std::array<uint8_t, kEntrySize>& entry, const uint8
     }
     std::memcpy(image.data(), entry.data(), kEntrySize);
     if (length) std::memcpy(image.data() + kEntrySize + offset, data, length);
-    if (!replace_file(f.host, image)) {
-        rt::log("saves: %s couldn't be written: the one before it is kept", qilin::utf8_path(f.host).c_str());
+    if (std::string why; !replace_file(f.host, image, why)) {
+        rt::log("saves: %s couldn't be written (%s): the one before it is kept", qilin::utf8_path(f.host).c_str(), why.c_str());
         return false;
     }
     f.e = entry;
@@ -542,8 +551,8 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
         if (!g_cards[slot].mounted) return kNoCard;
         std::vector<uint8_t> image(kEntrySize + size, 0xFF);  // its blocks as a formatted card's: erased
         std::memcpy(image.data(), f.e.data(), kEntrySize);
-        if (!replace_file(f.host, image)) {
-            rt::log("saves: %s couldn't be created", qilin::utf8_path(f.host).c_str());
+        if (std::string why; !replace_file(f.host, image, why)) {
+            rt::log("saves: %s couldn't be created (%s)", qilin::utf8_path(f.host).c_str(), why.c_str());
             return kIoError;
         }
         g_cards[slot].dir[no] = f;
@@ -559,7 +568,7 @@ Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset
     const uint32_t size = blocks_of(*f) * kCardSectorSize;
     if (size <= offset || size < uint64_t{offset} + length) return refuse(kLimit);
     if (const int32_t r = readable(*f); r < 0) return refuse(r);
-    FILE* in = open_file(f->host, "rb");
+    FILE* in = rt::open_file(f->host, "rb");
     const bool ok = in && rt::seek_file(in, static_cast<int64_t>(kEntrySize + offset), SEEK_SET) &&
                     std::fread(rt::guest_ptr(buffer), 1, length, in) == length;
     if (in) std::fclose(in);
@@ -601,7 +610,8 @@ Outcome do_delete(Card& k, uint32_t no) {
         f->kept = false;
         std::error_code ec;
         if (!keep(*f) || !fs::remove(f->host, ec) || ec) {
-            rt::log("saves: %s couldn't be deleted", qilin::utf8_path(f->host).c_str());
+            // (No error code: the save history couldn't keep it first, logged above, or it was already gone.)
+            rt::log("saves: %s couldn't be deleted%s%s", qilin::utf8_path(f->host).c_str(), ec ? ": " : "", ec ? ec.message().c_str() : "");
             return kIoError;
         }
         g_cards[slot].dir[no].reset();

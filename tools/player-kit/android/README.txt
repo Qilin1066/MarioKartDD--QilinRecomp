@@ -6,9 +6,13 @@ Requires a 64-bit Intel/AMD Windows PC, an internet connection, several GB
 of free storage, and your own USA game image (GM4E01, revision 0).
 Your phone needs Android 13+, ARM64 and a Vulkan 1.3 GPU driver.
 This is an experimental Android build; physical-device testing is needed.
+An on-device preview APK, which builds the game on the phone without a
+PC, is on the android-on-device-preview.1 pre-release. It is untested on a
+physical device too.
 
-1. Download the release's android-setup-windows-x64.zip and extract the
-   WHOLE ZIP. Open Set up Double Dash for Android.exe on your Windows PC.
+1. Download android-setup-windows-x64.zip and extract the WHOLE ZIP.
+   Not every release has it: v0.7.0 is the latest one that does. Open
+   Set up Double Dash for Android.exe on your Windows PC.
 2. Choose your game image (.iso, .gcm or .ciso). Convert RVZ/WIA to ISO
    with Dolphin first.
 3. Click Create Android app. Missing tools are installed automatically.

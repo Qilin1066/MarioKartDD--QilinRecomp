@@ -541,7 +541,10 @@ Result<Disc> Opener::folder(const fs::path& path) {
 Result<Disc> Disc::open(const fs::path& path) {
     std::error_code ec;
     const fs::file_status status = fs::status(native_path(path), ec);
-    if (!fs::exists(status)) return fail(show(path) + ": no such file or folder");
+    if (status.type() == fs::file_type::not_found) return fail(show(path) + ": no such file or folder");
+    // There, perhaps, but not to be looked at (a folder without permission, a drive that doesn't
+    // answer): the system's reason, not "no such file", which would send the player looking for it.
+    if (!fs::exists(status)) return fail(show(path) + ": can't be looked at: " + (ec ? ec.message() : std::string("an unknown error")));
     return fs::is_directory(status) ? Opener::folder(path) : Opener::image(path);
 }
 

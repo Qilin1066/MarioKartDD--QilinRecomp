@@ -249,6 +249,9 @@ struct Display::Impl {
     std::vector<Pad> pads;                // every controller, as opened
     uint64_t next_pad_scan = 0;
     bool pad_topology_changed = false;
+    // Controllers SDL lists but can't open (held by another program, say): tried again at each
+    // scan, a second apart, but said once, not every second.
+    std::vector<SDL_JoystickID> unopenable;
     unsigned stick_threshold = 50, trigger_threshold = 50, rumble_strength = 100;
     std::array<std::string, kPlayerPlaces> selected;
     std::vector<std::string> joined;   // in the order each first had a button pressed
@@ -263,9 +266,13 @@ struct Display::Impl {
             if (p.id == id) return;
         SDL_Gamepad* pad = SDL_OpenGamepad(id);
         if (!pad) {
-            say("controllers: can't open \"%s\": %s", SDL_GetGamepadNameForID(id) ? SDL_GetGamepadNameForID(id) : "?", SDL_GetError());
+            if (std::find(unopenable.begin(), unopenable.end(), id) == unopenable.end()) {
+                unopenable.push_back(id);
+                say("controllers: can't open \"%s\": %s", SDL_GetGamepadNameForID(id) ? SDL_GetGamepadNameForID(id) : "?", SDL_GetError());
+            }
             return;
         }
+        std::erase(unopenable, id);
         char guid[33]{};
         SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof guid);
         const char* identity = SDL_GetGamepadSerial(pad);
@@ -291,6 +298,7 @@ struct Display::Impl {
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
     }
     void close_pad(SDL_JoystickID id) {
+        std::erase(unopenable, id);  // unplugged before it could be opened: forget it
         for (size_t i = 0; i < pads.size(); ++i)
             if (pads[i].id == id) {
                 const char* name = SDL_GetGamepadName(pads[i].pad);
@@ -337,6 +345,9 @@ struct Display::Impl {
         next_pad_scan = SDL_GetTicks() + 1000;
         int n = 0;
         if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
+            // An id SDL no longer lists is gone for good (SDL doesn't reuse them), even if its
+            // removal event was missed.
+            std::erase_if(unopenable, [&](SDL_JoystickID id) { return std::find(ids, ids + n, id) == ids + n; });
             for (int i = 0; i < n; ++i) open_pad(ids[i]);
             SDL_free(ids);
         }
@@ -880,11 +891,13 @@ std::string controller_key(const std::string& family, const char* path, const st
         if (matches == 1 && unused(*match)) return *match;
     }
 
-    // A single explicitly identified controller can move to a new port
-    // without changing its key, even if its saved slot number is not zero.
-    if (known_serial && remembered_count == 1 && unused(*remembered)) return *remembered;
+    // The only remembered controller of its family keeps its key on a new port or Bluetooth path, even
+    // if its saved slot number is not zero: a player's chosen controller still matches. With a serial that
+    // is the same device; without one it is, unless a twin arrives first while the remembered one is away,
+    // and then the two keep their own numbers (and paths) from the next time on.
+    if (remembered_count == 1 && unused(*remembered)) return *remembered;
 
-    // Unknown anonymous paths and duplicate serials get an unreserved key.
+    // Unknown paths among several remembered twins, and duplicate serials, get an unreserved key.
     const bool reserve_paths = anonymous(identity) || remembered_count > 1;
     const std::string numbered = family + ":";
     for (unsigned index = 0;; ++index) {

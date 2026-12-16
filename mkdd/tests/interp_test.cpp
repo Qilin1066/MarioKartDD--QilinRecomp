@@ -337,9 +337,48 @@ void callback_handoff() {
     mkdd::hud::set_widening_source(nullptr);
     mkdd::hud::set_follows_world(nullptr);
 }
+
+// The pose maths the Blender pairs matrices with (parts_of, slerp, matrix_of), through
+// interp::blend_matrix: a turning, scaled model keeps its size between frames (an element-wise
+// blend would shrink it by up to 29% at a quarter turn), a mirrored one stays mirrored, and a
+// sheared one, which has no rotation to turn, is blended element by element.
+void pose_maths() {
+    const auto close_to = [](const float* a, const float* b, float tolerance = 1e-4f) {
+        for (int i = 0; i < 12; ++i)
+            if (!(std::fabs(a[i] - b[i]) <= tolerance)) return false;
+        return true;
+    };
+    float a[12], b[12], out[12];
+    identity(a);
+    a[0] = a[5] = a[10] = 2.0f;                                              // scaled by 2
+    const float turned[12] = {0, -2, 0, 10, 2, 0, 0, 0, 0, 0, 2, 0};         // a quarter turn about z, and 10 along x
+    std::copy(turned, turned + 12, b);
+    interp::blend_matrix(a, b, 0.0f, out);
+    check(close_to(out, a), "blend_matrix: t 0 is the first matrix");
+    interp::blend_matrix(a, b, 1.0f, out);
+    check(close_to(out, b), "blend_matrix: t 1 is the second");
+    interp::blend_matrix(a, b, 0.5f, out);
+    const float r = 2.0f * std::sqrt(0.5f);
+    const float half[12] = {r, -r, 0, 5, r, r, 0, 0, 0, 0, 2, 0};
+    check(close_to(out, half), "blend_matrix: halfway is an eighth of a turn at the same scale, halfway along");
+    float mirrored[12];
+    identity(mirrored);
+    mirrored[10] = -1.0f;
+    mirrored[7] = 3.0f;
+    interp::blend_matrix(mirrored, mirrored, 0.5f, out);
+    check(close_to(out, mirrored), "blend_matrix: a mirrored matrix stays mirrored");
+    float sheared[12];
+    identity(sheared);
+    sheared[1] = 0.5f;  // x's axis leans into y's: no rotation describes it
+    interp::blend_matrix(sheared, b, 0.25f, out);
+    float linear[12];
+    for (int i = 0; i < 12; ++i) linear[i] = sheared[i] + (b[i] - sheared[i]) * 0.25f;
+    check(close_to(out, linear), "blend_matrix: a sheared matrix is blended element by element");
+}
 }  // namespace
 
 int main() {
+    pose_maths();
     widened_interpolation();
     independent_views();
     split_hud_boundary();

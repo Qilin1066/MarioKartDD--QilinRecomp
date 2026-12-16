@@ -11,6 +11,7 @@
 #include <set>
 #include <span>
 #include <system_error>
+#include <utility>
 
 #include "qilin/host/pad.hpp"
 #include "qilin/path.hpp"
@@ -45,8 +46,12 @@ constexpr PadName kPadNames[] = {
     {"RSUp", "Right stick up", host::kPadRSUp},       {"RSDown", "Right stick down", host::kPadRSDown},
     {"RSLeft", "Right stick left", host::kPadRSLeft}, {"RSRight", "Right stick right", host::kPadRSRight},
 };
-constexpr const char* kPadList =
-    "Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3 LSUp LSDown LSLeft LSRight RSUp RSDown RSLeft RSRight";
+// The pad inputs' names, for a message: from the table, so an input added there is named here too.
+std::string pad_list() {
+    std::string out;
+    for (const PadName& p : kPadNames) out += (out.empty() ? "" : " ") + std::string(p.name);
+    return out;
+}
 
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
@@ -97,7 +102,7 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
                 b = {Binding::kPad, p.bit, {}};
                 return true;
             }
-        why = "'" + name + "' isn't a pad input (" + kPadList + ")";
+        why = "'" + name + "' isn't a pad input (" + pad_list() + ")";
         return false;
     }
     if (kind == "key") {
@@ -832,11 +837,18 @@ std::string settings_text(const Settings& s) {
 
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "mkdd.ini"; }
 
-bool save_settings(const std::filesystem::path& folder, const Settings& s) {
-    if (!s.save_allowed) return false;
+bool save_settings(const std::filesystem::path& folder, const Settings& s, std::string* why) {
+    const auto fail = [why](std::string reason) {
+        if (why) *why = std::move(reason);
+        return false;
+    };
+    if (!s.save_allowed)
+        return fail("saving is off this run, so the file as it was at the start isn't lost (the log's first settings lines say why)");
     const auto text = settings_text(s);
-    if (text.size() > qilin::settings_io::max_settings_bytes) return false;
-    return qilin::rt::write_file_atomically(settings_file(folder), text);
+    if (text.size() > qilin::settings_io::max_settings_bytes) return fail("the settings are larger than a settings file may be");
+    std::error_code ec;
+    if (!qilin::rt::write_file_atomically(settings_file(folder), text, &ec)) return fail(ec ? ec.message() : "an unknown error");
+    return true;
 }
 
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
@@ -882,9 +894,9 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     }
     const Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
-    if (!save_settings(folder, s))
-        qilin::rt::log("settings: %s can't be written (a read-only or full folder?): playing with the defaults, and changes "
-                       "made in the menu won't be kept", qilin::utf8_path(file).c_str());
+    if (std::string why; !save_settings(folder, s, &why))
+        qilin::rt::log("settings: %s can't be written (%s): playing with the defaults, and changes made in the menu won't be kept",
+                       qilin::utf8_path(file).c_str(), why.c_str());
     else
         qilin::rt::log("settings: wrote the defaults to %s", qilin::utf8_path(file).c_str());
     return s;

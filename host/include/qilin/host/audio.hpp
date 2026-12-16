@@ -286,6 +286,11 @@ public:
     std::string keep_playing();
     // Tests: the device stops asking for sound, as an unplugged one does.
     void stop_device_for_test();
+    // Tests: playing on the device asked for by name (not the system's default).
+    bool on_named_device_for_test() const {
+        const std::lock_guard lock(device_lock_);
+        return stream_ && !options_.device.empty() && device_name_ == options_.device;
+    }
     // Tests: the queue's limits set for a device that takes `period_ms` at a time, as after SDL moved
     // the stream to another device (keep_playing reads the device's own period again).
     void set_device_period_for_test(double period_ms);
@@ -326,6 +331,13 @@ private:
     SDL_AudioStream* stream_ = nullptr;
     std::atomic<SDL_AudioStream*> callback_stream_{nullptr};
     uint64_t preferred_probe_ns_ = 0;
+    // Times in a row a listed preferred device failed to open, or opened and then went quiet (keep_playing's
+    // look): its next look waits 1 s doubled that often (up to 32 s). Cleared only once it has played
+    // for kPreferredHealthyNs, or when it leaves the list, so one that opens but never asks for sound
+    // isn't taken back every two seconds.
+    unsigned preferred_backoff_ = 0;
+    uint64_t opened_ns_ = 0;  // the stream's adoption (SDL_GetTicksNS)
+    static constexpr uint64_t kPreferredHealthyNs = 5'000'000'000;
     bool started_ = false;            // SDL's audio subsystem is up (the constructor's try, or keep_playing's)
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
     std::atomic<bool> lost_{false};   // SDL failed on the stream (lose): keep_playing opens a device again

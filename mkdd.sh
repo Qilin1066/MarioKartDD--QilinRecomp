@@ -26,7 +26,7 @@ while [ $# -gt 0 ]; do
         build) mode=build ;;
         play) mode=play ;;
         --disc) [ $# -ge 2 ] || { echo "--disc needs the disc image or the extracted disc's folder" >&2; exit 2; }; disc=$2; shift ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1 (see ./mkdd.sh --help)" >&2; exit 2 ;;
     esac
     shift
@@ -34,7 +34,8 @@ done
 stop() { printf '\nStopped: %s\n' "$1" >&2; exit 1; }
 
 # The disc: given, or the one used last.
-if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); fi
+remembered=""
+if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); remembered=yes; fi
 [ -n "$disc" ] || stop "which disc? Run ./mkdd.sh --disc <your disc image (.iso, .gcm, .ciso), or an extracted disc's folder>"
 if [ -d "$disc" ]; then
     disc=$(cd "$disc" && pwd)
@@ -43,6 +44,8 @@ if [ -d "$disc" ]; then
     [ -f "$disc/sys/main.dol" ] || stop "$disc has no sys/main.dol: extract the whole disc, or use the image itself"
 elif [ -f "$disc" ]; then
     disc=$(cd "$(dirname "$disc")" && pwd)/$(basename "$disc")
+elif [ -n "$remembered" ]; then
+    stop "the disc used last isn't there any more ($disc): moved, renamed, or on a drive that isn't plugged in? Plug it in, or choose it again with ./mkdd.sh --disc <path>"
 else
     stop "the disc isn't there: $disc"
 fi
@@ -97,6 +100,13 @@ if [ -r /proc/meminfo ]; then
                [ "$mem_kb" -le "$left" ] || mem_kb=$left ;;
         esac
     fi
+elif [ "$(uname -s)" = Darwin ]; then
+    # macOS has no /proc: its physical memory, in bytes (an 8 GB Mac with 8 cores would
+    # otherwise run 8 compiles of up to 1.5 GB each and swap for the whole build).
+    bytes=$(sysctl -n hw.memsize 2>/dev/null || true)
+    case "$bytes" in ""|*[!0-9]*) ;; *) mem_kb=$((bytes / 1024)) ;; esac
+fi
+if [ -n "${mem_kb:-}" ]; then
     by_mem=$((mem_kb / 1500000))
     [ "$by_mem" -ge 1 ] || by_mem=1
     [ "$jobs" -le "$by_mem" ] || jobs=$by_mem

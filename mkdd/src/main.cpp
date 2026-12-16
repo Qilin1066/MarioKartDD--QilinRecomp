@@ -19,6 +19,7 @@
 // shift them); input_map.hpp has the whole of it.
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -31,6 +32,7 @@
 #include <span>
 #include <thread>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -308,6 +310,15 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
                 logic_sum / 5.0, shown_sum / 5.0, pairs.paired, pairs.loads, pairs.alone, pairs.jumped, pairs.views, pairs.cuts,
                 renderer->between_gpu_ms());
     logic_sum = shown_sum = 0;
+    {  // The game's thread stopped for a copy it reads back (texture.hpp): a stall the frame times show without the cause.
+        static uint64_t waits_last = 0, wait_ns_last = 0;
+        uint64_t waits = 0, wait_ns = 0;
+        mkdd::gx::cpu_copy_waits(waits, wait_ns);
+        if (waits > waits_last)
+            rt::log("  copies the game reads back: waited for the GPU %llu times, %.2f ms in all", static_cast<unsigned long long>(waits - waits_last),
+                    double(wait_ns - wait_ns_last) / 1e6);
+        waits_last = waits, wait_ns_last = wait_ns;
+    }
     if (g_vbl.slack_count) {
         rt::log("  vblank steering: presented %.2f ms before the vblank on average (target %.2f), %llu just missed; game clock %+.3f%%",
                 g_vbl.slack_sum / double(g_vbl.slack_count) / 1e6, g_vbl.target / 1e6, static_cast<unsigned long long>(g_vbl.late),
@@ -342,6 +353,10 @@ static int run(int argc, char** argv) {
     mkdd::tune_process();  // Windows: above-normal priority; no throttling when the window is hidden or covered
     // The main loop presents frames: ahead of shader compiles and cache saves.
     mkdd::set_this_thread_priority(mkdd::Priority::high);
+    // The build (rt::build: the game, its version and the platform), first in the log and named in a
+    // fatal error's or a crash's report from here on (which may be sent on its own, or be all that is
+    // left of a log past its 64 MiB), and above a usage error's message.
+    rt::set_build("Mario Kart: Double Dash!! QilinRecomp " MKDD_VERSION);
     bool headless = false, offscreen = false;
     const auto scale_override = rt::env_integer<int>("MKDD_SCALE");
     const char* folder = nullptr;
@@ -353,7 +368,7 @@ static int run(int argc, char** argv) {
         if (argc >= 4) {
             const auto times = rt::parse_integer<int>(argv[3]);
             if (!times) {
-                std::fprintf(stderr, "--bench-record: invalid count: %s\n", argv[3]);
+                std::fprintf(stderr, "%s\n--bench-record: invalid count: %s\n", rt::build(), argv[3]);
                 return 2;
             }
             bench_times = static_cast<unsigned>(std::max(1, *times));
@@ -370,7 +385,7 @@ static int run(int argc, char** argv) {
         if (argc >= 5) {
             const auto loops = rt::parse_integer<int>(argv[4]);
             if (!loops) {
-                std::fprintf(stderr, "--render-dff: invalid count: %s\n", argv[4]);
+                std::fprintf(stderr, "%s\n--render-dff: invalid count: %s\n", rt::build(), argv[4]);
                 return 2;
             }
             render_loops = static_cast<unsigned>(std::max(1, *loops));
@@ -385,6 +400,7 @@ static int run(int argc, char** argv) {
         else folder = nullptr, i = argc;  // too many: usage
     }
     if (!folder) {
+        std::fprintf(stderr, "%s\n", rt::build());
         std::fprintf(stderr, "usage: mkdd [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>\n"
                              "       mkdd --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
         return 2;
@@ -396,7 +412,7 @@ static int run(int argc, char** argv) {
     if (!bench_dff && !render_dff && !qilin::host::lock_user_folder(3000)) {
         const std::string text = "Mario Kart: Double Dash!! is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
                                  ". Close it first: two copies would overwrite each other's saves and settings.";
-        std::fprintf(stderr, "mkdd: %s\n", text.c_str());
+        std::fprintf(stderr, "%s\nmkdd: %s\n", rt::build(), text.c_str());
         if (!headless && !offscreen) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Mario Kart: Double Dash!!", text.c_str(), nullptr);
         return 3;
     }
@@ -425,18 +441,19 @@ static int run(int argc, char** argv) {
         // reason with it. rename_file waits up to a second for it to be let go.
         qilin::rt::rename_file(log, dir / "mkdd.old.log", ec);
         static const std::string log_path = qilin::utf8_path(log);
+        errno = 0;
         if (std::FILE* f = qilin::rt::open_file(log, "w")) {
             rt::set_log_file(f);  // open until the process ends
             rt::set_log_path(log_path.c_str());
         } else {
-            std::fprintf(stderr, "mkdd: the log %s can't be written: only here\n", log_path.c_str());
+            // With the reason (a read-only or full disk, another program holding it): the log is
+            // what a bug report asks for, and this is the only place that says why there is none.
+            const std::string why = std::generic_category().message(errno ? errno : EIO);
+            std::fprintf(stderr, "mkdd: the log %s can't be written (%s): only here\n", log_path.c_str(), why.c_str());
         }
     }
 #endif
-    // The build, first in the log and named again in a fatal error's or a crash's report (which may
-    // be sent on its own, or be all that is left of a log past its 64 MiB).
-    rt::set_build("Mario Kart: Double Dash!! QilinRecomp " MKDD_VERSION);
-    rt::log("Mario Kart: Double Dash!! QilinRecomp %s", MKDD_VERSION);
+    rt::log("%s", rt::build());  // (the build, first in the log)
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount),
               std::span(qilin::gen::kWrapped, qilin::gen::kWrappedCount)});
@@ -713,7 +730,7 @@ static int run(int argc, char** argv) {
             if (sound_changed || progressive_changed) {
                 rt::log("the game changed the console's settings: sound %s, progressive scan %s (saved)", settings.sound ? "stereo" : "mono",
                         settings.progressive ? "on" : "off");
-                if (!mkdd::save_settings(data, settings)) rt::log("the settings can't be saved");
+                if (std::string why; !mkdd::save_settings(data, settings, &why)) rt::log("the settings can't be saved: %s", why.c_str());
             }
         }
         if (display) {
@@ -759,7 +776,7 @@ static int run(int argc, char** argv) {
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
         if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
             settings.fullscreen = display->fullscreen();
-            if (!mkdd::save_settings(data, settings)) rt::log("the settings can't be saved");
+            if (std::string why; !mkdd::save_settings(data, settings, &why)) rt::log("the settings can't be saved: %s", why.c_str());
         }
         if (menu) {
 #if defined(QILIN_ANDROID)

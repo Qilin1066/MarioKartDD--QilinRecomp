@@ -165,6 +165,9 @@ int main() {
     check(error_of("[player1]\njab = pad:A\n").rfind("line 2: 'jab' isn't one of a GameCube controller's controls", 0) == 0,
           "an unknown control is reported with its line");
     check(error_of("[player1]\na = pad:Q\n").rfind("line 2: 'Q' isn't a pad input", 0) == 0, "an unknown pad input");
+    check(error_of("[player1]\na = pad:Q\n").find("(Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3 LSUp LSDown LSLeft "
+                                                    "LSRight RSUp RSDown RSLeft RSRight)") != std::string::npos,
+          "and every pad input the file takes is named");
     check(error_of("[player1]\na = Z\n").rfind("line 2: 'Z' isn't an input", 0) == 0, "an input without its kind");
     check(error_of("[player1]\na = wheel:3\n").rfind("line 2: 'wheel' isn't a kind of input", 0) == 0, "an unknown kind of input");
     check(error_has("[player1]\na = key:\n", "needs a key's name"), "a key without a name");
@@ -615,6 +618,15 @@ int main() {
         const mkdd::Settings unwritable = mkdd::load_settings(dir / "not-a-folder");
         check(same(unwritable, d), "a folder that can't be written: the defaults, without stopping");
         check(!mkdd::save_settings(dir / "not-a-folder", changed), "and saving there says it failed");
+        {
+            std::string why;
+            check(!mkdd::save_settings(dir / "not-a-folder", changed, &why) && !why.empty(), "and why, for the log");
+            mkdd::Settings off = changed;
+            off.save_allowed = false;
+            why.clear();
+            check(!mkdd::save_settings(dir, off, &why) && why.find("saving is off") != std::string::npos,
+                  "a run that mustn't write the file over says so, not a write error");
+        }
         // A file with mistakes: the game starts, the good lines kept, the bad ones at their defaults.
         const std::string broken = "[display]\nlook = crt\nvsync = maybe\nanisotropy = 3\n[nonsense]\nvolume = 3\n[sound]\nvolume = 40\n"
                                    "[player1]\na = key:Q, pad:Nope\nb = key:W\n[player2]\ncontroller = same\n[player3]\ncontroller = same\n";

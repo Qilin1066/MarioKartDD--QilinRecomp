@@ -3247,9 +3247,6 @@ const host::Image* Renderer::take_made(uint32_t address) {
     impl_->made_for = 0;
     return &impl_->made_picture;
 }
-Renderer::Fsr3Counts Renderer::fsr3_counts() const {
-    return {impl_->scene.frames, impl_->scene.motion_draws, impl_->scene.resets, impl_->fg_made};
-}
 const host::Image* Renderer::xfb(uint32_t address) const {
     const auto it = impl_->xfbs.find(address & 0x1FFFFFFFu);
     return it == impl_->xfbs.end() ? nullptr : &it->second;

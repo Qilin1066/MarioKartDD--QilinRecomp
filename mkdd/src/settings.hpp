@@ -3,8 +3,10 @@
 // [player1] to [player4] and [console] sections, written with every key and
 // its comments the first time the game runs. The settings menu (F1 or Esc in
 // the game) changes them and saves them back; the file can be edited by hand
-// too. A line that can't be read stops the program, naming the
-// line, rather than being ignored.
+// too. A line that can't be read isn't silently ignored: it goes back to its
+// default, is named in the log and on screen, and the file as it was is kept
+// beside it as mkdd.ini.bad (load_settings). A file that can't be read at all
+// leaves the defaults in play, and the menu's changes aren't saved over it.
 //
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
@@ -188,11 +190,13 @@ std::string settings_text(const Settings& s);
 // missing. Lines that don't read are left at their defaults: the file as it
 // was is copied to mkdd.ini.bad, the rest written back, and what was wrong
 // added to `problems` (for the screen) and the log. A file that can't be
-// read at all stops the program, so that it isn't overwritten.
+// read at all leaves the defaults in play and is not written over this run
+// (save_allowed false), so that it isn't lost.
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems = nullptr);
 // Write it back (through a temporary file, so a failure leaves the old one);
-// false if it can't be written.
-bool save_settings(const std::filesystem::path& folder, const Settings& s);
+// false if it isn't written, with the reason in `why` if given (the system's,
+// or that saving is off this run).
+bool save_settings(const std::filesystem::path& folder, const Settings& s, std::string* why = nullptr);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 
 }  // namespace mkdd

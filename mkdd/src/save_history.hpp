@@ -20,8 +20,10 @@ std::vector<SaveBackup> save_backups(const std::filesystem::path& folder);
 // Cancel any unfinished restore before choosing another backup.
 bool request_save_restore(const std::filesystem::path& folder, const std::filesystem::path& backup, std::string& error);
 bool apply_save_restore(const std::filesystem::path& folder, std::string& error);
-// Pending selections live beside the save history. A restore already claimed
-// by startup is kept separately and is never removed by cancellation.
+// Pending selections live beside the save history (restore-save.txt). A
+// restore already claimed by startup but not finished is kept separately
+// (restore-save.applying.txt) and resumed on the next start; cancelling
+// removes both, and the claimed one's staged copy with it.
 bool save_restore_pending(const std::filesystem::path& folder);
 bool cancel_save_restore(const std::filesystem::path& folder, std::string& error);
 }  // namespace mkdd

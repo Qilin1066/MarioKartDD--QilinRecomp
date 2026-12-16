@@ -481,7 +481,7 @@ if(NOT QILIN_SANITIZE)
     qilin_tool(qilin_crash_report_test)
     add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
     set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
-        PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3")
+        PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3 \\((Windows|Linux|macOS) (x86-64|ARM64)\\)")
     add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
     set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
@@ -920,6 +920,13 @@ target_compile_definitions(mkdd_ar_test PRIVATE MKDD_DEVICES_STANDALONE)
 target_link_libraries(mkdd_ar_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_ar_test)
 add_test(NAME mkdd_ar_test COMMAND mkdd_ar_test)
+
+# The devices' delayed work (later.cpp): when and in what order it runs, on the harness's clock.
+add_executable(mkdd_later_test mkdd/tests/later_test.cpp mkdd/src/later.cpp)
+target_include_directories(mkdd_later_test PRIVATE mkdd/src)
+target_link_libraries(mkdd_later_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(mkdd_later_test)
+add_test(NAME mkdd_later_test COMMAND mkdd_later_test)
 
 # The video interface's frame-buffer bookkeeping (vi.cpp), with the rest of the runtime stood in for.
 add_executable(mkdd_vi_test mkdd/tests/vi_test.cpp mkdd/src/vi.cpp)

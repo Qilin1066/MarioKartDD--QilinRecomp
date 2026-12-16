@@ -166,10 +166,16 @@ void poll_retrace() {
             g_next_retrace += period;
             g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
         }
-        // Keep counting deadlines while a masked retrace waits for delivery.
+        // Keep counting deadlines while a masked retrace waits for delivery: one waits at most,
+        // as the VI's interrupt is one bit, however many retraces pass meanwhile.
         if (g_retrace_pending) return;
         g_retrace_pending = true;
         post_interrupt([](Cpu& c) {
+            // Taken: acknowledged first, as the SDK's __VIRetraceHandler clears the VI's interrupt
+            // before its callbacks (and a periodic alarm is rearmed before its handler, threads.cpp).
+            // A retrace due while the callbacks run is then delivered after them, as on the console,
+            // and the retrace never depends on this handler reaching its end.
+            g_retrace_pending = false;
             park_if_requested();  // the settings menu's pause: here, between frames
             ++g_retraces;
             static const std::vector<double> threads_at = [] {  // MKDD_THREADS (threads.hpp): one time, or several with commas
@@ -198,7 +204,6 @@ void poll_retrace() {
             if (g_flush_pending) g_shown = g_flushed, g_flush_pending = false;
             show_frame(g_shown.black ? 0 : g_shown.fb, g_shown.width, g_shown.height);
             if (g_post_cb) guest_callback(c, g_post_cb, g_retraces, 0);
-            g_retrace_pending = false;
             wake_all(c, kRetraceQueue);
         });
     }

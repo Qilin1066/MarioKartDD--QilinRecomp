@@ -149,6 +149,16 @@ int main() {
     check(call("CARDWrite", info, buffer, 0x2000, 0x4000) == 0 && call("CARDSetStatus", 0, 0, stat) == 0 &&
           mkdd::save_backups(folder).size() == 1, "the rest of that save adds nothing to the history");
     check(mkdd::save_backups(folder)[0].label.starts_with("Card A: GM4E01-MarioKart Double Dash!! / "), "the history names the card and the file");
+    {
+        // The copy a write goes through can't be made (its name taken by a folder: as a read-only or
+        // full disk): the write fails with an I/O error, and the save is as it was.
+        const std::string standing = bytes(save);
+        fs::create_directory(tmp_of(save));
+        std::memset(rt::guest_ptr(buffer), 0x44, 0x2000);
+        check(call("CARDWrite", info, buffer, 0x2000, 0) == -5 && bytes(save) == standing && mkdd::save_backups(folder).size() == 1,
+              "a write whose copy can't be written fails, and the save stands");
+        fs::remove(tmp_of(save));
+    }
 
     // ---- safe writes
     const std::string good = bytes(save);

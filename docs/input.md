@@ -112,3 +112,5 @@ its saved ghost and a race against it.
 status bytes in each analogue mode, rumble, and the wheel calls.
 `mkdd_ar_test`: the allocator, transfers both ways and when their callback
 comes, and the expansion ports' answers.
+`mkdd_later_test`: the devices' delayed work (`later.cpp`) that both finish
+through: each at its time, equal times in the order asked.

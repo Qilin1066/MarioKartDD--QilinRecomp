@@ -66,6 +66,9 @@ def stop(proc):
             proc.wait()
 
 
+CARD_FOLDERS = ("card-a", "card-b")  # the memory cards in the user folder (mkdd/src/card.cpp)
+
+
 def capture(scene, args, out):
     """Run the game until it has written the scene's log."""
     dff = out / f"{scene['name']}.dff"
@@ -74,7 +77,10 @@ def capture(scene, args, out):
         p.unlink(missing_ok=True)
     save = Path(tempfile.mkdtemp(prefix="picture_check_save_"))
     if scene.get("needs_save"):
-        shutil.copytree(Path(args.save) / "nand", save / "nand")
+        # This game's saves are its memory cards: card-a, and card-b when one is in (mkdd/src/card.cpp).
+        for card in CARD_FOLDERS:
+            if (Path(args.save) / card).is_dir():
+                shutil.copytree(Path(args.save) / card, save / card)
         ini = Path(args.save) / "mkdd.ini"
         if ini.exists():
             shutil.copyfile(ini, save / "mkdd.ini")
@@ -197,7 +203,7 @@ def main():
     ap.add_argument("--dolphin", required=True, help="dolphin-emu-nogui")
     ap.add_argument("--dolphin-user", required=True, help="a user folder for Dolphin, used for nothing else (its settings are changed)")
     ap.add_argument("--out", default="picture-check", help="where the pictures and report go")
-    ap.add_argument("--save", help="a user folder with a profile (its nand/ is copied for scenes that need one)")
+    ap.add_argument("--save", help="a user folder with a save (its card-a/ and card-b/ are copied for scenes that need one)")
     ap.add_argument("--scenes", default=str(HERE / "picture_scenes.json"))
     ap.add_argument("--only", help="comma-separated scene names")
     ap.add_argument("--slow", action="store_true", help="include scenes marked slow")
@@ -216,7 +222,7 @@ def main():
     modes = {"console": [False], "true": [True], "both": [False, True]}[args.colour]
     results, worst_code = [], 0
     for s in scenes:
-        if s.get("needs_save") and not (args.save and (Path(args.save) / "nand").is_dir()):
+        if s.get("needs_save") and not (args.save and (Path(args.save) / CARD_FOLDERS[0]).is_dir()):
             print(f"{s['name']}: skipped (needs --save, a user folder with a profile)")
             continue
         print(f"{s['name']}: capturing at {s['seconds']} s of game time...", flush=True)
