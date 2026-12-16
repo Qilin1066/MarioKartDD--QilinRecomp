@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Let the Controls page's *Add* take a controller's buttons for a player whose controller is chosen by name: the open menu kept those presses from the binding as well as the game, so only a stick or a trigger could be set. Keys, and players on Automatic, were unaffected.
 - Read a Switch Pro controller's and Joy-Cons' face buttons by their letters, so the button marked A plays the GameCube's A (and B, X, Y theirs) rather than the one at an Xbox pad's A (Qilin1066/RhythmHeavenFever--QilinRecomp#7). Xbox, PlayStation and GameCube-style pads are unchanged. Face-button bindings saved before with a Switch pad, whether set on the Controls page or by hand in the ini, now land on other buttons: set them again on the Controls page, or go back to the defaults there.
 
 ## [0.7.8] - 2026-12-15

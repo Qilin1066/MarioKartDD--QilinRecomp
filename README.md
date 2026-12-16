@@ -158,6 +158,8 @@ The pad's buttons go by where they are, not by their letters: the GameCube's B i
 | F9 | Capture the next frames for a bug report (`captures/` in the data folder) |
 | F11 or Alt+Enter | Full screen |
 
+Any control can be given other keys or controller buttons in the settings menu's Controls page: *Add*, then press the key, button, stick direction or trigger (Esc cancels); click one to remove it, and *Back to the defaults* restores the table above. The choices are kept in `mkdd.ini` in the data folder.
+
 The console's reset button has no key by default (a stray press loses the race being played); give it one in the settings menu's Controls page, "Reset (console button)".
 
 ### Settings

@@ -388,8 +388,9 @@ bool Menu::capture_ready() {
 uint32_t Menu::capture_buttons() const {
     const uint32_t all = display_.buttons_for_menu();
     if (capture_pad_ < 0) return all;
-    // The mouse is shared. A pad explicitly assigned to this player supplies the rest.
-    return (all & host::kPadClick) | display_.pad_state(capture_pad_).buttons;
+    // The mouse is shared. A pad explicitly assigned to this player supplies the rest, with the
+    // presses the open menu took from the game (pad_state alone leaves its buttons out).
+    return (all & host::kPadClick) | display_.pad_buttons_for_menu(capture_pad_);
 }
 
 void Menu::bind(const Binding& b) {

@@ -275,6 +275,7 @@ struct Display::Impl {
         bool awaiting_release = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
         uint32_t consumed_buttons = 0, menu_tapped = 0;
+        uint32_t menu_buttons = 0;  // menu_tapped | consumed_buttons, as of the last focused poll
         std::array<uint32_t, 4> faces{kPadA, kPadB, kPadX, kPadY};  // south, east, west, north (pad_faces)
     };
     std::vector<Pad> pads;                // every controller, as opened
@@ -1065,7 +1066,7 @@ bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
     d.menu_pad_buttons = 0;
-    for (Impl::Pad& pad : d.pads) pad.menu_tapped = 0;
+    for (Impl::Pad& pad : d.pads) pad.menu_tapped = pad.menu_buttons = 0;
     d.menu_mouse_buttons = 0;
     d.tapped_keys.fill(false);
     SDL_MouseButtonFlags mouse_pressed = 0;
@@ -1243,7 +1244,8 @@ bool Display::poll() {
         for (const auto& m : kGamepadButtons)
             if (SDL_GetGamepadButton(p, m.sdl)) physical_buttons |= bit_for(pad.faces, m.sdl);
         pad.consumed_buttons &= physical_buttons;
-        d.menu_pad_buttons |= pad.menu_tapped | pad.consumed_buttons;
+        pad.menu_buttons = pad.menu_tapped | pad.consumed_buttons;
+        d.menu_pad_buttons |= pad.menu_buttons;
         held |= physical_buttons & ~pad.consumed_buttons;
         uint32_t analog = 0;
         const auto axis_button = [&](int value, unsigned threshold, uint32_t bit) {
@@ -1355,6 +1357,10 @@ void Display::set_rumble_strength(unsigned percent) {
 PadState Display::pad_state(int place) const {
     const Impl::Pad* p = impl_->pad_at(place);
     return p ? p->state : PadState{};
+}
+uint32_t Display::pad_buttons_for_menu(int place) const {
+    const Impl::Pad* p = impl_->pad_at(place);
+    return p ? p->state.buttons | p->menu_buttons : 0;
 }
 
 // SDL's rumble runs for a set time: each call asks for a quarter of a second,

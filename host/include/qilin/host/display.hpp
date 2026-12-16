@@ -69,6 +69,10 @@ public:
     std::string player_controller_name(int place) const;
     // The controller at a place, as of the last poll (not connected: at rest).
     PadState pad_state(int place) const;
+    // That controller's buttons (PadButton bits) with the presses the event
+    // hook took (the settings menu's) put back, as buttons_for_menu does for
+    // all of them together: what binding by pressing reads.
+    uint32_t pad_buttons_for_menu(int place) const;
     bool focused() const;
     // iPadOS and iOS: the app isn't in front (the system's "will enter the
     // background" until "did enter the foreground", as of the last poll).

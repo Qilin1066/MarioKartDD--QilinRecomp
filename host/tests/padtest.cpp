@@ -46,6 +46,15 @@ bool reaches(qilin::host::Display& d, uint32_t want) {
     }
     return false;
 }
+// The same for one place's buttons as the settings menu reads them when binding by pressing.
+bool menu_reaches(qilin::host::Display& d, int place, uint32_t want) {
+    for (int i = 0; i < 50; ++i) {
+        d.poll();
+        if (d.pad_buttons_for_menu(place) == want) return true;
+        SDL_Delay(5);
+    }
+    return false;
+}
 }  // namespace
 
 int main() {
@@ -119,6 +128,15 @@ int main() {
     check(!key1.empty() && !key2.empty() && key1 != key2, "distinct device identities");
     d.set_player_controllers({key2, key1, "", ""});
     check(d.pad_state(0).buttons == h::kPadB && d.pad_state(1).buttons == 0, "explicit assignments swap players");
+    // An open settings menu takes the pad's presses from the game (the event hook says handled);
+    // binding a control by pressing must still see them on the player's own controller.
+    d.set_event_hook([](const void*) { return true; });
+    SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    check(menu_reaches(d, 1, h::kPadA) && !(d.pad_state(1).buttons & h::kPadA),
+          "a press the menu took: kept from the game, seen when binding by pressing");
+    SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    check(menu_reaches(d, 1, 0), "and its release");
+    d.set_event_hook(nullptr);
     d.set_player_controllers({});
     SDL_CloseJoystick(j); SDL_DetachVirtualJoystick(first);
     check(reaches(d, h::kPadB) && !d.pad_connected(0) && d.pad_state(1).buttons == h::kPadB,
