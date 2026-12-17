@@ -27,7 +27,7 @@ env:
   LLVM_MINGW_WINDOWS_SHA256: 552191b5754c49a5a20723276a6fc56541ea1922c4c50b7b669022333fc1b40f
   PACKAGE: MarioKartDD--QilinRecomp
   TITLE: Double Dash
-  DISC: "the USA release (disc GM4E01, revision 0), as a disc image: an .iso, .gcm or .ciso file (convert an .rvz in Dolphin first)"
+  DISC: "the USA release (disc GM4E01, revision 0), as a disc image: an .iso, .gcm, .ciso, .gcz, .rvz or .wia file"
 
 jobs:
   package:
@@ -80,7 +80,7 @@ jobs:
           done
           tr -d '\r' < "$top/kit/game.txt" | grep -qx "release_asset_prefix=$PACKAGE-"
           tr -d '\r' < "$top/kit/game.txt" | grep -qx 'release_tag_prefix=v'
-          tr -d '\r' < "$top/kit/game.txt" | grep -qx 'input_extensions=iso;gcm;ciso'
+          tr -d '\r' < "$top/kit/game.txt" | grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia'
           (cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$RUNNER_TEMP/present.txt"
           tr -d '\r' < "$top/kit/files.txt" | LC_ALL=C sort > "$RUNNER_TEMP/listed.txt"
           diff "$RUNNER_TEMP/listed.txt" "$RUNNER_TEMP/present.txt"
