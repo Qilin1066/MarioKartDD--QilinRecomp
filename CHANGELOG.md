@@ -30,6 +30,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The log says when a disc read worked on a retry, not only that it failed.
 - The launcher: a build that fails because the drive filled up says so, naming the drive and its free space (it said only "failed (exit code 1)", with "No space left on device" in build.log), and its text wraps only between words (a file type such as `.wbfs` was split as "(." and "wbfs").
 - Windows: the data folder's `.lock` file is no longer left behind after the game closes. It is deleted when it is let go, by the game or by Windows however the game ends, as in Billy Hatcher; a player took the one left there for a sign the game hadn't closed properly.
+- Android: every release now has an APK (`-android.apk`) that builds the game on the phone from your own disc image, with no PC needed. It's signed with the same key every release, so updates install over it; the earlier on-device preview APK must be uninstalled first. The runtime is now linked without OpenGL ES (it draws with Vulkan), which the phone's build was missing and couldn't finish without. CI builds the APK and runs its on-device toolchain in an Android emulator before each release.
 
 ## [0.7.9] - 2026-12-16
 
