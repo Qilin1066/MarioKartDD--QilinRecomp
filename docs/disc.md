@@ -1,11 +1,14 @@
 # The disc: read where it lies
 
-GameCube discs are not encrypted (Wii discs are), so nothing has to be extracted with Dolphin first: the launcher, the build and the running game all take the player's disc image as it is. `disc/` is the small library that does it (`qilin_disc`, C++23, no dependencies, runtime code: no `std::format`) and `qilin-disc` the tool over it.
+GameCube discs are not encrypted (Wii discs are), so nothing has to be extracted with Dolphin first: the launcher, the build and the running game all take the player's disc image as it is. `disc/` is the small library that does it (`qilin_disc`, C++23, runtime code: no `std::format`; its only dependencies are the decompressors for GCZ, WIA and RVZ, below) and `qilin-disc` the tool over it.
 
 | Opens | Recognised by | Notes |
 |---|---|---|
 | Plain image, `.iso` / `.gcm` | the magic at `0x1C` | whole (1,459,978,240 bytes) or cut short after its last file |
 | CISO, `.ciso` | `CISO` at 0 | absent blocks read as zero |
+| GCZ, `.gcz` | `01 C0 0B B1` at 0 | zlib blocks, decompressed as they are read |
+| WIA, `.wia` | `WIA\x01` at 0 | chunks stored plain, purged, or compressed with LZMA or LZMA2 (bzip2: refused, with the advice to convert it to RVZ in Dolphin) |
+| RVZ, `.rvz` | `RVZ\x01` at 0 | chunks stored plain or compressed with Zstandard, LZMA or LZMA2, the disc's padding regenerated from its seeds |
 | Extracted folder | a directory with `sys/` | Dolphin's layout: `sys/boot.bin`, `bi2.bin`, `apploader.img`, `main.dol`, `fst.bin`, `files/...` |
 
 The format is taken from the contents, never from the file's name.
@@ -38,12 +41,13 @@ A Wii disc has `0x5D1C9EA3` at `0x18` instead, and is refused by name.
 
 A folder's files are opened when first read and kept open, at most 48 at once (the least recently read is closed first): a disc can hold more files than a process may have open.
 
+**GCZ, WIA, RVZ.** Read by `disc/src/compressed_disc.cpp` (`qilin::compressed`, one file shared with the Wii projects, written from the formats' descriptions: Dolphin's `docs/WiaAndRvz.md` for WIA and RVZ), through a `Source` like the others: a read finds its chunk (a GCZ block, a WIA or RVZ group), decompresses it and keeps the 16 most recent (at most 96 MB) for the next reads, behind a mutex, so the game's DVD thread and others can read at once. GCZ: a 32-byte little-endian header, a 64-bit pointer per block (the top bit: stored as it is) and an Adler-32 each (not checked), then zlib streams. WIA and RVZ: a header with the disc's first `0x80` bytes, tables of "raw data" areas and of groups (compressed as the groups are), each group `chunk_size` bytes of the disc. RVZ may store a group plain while the image is compressed (the size's top bit), and "pack" it: runs of bytes as they are, and runs of the disc's padding as the 68-byte seed of its lagged Fibonacci generator, regenerated here exactly. The SHA-1 sums in the headers are not checked. The decompressors are libchdr's bundled ones (fetched and pinned, BSD-3-Clause; the LZMA SDK's decoder, public domain, with LZMA2's chunk format read on top of it; miniz, Unlicense; zstd's decompressor, BSD), built as static libraries and merged into the player kit's archive. A Wii disc in any of these is refused, as a Wii ISO is.
+
 ### Not read, and why
 
 | Format | Recognised by | Why not |
 |---|---|---|
-| GCZ (`.gcz`) | `01 C0 0B B1` at 0 | zlib-compressed blocks: it needs an inflate, so either a dependency (the project keeps to SDL3, Vulkan headers, volk, Dear ImGui) or our own decoder. The container is simple (a header with the block size and count, a table of 64-bit block offsets whose top bit marks a block stored uncompressed, Adler-32 sums); the inflate is the cost. Dolphin converts it to ISO in one step |
-| RVZ, WIA (`.rvz`, `.wia`) | `RVZ\x01`, `WIA\x01` | two header levels with SHA-1 sums, tables of "raw data" and group entries, and per-group compression by any of bzip2, LZMA, LZMA2 or (RVZ) Zstandard: three or four decompressors. RVZ also stores padding as the seed of the disc's junk generator, which must be re-run to give the bytes back. Weeks of work and several dependencies for what Dolphin converts in a minute |
+| WIA compressed with bzip2 | method 2 in its header | the one method without a decompressor here (Dolphin no longer writes it); convert it to RVZ in Dolphin |
 | NKit (`.nkit.iso`, `.nkit.gcz`) | `NKIT` at `0x200` | not the disc: junk removed, files moved and the FST rewritten to match. It runs in Dolphin, but offsets are not the original's, so nothing checked against a real disc (hashes, timing) holds. Refused; convert it back with NKit, or use the original dump |
 | WBFS | `WBFS` at 0 | holds Wii discs |
 
@@ -107,6 +111,6 @@ Exit status 0; 1 for an error or a failed check, with the message on stderr; 2 f
 
 ## Tests
 
-`ctest -R qilin_disc_tests` (no game data): one synthetic disc (header, apploader, a small DOL, nested directories, an empty directory, a zero-length file, files that touch, a file of zeros, 80 small files in a row, gaps) written as a plain image, a CISO with absent blocks and a folder, in a temporary folder whose name has a space and non-ASCII letters. All three must give the same header, FST bytes, entries, path lookups and bytes for reads by offset (within files, across files that touch, through gaps and absent blocks, 80 files in one read, up to and across the disc's end, from four threads at once), and extract to identical folders. Then 56 malformed images, CISOs and folders, each to be refused with a message holding the file's name and the reason, and ten discs that open but that `verify` must object to.
+`ctest -R qilin_disc_tests` (no game data): one synthetic disc (header, apploader, a small DOL, nested directories, an empty directory, a zero-length file, files that touch, a file of zeros, 80 small files in a row, gaps) written as a plain image, a CISO with absent blocks and a folder, in a temporary folder whose name has a space and non-ASCII letters. All three must give the same header, FST bytes, entries, path lookups and bytes for reads by offset (within files, across files that touch, through gaps and absent blocks, 80 files in one read, up to and across the disc's end, from four threads at once), and extract to identical folders. The same disc as a GCZ, two WIA (LZMA2, purge) and two RVZ images (Zstandard with 32 KiB chunks, LZMA), written by the test itself (`disc/tests/compressed_disc_test.hpp`, which also runs the reader's own tests over every method, packing and padding included), must read and extract the same; a Wii disc in an RVZ and a bzip2 WIA are refused. Then 56 malformed images, CISOs and folders, each to be refused with a message holding the file's name and the reason, and ten discs that open but that `verify` must object to.
 
 Checked by hand against the real disc (2026-11-25): `info` on the owner's CISO and on the folder extracted from it earlier by other means agree in every field (above); `extract` of the CISO (13 s) is byte-identical to that folder, all 171 files compared by SHA-256; `verify` passes on both.

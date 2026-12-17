@@ -5,6 +5,7 @@
 #include <system_error>
 #include <iterator>
 
+#include "sha1.hpp"
 #include "sha256.hpp"
 
 namespace qilin {
@@ -112,6 +113,7 @@ std::expected<Dol, std::string> Dol::parse(std::span<const uint8_t> file) {
         std::copy_n(file.begin() + s.offset, s.size, dol.image_.begin() + (s.address - lo));
 
     dol.sha256 = sha256_hex(file);
+    dol.sha1 = sha1_hex(file);
     return dol;
 }
 

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "boot.hpp"
+#include "build.hpp"
 #include "qilin/disc/disc.hpp"
 #include "qilin/rt/options.hpp"
 #include "os.hpp"
@@ -181,14 +182,18 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     // can stop answering for a moment (a drive spinning up, a network hiccup). The game waits, as
     // the console's drive retries a bad sector; only then does it stop, saying why.
     auto read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
-    for (unsigned attempt = 0; !read && attempt < 6; ++attempt) {
+    unsigned retries = 0;
+    for (; !read && retries < 6; ++retries) {
         rt::log("DVD read of %u bytes at %08X failed (%s): trying again", length, offset, read.error().c_str());
-        std::this_thread::sleep_for(std::chrono::milliseconds(100u << attempt));  // 0.1 s, then twice as long: 6.3 s in all
+        std::this_thread::sleep_for(std::chrono::milliseconds(100u << retries));  // 0.1 s, then twice as long: 6.3 s in all
         read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
     }
     if (!read)
         rt::fatal(&c, "DVD read of %u bytes at %08X: %s (the disc image or folder was removed, or the drive it is on stopped "
                       "answering)", length, offset, read.error().c_str());
+    // Said too when a retry got the bytes: the log then shows a passing hiccup (the drive the image
+    // is on), not only the failures, which read as if the game had stopped there.
+    if (retries) rt::log("DVD read of %u bytes at %08X read on retry %u: the game carries on", length, offset, retries);
     g_head = uint64_t{offset} + length;
     rt::poke32(b + kTransferred, length);
     g_busy = false;
@@ -327,25 +332,28 @@ void DVDGetDriveStatus(Cpu& c) {
 void DVDCheckDisk(Cpu& c) { c.r[3] = 1; }  // the game's disc is in the drive
 void DVDGetCurrentDiskID(Cpu& c) { c.r[3] = 0x80000000u; }  // where the boot ROM read it to
 
-const rt::Provided kReplacements[] = {
+const build::Native kReplacements[] = {
     // dvdfs.c
-    {0x800AB56Cu, "DVDConvertPathToEntrynum", DVDConvertPathToEntrynum},
-    {0x800AB860u, "DVDFastOpen", DVDFastOpen},
-    {0x800AB8D4u, "DVDOpen", DVDOpen},
-    {0x800AB99Cu, "DVDClose", DVDClose},
-    {0x800ABBE4u, "DVDReadAsyncPrio", DVDReadAsyncPrio},
-    {0x800ABCD4u, "DVDReadPrio", DVDReadPrio},
+    {"DVDConvertPathToEntrynum", DVDConvertPathToEntrynum},
+    {"DVDFastOpen", DVDFastOpen},
+    {"DVDOpen", DVDOpen},
+    {"DVDClose", DVDClose},
+    {"DVDReadAsyncPrio", DVDReadAsyncPrio},
+    {"DVDReadPrio", DVDReadPrio},
     // dvd.c
-    {0x800ABE14u, "DVDInit", DVDInit},
-    {0x800ADE4Cu, "DVDGetCommandBlockStatus", DVDGetCommandBlockStatus},
-    {0x800ADE98u, "DVDGetDriveStatus", DVDGetDriveStatus},
-    {0x800AE220u, "DVDCancel", DVDCancel},
-    {0x800AE2F0u, "DVDGetCurrentDiskID", DVDGetCurrentDiskID},
-    {0x800AE2F8u, "DVDCheckDisk", DVDCheckDisk},
+    {"DVDInit", DVDInit},
+    {"DVDGetCommandBlockStatus", DVDGetCommandBlockStatus},
+    {"DVDGetDriveStatus", DVDGetDriveStatus},
+    {"DVDCancel", DVDCancel},
+    {"DVDGetCurrentDiskID", DVDGetCurrentDiskID},
+    {"DVDCheckDisk", DVDCheckDisk},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> dvd_replacements() { return kReplacements; }
+std::span<const rt::Provided> dvd_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 }  // namespace mkdd

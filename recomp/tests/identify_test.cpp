@@ -1,9 +1,11 @@
 // `qilin identify` (recomp/src/identify.hpp), the downloads' launcher's
 // contract, against disc images made here: the supported build as a plain
 // image and as a CISO (exit 0), another revision, region, game and a changed
-// main.dol, a Wii disc and the wrong known build (exit 3), and what can't be
-// read: RVZ, WIA and GCZ images, a folder, a missing file, a two-byte file
-// with a Unicode name, a cut-short image and an unknown --build (exit 2).
+// main.dol, a Wii disc and the wrong known build (exit 3), the supported
+// build and others as GCZ, WIA and RVZ images (written by
+// compressed_disc_test.hpp), and what can't be read: a damaged or bzip2
+// image, a folder, a missing file, a two-byte file with a Unicode name, a
+// cut-short image and an unknown --build (exit 2).
 // Every message is a sentence without the file's path. No game files (runs in CI).
 #include <algorithm>
 #include <cstdlib>
@@ -17,8 +19,10 @@
 #include <string_view>
 #include <vector>
 
+#include "compressed_disc_test.hpp"
 #include "identify.hpp"
 #include "qilin/disc/disc.hpp"
+#include "sha1.hpp"
 #include "sha256.hpp"
 
 using namespace qilin;
@@ -123,7 +127,7 @@ void check_shape(const Identity& i, const fs::path& scratch) {
     CHECK(!has(i.message, std::string(where.begin(), where.end())));
     const std::string json = to_json(i);
     CHECK(json.starts_with(i.ok ? "{\"ok\": true, " : "{\"ok\": false, ") && json.ends_with("}\n"));
-    for (const char* key : {"\"title\": ", "\"id\": ", "\"version\": ", "\"message\": "}) CHECK(has(json, key));
+    for (const char* key : {"\"title\": ", "\"id\": ", "\"version\": ", "\"checked\": ", "\"message\": "}) CHECK(has(json, key));
 }
 
 }  // namespace
@@ -176,6 +180,7 @@ int main() {
         CHECK(i.code == 0 && i.ok);
         CHECK(i.id == "GM4E01" && i.version == "0" && i.title == want);
         CHECK(i.message == "This is Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0: the right disc.");
+        CHECK(i.checked && has(to_json(i), "\"checked\": true"));
     }
     // Without --build, any known build is right.
     CHECK(identify(scratch / "right.iso", "", builds).code == 0);
@@ -200,8 +205,34 @@ int main() {
     }
     // Another region, another game, a changed main.dol, a Wii disc.
     {
+        // Not the main.dol this port describes for GM4P01 (builds.hpp's, by its SHA-1): refused, with its hashes.
         const Identity i = run(at("europe.iso", europe));
-        CHECK(i.code == 3 && i.id == "GM4P01" && has(i.message, "Mario Kart: Double Dash!! for Europe and Australia (GM4P01)."));
+        CHECK(i.code == 3 && i.id == "GM4P01" && !i.checked &&
+              has(i.message, "Mario Kart: Double Dash!! for Europe and Australia (GM4P01 revision 0), main.dol SHA-256 " + dol_sha(europe)) &&
+              has(i.message, "only by its main.dol's SHA-1, f3bf225dd81cd9eb094fa9f8415f95f6bbcb9d10, which this one isn't.") &&
+              has(i.message, "This download is for Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0."));
+    }
+    // The European release as described (an unchecked build, by its main.dol's SHA-1): taken, unchecked.
+    {
+        const std::string europe_sha1 = sha1_hex(std::span(europe).subspan(kDolAt, kDolSize));
+        const Build described[] = {{.disc_id = "GM4P01", .revision = 0, .title = "Mario Kart: Double Dash!! (Europe)", .sha256 = "",
+                                    .sha1 = europe_sha1, .source = "a fixture", .places = {}, .memory_routines = {},
+                                    .video = Video::Pal, .languages = 1, .default_language = 0, .card_game_codes = "GM4E GM4P"}};
+        const Identity i = identify(scratch / "europe.iso", want, builds, described);
+        check_shape(i, scratch);
+        CHECK(i.code == 0 && i.ok && !i.checked && i.id == "GM4P01" && i.version == "0" && i.title == "Mario Kart: Double Dash!! (Europe)");
+        CHECK(i.message == "This is Mario Kart: Double Dash!! (Europe), disc GM4P01 revision 0: unchecked. Its main.dol matches the "
+                           "decompilation's (SHA-1 " + europe_sha1 + "), but this port has never played it: anything its description "
+                           "gets wrong stops with a message. Please report how it goes, with its main.dol's SHA-256, " + dol_sha(europe) + ".");
+        CHECK(has(to_json(i), "\"checked\": false"));
+        CHECK(identify(scratch / "europe.iso", "", builds, described).code == 0);  // without --build too
+        // Its main.dol under another disc header: refused.
+        const Identity mixed = identify(at("europe-rev1.iso", disc_image("GM4P01", 1, 3)), want, builds, described);
+        check_shape(mixed, scratch);
+        CHECK(mixed.code == 3 && has(mixed.message, "The disc header says GM4P01 revision 1, but main.dol belongs to Mario Kart: Double Dash!! (Europe)"));
+        // Another game's download doesn't take it.
+        const KnownBuild other_game[] = {{right_sha, "GALE01", 0, "Synthetic Melee (USA)"}};
+        CHECK(identify(scratch / "europe.iso", "Synthetic Melee (USA)", other_game, described).code == 3);
     }
     {
         const Identity i = run(at("other.iso", other));
@@ -221,18 +252,31 @@ int main() {
         CHECK(run(at("game.wbfs", wbfs)).code == 3);
     }
 
-    // What can't be read: compressed images, with the way to convert them.
-    for (const char* magic : {"RVZ\x01", "WIA\x01"}) {
-        Bytes image = right;
-        put(image, 0, std::string_view(magic, 4));
-        const Identity i = run(at("compressed.rvz", image));
-        CHECK(i.code == 2 && has(i.message, "RVZ or WIA") && has(i.message, "Convert it in Dolphin"));
-    }
+    // GCZ, WIA and RVZ images: read as a plain image is.
     {
-        Bytes image = right;
-        put(image, 0, std::string_view("\x01\xC0\x0B\xB1", 4));
-        const Identity i = run(at("compressed.gcz", image));
-        CHECK(i.code == 2 && has(i.message, "GCZ") && has(i.message, "Convert it in Dolphin"));
+        namespace t = qilin::compressed::testing;
+        t::Source source;
+        source.iso = right;
+        t::Source other_region;
+        other_region.iso = europe;
+        for (const fs::path& p : {at("right.gcz", t::write_gcz(right, 0x4000)), at("right.wia", t::write_wia(source, {false, t::kLzma2, 0x200000})),
+                                  at("right.rvz", t::write_wia(source, {true, t::kZstd, 0x8000}))}) {
+            const Identity i = run(p);
+            CHECK(i.code == 0 && i.ok && i.id == "GM4E01" && i.version == "0" && i.title == want);
+            CHECK(i.message == "This is Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0: the right disc.");
+        }
+        const Identity e = run(at("europe.rvz", t::write_wia(other_region, {true, t::kZstd, 0x8000})));
+        CHECK(e.code == 3 && e.id == "GM4P01" && has(e.message, "Mario Kart: Double Dash!! for Europe and Australia (GM4P01 revision 0)"));
+        const Identity w = run(at("wii.rvz", t::write_wia(t::wii_sample(), {true, t::kZstd, 0x8000})));
+        CHECK(w.code == 3 && w.id == "RQLE01" && has(w.message, "a Wii disc, as an RVZ image."));
+        Bytes bzip = t::write_wia(source, {false, t::kNone, 0x200000});
+        put32(bzip, 0x48 + 4, 2);  // bzip2
+        const Identity b = run(at("bzip.wia", bzip));
+        CHECK(b.code == 2 && has(b.message, "This WIA image can't be read") && has(b.message, "convert it to RVZ"));
+        Bytes damaged = right;
+        put(damaged, 0, std::string_view("RVZ\x01", 4));
+        const Identity d = run(at("damaged.rvz", damaged));
+        CHECK(d.code == 2 && has(d.message, "This RVZ image can't be read"));
     }
     {
         Bytes image = right;
@@ -257,7 +301,7 @@ int main() {
         const fs::path unicode = scratch / fs::path(u8"ディスク été.iso");
         write(unicode, Bytes{0x09, 0x00});
         const Identity i = run(unicode);
-        CHECK(i.code == 2 && i.message == "This isn't a GameCube disc image. Choose your disc's .iso, .gcm or .ciso file.");
+        CHECK(i.code == 2 && i.message == "This isn't a GameCube disc image. Choose your disc's .iso, .gcm, .ciso, .gcz, .wia or .rvz file.");
     }
     {
         const Bytes cut(right.begin(), right.begin() + 0x2610);  // the header and part of the DOL's header
@@ -273,7 +317,7 @@ int main() {
         i.code = 3;
         i.title = "a \"b\" \\ c\n\t";
         i.message = "\xC3\xA9t\xC3\xA9.";
-        CHECK(to_json(i) == "{\"ok\": false, \"title\": \"a \\\"b\\\" \\\\ c\\n\\t\", \"id\": \"\", \"version\": \"\", \"message\": \"\xC3\xA9t\xC3\xA9.\"}\n");
+        CHECK(to_json(i) == "{\"ok\": false, \"title\": \"a \\\"b\\\" \\\\ c\\n\\t\", \"id\": \"\", \"version\": \"\", \"checked\": false, \"message\": \"\xC3\xA9t\xC3\xA9.\"}\n");
     }
 
     fs::remove_all(scratch, ec);

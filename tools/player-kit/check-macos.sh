@@ -38,7 +38,7 @@ ios_kit="$contents/Resources/ios-kit"
 for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" "$contents/Frameworks/libMoltenVK.dylib" \
          "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/qilin-disc" "$kit/qilin-dsp" "$kit/lib/libmkdd_kit.a" \
          "$kit/include/qilin/rt/system.hpp" "$kit/include/dsp_core.hpp" \
-         "$kit/plan.tsv" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
+         "$kit/plan.tsv" "$kit/plans/GM4E01/plan.tsv" "$kit/plans/GM4P01/plan.tsv" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$contents/Resources/LICENSES/$PACKAGE/LICENSE.txt" "$contents/Resources/LICENSES/SDL3/LICENSE.txt" \
          "$contents/Resources/LICENSES/mkdd-decomp/LICENSE.txt" "$contents/Resources/LICENSES/SMAA/LICENSE.txt" \
          "$contents/Resources/LICENSES/FidelityFX-FSR/license.txt" "$contents/Resources/LICENSES/FidelityFX-SDK/LICENSE.txt" \

@@ -34,6 +34,7 @@
 #undef far
 #endif
 
+#include "builds.hpp"
 #include "gpu.hpp"
 #include "gx.hpp"
 #include "hud.hpp"
@@ -1340,11 +1341,19 @@ void indexed_matrices(Target& t, Stream& st) {
     st.cp(0x30, 3u | (30u << 6));                                 // position matrix at row 3
     stream_quad(st, 0, 100, 100, 200, -0.5f, 0xFFFFFFFFu);
     st.cp(0x30, 30u << 6);
+    // The same index written to XF's register 0x1018 instead: the CP's 0x30 as well, the last
+    // written of either counting (as Dolphin's XF state has it).
+    st.xf(0x1018, {3u | (30u << 6)});
+    stream_quad(st, 0, 300, 100, 400, -0.5f, 0xFFFFFFFFu);
+    st.cp(0x30, 30u << 6);
     st.end_frame();
     st.send();
     const auto px = t.shown();
     check(lit(px, 200, 100, 300, 200) == 10000 && lit(px, 0, 100, 200, 200) == 0,
           "a position matrix loaded by index from an array moves the quad: " + std::to_string(lit(px, 200, 100, 300, 200)) + " lit of 10000");
+    check(lit(px, 200, 300, 300, 400) == 10000 && lit(px, 0, 300, 200, 400) == 0,
+          "a position matrix index written to XF's 0x1018 picks the matrix as the CP's 0x30 does: " +
+              std::to_string(lit(px, 200, 300, 300, 400)) + " lit of 10000");
 }
 
 // GXSetZCompLoc: with Z compared before texturing a pixel the alpha test drops
@@ -1371,16 +1380,18 @@ void z_before_alpha_test(Target& t, Stream& st) {
 }
 
 // A texture's LOD bias (a fifth of this game's course textures have one): drawn one texel a
-// pixel, a bias of +1 takes the second level (black here; the first is white).
+// pixel, a bias of +1 takes the second level (black here; the first is white), not the third
+// (grey): the game's bias counted once, though both the sampler and the shader could give it.
 void lod_bias(Target& t, Stream& st) {
     constexpr uint32_t kMip = 0x00960000u;
     std::memset(guest(kMip), 0xFF, 256), std::memset(guest(kMip + 256), 0x00, 64);  // I8 16x16, then 8x8
+    std::memset(guest(kMip + 320), 0x80, 32);                                        // and 4x4 (one 8x4 tile)
     int got[2] = {};
     for (int biased = 0; biased < 2; ++biased) {
         stream_begin(st);
         st.texture(kMip, 16, 16, 1);
         st.bp(0x80, 1u | (1u << 2) | (1u << 5) | (biased ? 32u << 9 : 0u));  // repeat; the nearest level, nearest texel
-        st.bp(0x84, 16u << 8);                                            // levels 0 to 1
+        st.bp(0x84, 32u << 8);                                            // levels 0 to 2
         st.bp(0xC0, 8u | (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19));
         stream_quad(st, 0, 0, 320, 320, -0.5f, 0xFFFFFFFFu, true, 20.0f, 20.0f);
         st.end_frame();
@@ -1390,7 +1401,7 @@ void lod_bias(Target& t, Stream& st) {
         // level of detail there; one texel a pixel is just where a slip picks the next level.)
         got[biased] = at(t.shown(), 80, 240)[0];
     }
-    check(got[0] == 255 && got[1] == 0, "a LOD bias of +1 samples the next mip level: " + std::to_string(got[0]) + " without, " +
+    check(got[0] == 255 && got[1] == 0, "a LOD bias of +1 samples the next mip level (once): " + std::to_string(got[0]) + " without, " +
                                             std::to_string(got[1]) + " with");
 }
 
@@ -2509,6 +2520,7 @@ int shader_journal_test(host::Gpu& gpu) {
 }
 
 int main(int argc, char** argv) {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     if (argc >= 2 && std::strcmp(argv[1], "--pe") == 0) {  // (no GPU needed)
         rt::init({kNoFunctions, {}});
         return pe_interrupts();

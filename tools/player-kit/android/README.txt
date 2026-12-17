@@ -3,7 +3,8 @@ Double Dash for Android — setup guide
 
 START HERE: ON YOUR WINDOWS PC
 Requires a 64-bit Intel/AMD Windows PC, an internet connection, several GB
-of free storage, and your own USA game image (GM4E01, revision 0).
+of free storage, and your own USA game image (GM4E01, revision 0); the
+European one (GM4P01, revision 0) is taken too, unchecked: never played here.
 Your phone needs Android 13+, ARM64 and a Vulkan 1.3 GPU driver.
 This is an experimental Android build; physical-device testing is needed.
 An on-device preview APK, which builds the game on the phone without a

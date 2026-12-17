@@ -230,27 +230,36 @@ def read_symbols(path):
     return out
 
 
-def native_tables(directories):
-    """[(address, name, file name, directory)] of every `{address, "name", fn}` replacement-table
-    entry in the .cpp files. The address is a literal or a constant (`build::kOSInit`) defined
-    as `kName = 0x8...` in a .hpp or .cpp there. A later directory's file replaces an earlier
-    one's of the same name."""
+def build_places(table="kGm4e01Places"):
+    """{name: address} of a build's places in recomp/src/builds.cpp (GM4E01's by default; GM4P01's
+    are in builds_gm4p01.inc as kGm4p01Places)."""
     import pathlib
+    src = pathlib.Path(__file__).resolve().parent.parent.parent / "recomp" / "src"
+    text = (src / "builds.cpp").read_text(encoding="utf-8") + (src / "builds_gm4p01.inc").read_text(encoding="utf-8")
+    body = text[text.index(f"constexpr Place {table}[]"):]
+    body = body[:body.index("};")]
+    return {m.group(1): int(m.group(2), 16) for m in re.finditer(r'\{"([^"]+)", 0x([0-9A-Fa-f]{8})u', body)}
+
+
+def native_tables(directories, table="kGm4e01Places"):
+    """[(address, name, file name, directory)] of every replacement-table entry in the .cpp files:
+    `{"place", fn[, "label"]}` (build::Native: the place's address in the build, builds.cpp; the
+    label, else the place, as its name), or the older `{address, "name", fn}`. A later
+    directory's file replaces an earlier one's of the same name."""
+    import pathlib
+    places = build_places(table)
     files = {}
     for d in directories:
         for f in sorted(pathlib.Path(d).glob("*.[ch]pp")):
             files[f.name] = f
     texts = {n: f.read_text(encoding="utf-8", errors="replace") for n, f in files.items()}
-    constants = {}
-    for text in texts.values():
-        for m in re.finditer(r"\b(k[A-Z]\w*)\s*=\s*0x(8[0-9A-Fa-f]{7})u?\s*;", text):
-            constants[m.group(1)] = int(m.group(2), 16)
     out = []
     for n, text in sorted(texts.items()):
         if not n.endswith(".cpp"):
             continue
-        for m in re.finditer(r"\{\s*(?:0x(8[0-9A-Fa-f]{7})u?|(?:\w+::)*(k[A-Z]\w*))\s*,\s*\"([^\"]+)\"", text):
-            a = int(m.group(1), 16) if m.group(1) else constants.get(m.group(2))
-            if a is not None:
-                out.append((a, m.group(3), n, files[n].parent.parent.parent.name))
+        for m in re.finditer(r"\{\s*0x(8[0-9A-Fa-f]{7})u?\s*,\s*\"([^\"]+)\"", text):
+            out.append((int(m.group(1), 16), m.group(2), n, files[n].parent.parent.parent.name))
+        for m in re.finditer(r'\{\s*"([^"]+)",\s*[\w:<>]+(?:,\s*(?:"([^"]+)"|nullptr))?(?:,\s*(?:true|false))?\s*\}', text):
+            if m.group(1) in places:
+                out.append((places[m.group(1)], m.group(2) or m.group(1), n, files[n].parent.parent.parent.name))
     return out

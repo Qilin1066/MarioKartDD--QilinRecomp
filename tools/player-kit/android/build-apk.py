@@ -26,7 +26,7 @@ def file_path(path):
 def fingerprint(kit, disc, tools):
     kit = file_path(kit)
     h = hashlib.sha256()
-    for name in ("app", "gradle", "lib", "include"):
+    for name in ("app", "gradle", "lib", "include", "plans"):
         for path in sorted((kit / name).rglob("*")):
             if path.is_file():
                 h.update(path.relative_to(kit).as_posix().encode("utf-8"))
@@ -58,7 +58,7 @@ def remove_generated(folder, work):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("disc", type=Path, help="your USA GM4E01 revision 0 .iso/.gcm/.ciso")
+    p.add_argument("disc", type=Path, help="your USA GM4E01 revision 0 .iso/.gcm/.ciso (the European GM4P01 revision 0 is taken unchecked)")
     p.add_argument("--tools", required=True, type=Path, help="kit/ from the matching desktop download")
     p.add_argument("--work", required=True, type=Path, help="a new, writable folder for the Android project")
     p.add_argument("--jobs", type=int, default=2, help="parallel compiles (about 2.4 GB RAM each; default 2)")
@@ -110,7 +110,7 @@ def main():
         work.mkdir(parents=True, exist_ok=True)
         marker.write_text(json.dumps(identity, sort_keys=True), encoding="utf-8")
     # Retry repairs a cancelled copy, without overwriting another kit's build.
-    for name in ("app", "gradle", "lib", "include", "plan.tsv", "VERSION", "build.gradle",
+    for name in ("app", "gradle", "lib", "include", "plan.tsv", "plans", "VERSION", "build.gradle",
                  "settings.gradle", "gradle.properties"):
         src, dst = kit / name, work / name
         if not dst.resolve().is_relative_to(work):
@@ -126,7 +126,8 @@ def main():
         run([executables[1], "dol", disc, dol])
         with tempfile.TemporaryDirectory(prefix=".qilin-generated-", dir=work) as temporary:
             stage = Path(temporary)
-            run([executables[0], "lift", dol, "-o", stage, "--plan", work / "plan.tsv", "--files", "32"])
+            # The plan of main.dol's own build (GM4E01's, or the European GM4P01's): plans/<ID>/plan.tsv.
+            run([executables[0], "lift", dol, "-o", stage, "--plans", work / "plans", "--files", "32"])
             run([executables[2], "lift", dol, "-o", stage / "dsp_ucode.cpp"])
             if not (stage / "dsp_ucode.cpp").is_file() or not list(stage.glob("*.hpp")):
                 raise RuntimeError("The game could not be prepared. Click Create Android app to retry.")

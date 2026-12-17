@@ -63,9 +63,12 @@ enum : uint16_t { kReady = 1, kRunning = 2, kWaiting = 4, kMoribund = 8 };
 constexpr uint32_t kCurrentThread = 0x800000E4u, kDefaultThreadPtr = 0x800000D8u;
 constexpr uint32_t kCurrentContext = 0x800000D4u, kCurrentContextPhysical = 0x800000C0u;
 constexpr uint32_t kActiveHead = 0x800000DCu, kActiveTail = 0x800000E0u;
-constexpr uint32_t kDefaultThread = build::kDefaultThread;
-constexpr uint32_t kOSExitThread = build::kOSExitThread;
-constexpr uint32_t kFpeHandler = build::kErrorTable + 4 * 16;  // OSCreateThread fills FPRs with -1 when one is set
+// The running build's (builds.cpp): OSThread.c's default thread, OSExitThread (a new thread's
+// return address, OSCreateThread 800EB80C), and the floating-point error handler's slot of
+// __OSErrorTable (OSCreateThread fills FPRs with -1 when one is set).
+uint32_t default_thread() { return build::at("DefaultThread"); }
+uint32_t os_exit_thread() { return build::at("OSExitThread"); }
+uint32_t fpe_handler() { return build::at("__OSErrorTable") + 4 * 16; }
 constexpr size_t kHostStack = 16u << 20;
 
 struct ThreadCancelled {};
@@ -423,8 +426,8 @@ void OSCreateThread(Cpu& c) {  // (thread, func, param, stack, stackSize, priori
     n.r[2] = c.r[2];
     n.r[13] = c.r[13];
     n.r[3] = param;
-    n.lr = kOSExitThread;
-    if (rt::peek32(kFpeHandler) != 0)
+    n.lr = os_exit_thread();
+    if (rt::peek32(fpe_handler()) != 0)
         for (int i = 0; i < 32; ++i) n.ps0[i] = n.ps1[i] = std::bit_cast<double>(~uint64_t{0});
     // The guest's OSThread, as OSCreateThread fills it.
     std::memset(rt::guest_ptr(t + kState), 0, 0x318 - kState);
@@ -490,7 +493,7 @@ void OSYieldThread(Cpu& c) {
 }
 
 void OSExitThread(Cpu& c) {
-    if (g_current->guest == kDefaultThread) rt::fatal(&c, "the main thread called OSExitThread");
+    if (g_current->guest == default_thread()) rt::fatal(&c, "the main thread called OSExitThread");
     throw ThreadExit{c.r[3]};
 }
 
@@ -715,45 +718,48 @@ void OSCancelAlarm(Cpu& c) {
     rt::poke32(c.r[3], 0);
 }
 
-const rt::Provided kReplacements[] = {
+const build::Native kReplacements[] = {
     // OSThread.c
-    {0x800EB168u, "OSInitThreadQueue", OSInitThreadQueue},
-    {0x800EB178u, "OSGetCurrentThread", OSGetCurrentThread},
-    {0x800EB184u, "OSIsThreadTerminated", OSIsThreadTerminated},
-    {0x800EB1B8u, "OSDisableScheduler", OSDisableScheduler},
-    {0x800EB1F8u, "OSEnableScheduler", OSEnableScheduler},
-    {0x800EB744u, "OSYieldThread", OSYieldThread},
-    {0x800EB780u, "OSCreateThread", OSCreateThread},
-    {build::kOSExitThread, "OSExitThread", OSExitThread},
-    {0x800EBA4Cu, "OSCancelThread", OSCancelThread},
-    {0x800EBC08u, "OSDetachThread", OSDetachThread},
-    {0x800EBCA8u, "OSResumeThread", OSResumeThread},
-    {0x800EBF30u, "OSSuspendThread", OSSuspendThread},
-    {0x800EC0A0u, "OSSleepThread", OSSleepThread},
-    {0x800EC18Cu, "OSWakeupThread", OSWakeupThread},
+    {"OSInitThreadQueue", OSInitThreadQueue},
+    {"OSGetCurrentThread", OSGetCurrentThread},
+    {"OSIsThreadTerminated", OSIsThreadTerminated},
+    {"OSDisableScheduler", OSDisableScheduler},
+    {"OSEnableScheduler", OSEnableScheduler},
+    {"OSYieldThread", OSYieldThread},
+    {"OSCreateThread", OSCreateThread},
+    {"OSExitThread", OSExitThread},
+    {"OSCancelThread", OSCancelThread},
+    {"OSDetachThread", OSDetachThread},
+    {"OSResumeThread", OSResumeThread},
+    {"OSSuspendThread", OSSuspendThread},
+    {"OSSleepThread", OSSleepThread},
+    {"OSWakeupThread", OSWakeupThread},
     // OSMutex.c
-    {0x800E9680u, "OSInitMutex", OSInitMutex},
-    {0x800E96B8u, "OSLockMutex", OSLockMutex},
-    {0x800E9794u, "OSUnlockMutex", OSUnlockMutex},
+    {"OSInitMutex", OSInitMutex},
+    {"OSLockMutex", OSLockMutex},
+    {"OSUnlockMutex", OSUnlockMutex},
     // OSMessage.c
-    {0x800E9000u, "OSInitMessageQueue", OSInitMessageQueue},
-    {0x800E9060u, "OSSendMessage", OSSendMessage},
-    {0x800E9128u, "OSReceiveMessage", OSReceiveMessage},
-    {0x800E9204u, "OSJamMessage", OSJamMessage},
+    {"OSInitMessageQueue", OSInitMessageQueue},
+    {"OSSendMessage", OSSendMessage},
+    {"OSReceiveMessage", OSReceiveMessage},
+    {"OSJamMessage", OSJamMessage},
     // OSAlarm.c
-    {0x800E641Cu, "OSCreateAlarm", OSCreateAlarm},
-    {0x800E667Cu, "OSSetAlarm", OSSetAlarm},
-    {0x800E66E4u, "OSSetPeriodicAlarm", OSSetPeriodicAlarm},
-    {0x800E6760u, "OSCancelAlarm", OSCancelAlarm},
+    {"OSCreateAlarm", OSCreateAlarm},
+    {"OSSetAlarm", OSSetAlarm},
+    {"OSSetPeriodicAlarm", OSSetPeriodicAlarm},
+    {"OSCancelAlarm", OSCancelAlarm},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> thread_replacements() { return kReplacements; }
+std::span<const rt::Provided> thread_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 void init_threads(Cpu& main_cpu) {
     auto th = std::make_shared<Thread>();
-    th->guest = kDefaultThread;
+    th->guest = default_thread();
     th->cpu = &main_cpu;
     th->priority = 16;
     th->state = kRunning;
@@ -761,14 +767,14 @@ void init_threads(Cpu& main_cpu) {
     th->started = true;
     g_current = th.get();
     // As __OSThreadInit leaves the default thread.
-    const uint32_t t = kDefaultThread;
+    const uint32_t t = default_thread();
     std::memset(rt::guest_ptr(t + kState), 0, 0x318 - kState);
     rt::poke16(t + kAttr, 1);
     rt::poke32(t + kBase, 16);
     rt::poke32(t + kVal, 0xFFFFFFFFu);
-    rt::poke32(t + kStackBase, build::kStackTop);
-    rt::poke32(t + kStackEnd, build::kStackEnd);
-    rt::poke32(build::kStackEnd, 0xDEADBABEu);
+    rt::poke32(t + kStackBase, build::at("_stack_addr"));
+    rt::poke32(t + kStackEnd, build::at("_stack_end"));
+    rt::poke32(build::at("_stack_end"), 0xDEADBABEu);
     rt::poke32(kDefaultThreadPtr, t);  // the FPU's owner
     rt::poke32(kCurrentThread, t);
     rt::poke32(kCurrentContext, t);

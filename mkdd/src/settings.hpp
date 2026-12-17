@@ -139,11 +139,14 @@ struct Settings {
     // [console]: what the game reads as the GameCube's own settings (its SRAM). The os layer
     // answers OSGetLanguage, OSGetSoundMode, OSGetProgressiveMode and OSGetEuRgb60Mode from these;
     // component_cable is the console's hardware, not SRAM (VIGetDTVStatus).
-    unsigned language = 0;            // OS_LANG_*: 0 English, the only one the USA disc has (files/MRAM_Locale/English)
+    // OS_LANG_*: 0 English (the only one the USA disc has, files/MRAM_Locale/English), 1 German,
+    // 2 French, 3 Spanish, 4 Italian (the European disc's five). One file for every release: a
+    // language the disc hasn't reads as its own default, English (os.cpp's set_console).
+    unsigned language = 0;
     unsigned sound = 1;               // OSGetSoundMode: 0 mono, 1 stereo
     bool progressive = true;          // OSGetProgressiveMode: 480p rather than 480i (the game saves its own choice here)
     bool component_cable = true;      // VIGetDTVStatus: the game offers progressive scan only with one
-    bool eu_rgb60 = false;            // OSGetEuRgb60Mode: PAL consoles only; never set for this disc, and not in the file
+    bool eu_rgb60 = false;            // OSGetEuRgb60Mode ("pal60"): the European disc's 60 Hz (EuRGB60) rather than 50; the game saves its own choice here
 
     // Session state, never written to the INI. A failed recovery must not
     // let a later menu save or autosave discard the original file.

@@ -494,8 +494,11 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "mask") {
                 if (!number(s.mask, 0, 100)) return false;
             } else if (name == "render_resolution") {
-                if (v == "auto" || v == "0") s.scale = 0;
-                else if (!number(s.scale, 1, 8)) return false;
+                // (Said here, not by number(): the message names auto, the default this file is written with.)
+                const size_t digit = v.find_first_not_of('0');
+                if (v == "auto" || (!v.empty() && digit == std::string::npos)) s.scale = 0;
+                else if (digit == v.size() - 1 && v.size() <= 4 && v[digit] >= '1' && v[digit] <= '8') s.scale = unsigned(v[digit] - '0');
+                else return fail("render_resolution is auto or a whole number from 1 to 8");
             } else if (name == "anisotropy") {
                 unsigned a = 0;
                 if (!number(a, 1, 16)) return false;
@@ -564,8 +567,12 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         }
         if (section == "console") {
             if (name == "language") {
-                if (v != "english") return fail("language is english (the only one on the USA disc)");
-                s.language = 0;
+                // SRAM's codes (OS_LANG_*). Dutch (5) is a GameCube language too, but no release of this game has it.
+                static constexpr const char* kLanguages[] = {"english", "german", "french", "spanish", "italian"};
+                unsigned code = 0;
+                while (code < 5 && lower(v) != kLanguages[code]) ++code;
+                if (code == 5) return fail("language is english, german, french, spanish or italian (the European disc's; the USA disc has english only)");
+                s.language = code;
             } else if (name == "sound") {
                 if (v == "mono") s.sound = 0;
                 else if (v == "stereo") s.sound = 1;
@@ -574,8 +581,10 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.progressive)) return false;
             } else if (name == "component_cable") {
                 if (!boolean(s.component_cable)) return false;
+            } else if (name == "pal60") {
+                if (!boolean(s.eu_rgb60)) return false;
             } else {
-                return fail("[console] has no '" + name + "' (language sound progressive component_cable)");
+                return fail("[console] has no '" + name + "' (language sound progressive component_cable pal60)");
             }
             return true;
         }
@@ -657,6 +666,8 @@ Settings parse_settings_keeping_going(const std::string& text, std::vector<std::
     parse_lines(text, s, errors, true);
     return s;
 }
+
+constexpr const char* kLanguageNames[] = {"english", "german", "french", "spanish", "italian"};  // SRAM's codes 0-4
 
 std::string settings_text(const Settings& s) {
     if (s.enhanced_display) {
@@ -824,8 +835,9 @@ std::string settings_text(const Settings& s) {
     t += "\n"
          "[console]\n"
          "# What the game reads as the GameCube's own settings, from the next start.\n"
-         "# language: english (the only one on the USA disc).\n"
-         "language = english\n"
+         "# language: english, german, french, spanish or italian: the European disc's five; the USA disc has\n"
+         "# english only, and reads any other as english.\n"
+         "language = " + std::string(kLanguageNames[s.language < 5 ? s.language : 0]) + "\n"
          "# sound: mono or stereo (the game's own sound options add Surround).\n"
          "sound = " + std::string(s.sound == 0 ? "mono" : "stereo") + "\n"
          "# progressive: true, progressive scan (480p), set at start-up without the game's question (hold B\n"
@@ -834,7 +846,10 @@ std::string settings_text(const Settings& s) {
          "progressive = " + b(s.progressive) + "\n"
          "# component_cable: whether the console has a component cable (its hardware, not a saved setting). The\n"
          "# game asks about progressive scan only with one; without one it stays interlaced.\n"
-         "component_cable = " + b(s.component_cable) + "\n";
+         "component_cable = " + b(s.component_cable) + "\n"
+         "# pal60: the European disc only: true, 60 Hz (EuRGB60), set at start-up without the game's question\n"
+         "# (hold B then to be asked); false, 50 Hz, as a PAL television shows. The game saves the answer here.\n"
+         "pal60 = " + b(s.eu_rgb60) + "\n";
     return t;
 }
 

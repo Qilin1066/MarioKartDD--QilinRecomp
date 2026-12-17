@@ -21,6 +21,7 @@
 #include <cstring>
 
 #include "boot.hpp"
+#include "build.hpp"
 #include "input.hpp"
 #include "later.hpp"
 #include "latency.hpp"
@@ -242,26 +243,29 @@ void SISetSteeringSamplingCallback(Cpu& c) {  // (callback) -> the one before
 }
 void SIControlSteering(Cpu& c) { port_of(c, "SIControlSteering"); }  // (port, command, force): nothing to command
 
-const rt::Provided kReplacements[] = {
-    {0x800ED5BCu, "PADReset", PADReset},
-    {0x800ED6CCu, "PADRecalibrate", PADRecalibrate},
-    {0x800ED7E0u, "PADInit", PADInit},
-    {0x800ED930u, "PADRead", PADRead},
-    {0x800EDC30u, "PADControlMotor", PADControlMotor},
-    {0x800EDCE8u, "PADSetSpec", PADSetSpec},
-    {0x800EE4A0u, "PADSetAnalogMode", PADSetAnalogMode},
-    {0x800EEFF4u, "SIInit", SIInit},
-    {0x800EFF3Cu, "SIProbe", SIProbe},
-    {0x800EFF60u, "SISetSamplingRate", SISetSamplingRate},
-    {0x800F0044u, "SIRefreshSamplingRate", SIRefreshSamplingRate},
-    {0x800F00B4u, "SIResetSteeringAsync", SIResetSteeringAsync},
-    {0x800F0450u, "SIReadSteering", SIReadSteering},
-    {0x800F0620u, "SISetSteeringSamplingCallback", SISetSteeringSamplingCallback},
-    {0x800F0674u, "SIControlSteering", SIControlSteering},
+const build::Native kReplacements[] = {
+    {"PADReset", PADReset},
+    {"PADRecalibrate", PADRecalibrate},
+    {"PADInit", PADInit},
+    {"PADRead", PADRead},
+    {"PADControlMotor", PADControlMotor},
+    {"PADSetSpec", PADSetSpec},
+    {"PADSetAnalogMode", PADSetAnalogMode},
+    {"SIInit", SIInit},
+    {"SIProbe", SIProbe},
+    {"SISetSamplingRate", SISetSamplingRate},
+    {"SIRefreshSamplingRate", SIRefreshSamplingRate},
+    {"SIResetSteeringAsync", SIResetSteeringAsync},
+    {"SIReadSteering", SIReadSteering},
+    {"SISetSteeringSamplingCallback", SISetSteeringSamplingCallback},
+    {"SIControlSteering", SIControlSteering},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> pad_replacements() { return kReplacements; }
+std::span<const rt::Provided> pad_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 }  // namespace mkdd

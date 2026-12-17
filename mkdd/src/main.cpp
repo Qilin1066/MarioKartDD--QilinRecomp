@@ -1,6 +1,6 @@
 // mkdd: the recompiled game.
 //
-//   mkdd [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>
+//   mkdd [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or an extracted folder (sys/, files/)>
 //
 // The guest runs on threads of its own (threads.cpp); this thread owns the
 // window and the GPU: it handles the window's events, draws the frames the
@@ -401,7 +401,7 @@ static int run(int argc, char** argv) {
     }
     if (!folder) {
         std::fprintf(stderr, "%s\n", rt::build());
-        std::fprintf(stderr, "usage: mkdd [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso) or an extracted folder (sys/, files/)>\n"
+        std::fprintf(stderr, "usage: mkdd [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or an extracted folder (sys/, files/)>\n"
                              "       mkdd --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
         return 2;
     }
@@ -457,19 +457,11 @@ static int run(int argc, char** argv) {
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount),
               std::span(qilin::gen::kWrapped, qilin::gen::kWrappedCount)});
-    rt::provide(mkdd::os_replacements());
-    rt::provide(mkdd::dvd_replacements());
-    rt::provide(mkdd::vi_replacements());
-    rt::provide(mkdd::thread_replacements());
-    rt::provide(mkdd::pad_replacements());
-    rt::provide(mkdd::card_replacements());
-    rt::provide(mkdd::exi_replacements());
-    rt::provide(mkdd::ar_replacements());
-    rt::provide(mkdd::enhance::replacements());
-    rt::provide(mkdd::mtxtag::wrappers());  // Race2D's marks over karts, flagged for the HUD's placing
-    rt::provide(mkdd::mtxtag::replacements());  // the tagged matrix loaders: pictures between frames (interp.hpp)
     mkdd::hud::set_follows_world(mkdd::mtxtag::follows_world);
     mkdd::init_hardware();
+    // A recording replayed with no game (--bench-dff, --render-dff) is read with GM4E01's places
+    // (its matrix tags name them); a game's build is chosen by its main.dol (load_game).
+    if (bench_dff || render_dff) qilin::set_running_build(*qilin::build_named("GM4E01"));
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
         const int code = mkdd::bench_recording(bench_dff, bench_times);
         std::fflush(nullptr);
@@ -517,15 +509,35 @@ static int run(int argc, char** argv) {
         std::_Exit(0);
     }
     std::string restore_error;
-    if (!mkdd::apply_save_restore(qilin::host::user_folder(), restore_error))
+    if (!mkdd::apply_save_restore(qilin::host::user_folder(), restore_error)) {
+        // A request still waiting (the save was held by another program: a cloud sync, an antivirus)
+        // is tried again at every start and stops each one: say how to start without it.
+        std::error_code ec;
+        const std::filesystem::path waiting = qilin::host::user_folder() / "restore-save.applying.txt";
+        if (std::filesystem::exists(waiting, ec))
+            rt::fatal(nullptr, "save recovery: %s. Close any program that may be using the save (a cloud sync, an antivirus) and "
+                               "start again, or delete %s to start without restoring", restore_error.c_str(), qilin::utf8_path(waiting).c_str());
         rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
+    }
     mkdd::load_game(folder);
+    // The natives, at the places of the build main.dol has chosen (load_game; build.hpp).
+    rt::provide(mkdd::os_replacements());
+    rt::provide(mkdd::dvd_replacements());
+    rt::provide(mkdd::vi_replacements());
+    rt::provide(mkdd::thread_replacements());
+    rt::provide(mkdd::pad_replacements());
+    rt::provide(mkdd::card_replacements());
+    rt::provide(mkdd::exi_replacements());
+    rt::provide(mkdd::ar_replacements());
+    rt::provide(mkdd::enhance::replacements());
+    rt::provide(mkdd::mtxtag::wrappers());  // Race2D's marks over karts, flagged for the HUD's placing
+    rt::provide(mkdd::mtxtag::replacements());  // the tagged matrix loaders: pictures between frames (interp.hpp)
 
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems;
     mkdd::Settings settings = mkdd::load_settings(data, &settings_problems);
     // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
-    mkdd::set_console(settings.language, settings.sound != 0, settings.progressive);
+    mkdd::set_console(settings.language, settings.sound != 0, settings.progressive, settings.eu_rgb60);
     mkdd::g_component_cable.store(settings.component_cable, std::memory_order_relaxed);
     // The picture's shape in races (enhance.hpp); everything else is shown 4:3.
     float aspect = 4.0f / 3.0f;
@@ -723,13 +735,16 @@ static int run(int argc, char** argv) {
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
             const int stereo = mkdd::g_game_set_stereo.exchange(-1, std::memory_order_relaxed);
             const int progressive = mkdd::g_game_set_progressive.exchange(-1, std::memory_order_relaxed);
+            const int pal60 = mkdd::g_game_set_eurgb60.exchange(-1, std::memory_order_relaxed);
             const bool sound_changed = stereo >= 0 && settings.sound != unsigned(stereo);
             const bool progressive_changed = progressive >= 0 && settings.progressive != (progressive != 0);
+            const bool pal60_changed = pal60 >= 0 && settings.eu_rgb60 != (pal60 != 0);
             if (sound_changed) settings.sound = unsigned(stereo);
             if (progressive_changed) settings.progressive = progressive != 0;
-            if (sound_changed || progressive_changed) {
-                rt::log("the game changed the console's settings: sound %s, progressive scan %s (saved)", settings.sound ? "stereo" : "mono",
-                        settings.progressive ? "on" : "off");
+            if (pal60_changed) settings.eu_rgb60 = pal60 != 0;
+            if (sound_changed || progressive_changed || pal60_changed) {
+                rt::log("the game changed the console's settings: sound %s, progressive scan %s, PAL 60 Hz %s (saved)",
+                        settings.sound ? "stereo" : "mono", settings.progressive ? "on" : "off", settings.eu_rgb60 ? "on" : "off");
                 if (std::string why; !mkdd::save_settings(data, settings, &why)) rt::log("the settings can't be saved: %s", why.c_str());
             }
         }
@@ -1215,7 +1230,7 @@ int main(int argc, char** argv) {
 namespace {
 
 // The disc: on iPadOS there's no command line, so it's the one disc image
-// (.iso, .gcm or .ciso, by its name) in the app's Documents, where the Mac
+// (.iso, .gcm, .ciso, .gcz, .wia or .rvz, by its name) in the app's Documents, where the Mac
 // app's "Play on iPad" copies it and the Files app shows it (On My iPad,
 // Double Dash). None, or more than one: a message saying what to do, and
 // "Check again". Empty in the self test.
@@ -1224,7 +1239,7 @@ std::string disc_in_documents() {
     const auto is_image = [](const std::filesystem::path& p) {
         std::string ext = qilin::utf8_path(p.extension());
         for (char& ch : ext) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-        return ext == ".iso" || ext == ".gcm" || ext == ".ciso";
+        return ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" || ext == ".wia" || ext == ".rvz";
     };
     for (;;) {
         std::vector<std::filesystem::path> found;
@@ -1239,7 +1254,7 @@ std::string disc_in_documents() {
         std::string text;
         if (found.empty()) {
             text = "No disc image here yet. Double Dash is built from your own disc: put its image in this app's folder, "
-                   "as an .iso, .gcm or .ciso file. The Mac app's \"Play on iPad\" copies it there; or use the Files app "
+                   "as an .iso, .gcm, .ciso, .gcz, .wia or .rvz file. The Mac app's \"Play on iPad\" copies it there; or use the Files app "
                    "(On My iPad, Double Dash). Then press Check again.";
         } else {
             text = "There's more than one disc image in this app's folder:";

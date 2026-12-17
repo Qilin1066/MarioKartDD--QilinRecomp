@@ -35,13 +35,15 @@ exe=$(smoke_flag_value exe "$kit/game.txt" || true)
 case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
 grep -qx 'input=file' "$kit/game.txt" || fail "game.txt's input isn't a file"
-grep -qx 'input_extensions=iso;gcm;ciso' "$kit/game.txt" || fail "game.txt's input_extensions aren't the disc images'"
-for f in "Play $title" README.txt kit/qilin kit/qilin-disc kit/qilin-dsp kit/include/dsp_core.hpp kit/plan.tsv kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
+grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia' "$kit/game.txt" || fail "game.txt's input_extensions aren't the disc images'"
+for f in "Play $title" README.txt kit/qilin kit/qilin-disc kit/qilin-dsp kit/include/dsp_core.hpp kit/plan.tsv kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
          kit/include/qilin/rt/system.hpp; do
     [ -f "$top/$f" ] || fail "no $f"
 done
 for f in "Play $title" kit/qilin kit/qilin-disc kit/qilin-dsp kit/toolchain/zig/zig; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
 ls "$kit"/lib/lib*_kit.a > /dev/null || fail "no kit/lib/lib<game>_kit.a"
+# The lift takes main.dol's own build's plan (GM4E01's or GM4P01's) from kit/plans.
+grep -q '^step\.2=.*--plans {kit}/plans ' "$kit/game.txt" || fail "game.txt's step.2 doesn't take its plan from kit/plans (--plans)"
 [ -n "$(ls "$top/LICENSES")" ] || fail "LICENSES is empty"
 for f in zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" volk/LICENSE.md mkdd-decomp/LICENSE.txt SMAA/LICENSE.txt FidelityFX-FSR/license.txt FidelityFX-SDK/LICENSE.txt; do
     [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"

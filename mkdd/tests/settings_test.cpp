@@ -235,7 +235,7 @@ int main() {
     check(error_has("[player2]\nrumble = maybe\n", "rumble is true or false"), "a boolean that isn't");
 
     // [display]
-    check(error_of("[display]\nrender_resolution = 9\n").rfind("line 2: render_resolution is a whole number from 1 to 8", 0) == 0,
+    check(error_of("[display]\nrender_resolution = 9\n").rfind("line 2: render_resolution is auto or a whole number from 1 to 8", 0) == 0,
           "a resolution out of range");
     check(error_has("[display]\nrender_resolution = 2x\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
               error_has("[display]\nrender_resolution =\n", "whole number") && error_has("[display]\nrender_resolution = 99999\n", "whole number"),
@@ -445,7 +445,15 @@ int main() {
         for (const char* bad : {"0.3", "2.25", "-3", "x", "nan", ""})
             check(error_has(std::string("[display]\ntexture_lod_bias = ") + bad + "\n", "in quarters"), "a LOD bias out of range or between quarters");
     }
-    check(error_has("[console]\nlanguage = german\n", "language is english"), "a language not on the disc");
+    check(error_has("[console]\nlanguage = dutch\n", "language is english, german"), "a language no release of the game has");
+    {
+        mkdd::Settings s, back;
+        std::string e;
+        check(mkdd::parse_settings("[console]\nlanguage = Italian\npal60 = true\n", s, e) && s.language == 4 && s.eu_rgb60 &&
+                  mkdd::parse_settings(mkdd::settings_text(s), back, e) && back.language == 4 && back.eu_rgb60 &&
+                  mkdd::settings_text(s).find("\nlanguage = italian\n") != std::string::npos,
+              "the European disc's languages and its 60 Hz read, and read back as written");
+    }
     check(error_has("[console]\nlanguage = 1\n", "language is english"), "nor a number for one");
     check(error_has("[console]\nsound = surround\n", "sound is mono or stereo"), "the console's sound is mono or stereo");
     check(error_has("[console]\nprogressive = 480p\n", "progressive is true or false"), "progressive scan is a switch");
@@ -508,7 +516,7 @@ int main() {
         s.players[3].controls[mkdd::kCtlCUp] = {{Binding::kMouse, 0, {}}, {Binding::kPad, host::kPadRSDown, {}}, {Binding::kKey, 0, "#"}};
         s.players[3].controller = "guid:n:23#:0", s.gpu = " #GPU";
         s.players[2].controls[mkdd::kCtlStart].clear();
-        s.sound = 0, s.progressive = false, s.component_cable = false;
+        s.sound = 0, s.progressive = false, s.component_cable = false, s.eu_rgb60 = true, s.language = 1;
         s.reset = {{Binding::kKey, 0, "Right Ctrl"}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kMouse, 0, {}}};
         mkdd::Settings back;
         std::string e;
@@ -529,7 +537,7 @@ int main() {
         const auto written = keys(mkdd::settings_text(s)), defaults = keys(mkdd::settings_text(d));
         std::string unchanged;
         for (const auto& [key, value] : defaults)
-            if (key != "[console]language" && (!written.contains(key) || written.at(key) == value)) unchanged += " " + key;  // (english alone)
+            if (!written.contains(key) || written.at(key) == value) unchanged += " " + key;
         check(!defaults.empty() && unchanged.empty(), ("every key of the file is in that check (unchanged:" + unchanged + ")").c_str());
         check(mkdd::settings_text(back) == mkdd::settings_text(s), "and every one is written back as it was read");
     }

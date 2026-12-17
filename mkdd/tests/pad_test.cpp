@@ -3,6 +3,7 @@
 // assembles from the host's GcPad, rumble, and the wheel calls saying "none".
 #include <cstring>
 
+#include "builds.hpp"
 #include "boot.hpp"
 #include "input.hpp"
 #include "device_harness.hpp"
@@ -23,6 +24,7 @@ void pilot_status(uint32_t) {}
 }
 
 int main() {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     rt::init({{}, {}});
     auto cpu = rt::new_cpu();
     constexpr uint32_t status = 0x80100000, steering = 0x80100100;

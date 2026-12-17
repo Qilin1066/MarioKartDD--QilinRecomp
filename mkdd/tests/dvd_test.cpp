@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "builds.hpp"
 #include "boot.hpp"
 #include "device_harness.hpp"
 #include "qilin/disc/disc.hpp"
@@ -87,6 +88,7 @@ bool holds(uint32_t guest, uint32_t disc_offset, uint32_t n) {
 }  // namespace
 
 int main() {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
 #if defined(_WIN32)
     _putenv("MKDD_DVD_SPEED=1");
 #else

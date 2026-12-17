@@ -3,6 +3,7 @@
 // expansion interface says of its ports (exi.cpp).
 #include <cstring>
 
+#include "builds.hpp"
 #include "boot.hpp"
 #include "card.hpp"
 #include "device_harness.hpp"
@@ -19,6 +20,7 @@ bool card_present(uint32_t slot) { return slot < 2 && card[slot]; }
 }
 
 int main() {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     rt::init({{}, {}});
     auto cpu = rt::new_cpu();
     constexpr uint32_t lengths = 0x80100000, from = 0x80200000, to = 0x80300000, id = 0x80100100, cb = 0x80200040;

@@ -1,4 +1,5 @@
 #include "android_touch.hpp"
+#include "build.hpp"
 #include "touch.hpp"
 #include "qilin/rt/system.hpp"
 #include <algorithm>
@@ -16,9 +17,10 @@ TouchRace race_state() {
     namespace rt = qilin::rt;
     TouchRace out;
     // USA rev 0: getRacePhase at 8018A1BC loads RaceMgr+18, then
-    // RaceDirector+C. tstPause at 80127158 loads r13-5D44 (803CB6DC).
+    // RaceDirector+C. tstPause at 80127158 loads r13-5D44 (PauseManager::mIsPause).
     // Read the other race fields on this same guest thread, never the UI.
-    const uint32_t race = rt::peek32(0x803CB7E8u);
+    // The managers' places are the running build's (builds.cpp).
+    const uint32_t race = rt::peek32(mkdd::build::at("sRaceManager__7RaceMgr"));
     if (!in_ram(race, 0x3c)) return out;
     const uint32_t director = rt::peek32(race + 0x18), info = rt::peek32(race + 0x38);
     if (!in_ram(director, 0x48) || !in_ram(info, 0x2c)) return out;
@@ -27,7 +29,7 @@ TouchRace race_state() {
     out.finished = *rt::guest_ptr(director + 0x2a) != 0;
     out.replay = (rt::peek16(race + 0x2c) & 1) != 0;
     out.demo = rt::peek32(info + 0x28) != 0;
-    out.paused = *rt::guest_ptr(0x803CB6DCu) != 0;
+    out.paused = *rt::guest_ptr(mkdd::build::at("mIsPause__12PauseManager")) != 0;
     return out;
 }
 }

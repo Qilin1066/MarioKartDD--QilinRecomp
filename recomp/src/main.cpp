@@ -10,8 +10,10 @@
 //   qilin coverage <main.dol> [--list]           word accounting of the text: code / padding / unknown
 //   qilin suspects <main.dol>                    functions with problems, for review
 //   qilin polls   <main.dol>                     poll loops (idle.hpp): function, back edge, loop head
-//   qilin lift    <main.dol> -o <dir> [--plan plan.tsv] [--files n]
-//                                                the game's code as C++ (--out is -o)
+//   qilin lift    <main.dol> -o <dir> [--plan plan.tsv | --plans <dir>] [--files n]
+//                                                the game's code as C++ (--out is -o); --plans
+//                                                takes <dir>/<disc id>/plan.tsv for main.dol's
+//                                                build (builds.hpp)
 //   qilin identify <disc image> --json [--build <title>]
 //                                                what the image is, for the downloads' launcher: one
 //                                                JSON object on stdout (identify.hpp); exit 0 the
@@ -42,6 +44,7 @@
 #include "cfg.hpp"
 #include "command_line.hpp"
 #include "decoder.hpp"
+#include "builds.hpp"
 #include "dol.hpp"
 #include "identify.hpp"
 #include "sha256.hpp"
@@ -72,7 +75,7 @@ int usage() {
                "  qilin coverage <main.dol> [--list]\n"
                "  qilin suspects <main.dol>\n"
                "  qilin polls   <main.dol>\n"
-               "  qilin lift    <main.dol> -o <dir> [--plan plan.tsv] [--files n] [--leaf-single] [--no-ps-vectors] [--full-sync]\n"
+               "  qilin lift    <main.dol> -o <dir> [--plan plan.tsv | --plans <dir>] [--files n] [--leaf-single] [--no-ps-vectors] [--full-sync]\n"
                "  qilin identify <disc image> --json [--build <title>]\n"
                "  qilin --version\n");
     return 2;
@@ -80,7 +83,7 @@ int usage() {
 
 struct Args {
     std::string command, input;
-    std::optional<std::string> out, json, plan;
+    std::optional<std::string> out, json, plan, plans;
     uint32_t base = 0, files = 0;
     bool list = false, leaf_single = false, full_sync = false, no_ps_vectors = false;
 };
@@ -110,6 +113,7 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--json") a.json = value();
         else if (arg == "--base") a.base = parse_u32(value());
         else if (arg == "--plan") a.plan = value();
+        else if (arg == "--plans") a.plans = value();
         else if (arg == "--files") a.files = parse_u32(value());
         else if (arg == "--list") a.list = true;
         else if (arg == "--leaf-single") a.leaf_single = true;
@@ -381,17 +385,11 @@ std::string cpp_string(std::string_view s) {
     return q + "\"";
 }
 
-const char* native_memory_helper(const Dol& dol, const Function& f) {
-    // Only use a fast path when the lifted routine has the verified SDK instructions.
-    static constexpr struct {
-        uint32_t address, size;
-        std::string_view digest;
-        const char* helper;
-    } routines[] = {
-        {0x80003540u, 0x50, "2ae30d938e412adf2364d7d2c9768f1b36c4b0bcefaf934345ec62b428b2a046", "try_native_memcpy_2007"},
-        {0x80003488u, 0xB8, "d1f1a1fe917b2c7bb44a8a2f9e7aaccd8c0cd1849e5fb616f027fb22bb86ae12", "try_native_fill_mem"},
-    };
-    for (const auto& routine : routines) {
+const char* native_memory_helper(const Dol& dol, const Build* build, const Function& f) {
+    // Only use a fast path when the lifted routine has the verified SDK instructions, at the
+    // place the build's description gives (builds.cpp); none for a main.dol no build describes.
+    if (!build) return nullptr;
+    for (const MemoryRoutine& routine : build->memory_routines) {
         if (f.start == routine.address && f.end - f.start == routine.size &&
             sha256_hex(dol.image().subspan(f.start - dol.base(), routine.size)) == routine.digest)
             return routine.helper;
@@ -427,9 +425,27 @@ int cmd_lift(const Args& a) {
     const Dol dol = load_dol(a.input);
     Cfg cfg(dol);
     cfg.run();
-    const std::vector<PlanRange> plan = a.plan ? load_plan(*a.plan) : std::vector<PlanRange>{};
+    // The build's description (builds.hpp): its fast paths, and with --plans its plan. An
+    // unchecked one is checked against its own code first, before anything is written.
+    const Build* build = build_for(dol);
+    if (a.plan && a.plans) throw Failure{"lift takes --plan or --plans, not both"};
+    std::optional<std::string> plan_path = a.plan;
+    if (a.plans) {
+        if (!build)
+            throw Failure{std::format("{} is no build this port describes (SHA-256 {}, SHA-1 {}): {}", a.input, dol.sha256, dol.sha1,
+                                      "the supported one is Mario Kart: Double Dash!! (USA), GM4E01 revision 0")};
+        plan_path = (std::filesystem::path(native_path(*a.plans)) / std::string(build->disc_id) / "plan.tsv").string();
+    }
+    if (build && !build->checked()) {
+        const std::string problems = verify_build(*build, dol, [&](uint32_t at) { return cfg.functions().contains(at); });
+        if (!problems.empty())
+            throw Failure{std::format("{} is {} {}, {}; its description disagrees with its code:\n{}", a.input, build->title,
+                                      build->disc_id, build->source, problems)};
+        std::println(stderr, "qilin: {} ({}), {}: its start-up and places agree with its code", build->title, build->disc_id, build->source);
+    }
+    const std::vector<PlanRange> plan = plan_path ? load_plan(*plan_path) : std::vector<PlanRange>{};
     auto plan_of = [&](uint32_t start) -> const PlanRange* {
-        if (!a.plan) return nullptr;
+        if (!plan_path) return nullptr;
         const PlanRange* best = nullptr;  // the narrowest range holding the function decides
         for (const PlanRange& r : plan)
             if (start >= r.start && start < r.end && (!best || r.end - r.start < best->end - best->start)) best = &r;
@@ -534,7 +550,7 @@ int cmd_lift(const Args& a) {
         input.single_leaf_only = a.leaf_single;  // (single mode as it was, to measure against)
         input.paired_vectors = !a.no_ps_vectors;  // (paired singles as floats, to measure against)
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
-        const char* native = a.full_sync ? nullptr : native_memory_helper(dol, f);
+        const char* native = a.full_sync ? nullptr : native_memory_helper(dol, build, f);
         if (native) input.native_entry = std::format("    if ({}(c)) return;\n", native);
         const Lifted l = lift(input);
         if (l.ok) {
@@ -567,7 +583,7 @@ int cmd_lift(const Args& a) {
 
     size_t insns = 0;
     for (const auto& [start, f] : cfg.functions()) insns += f.insns.size();
-    if (a.plan) {
+    if (plan_path) {
         std::println("{} functions: {} lifted, {} replaced{} and {} dropped (thunks into the runtime), {} stubs; "
                      "{} of the {} instructions outside replaced and dropped code lifted ({}); {} files",
                      n, lifted, thunks - dropped - wrapped, wrapped ? std::format(", {} wrapped", wrapped) : "", dropped, stubs, lifted_insns, insns - thunk_insns,

@@ -47,7 +47,7 @@ fill "$here/README.txt.in" | sed 's/$/\r/' > "$pkg/README.txt"
 printf '%s\n' "$version" > "$pkg/kit/VERSION"
 # What the steps and the build use: fail here, not on a player's PC.
 for f in kit/qilin.exe kit/qilin-disc.exe kit/qilin-dsp.exe kit/lib/libmkdd_kit.a kit/lib/mkdd_manifest.o kit/lib/icon.o \
-         kit/build-flags.txt kit/plan.tsv kit/include/dsp_core.hpp kit/include/qilin/rt/system.hpp; do
+         kit/build-flags.txt kit/plan.tsv kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv kit/include/dsp_core.hpp kit/include/qilin/rt/system.hpp; do
     [ -f "$pkg/$f" ] || { echo "package.sh: $f is missing from the kit" >&2; exit 1; }
 done
 

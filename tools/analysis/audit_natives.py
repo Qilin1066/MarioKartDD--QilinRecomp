@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the native replacement tables against the plan and the ported symbols.
 
-Every `{0x8xxxxxxx, "name", fn}` entry in the sources is checked: the address
+Every replacement-table entry in the sources (gcdol.native_tables: GM4E01's places) is checked: the address
 must be the start of a function, in a replaced range of the plan (rt::provide
 is fatal otherwise), and the function there should be the one the entry names
 (symbols.txt). Then every replaced function that lifted code calls, or that

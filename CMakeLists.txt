@@ -140,7 +140,7 @@ function(qilin_tool target)
 endfunction()
 
 # ---- The DOL loader: runtime code too (no std::format) ----
-add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp)
+add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp recomp/src/sha1.cpp recomp/src/builds.cpp)
 target_include_directories(qilin_dol PUBLIC recomp/src)
 target_link_libraries(qilin_dol PRIVATE qilin_warnings)
 
@@ -178,12 +178,59 @@ enable_testing()
     add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
 
 
+# ---- Compressed disc images (compressed_disc.hpp): GCZ, WIA and RVZ, read in place ----
+# The decompressors come from libchdr (BSD-3-Clause) v0.3.0, fetched and
+# pinned as in Toy Commander, of which only the libraries it bundles are built:
+# the LZMA SDK's decoder (public domain; LZMA, and LZMA2's chunks on top of
+# it), miniz (Unlicense; zlib, for GCZ) and zstd's decompressor (taken under
+# its BSD licence; RVZ). Its own CMake project is added by hand (SOURCE_SUBDIR
+# points nowhere) so its test programs stay out of the build; its CHD library
+# is never built (nothing links it). Runtime code: no std::format.
+include(FetchContent)
+FetchContent_Declare(libchdr
+    URL https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
+    URL_HASH SHA256=f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657
+    SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(libchdr)
+set(qilin_saved_shared ${BUILD_SHARED_LIBS})
+set(BUILD_SHARED_LIBS OFF)
+set(WITH_SYSTEM_ZLIB OFF CACHE BOOL "" FORCE)
+set(WITH_SYSTEM_ZSTD OFF CACHE BOOL "" FORCE)
+set(WITH_LZMA_ASM OFF CACHE BOOL "" FORCE)  # plain C: no assembler needed on any target
+add_subdirectory(${libchdr_SOURCE_DIR} ${libchdr_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)
+set(BUILD_SHARED_LIBS ${qilin_saved_shared})
+set(QILIN_DECOMPRESSORS chdr-lzma miniz zstd)
+foreach(library IN LISTS QILIN_DECOMPRESSORS)
+    set_target_properties(${library} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(MSVC)
+        target_compile_options(${library} PRIVATE /W0)  # third-party code: its warnings aren't ours
+    else()
+        target_compile_options(${library} PRIVATE -w)
+    endif()
+endforeach()
+add_library(qilin_compressed STATIC disc/src/compressed_disc.cpp)
+target_include_directories(qilin_compressed PUBLIC disc/src)
+target_include_directories(qilin_compressed SYSTEM PRIVATE ${libchdr_SOURCE_DIR}/deps/lzma-25.01/include
+                           ${libchdr_SOURCE_DIR}/deps/miniz-3.1.1 ${libchdr_SOURCE_DIR}/deps/zstd-1.5.7)
+target_link_libraries(qilin_compressed PRIVATE ${QILIN_DECOMPRESSORS} qilin_warnings)
+set_target_properties(qilin_compressed PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# What the disc library adds to the player kit's archive (its kit_libraries).
+set(QILIN_DISC_LIBRARIES qilin_compressed ${QILIN_DECOMPRESSORS})
+# zstd's licence text, which libchdr's copy of its code doesn't carry: for the
+# downloads' LICENSES folder (libchdr's LICENSE.txt, the LZMA SDK's LICENSE and
+# miniz's notice at the top of miniz.c are in ${libchdr_SOURCE_DIR}).
+set(QILIN_ZSTD_LICENSE "${CMAKE_BINARY_DIR}/_deps/zstd-LICENSE.txt")
+if(NOT EXISTS "${QILIN_ZSTD_LICENSE}")
+    file(DOWNLOAD https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
+         EXPECTED_HASH SHA256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
+endif()
+
 # ---- The disc: >>> the disc block (docs/disc.md) ----
-# A GameCube image (.iso, .gcm, .ciso) or extracted folder, read in place.
+# A GameCube image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or extracted folder, read in place.
 # Runtime code too (no std::format): the game reads its files through it.
 add_library(qilin_disc STATIC disc/src/disc.cpp disc/src/file.cpp disc/src/tools.cpp)
 target_include_directories(qilin_disc PUBLIC disc/include)
-target_link_libraries(qilin_disc PRIVATE qilin_warnings)
+target_link_libraries(qilin_disc PRIVATE qilin_compressed qilin_warnings)
 
 # qilin-disc: info, list, extract, dol, verify (the launcher's and the build's way to main.dol).
 add_executable(qilin_disc_tool disc/src/main.cpp)
@@ -194,7 +241,7 @@ qilin_tool(qilin_disc_tool)
 
 # Synthetic discs as image, CISO and folder: no game files needed.
 add_executable(qilin_disc_tests disc/tests/tests.cpp)
-target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_warnings)
+target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_compressed qilin_warnings)
 qilin_tool(qilin_disc_tests)
 add_test(NAME qilin_disc_tests COMMAND qilin_disc_tests)
 set_tests_properties(qilin_disc_tests PROPERTIES TIMEOUT 120)
@@ -204,11 +251,19 @@ set_tests_properties(qilin_disc_tests PROPERTIES TIMEOUT 120)
 # downloads' launcher, through the disc reader. Its tests make their own images.
 add_library(qilin_identify STATIC recomp/src/identify.cpp)
 target_include_directories(qilin_identify PUBLIC recomp/src)
-target_link_libraries(qilin_identify PUBLIC qilin_dol qilin_disc PRIVATE qilin_warnings)
+target_link_libraries(qilin_identify PUBLIC qilin_dol qilin_disc PRIVATE qilin_compressed qilin_warnings)
 qilin_tool(qilin_identify)
 target_link_libraries(qilin PRIVATE qilin_identify)
+# The builds' descriptions (builds.hpp): GM4E01's as the constants before them, GM4P01's complete,
+# verify_build on stand-in DOLs; with MKDD_MAIN_DOL set, GM4E01's against its real main.dol too.
+add_executable(qilin_build_test recomp/tests/build_test.cpp)
+target_link_libraries(qilin_build_test PRIVATE qilin_core qilin_warnings)
+qilin_tool(qilin_build_test)
+add_test(NAME qilin_build_test COMMAND qilin_build_test)
+
 add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
-target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_warnings)
+target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_compressed qilin_warnings)
+target_include_directories(qilin_identify_test PRIVATE disc/tests)  # compressed_disc_test.hpp's image writers
 qilin_tool(qilin_identify_test)
 add_test(NAME qilin_identify_test COMMAND qilin_identify_test)
 
@@ -374,7 +429,7 @@ if(QILIN_HOST)
                    mkdd/src/renderer.cpp mkdd/src/priority.cpp mkdd/src/gpu.cpp mkdd/src/interp.cpp mkdd/src/mtxtag.cpp ${mkdd_fsr3_sources})
     target_include_directories(mkdd_render_test PRIVATE mkdd/src)
     target_sources(mkdd_render_test PRIVATE mkdd/src/hud.cpp)  # (the recorder places the HUD)
-    target_link_libraries(mkdd_render_test PRIVATE qilin_host qilin_rt qilin_warnings)
+    target_link_libraries(mkdd_render_test PRIVATE qilin_dol qilin_host qilin_rt qilin_warnings)
     qilin_tool(mkdd_render_test)
     if(NOT MSVC)  # Vulkan structures written {sType}, as in the host layer
         set_source_files_properties(mkdd/tests/render_test.cpp mkdd/src/renderer.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
@@ -505,15 +560,18 @@ add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 # functions written in C++: no game files needed.
 add_executable(mkdd_threads_test mkdd/tests/threads_test.cpp mkdd/src/threads.cpp mkdd/src/os.cpp mkdd/src/restart.cpp mkdd/src/priority.cpp)
 target_include_directories(mkdd_threads_test PRIVATE mkdd/src)
-target_link_libraries(mkdd_threads_test PRIVATE qilin_rt qilin_warnings)
+target_link_libraries(mkdd_threads_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_threads_test)
 add_test(NAME mkdd_threads_test COMMAND mkdd_threads_test)
-set_tests_properties(mkdd_threads_test PROPERTIES TIMEOUT 30)
+# The thread model's tests: 0.3 s on an idle computer, 107 s measured (2026-12-17, Wii Sports) while a
+# parallel build (-j 32 on 16 cores) loaded every core: each guest thread switch waits for a host thread
+# to be woken. 300 s leaves room for a slower runner.
+set_tests_properties(mkdd_threads_test PROPERTIES TIMEOUT 300)
 add_test(NAME mkdd_threads_test_shutdown COMMAND mkdd_threads_test)
-set_tests_properties(mkdd_threads_test_shutdown PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
+set_tests_properties(mkdd_threads_test_shutdown PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
                      PASS_REGULAR_EXPRESSION "the game chose the console's menu: closing" FAIL_REGULAR_EXPRESSION "FAIL")
 add_test(NAME mkdd_threads_test_restart COMMAND mkdd_threads_test)
-set_tests_properties(mkdd_threads_test_restart PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=restart
+set_tests_properties(mkdd_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
                      PASS_REGULAR_EXPRESSION "OSResetSystem started the program again(.|\n)*all passed")
 # The guest's clock: pauses and host stops (sleep, a debugger) left out of the time base.
 add_executable(mkdd_guest_clock_test mkdd/tests/guest_clock_test.cpp)
@@ -536,7 +594,7 @@ if(QILIN_HOST)
     add_executable(mkdd_enhance_test mkdd/tests/enhance_test.cpp mkdd/src/enhance.cpp mkdd/src/hud.cpp mkdd/src/recorder.cpp mkdd/src/latency.cpp
                    mkdd/src/texture.cpp mkdd/src/priority.cpp)
     target_include_directories(mkdd_enhance_test PRIVATE mkdd/src host/include)
-    target_link_libraries(mkdd_enhance_test PRIVATE qilin_rt qilin_host qilin_warnings)
+    target_link_libraries(mkdd_enhance_test PRIVATE qilin_dol qilin_rt qilin_host qilin_warnings)
     qilin_tool(mkdd_enhance_test)
     add_test(NAME mkdd_enhance_test COMMAND mkdd_enhance_test)
 endif()
@@ -548,7 +606,7 @@ qilin_tool(mkdd_input_test)
 add_test(NAME mkdd_input_test COMMAND mkdd_input_test)
 add_executable(mkdd_touch_test mkdd/tests/touch_test.cpp mkdd/src/android_touch.cpp)
 target_include_directories(mkdd_touch_test PRIVATE mkdd/src)
-target_link_libraries(mkdd_touch_test PRIVATE qilin_rt qilin_warnings)
+target_link_libraries(mkdd_touch_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_touch_test)
 add_test(NAME mkdd_touch_test COMMAND mkdd_touch_test)
 
@@ -612,8 +670,8 @@ if(QILIN_GAME_DOL)
     endforeach()
     add_custom_command(
         OUTPUT ${gen_all}/functions.hpp ${gen_all_sources}
-        COMMAND qilin lift ${QILIN_GAME_DOL} -o ${gen_all} --plan ${CMAKE_CURRENT_SOURCE_DIR}/data/GM4E01/plan.tsv --files 32
-        DEPENDS qilin ${QILIN_GAME_DOL} ${CMAKE_CURRENT_SOURCE_DIR}/data/GM4E01/plan.tsv
+        COMMAND qilin lift ${QILIN_GAME_DOL} -o ${gen_all} --plans ${CMAKE_CURRENT_SOURCE_DIR}/data --files 32
+        DEPENDS qilin ${QILIN_GAME_DOL} ${CMAKE_CURRENT_SOURCE_DIR}/data/GM4E01/plan.tsv ${CMAKE_CURRENT_SOURCE_DIR}/data/GM4P01/plan.tsv
         COMMENT "Lifting main.dol for the differential test")
     add_executable(qilin_game_difftest EXCLUDE_FROM_ALL recomp/tests/difftest/game.cpp recomp/tests/difftest/ref.cpp
                    ${gen_all_sources})
@@ -670,7 +728,7 @@ endif()
 # cmake -DQILIN_GAME_DOL=<extracted disc>/sys/main.dol: qilin lift turns it
 # into C++ at build time (into the build tree, never the source tree), with the
 # library plan in data/GM4E01, and the mkdd executable is built from that.
-set(QILIN_GAME_DOL "" CACHE FILEPATH "Mario Kart: Double Dash!! (PAL, Rev 1) main.dol: builds the mkdd executable")
+set(QILIN_GAME_DOL "" CACHE FILEPATH "Mario Kart: Double Dash!! main.dol (GM4E01; GM4P01 derived, unchecked): builds the mkdd executable")
 if(QILIN_GAME_DOL)
     if(NOT QILIN_HOST)
         message(FATAL_ERROR "the game needs the host platform layer: configure with QILIN_HOST=ON")
@@ -679,7 +737,16 @@ if(QILIN_GAME_DOL)
         message(FATAL_ERROR "iOS builds make the iOS kit only: the game is linked by its Xcode project (tools/player-kit/ios)")
     endif()
     set(QILIN_LIFT_FILES 32)
-    set(QILIN_GAME_PLAN "${CMAKE_CURRENT_SOURCE_DIR}/data/GM4E01/plan.tsv" CACHE FILEPATH "The library plan qilin lift reads")
+    # The library plan: by default the one of main.dol's build, data/<disc ID>/plan.tsv (qilin lift
+    # --plans: GM4E01's, or GM4P01's, derived and unchecked); a file here overrides it.
+    set(QILIN_GAME_PLAN "" CACHE FILEPATH "A library plan for qilin lift instead of data/<disc ID>/plan.tsv")
+    if(QILIN_GAME_PLAN)
+        set(lift_plan --plan ${QILIN_GAME_PLAN})
+        set(lift_plan_files ${QILIN_GAME_PLAN})
+    else()
+        set(lift_plan --plans ${CMAKE_CURRENT_SOURCE_DIR}/data)
+        set(lift_plan_files ${CMAKE_CURRENT_SOURCE_DIR}/data/GM4E01/plan.tsv ${CMAKE_CURRENT_SOURCE_DIR}/data/GM4P01/plan.tsv)
+    endif()
     set(gen ${CMAKE_CURRENT_BINARY_DIR}/generated)
     set(gen_sources ${gen}/table.cpp ${gen}/replaced.cpp)
     math(EXPR last "${QILIN_LIFT_FILES} - 1")
@@ -694,9 +761,9 @@ if(QILIN_GAME_DOL)
     endforeach()
     add_custom_command(
         OUTPUT ${gen}/functions.hpp ${gen_sources}
-        COMMAND qilin lift ${QILIN_GAME_DOL} -o ${gen} --plan ${QILIN_GAME_PLAN}
+        COMMAND qilin lift ${QILIN_GAME_DOL} -o ${gen} ${lift_plan}
                 --files ${QILIN_LIFT_FILES}
-        DEPENDS qilin ${QILIN_GAME_DOL} ${QILIN_GAME_PLAN}
+        DEPENDS qilin ${QILIN_GAME_DOL} ${lift_plan_files}
         COMMENT "Lifting the game's main.dol to C++")
     add_executable(mkdd ${mkdd_runtime_sources} ${gen_sources})
     mkdd_manifest(mkdd)
@@ -771,7 +838,7 @@ if(QILIN_PLAYER_KIT)
     if(NOT MSVC)  # Vulkan structures written {sType}, as in the host layer
         set_source_files_properties(mkdd/src/renderer.cpp mkdd/src/menu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()
-    set(kit_libraries mkdd_kit_main qilin_rt qilin_dol qilin_disc qilin_host qilin_imgui qilin_volk SDL3-static)
+    set(kit_libraries mkdd_kit_main qilin_rt qilin_dol qilin_disc ${QILIN_DISC_LIBRARIES} qilin_host qilin_imgui qilin_volk SDL3-static)
     set(kit_archive "${CMAKE_BINARY_DIR}/kit/libmkdd_kit.a")
     string(JOIN " " lifted_text ${QILIN_LIFTED_OPTIONS})
     if(ANDROID)
@@ -850,6 +917,9 @@ if(QILIN_PLAYER_KIT)
         install(FILES "${CMAKE_BINARY_DIR}/kit/build-flags.txt" DESTINATION kit COMPONENT mkdd)
     endif()
     install(FILES data/GM4E01/plan.tsv DESTINATION kit COMPONENT mkdd)
+    # Each build's plan, for qilin lift --plans kit/plans (GM4P01's derived and unchecked: builds.hpp).
+    install(FILES data/GM4E01/plan.tsv DESTINATION kit/plans/GM4E01 COMPONENT mkdd)
+    install(FILES data/GM4P01/plan.tsv DESTINATION kit/plans/GM4P01 COMPONENT mkdd)
     # What qilin-dsp's output includes (the lifted game code includes only the runtime's headers).
     install(FILES mkdd/src/dsp_core.hpp DESTINATION kit/include COMPONENT mkdd)
     file(GLOB kit_headers runtime/include/qilin/rt/*.hpp)
@@ -903,13 +973,13 @@ add_test(NAME mkdd_save_history_test COMMAND mkdd_save_history_test)
 # The devices' replacements over synthetic guest memory, without the game.
 add_executable(mkdd_card_test mkdd/tests/card_test.cpp mkdd/src/card.cpp mkdd/src/later.cpp mkdd/src/save_history.cpp)
 target_include_directories(mkdd_card_test PRIVATE mkdd/src host/include)
-target_link_libraries(mkdd_card_test PRIVATE qilin_rt qilin_warnings)
+target_link_libraries(mkdd_card_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_card_test)
 add_test(NAME mkdd_card_test COMMAND mkdd_card_test)
 
 add_executable(mkdd_pad_test mkdd/tests/pad_test.cpp mkdd/src/pad.cpp mkdd/src/later.cpp mkdd/src/latency.cpp)
 target_include_directories(mkdd_pad_test PRIVATE mkdd/src)
-target_link_libraries(mkdd_pad_test PRIVATE qilin_rt qilin_warnings)
+target_link_libraries(mkdd_pad_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_pad_test)
 add_test(NAME mkdd_pad_test COMMAND mkdd_pad_test)
 
@@ -917,7 +987,7 @@ add_test(NAME mkdd_pad_test COMMAND mkdd_pad_test)
 add_executable(mkdd_ar_test mkdd/tests/ar_test.cpp mkdd/src/ar.cpp mkdd/src/exi.cpp mkdd/src/later.cpp)
 target_include_directories(mkdd_ar_test PRIVATE mkdd/src)
 target_compile_definitions(mkdd_ar_test PRIVATE MKDD_DEVICES_STANDALONE)
-target_link_libraries(mkdd_ar_test PRIVATE qilin_rt qilin_warnings)
+target_link_libraries(mkdd_ar_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_ar_test)
 add_test(NAME mkdd_ar_test COMMAND mkdd_ar_test)
 
@@ -931,14 +1001,14 @@ add_test(NAME mkdd_later_test COMMAND mkdd_later_test)
 # The video interface's frame-buffer bookkeeping (vi.cpp), with the rest of the runtime stood in for.
 add_executable(mkdd_vi_test mkdd/tests/vi_test.cpp mkdd/src/vi.cpp)
 target_include_directories(mkdd_vi_test PRIVATE mkdd/src)
-target_link_libraries(mkdd_vi_test PRIVATE qilin_rt qilin_warnings)
+target_link_libraries(mkdd_vi_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_vi_test)
 add_test(NAME mkdd_vi_test COMMAND mkdd_vi_test)
 
 # The DVD replacements over a small synthetic disc image.
 add_executable(mkdd_dvd_test mkdd/tests/dvd_test.cpp mkdd/src/dvd.cpp)
 target_include_directories(mkdd_dvd_test PRIVATE mkdd/src)
-target_link_libraries(mkdd_dvd_test PRIVATE qilin_rt qilin_disc qilin_warnings)
+target_link_libraries(mkdd_dvd_test PRIVATE qilin_dol qilin_rt qilin_disc qilin_warnings)
 qilin_tool(mkdd_dvd_test)
 add_test(NAME mkdd_dvd_test COMMAND mkdd_dvd_test)
 
@@ -962,6 +1032,8 @@ endif()
 
 if(Python3_FOUND)
     add_test(NAME mkdd_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
+    # Every place the runtime names is in each build's description (builds.cpp, builds_gm4p01.inc).
+    add_test(NAME mkdd_build_places_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/build_places_test.py)
     find_package(Java QUIET COMPONENTS Runtime Development)
     if(Java_FOUND)
         add_test(NAME mkdd_android_touch_layout_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py

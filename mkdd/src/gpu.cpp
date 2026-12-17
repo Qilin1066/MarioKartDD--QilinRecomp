@@ -17,6 +17,7 @@
 // The command formats and register layouts are the hardware's, as documented
 // by YAGCD and Dolphin (VideoCommon: OpcodeDecoding.h, CPMemory.h,
 // VertexLoader_*.h, PixelEngine.h; GPL-2.0-or-later; facts only, our code).
+#include "builds.hpp"
 #include "gpu.hpp"
 #include "hw.hpp"
 #include "priority.hpp"
@@ -24,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -426,7 +428,7 @@ namespace {
 struct LoadedDff {
     std::vector<uint8_t> file, commands;
     uint64_t bp_at = 0, cp_at = 0;
-    uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; }
+    uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at <= file.size() && file.size() - at >= 4) std::memcpy(&v, file.data() + at, 4); return v; }
     void registers() const {
         for (int b = 0; b < 256; ++b) g_bp[size_t(b)] = u32(bp_at + 4ull * b), g_cpmem[size_t(b)] = u32(cp_at + 4ull * b);
         cp_written();
@@ -441,27 +443,30 @@ LoadedDff load_dff(const char* dff_path) {
     for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
     const bool complete = std::feof(f) && !std::ferror(f);
     if (std::fclose(f) != 0 || !complete) rt::fatal(nullptr, "cannot finish reading FIFO log %s", dff_path);
-    const auto u32 = [&](uint64_t at) { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; };
-    const auto u64 = [&](uint64_t at) { uint64_t v = 0; if (at + 8 <= file.size()) std::memcpy(&v, file.data() + at, 8); return v; };
+    // Whether `size` bytes at `at` lie in the file: the log's own offsets and sizes are taken as
+    // they come, and a sum of two (a damaged file's) could wrap past 2^64 to a small one.
+    const auto inside = [&](uint64_t at, uint64_t size) { return at <= file.size() && size <= file.size() - at; };
+    const auto u32 = [&](uint64_t at) { uint32_t v = 0; if (inside(at, 4)) std::memcpy(&v, file.data() + at, 4); return v; };
+    const auto u64 = [&](uint64_t at) { uint64_t v = 0; if (inside(at, 8)) std::memcpy(&v, file.data() + at, 8); return v; };
     if (file.size() < 128 || u32(0) != 0x0d01f1f0u) rt::fatal(nullptr, "%s isn't a FIFO log", dff_path);
     const uint64_t bp_at = u64(12), cp_at = u64(24), xfm_at = u64(36), xfr_at = u64(48), frame_at = u64(60);
     out.bp_at = bp_at, out.cp_at = cp_at;
     const uint64_t fifo_at = u64(frame_at), upd_at = u64(frame_at + 20);
     const uint32_t fifo_size = u32(frame_at + 8), updates = u32(frame_at + 28);
-    if (fifo_at + fifo_size > file.size()) rt::fatal(nullptr, "%s is cut short", dff_path);
+    if (!inside(fifo_at, fifo_size) || !inside(upd_at, 24ull * updates)) rt::fatal(nullptr, "%s is cut short", dff_path);
     // The memory as the frame starts, then the later updates (their order in
     // the frame doesn't matter for timing).
     for (uint32_t i = 0; i < updates; ++i) {
         const uint64_t e = upd_at + 24ull * i;
         const uint32_t address = u32(e + 4), size = u32(e + 16);
         const uint64_t data = u64(e + 8);
-        if (data + size > file.size()) rt::fatal(nullptr, "%s is cut short", dff_path);
+        if (!inside(data, size)) rt::fatal(nullptr, "%s is cut short", dff_path);
         if (gx::in_memory(address, size)) std::memcpy(rt::guest_ptr(0x80000000u | address), file.data() + data, size);
     }
     out.registers();
     for (int i = 0; i < 4096; ++i) g_xf[size_t(i)] = u32(xfm_at + 4ull * i);
     for (int i = 0; i < 88; ++i) g_xf[0x1000 + size_t(i)] = u32(xfr_at + 4ull * i);
-    out.commands.assign(file.begin() + long(fifo_at), file.begin() + long(fifo_at + fifo_size));
+    out.commands.assign(file.begin() + std::ptrdiff_t(fifo_at), file.begin() + std::ptrdiff_t(fifo_at + fifo_size));  // (not long: 32 bits on Windows)
     return out;
 }
 }  // namespace
@@ -565,7 +570,11 @@ void dff_write(const DffCapture& d) {
     u64le(xfm_at), u32le(4096), u64le(xfr_at), u32le(88);
     u64le(frame_at), u32le(1), u32le(0);                      // one frame; flags: a GameCube's (bit 0 would say Wii)
     u64le(tex_at), u32le(kTex), u32le(kMem1), u32le(0);       // no MEM2
-    std::fwrite("GM4E01\0\0", 1, 8, f);
+    {  // the game's ID: the running build's (builds.hpp; none chosen, as in a test: GM4E01)
+        char id[8] = {'G', 'M', '4', 'E', '0', '1', 0, 0};
+        if (const qilin::Build* b = qilin::running_build(); b && b->disc_id.size() == 6) std::memcpy(id, b->disc_id.data(), 6);
+        std::fwrite(id, 1, 8, f);
+    }
     u8s(0, 24);
     // The FIFO the player streams the commands through: the game's own, as it was when a burst
     // last went to the GPU. (Not the PI's registers as they are now: while the game builds a
@@ -596,7 +605,9 @@ void dff_write(const DffCapture& d) {
             static_cast<unsigned long long>(d.bytes.size()), static_cast<unsigned long long>(d.updates.size()),
             static_cast<unsigned long long>(updated));
     // The primitives' places, and the frame's last XFB copy (the registers a cut log ends with).
-    if (FILE* pf = std::fopen((d.path + ".prims").c_str(), "w")) {
+    // (By its UTF-16 name on Windows, as the log itself: d.path is UTF-8, which a narrow fopen reads in
+    // the ANSI code page, and dff_cut.py found no .prims beside a log in a folder named outside it.)
+    if (FILE* pf = rt::open_file(qilin::native_path(d.path + ".prims"), "w")) {
         std::fprintf(pf, "# serial kind(fifo: offset in the commands; dl: physical address) location size\n%s", d.prims.c_str());
         std::fprintf(pf, "xfb %06X %06X %06X %06X %06X %06X\n", g_bp[0x49], g_bp[0x4A], g_bp[0x4B], g_bp[0x4D], g_bp[0x4E], g_bp[0x52]);
         std::fclose(pf);
@@ -672,6 +683,13 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     const uint32_t v = be32(p + 5 + 4 * i);
                     changed |= g_xf[addr + i] != v;
                     g_xf[addr + i] = v;
+                }
+            // The matrix indices, XF's 0x1018 and 0x1019, are the CP's 0x30 and 0x40 as well: a vertex
+            // without indices of its own takes the last written of either (as Dolphin's XF state has it).
+            for (uint32_t i = 0; i < count; ++i)
+                if (const uint32_t a = addr + i; a == 0x1018 || a == 0x1019) {
+                    const uint32_t reg = a == 0x1018 ? 0x30 : 0x40;
+                    if (g_cpmem[reg] != g_xf[a]) g_cpmem[reg] = g_xf[a], cp_register_written(reg);
                 }
             if (changed || addr < 120) gx::xf_changed(addr, count);  // position writes replace provenance even when their bits agree
             if (addr < 120 && count == 12) {  // a position matrix: with its tag, if the loader gave one

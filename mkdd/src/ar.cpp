@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "boot.hpp"
+#include "build.hpp"
 #include "later.hpp"
 #include "os.hpp"
 
@@ -100,16 +101,19 @@ void ARStartDMA(Cpu& c) {
     });
 }
 
-const rt::Provided kReplacements[] = {
-    {0x800B1384u, "ARRegisterDMACallback", ARRegisterDMACallback},
-    {0x800B13C8u, "ARStartDMA", ARStartDMA},
-    {0x800B14B8u, "ARAlloc", ARAlloc},
-    {0x800B1520u, "ARInit", ARInit},
-    {0x800B15E4u, "ARGetSize", ARGetSize},
+const build::Native kReplacements[] = {
+    {"ARRegisterDMACallback", ARRegisterDMACallback},
+    {"ARStartDMA", ARStartDMA},
+    {"ARAlloc", ARAlloc},
+    {"ARInit", ARInit},
+    {"ARGetSize", ARGetSize},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> ar_replacements() { return kReplacements; }
+std::span<const rt::Provided> ar_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 }  // namespace mkdd

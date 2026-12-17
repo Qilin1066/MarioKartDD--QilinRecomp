@@ -71,7 +71,7 @@ jobs:
           zip="$PACKAGE-$VERSION-windows-x64.zip"
           mkdir -p "$RUNNER_TEMP/check" && unzip -q "$zip" -d "$RUNNER_TEMP/check"
           top="$RUNNER_TEMP/check/$PACKAGE"
-          for f in "Play $TITLE.exe" README.txt kit/qilin.exe kit/qilin-disc.exe kit/qilin-dsp.exe kit/plan.tsv \
+          for f in "Play $TITLE.exe" README.txt kit/qilin.exe kit/qilin-disc.exe kit/qilin-dsp.exe kit/plan.tsv kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv \
                    kit/lib/libmkdd_kit.a kit/lib/mkdd_manifest.o kit/lib/icon.o kit/include/qilin/rt/system.hpp kit/include/dsp_core.hpp \
                    kit/build-flags.txt kit/game.txt kit/files.txt kit/VERSION kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe \
                    "LICENSES/$PACKAGE/LICENSE.txt" LICENSES/mkdd-decomp/LICENSE.txt LICENSES/llvm-mingw/LLVM-LICENSE.TXT \

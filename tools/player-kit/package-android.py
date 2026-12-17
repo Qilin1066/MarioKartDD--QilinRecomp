@@ -42,6 +42,8 @@ def package_device_builder(kit, build, compiler, ndk):
                 if path.is_file():
                     archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
         archive.write(kit / "plan.tsv", "plan.tsv")
+        for plan in sorted((kit / "plans").glob("*/plan.tsv")):
+            archive.write(plan, "plans/" + plan.parent.name + "/plan.tsv")
         archive.write(kit / "lib/libmkdd_android_kit.a", "runtime.a")
         archive.write(clang / "lib/linux/libclang_rt.builtins-aarch64-android.a", "builtins.a")
         prefix = f"sysroot/usr/lib/{triple}"
@@ -76,6 +78,10 @@ def main():
         shutil.copytree(root / "runtime/include", kit / "include")
         shutil.copy2(root / "mkdd/src/dsp_core.hpp", kit / "include")
         shutil.copy2(root / "data/GM4E01/plan.tsv", kit)
+        # Each build's plan, for qilin lift --plans (GM4E01's; GM4P01's, the European release's, unchecked).
+        for plan in sorted(root.glob("data/*/plan.tsv")):
+            (kit / "plans" / plan.parent.name).mkdir(parents=True)
+            shutil.copy2(plan, kit / "plans" / plan.parent.name / "plan.tsv")
         shutil.copytree(a.sdl / "android-project/app/src/main/java/org", kit / "app/src/main/java/org")
         for name in ("gradlew", "gradlew.bat", "gradle"):
             src, dst = a.sdl / "android-project" / name, kit / name

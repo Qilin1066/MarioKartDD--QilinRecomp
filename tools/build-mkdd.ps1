@@ -5,8 +5,9 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tools\build-mkdd.ps1 [-Disc <image or folder>] [-Run] [-Pull] [-ChooseDisc]
 #
-# The disc is your own copy (USA, GM4E01): an image (.iso, .gcm, .ciso) as it
-# is, or a folder extracted from one (docs/disc.md).
+# The disc is your own copy (USA, GM4E01; the European GM4P01 is taken too,
+# unchecked: never played here): an image (.iso, .gcm, .ciso) as it is, or a
+# folder extracted from one (docs/disc.md).
 #
 # On Windows, "Play Double Dash.bat" and "Update Double Dash.bat" in the
 # project's folder run it for you: double-click them. It needs Visual Studio
@@ -73,7 +74,7 @@ function Invoke-Step([string]$what, [string]$exe, [string[]]$arguments) {
 function Add-Tool([string]$name, [string[]]$folders) {
     if (Get-Command $name -ErrorAction SilentlyContinue) { return $true }
     foreach ($f in $folders) {
-        if ($f -and (Test-Path (Join-Path $f "$name.exe"))) {
+        if ($f -and (Test-Path -LiteralPath (Join-Path $f "$name.exe"))) {
             $env:PATH = "$f;$env:PATH"
             return $true
         }
@@ -83,7 +84,7 @@ function Add-Tool([string]$name, [string[]]$folders) {
 if ($onWindows) {
     $vs = ""
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
+    if (Test-Path -LiteralPath $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
     $ide = if ($vs) { Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft" } else { "" }
     $haveCmake = Add-Tool "cmake" @($(if ($ide) { Join-Path $ide "CMake\CMake\bin" }), (Join-Path $env:ProgramFiles "CMake\bin"))
     $haveGit = Add-Tool "git" @((Join-Path $env:ProgramFiles "Git\cmd"), $(if ($ide) { Join-Path $ide "TeamFoundation\Team Explorer\Git\cmd" }))
@@ -133,8 +134,14 @@ function Test-Disc([string]$tool, [string]$path) {
     $ErrorActionPreference = $saved
     if ($code -ne 0) { return ($text.Trim() -replace "^qilin-disc: ", "") }
     $info = $text | ConvertFrom-Json
+    if ($info.id -eq "GM4P01" -and $info.revision -eq 0) {
+        # The European release: described from the decompilation (builds.hpp), never played here. The lift
+        # takes it only if its main.dol is the one described (by its SHA-1), and stops with a message otherwise.
+        Write-Host "The European release (GM4P01, main.dol SHA-256 $($info.dol_sha256)) is taken unchecked: never played here. Please report how it goes." -ForegroundColor Yellow
+        return ""
+    }
     if ($info.id -ne "GM4E01" -or $info.revision -ne 0) {
-        return "it's $($info.id) revision $($info.revision) ($($info.title)): this port needs Mario Kart: Double Dash!! for the USA, GM4E01, revision 0"
+        return "it's $($info.id) revision $($info.revision) ($($info.title)): this port needs Mario Kart: Double Dash!! for the USA, GM4E01, revision 0 (or the European GM4P01, revision 0, unchecked)"
     }
     if ($info.dol_sha256 -ne "e96b8578451b9157e2b68fe5e918ebb572940c3ea54d6c8c7d45c24382bf12ae") {
         return "its main.dol isn't the supported build's (SHA-256 $($info.dol_sha256)): a modified or damaged copy?"
@@ -144,14 +151,14 @@ function Test-Disc([string]$tool, [string]$path) {
 
 # Built for this PC's own processor (QILIN_NATIVE: AVX2 and FMA where it has them).
 $configure = @("-S", $root, "-B", $build, "-DQILIN_NATIVE=ON")
-if ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
+if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 # The disc is read where it lies (docs/disc.md): qilin-disc, built first, says what it is and
 # copies its main.dol out for the build.
 Invoke-Step "Configuring" "cmake" $configure
 Invoke-Step "Building the disc reader" "cmake" @("--build", $build, "--config", "Release", "--target", "qilin_disc_tool")
 $exe = if ($onWindows) { ".exe" } else { "" }
-$discTool = @((Join-Path $build "Release/qilin-disc$exe"), (Join-Path $build "qilin-disc$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+$discTool = @((Join-Path $build "Release/qilin-disc$exe"), (Join-Path $build "qilin-disc$exe")) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $discTool) { throw "built, but qilin-disc$exe isn't where it should be" }
 
 # The disc: the one used last, else ask (until one is the supported game).
@@ -173,12 +180,19 @@ $Disc = (Resolve-Path -LiteralPath $Disc).Path
 # Its main.dol, replaced only when it differs: the game's code is lifted again only for a different disc.
 $dol = Join-Path $build "main.dol"
 Invoke-Step "Reading the disc's main.dol" $discTool @("dol", $Disc, "$dol.new")
-$same = (Test-Path $dol) -and ((Get-Item $dol).Length -eq (Get-Item "$dol.new").Length) -and
+$same = (Test-Path -LiteralPath $dol) -and ((Get-Item -LiteralPath $dol).Length -eq (Get-Item -LiteralPath "$dol.new").Length) -and
         (-not (Compare-Object ([System.IO.File]::ReadAllBytes($dol)) ([System.IO.File]::ReadAllBytes("$dol.new")) -SyncWindow 0))
 if ($same) { Remove-Item -LiteralPath "$dol.new" -Force } else { Move-Item -LiteralPath "$dol.new" -Destination $dol -Force }
-Invoke-Step "Configuring for the game" "cmake" ($configure + "-DQILIN_GAME_DOL=$dol")
+# An older build folder kept the USA plan in its cache (QILIN_GAME_PLAN, once data/GM4E01/plan.tsv): cleared, so
+# the lift takes main.dol's own build's plan (--plans data), the European release's too.
+$gameConfigure = $configure + "-DQILIN_GAME_DOL=$dol"
+$cache = Join-Path $build "CMakeCache.txt"
+if ((Test-Path -LiteralPath $cache) -and (Select-String -LiteralPath $cache -Pattern '^QILIN_GAME_PLAN:FILEPATH=.*data/GM4E01/plan\.tsv$' -Quiet)) {
+    $gameConfigure += "-DQILIN_GAME_PLAN="
+}
+Invoke-Step "Configuring for the game" "cmake" $gameConfigure
 Invoke-Step "Building Mario Kart: Double Dash!! (the first time lifts and compiles the whole game: 10 to 40 minutes)" "cmake" @("--build", $build, "--config", "Release", "--target", "mkdd", "--parallel")
-$game = @((Join-Path $build "Release/mkdd$exe"), (Join-Path $build "mkdd$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+$game = @((Join-Path $build "Release/mkdd$exe"), (Join-Path $build "mkdd$exe")) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $game) { throw "built, but mkdd$exe isn't where it should be" }
 
 # Commit the selection only after both compilation and finding the output succeed.

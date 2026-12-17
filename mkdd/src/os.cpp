@@ -53,16 +53,26 @@ void returns_zero(Cpu& c) { c.r[3] = 0; }
 void returns_one(Cpu& c) { c.r[3] = 1; }
 
 // ---- SRAM (OSRtc.c): the console's settings, kept where the SDK keeps its
-// copy (build::kSramControl), so a lock hands out the pointer it always did.
+// copy (the build's Scb), so a lock hands out the pointer it always did.
 // The copy is filled from the port's settings instead of the clock chip's SRAM
 // over EXI. Layout (the code at 800EA764 and the accessors after it): checksum
 // +0, its inverse +2, counter bias +0xC, language +0x12, flags +0x13 (bits 0-1
-// video mode, bit 2 stereo, bit 7 progressive), then the extended part at
+// video mode, bit 2 stereo, bit 6 EuRGB60 (PAL's 60 Hz), bit 7 progressive), then the extended part at
 // +0x14 (wireless pad IDs +0x30, Game Boy Player mode +0x3C).
 unsigned g_language = 0;
-bool g_stereo = true, g_progressive = false;
-constexpr uint32_t kSram = build::kSramControl, kSramFlags = kSram + 0x13;
-constexpr uint32_t kSramEnabled = kSram + 0x44, kSramLocked = kSram + 0x48, kSramSync = kSram + 0x4C;
+bool g_stereo = true, g_progressive = false, g_eurgb60 = false;
+// Scb's place in the running build (OSRtc.c's static: 64 bytes of SRAM, then
+// offset +0x40, enabled +0x44, locked +0x48, sync +0x4C).
+uint32_t g_sram = 0;
+uint32_t sram_at(uint32_t offset) {
+    if (!g_sram) g_sram = build::at("Scb");
+    return g_sram + offset;
+}
+#define kSram sram_at(0)
+#define kSramFlags sram_at(0x13)
+#define kSramEnabled sram_at(0x44)
+#define kSramLocked sram_at(0x48)
+#define kSramSync sram_at(0x4C)
 
 void sram_checksum() {  // over the four 16-bit words from +0xC, as UnlockSram does
     uint16_t sum = 0, inverse = 0;
@@ -76,7 +86,7 @@ void sram_checksum() {  // over the four 16-bit words from +0xC, as UnlockSram d
 void init_sram() {  // __OSInitSram
     std::memset(rt::guest_ptr(kSram), 0, 0x50);
     rt::poke8(kSram + 0x12, static_cast<uint8_t>(g_language));
-    rt::poke8(kSramFlags, static_cast<uint8_t>((g_stereo ? 0x04 : 0) | (g_progressive ? 0x80 : 0)));
+    rt::poke8(kSramFlags, static_cast<uint8_t>((g_stereo ? 0x04 : 0) | (g_eurgb60 ? 0x40 : 0) | (g_progressive ? 0x80 : 0)));
     sram_checksum();
     rt::poke32(kSram + 0x40, 64);  // offset: nothing waits to be written
     rt::poke32(kSramSync, 1);
@@ -121,10 +131,15 @@ void OSSetSoundMode(Cpu& c) {
     set_sram_flag(0x04, c.r[3] & 1);
     g_game_set_stereo.store(c.r[3] & 1, std::memory_order_relaxed);
 }
-void OSGetProgressiveMode(Cpu& c) { c.r[3] = sram_flags() >> 7; }
+void OSGetProgressiveMode(Cpu& c) { c.r[3] = sram_flags() >> 7; }  // (NTSC's SDK)
 void OSSetProgressiveMode(Cpu& c) {
     set_sram_flag(0x80, c.r[3] & 1);
     g_game_set_progressive.store(c.r[3] & 1, std::memory_order_relaxed);
+}
+void OSGetEuRgb60Mode(Cpu& c) { c.r[3] = (sram_flags() >> 6) & 1; }  // (PAL's SDK, at the same place)
+void OSSetEuRgb60Mode(Cpu& c) {
+    set_sram_flag(0x40, c.r[3] & 1);
+    g_game_set_eurgb60.store(c.r[3] & 1, std::memory_order_relaxed);
 }
 void OSGetWirelessID(Cpu& c) { c.r[3] = rt::peek16(kSram + 0x30 + 2 * (c.r[3] & 3)); }  // (channel)
 void OSSetWirelessID(Cpu& c) { rt::poke16(kSram + 0x30 + 2 * (c.r[3] & 3), static_cast<uint16_t>(c.r[4])); }
@@ -148,39 +163,39 @@ void OSInit(Cpu& c) {  // once: the game calls it again
     static bool done = false;
     if (done) return;
     done = true;
-    namespace b = build;
+    const uint32_t start_time = build::at("__OSStartTime"), arena_lo = build::at("__OSArenaLo"), arena_hi = build::at("__OSArenaHi");
     const uint64_t start = time_base();  // __OSStartTime (system time: the offset is 0)
-    rt::poke32(b::kStartTime, static_cast<uint32_t>(start >> 32));
-    rt::poke32(b::kStartTime + 4, static_cast<uint32_t>(start));
+    rt::poke32(start_time, static_cast<uint32_t>(start >> 32));
+    rt::poke32(start_time + 4, static_cast<uint32_t>(start));
     set_interrupts_enabled(false);
-    rt::poke32(b::kBootInfo, 0x80000000u);
+    rt::poke32(build::at("BootInfo"), 0x80000000u);
     // BI2, where the apploader left it: the debug flag and the pad specification.
     const uint32_t bi2 = rt::peek32(0x800000F4u);
     if (!bi2) rt::fatal(&c, "OSInit: no BI2 in low memory (boot.cpp places it)");
-    rt::poke32(b::kBi2DebugFlag, bi2 + 0x0C);
-    rt::poke32(b::kPadSpec, rt::peek32(bi2 + 0x24));
+    rt::poke32(build::at("BI2DebugFlag"), bi2 + 0x0C);
+    rt::poke32(build::at("__PADSpec"), rt::peek32(bi2 + 0x24));
     rt::poke8(0x800030E8u, static_cast<uint8_t>(rt::peek32(bi2 + 0x0C)));
     rt::poke8(0x800030E9u, static_cast<uint8_t>(rt::peek32(bi2 + 0x24)));
     // The arena: from low memory, or the linker's bounds where it gives none.
     const uint32_t lo = rt::peek32(0x80000030u), hi = rt::peek32(0x80000034u);
-    rt::poke32(b::kArenaLo, lo ? lo : b::kArenaLoValue);
-    rt::poke32(b::kArenaHi, hi ? hi : 0x81700000u);
+    rt::poke32(arena_lo, lo ? lo : build::at("__ArenaLo"));
+    rt::poke32(arena_hi, hi ? hi : 0x81700000u);
     // __OSInterruptInit: no handlers, everything masked.
     std::memset(rt::guest_ptr(kInterruptTable), 0, 32 * 4);
     rt::poke32(kUserMask, 0);
     rt::poke32(kOsMask, 0);
     set_mask(0xFFFFFFE0u);
-    rt::call(c, b::kEXIInit);
-    rt::call(c, b::kSIInit);
+    rt::call(c, build::at("EXIInit"));
+    rt::call(c, build::at("SIInit"));
     init_sram();
     // __OSThreadInit is init_threads (threads.cpp), done before the game starts.
-    rt::call(c, b::kInitAudioSystem);  // lifted: it runs a stub program on the DSP (dsp.cpp) and resets it
+    rt::call(c, build::at("__OSInitAudioSystem"));  // lifted: it runs a stub program on the DSP (dsp.cpp) and resets it
     rt::log("OSInit: Dolphin OS, console type %08X, %u MB, arena %08X-%08X", rt::peek32(0x8000002Cu), rt::peek32(0x80000028u) >> 20,
-            rt::peek32(b::kArenaLo), rt::peek32(b::kArenaHi));
+            rt::peek32(arena_lo), rt::peek32(arena_hi));
     // ClearArena: after a cold boot, the arena is zeroed.
-    std::memset(rt::guest_ptr(rt::peek32(b::kArenaLo)), 0, rt::peek32(b::kArenaHi) - rt::peek32(b::kArenaLo));
+    std::memset(rt::guest_ptr(rt::peek32(arena_lo)), 0, rt::peek32(arena_hi) - rt::peek32(arena_lo));
     set_interrupts_enabled(true);  // as OSInit does before DVDInit (800E5EF4)
-    rt::call(c, b::kDVDInit);
+    rt::call(c, build::at("DVDInit"));
     // DVDInquiryAsync's callback stores the drive's device code (the inquiry's
     // word at +2) in low memory, with the top bit: a retail drive answers 0.
     rt::poke16(0x800030E6u, 0x8000);
@@ -217,7 +232,7 @@ void OSGetPhysicalMemSize(Cpu& c) { c.r[3] = rt::peek32(0x80000028u); }
 // Memory protection (the MI's four ranges) traps nothing here: a stray access
 // isn't caught by it, on the console or in this port.
 void OSProtectRange(Cpu&) {}
-void OSGetFontEncode(Cpu& c) { c.r[3] = 0; }  // OS_FONT_ENCODE_ANSI: an NTSC console that isn't Japanese (800E8724)
+void OSGetFontEncode(Cpu& c) { c.r[3] = 0; }  // OS_FONT_ENCODE_ANSI: a console that isn't Japanese, NTSC or PAL (800E8724)
 
 // ---- error handlers (crash screens for CPU exceptions): kept in the OS's
 // own table, never called; a fault in the guest stops the runtime with its
@@ -226,11 +241,12 @@ void OSGetFontEncode(Cpu& c) { c.r[3] = 0; }  // OS_FONT_ENCODE_ANSI: an NTSC co
 void OSSetErrorHandler(Cpu& c) {  // (error, handler) -> the previous handler
     const uint32_t e = c.r[3] & 0xFFFFu;
     if (e >= 17) rt::fatal(&c, "OSSetErrorHandler for error %u", e);
-    const uint32_t was = rt::peek32(build::kErrorTable + 4 * e);
-    rt::poke32(build::kErrorTable + 4 * e, c.r[4]);
+    const uint32_t table = build::at("__OSErrorTable");
+    const uint32_t was = rt::peek32(table + 4 * e);
+    rt::poke32(table + 4 * e, c.r[4]);
     if (e == 16 && c.r[4] && !was)
         rt::log("the game installs a handler for floating-point exceptions (enable bits %02X): none are raised here",
-                rt::peek32(build::kFpscrEnableBits) & 0xF8u);
+                rt::peek32(build::at("__OSFpscrEnableBits")) & 0xF8u);
     c.r[3] = was;
 }
 
@@ -442,8 +458,7 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
     const Cpu saved = c;
     // As the OS's first call: no other thread runs while the reset functions
     // do, though interrupts come (what they wait for), at a lifted loop too.
-    constexpr uint32_t kOSDisableScheduler = 0x800EB1B8u;
-    rt::call(c, kOSDisableScheduler);
+    rt::call(c, build::at("OSDisableScheduler"));
     for (unsigned tries = 0; !call_reset_functions(c, false); ++tries) {
         if (tries == 10000) rt::fatal(&c, "OSResetSystem: a reset function never says it's ready");
         poll_loop(c);  // what it waits for arrives as an interrupt
@@ -460,97 +475,110 @@ void OSGetResetCode(Cpu& c) { c.r[3] = 0; }  // a cold boot
 // The reset switch: the host says when it's held (os.hpp's g_reset_button).
 void OSGetResetButtonState(Cpu& c) { c.r[3] = g_reset_button.load(std::memory_order_relaxed) ? 1 : 0; }
 
-const rt::Provided kReplacements[] = {
+const build::Native kReplacements[] = {
     // db.c
-    {build::kDBInit, "DBInit", DBInit},
-    {0x800F07B0u, "DBPrintf", nothing},
+    {"DBInit", DBInit},
+    {"DBPrintf", nothing},
     // OS.c
-    {build::kOSInit, "OSInit", OSInit},
-    {0x800E5A00u, "OSGetConsoleType", OSGetConsoleType},
-    {0x800E6398u, "OSRegisterVersion", OSRegisterVersion},
+    {"OSInit", OSInit},
+    {"OSGetConsoleType", OSGetConsoleType},
+    {"OSRegisterVersion", OSRegisterVersion},
     // EXIUart.c and the debugger's console behind MSL's __write_console
-    {0x800C56F4u, "InitializeUART", InitializeUART},
-    {0x800C5764u, "WriteUARTN", WriteUARTN},
-    {0x801116DCu, "__TRK_write_console (no debugger)", returns_zero},
-    {0x80111798u, "__read_console (no debugger: an I/O error)", returns_one},  // stdin's read procedure, in MSL's FILE tables
+    {"InitializeUART", InitializeUART},
+    {"WriteUARTN", WriteUARTN},
+    {"__TRK_write_console", returns_zero, "__TRK_write_console (no debugger)"},
+    {"__read_console", returns_one, "__read_console (no debugger: an I/O error)"},  // stdin's read procedure, in MSL's FILE tables
     // OSError.c, OSFont.c, OSMemory.c
-    {0x800E80F8u, "OSPanic", OSPanic},
-    {0x800E8224u, "OSSetErrorHandler", OSSetErrorHandler},
-    {0x800E8724u, "OSGetFontEncode", OSGetFontEncode},
-    {0x800E92D8u, "OSGetPhysicalMemSize", OSGetPhysicalMemSize},
-    {0x800E938Cu, "OSProtectRange", OSProtectRange},
+    {"OSPanic", OSPanic},
+    {"OSSetErrorHandler", OSSetErrorHandler},
+    {"OSGetFontEncode", OSGetFontEncode},
+    {"OSGetPhysicalMemSize", OSGetPhysicalMemSize},
+    {"OSProtectRange", OSProtectRange},
     // PPCArch.c
-    {0x800A9600u, "PPCMfmsr", PPCMfmsr},
-    {0x800A9608u, "PPCMtmsr", PPCMtmsr},
-    {0x800A9638u, "PPCSync", PPCSync},
-    {0x800A9640u, "PPCHalt", PPCHalt},
-    {0x800A96CCu, "PPCMfhid2", PPCMfhid2},
-    {0x800A96D4u, "PPCMthid2", PPCMthid2},
-    {0x800A96DCu, "PPCMtwpar", PPCMtwpar},
+    {"PPCMfmsr", PPCMfmsr},
+    {"PPCMtmsr", PPCMtmsr},
+    {"PPCSync", PPCSync},
+    {"PPCHalt", PPCHalt},
+    {"PPCMfhid2", PPCMfhid2},
+    {"PPCMthid2", PPCMthid2},
+    {"PPCMtwpar", PPCMtwpar},
     // OSInterrupt.c
-    {0x800E877Cu, "OSDisableInterrupts", OSDisableInterrupts},
-    {0x800E8790u, "OSEnableInterrupts", OSEnableInterrupts},
-    {0x800E87A4u, "OSRestoreInterrupts", OSRestoreInterrupts},
-    {0x800E87C8u, "__OSSetInterruptHandler", __OSSetInterruptHandler},
-    {0x800E87E4u, "__OSGetInterruptHandler", __OSGetInterruptHandler},
-    {0x800E8B44u, "__OSMaskInterrupts", __OSMaskInterrupts},
-    {0x800E8BCCu, "__OSUnmaskInterrupts", __OSUnmaskInterrupts},
+    {"OSDisableInterrupts", OSDisableInterrupts},
+    {"OSEnableInterrupts", OSEnableInterrupts},
+    {"OSRestoreInterrupts", OSRestoreInterrupts},
+    {"__OSSetInterruptHandler", __OSSetInterruptHandler},
+    {"__OSGetInterruptHandler", __OSGetInterruptHandler},
+    {"__OSMaskInterrupts", __OSMaskInterrupts},
+    {"__OSUnmaskInterrupts", __OSUnmaskInterrupts},
     // OSCache.c
-    {0x800E7064u, "DCEnable", nothing},
-    {0x800E7078u, "DCInvalidateRange", nothing},
-    {0x800E70A4u, "DCFlushRange", nothing},
-    {0x800E70D4u, "DCStoreRange", nothing},
-    {0x800E7104u, "DCFlushRangeNoSync", nothing},
-    {0x800E7130u, "DCStoreRangeNoSync", nothing},
-    {0x800E715Cu, "DCZeroRange", DCZeroRange},
-    {0x800E7188u, "ICInvalidateRange", nothing},
-    {0x800E71BCu, "ICFlashInvalidate", nothing},
-    {0x800E71CCu, "ICEnable", nothing},
-    {0x800E72ACu, "LCEnable", LCEnable},
-    {0x800E72E4u, "LCDisable", LCDisable},
-    {0x800E730Cu, "LCStoreBlocks", LCStoreBlocks},
-    {0x800E7330u, "LCStoreData", LCStoreData},
-    {0x800E73DCu, "LCQueueWait", nothing},
+    {"DCEnable", nothing},
+    {"DCInvalidateRange", nothing},
+    {"DCFlushRange", nothing},
+    {"DCStoreRange", nothing},
+    {"DCFlushRangeNoSync", nothing},
+    {"DCStoreRangeNoSync", nothing},
+    {"DCZeroRange", DCZeroRange},
+    {"ICInvalidateRange", nothing},
+    {"ICFlashInvalidate", nothing},
+    {"ICEnable", nothing},
+    {"LCEnable", LCEnable},
+    {"LCDisable", LCDisable},
+    {"LCStoreBlocks", LCStoreBlocks},
+    {"LCStoreData", LCStoreData},
+    {"LCQueueWait", nothing},
     // OSContext.c
-    {0x800E7930u, "OSSetCurrentContext", OSSetCurrentContext},
-    {0x800E798Cu, "OSGetCurrentContext", OSGetCurrentContext},
-    {0x800E7AF0u, "OSGetStackPointer", OSGetStackPointer},
-    {0x800E7AF8u, "OSClearContext", OSClearContext},
-    {0x800E7F4Cu, "OSFillFPUContext", OSFillFPUContext},
+    {"OSSetCurrentContext", OSSetCurrentContext},
+    {"OSGetCurrentContext", OSGetCurrentContext},
+    {"OSGetStackPointer", OSGetStackPointer},
+    {"OSClearContext", OSClearContext},
+    {"OSFillFPUContext", OSFillFPUContext},
     // OSReset.c, OSResetSW.c
-    {0x800E9C28u, "OSRegisterResetFunction", OSRegisterResetFunction},
-    {0x800E9D64u, "OSResetSystem", OSResetSystem},
-    {0x800EA01Cu, "OSGetResetCode", OSGetResetCode},
-    {0x800EA140u, "OSGetResetButtonState", OSGetResetButtonState},
-    {0x800EA3D8u, "OSGetResetSwitchState", OSGetResetButtonState},
+    {"OSRegisterResetFunction", OSRegisterResetFunction},
+    {"OSResetSystem", OSResetSystem},
+    {"OSGetResetCode", OSGetResetCode},
+    {"OSGetResetButtonState", OSGetResetButtonState},
+    {"OSGetResetSwitchState", OSGetResetButtonState},
     // OSRtc.c
-    {0x800EA6ACu, "__OSLockSram", __OSLockSram},
-    {0x800EA708u, "__OSLockSramEx", __OSLockSramEx},
-    {0x800EAAA0u, "__OSUnlockSram", __OSUnlockSram},
-    {0x800EAAC4u, "__OSUnlockSramEx", __OSUnlockSramEx},
-    {0x800EAAE8u, "__OSSyncSram", __OSSyncSram},
-    {0x800EAAF8u, "OSGetSoundMode", OSGetSoundMode},
-    {0x800EAB78u, "OSSetSoundMode", OSSetSoundMode},
-    {0x800EAC1Cu, "OSGetProgressiveMode", OSGetProgressiveMode},
-    {0x800EAC8Cu, "OSSetProgressiveMode", OSSetProgressiveMode},
-    {0x800EAD30u, "OSGetWirelessID", OSGetWirelessID},
-    {0x800EADB4u, "OSSetWirelessID", OSSetWirelessID},
-    {0x800EAE60u, "OSGetGbsMode", OSGetGbsMode},
-    {0x800EAED0u, "OSSetGbsMode", OSSetGbsMode},
+    {"__OSLockSram", __OSLockSram},
+    {"__OSLockSramEx", __OSLockSramEx},
+    {"__OSUnlockSram", __OSUnlockSram},
+    {"__OSUnlockSramEx", __OSUnlockSramEx},
+    {"__OSSyncSram", __OSSyncSram},
+    {"OSGetSoundMode", OSGetSoundMode},
+    {"OSSetSoundMode", OSSetSoundMode},
+    {"OSGetProgressiveMode", OSGetProgressiveMode, nullptr, true},  // NTSC's SDK
+    {"OSSetProgressiveMode", OSSetProgressiveMode, nullptr, true},
+    {"OSGetEuRgb60Mode", OSGetEuRgb60Mode, nullptr, true},  // PAL's, at the same place
+    {"OSSetEuRgb60Mode", OSSetEuRgb60Mode, nullptr, true},
+    {"OSGetWirelessID", OSGetWirelessID},
+    {"OSSetWirelessID", OSSetWirelessID},
+    {"OSGetGbsMode", OSGetGbsMode},
+    {"OSSetGbsMode", OSSetGbsMode},
     // OSTime.c
-    {0x800EC33Cu, "OSGetTime", OSGetTime},
-    {0x800EC354u, "OSGetTick", OSGetTick},
-    {0x800EC35Cu, "__OSGetSystemTime", __OSGetSystemTime},
-    {0x800EC5B4u, "OSTicksToCalendarTime", OSTicksToCalendarTime},
+    {"OSGetTime", OSGetTime},
+    {"OSGetTick", OSGetTick},
+    {"__OSGetSystemTime", __OSGetSystemTime},
+    {"OSTicksToCalendarTime", OSTicksToCalendarTime},
 };
 
 }  // namespace
 
-void set_console(unsigned language, bool stereo, bool progressive) {
-    g_language = language, g_stereo = stereo, g_progressive = progressive;
+bool sram_eurgb60() { return (sram_flags() & 0x40) != 0; }
+
+void set_console(unsigned language, bool stereo, bool progressive, bool eurgb60) {
+    // The settings file is shared by every release: a language this disc hasn't (German on
+    // the USA one) reads as its default, and each region's video flag only on its own.
+    const qilin::Build& b = build::current();
+    g_language = b.offers_language(language) ? language : b.default_language;
+    g_stereo = stereo;
+    g_progressive = b.video == qilin::Video::Ntsc && progressive;
+    g_eurgb60 = b.video == qilin::Video::Pal && eurgb60;
 }
 
-std::span<const rt::Provided> os_replacements() { return kReplacements; }
+std::span<const rt::Provided> os_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 void post_interrupt(std::function<void(Cpu&)> work) { g_pending.push_back(std::move(work)); }
 
@@ -577,7 +605,11 @@ const auto g_boot = std::chrono::steady_clock::now();
 // Here: the PC's local time at start-up, then a steady clock.
 const uint64_t g_epoch = [] {
     const std::time_t now = std::time(nullptr);
-    const std::tm local = *std::localtime(&now);  // before any other thread
+    // (Null for a time it can't convert: a clock that failed (time_t -1, which MSVC's localtime
+    // refuses) or one set far outside its range. The console's clock starts at 2000 then.)
+    const std::tm* const converted = now == std::time_t(-1) ? nullptr : std::localtime(&now);  // before any other thread
+    if (!converted) return uint64_t{0};
+    const std::tm local = *converted;
     const int64_t days = days_from_civil(local.tm_year + 1900, unsigned(local.tm_mon + 1), unsigned(local.tm_mday)) -
                          days_from_civil(2000, 1, 1);
     const int64_t seconds = days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + std::min(local.tm_sec, 59);

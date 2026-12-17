@@ -35,6 +35,7 @@
 #include <string>
 #include <vector>
 
+#include "build.hpp"
 #include "input_map.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -45,14 +46,17 @@ namespace mkdd {
 namespace rt = qilin::rt;
 
 namespace {
-constexpr uint32_t kRaceManager = 0x803CB7E8u, kKartCtrl = 0x803CC588u, kBodies = 0xA0, kBodyPosition = 0x23C;
-constexpr uint32_t kRaceCourse = 0x803CB6A8u;  // GameAudio::Parameters::sRaceCourse: the race's ECourseID
+constexpr uint32_t kBodies = 0xA0, kBodyPosition = 0x23C;
+// The running build's RaceMgr and KartCtrl instances, and GameAudio::Parameters::sRaceCourse (the race's ECourseID).
+uint32_t race_manager() { return build::at("sRaceManager__7RaceMgr"); }
+uint32_t kart_ctrl() { return build::at("mCtrl__8KartCtrl"); }
+uint32_t race_course() { return build::at("sRaceCourse__Q29GameAudio10Parameters"); }
 
 bool kart_position(uint32_t kart, float& x, float& z) {
     constexpr uint32_t first = 0x80000000u, end = 0x81800000u;
-    const uint32_t ctrl = rt::peek32(kKartCtrl);
+    const uint32_t ctrl = rt::peek32(kart_ctrl());
     const uint64_t slot = uint64_t{ctrl} + kBodies + 4 * uint64_t{kart};
-    if (rt::peek32(kRaceManager) == 0 || ctrl < first || slot + 4 > end) return false;
+    if (rt::peek32(race_manager()) == 0 || ctrl < first || slot + 4 > end) return false;
     const uint32_t body = rt::peek32(static_cast<uint32_t>(slot));
     if (body < first || body > end - kBodyPosition - 12) return false;
     const auto f = [](uint32_t a) { return std::bit_cast<float>(rt::peek32(a)); };
@@ -187,7 +191,7 @@ void pilot_frame() {
     float x, z;
     static bool racing = false;
     const bool now = kart_position(kart, x, z);
-    if (now && !racing) std::fprintf(out, "# race course %X\n", rt::peek32(kRaceCourse)), frame = 0;  // (line n of a race is its frame 10 n)
+    if (now && !racing) std::fprintf(out, "# race course %X\n", rt::peek32(race_course())), frame = 0;  // (line n of a race is its frame 10 n)
     racing = now;
     if (!now || ++frame % 10) return;
     std::fprintf(out, "%.1f %.1f\n", x, z);
@@ -266,7 +270,7 @@ void pilot_status(uint32_t status) {
     }
     if (racing && (x - last_x) * (x - last_x) + (z - last_z) * (z - last_z) > 2000.0f * 2000.0f) racing = false;  // put somewhere else: a restart
     if (!racing) {  // a new race: the path for its course, else the one passing nearest, else follow kart 1
-        const uint32_t id = rt::peek32(kRaceCourse);
+        const uint32_t id = rt::peek32(race_course());
         float best = 1e30f;
         following = true;
         for (size_t c = 0; c < paths.size(); ++c)

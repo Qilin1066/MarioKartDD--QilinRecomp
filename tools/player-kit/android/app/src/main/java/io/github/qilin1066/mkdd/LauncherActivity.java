@@ -71,8 +71,8 @@ public final class LauncherActivity extends Activity {
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Double Dash",
             (DeviceBuild.installed(this)
-              ? "Choose your own USA GM4E01 revision 0 ISO, GCM or CISO and tap Build game. Keep the app open during the build.\n\n"
-              : "Game image: choose your own USA GM4E01 revision 0 ISO, GCM or CISO, the same one used to create this app. Convert RVZ/WIA to ISO with Dolphin on your PC first.\n\n")
+              ? "Choose your own USA GM4E01 revision 0 ISO, GCM or CISO (the European GM4P01 revision 0 is taken too, unchecked) and tap Build game. Keep the app open during the build.\n\n"
+              : "Game image: choose your own USA GM4E01 revision 0 ISO, GCM or CISO (or the European GM4P01 revision 0, unchecked), the same one used to create this app. Convert RVZ/WIA to ISO with Dolphin on your PC first.\n\n")
             + "Touch driving accelerates automatically. Hold B during the countdown to release the accelerator, then let go at your boost timing. B also brakes. Drift handles drifting; Item uses an item; Swap switches characters.\n\n"
             + "In game menus, steer to choose and tap Confirm; B goes back. Tap Settings in-game for the touch-operated settings menu.\n\n"
             + "Switch off touch controls to use a controller. Settings stays available either way.\n\n"

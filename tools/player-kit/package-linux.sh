@@ -12,7 +12,7 @@
 # (-mcpu=baseline), not this computer's. Then lays out:
 #   MarioKartDD--QilinRecomp/Play Double Dash, README.txt, LICENSES/
 #   MarioKartDD--QilinRecomp/kit/  qilin, qilin-disc, qilin-dsp, lib/libmkdd_kit.a,
-#                                  include/, plan.tsv, build-flags.txt, game.txt, files.txt,
+#                                  include/, plan.tsv, plans/<ID>/plan.tsv, build-flags.txt, game.txt, files.txt,
 #                                  VERSION, icon.png,
 #                                  toolchain/zig/ (the zig release, less other systems' C libraries)
 # Nothing in it is made from the game: the player's computer takes main.dol

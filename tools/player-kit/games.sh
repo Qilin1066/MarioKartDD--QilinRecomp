@@ -6,8 +6,13 @@
 game=mkdd
 REPO="Qilin1066/MarioKartDD--QilinRecomp"
 TITLE="Double Dash"; PACKAGE="MarioKartDD--QilinRecomp"; EXE="Double Dash.exe"; BOOT="main.dol"
+# BUILD_TITLE and PRODUCT name the pinned build, which `qilin identify
+# --build` is asked for; it also takes the European release (GM4P01 revision
+# 0, by its main.dol's SHA-1: unchecked, builds.hpp), and step.2 lifts either
+# with its own plan (--plans kit/plans: GM4E01/plan.tsv, GM4P01/plan.tsv). The
+# game chooses its build from main.dol at start, so one kit serves both.
 BUILD_TITLE="Mario Kart: Double Dash!! (USA)"; PRODUCT="GM4E01"; DISC_VERSION="0"
-RELEASE="the USA release, disc GM4E01, revision 0"
+RELEASE="the USA release, disc GM4E01, revision 0 (the European release, GM4P01 revision 0, is taken too, unchecked)"
 STUDIO="Nintendo, GameCube, 2003"
 # The game's full name, for the READMEs' prose; TITLE (the launcher's "Play
 # Double Dash", the app, the menu entry) is the first downloads' "Play Double
@@ -54,7 +59,7 @@ fill() (
 # run time too; `build` is recomp/src/dol.cpp's known build's title, which
 # `qilin identify --build` checks), how it is recompiled (three steps, as
 # CMakeLists.txt's mkdd target: qilin-disc takes main.dol from the image,
-# qilin lifts it with the library plan into 32 files, and qilin-dsp lifts
+# qilin lifts it with its build's library plan into 32 files, and qilin-dsp lifts
 # the sound processor's microcode in it), what a compile needs, how the game
 # starts (mkdd <image>), and where releases are published (tags vX.Y.Z).
 #
@@ -71,11 +76,11 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\ndisc_version=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$DISC_VERSION" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=file\ninput_extensions=iso;gcm;ciso\ninput_noun=disc image\n'
-        printf 'input_hint=Choose your disc image: its .iso, .gcm or .ciso file. An .rvz or .wia image has to be converted first, in Dolphin (right-click the game, Convert File, ISO).\n'
+        printf 'input=file\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia\ninput_noun=disc image\n'
+        printf 'input_hint=Choose your disc image: its .iso, .gcm, .ciso, .gcz, .rvz or .wia file. Nothing needs installing, and nothing is uploaded.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={tool:qilin-disc} dol {input} main.dol\n'
-        printf 'step.2={qilin} lift main.dol -o {gen} --plan {kit}/plan.tsv --files 32\n'
+        printf 'step.2={qilin} lift main.dol -o {gen} --plans {kit}/plans --files 32\n'
         printf 'step.3={tool:qilin-dsp} lift main.dol -o {gen}/dsp_ucode.cpp\n'
         printf 'compile_memory_mb=2400\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
         # What the downloads before the launcher (Play Double Dash.bat and

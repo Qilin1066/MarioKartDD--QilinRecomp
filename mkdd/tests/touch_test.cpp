@@ -1,5 +1,6 @@
 // Exercise the real bridge on synthetic guest memory, with no Android or disc.
 #include <cstdio>
+#include "builds.hpp"
 #include "android_touch.hpp"
 #include "qilin/rt/system.hpp"
 namespace rt = qilin::rt;
@@ -8,6 +9,7 @@ using namespace mkdd;
 int failures = 0;
 void check(bool ok, const char* what) { if (!ok) ++failures; std::printf("%s %s\n", ok ? "ok" : "FAIL", what); }
 int main() {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     const rt::FunctionEntry functions[] = {{0x80004000, [](rt::Cpu&) {}}};
     rt::init({functions,{}});
     constexpr uint32_t race=0x80400000, director=0x80401000, info=0x80402000;

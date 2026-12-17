@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "builds.hpp"
 #include "audio.hpp"
 #include "boot.hpp"
 #include "gpu.hpp"
@@ -43,6 +44,7 @@ void guest_callback(rt::Cpu&, uint32_t, uint32_t, uint32_t) {}
 void wait_on(rt::Cpu&, uint32_t) {}
 void wake_all(rt::Cpu&, uint32_t) {}
 void log_threads() {}
+bool sram_eurgb60() { return false; }  // (os.cpp's: a console saved at 50 Hz)
 }  // namespace mkdd
 
 namespace {
@@ -54,6 +56,7 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     rt::init({{}, {}});
     auto cpu = rt::new_cpu();
     const auto vi = [&](const char* name, uint32_t a = 0) {

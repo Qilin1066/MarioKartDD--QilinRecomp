@@ -33,6 +33,7 @@
 #include <string_view>
 #include <vector>
 
+#include "builds.hpp"
 #include "command_line.hpp"
 #include "dol.hpp"
 
@@ -856,7 +857,8 @@ struct Lifter {
 struct Known {
     uint32_t hash;
     const char* name;
-    uint32_t dol_address, bytes;
+    const char* place;  // its place in a build's description (builds.hpp)
+    uint32_t dol_address, bytes;  // dol_address: GM4E01's, for a main.dol no build describes
     std::vector<uint16_t> roots;  // targets of computed jumps
 };
 uint32_t ector_hash(const std::vector<uint8_t>& data) {
@@ -874,7 +876,7 @@ std::vector<Known> known() {
     // JR at 0x0042; 0x0073 is the same for command 3), the oscillators' at 0x0891 (CALLR at 0x088C),
     // the four answers to "frame done" whose addresses are data at 0x05FF (0x0617, 0x0618, 0x0658,
     // 0x065B), and the two places the last of those returns to (0x002D, 0x06C5).
-    Known jdsp{0x2FCDF1EC, "jaudio", 0x80343680, 0x1D20, {0x0067, 0x002D, 0x06C5, 0x0617, 0x0618, 0x0658, 0x065B, 0x0073}};
+    Known jdsp{0x2FCDF1EC, "jaudio", "jdsp", 0x80343680, 0x1D20, {0x0067, 0x002D, 0x06C5, 0x0617, 0x0618, 0x0658, 0x065B, 0x0073}};
     for (uint16_t a = 0x0075; a <= 0x0093; a += 2) jdsp.roots.push_back(a);
     for (uint16_t a = 0x0891; a <= 0x08AF; a += 2) jdsp.roots.push_back(a);
     k.push_back(std::move(jdsp));
@@ -1011,7 +1013,9 @@ int main(int raw_argc, char** raw_argv) {
         auto dol = qilin::Dol::load(qilin::native_path(input));
         if (!dol) fail(dol.error());
         unsigned found = 0;
-        for (const Known& k : known()) {
+        const qilin::Build* build = qilin::build_for(*dol);
+        for (Known k : known()) {
+            if (build) k.dol_address = build->address(k.place);  // where this build has it
             if (!dol->mapped(k.dol_address, k.bytes)) continue;
             const auto image = dol->image().subspan(k.dol_address - dol->base(), k.bytes);
             const std::vector<uint8_t> bytes(image.begin(), image.end());

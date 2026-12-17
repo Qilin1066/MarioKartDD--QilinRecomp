@@ -13,6 +13,7 @@
 // would touch the bus's registers, which no device answers: the runtime stops
 // there and names the register.
 #include "boot.hpp"
+#include "build.hpp"
 #include "card.hpp"
 
 namespace mkdd {
@@ -46,13 +47,16 @@ void EXIGetID(Cpu& c) {
     c.r[3] = 1;
 }
 
-const rt::Provided kReplacements[] = {
-    {0x800C4B00u, "EXIInit", EXIInit},
-    {0x800C4EE4u, "EXIGetID", EXIGetID},
+const build::Native kReplacements[] = {
+    {"EXIInit", EXIInit},
+    {"EXIGetID", EXIGetID},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> exi_replacements() { return kReplacements; }
+std::span<const rt::Provided> exi_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 }  // namespace mkdd

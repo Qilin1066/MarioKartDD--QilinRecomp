@@ -70,10 +70,14 @@ uint64_t steady_ns_at(uint64_t time_base_value);
 // Whether a component cable is plugged in: the console's hardware, apart from
 // SRAM's progressive flag (the settings' [console] component_cable). VIGetDTVStatus.
 inline std::atomic<bool> g_component_cable{true};
-// SRAM settings the game itself changed (OSSetSoundMode, OSSetProgressiveMode):
-// 0 or 1 once it has, -1 otherwise. The main loop takes them (exchange with
-// -1) and writes them to the settings file, as the console keeps them in SRAM.
-inline std::atomic<int> g_game_set_stereo{-1}, g_game_set_progressive{-1};
+// SRAM settings the game itself changed (OSSetSoundMode, OSSetProgressiveMode,
+// PAL's OSSetEuRgb60Mode): 0 or 1 once it has, -1 otherwise. The main loop takes
+// them (exchange with -1) and writes them to the settings file, as the console
+// keeps them in SRAM.
+inline std::atomic<int> g_game_set_stereo{-1}, g_game_set_progressive{-1}, g_game_set_eurgb60{-1};
+// SRAM's EuRGB60 flag as the game sees it now (a PAL console's 60 Hz): vi.cpp
+// answers the PAL game's "60 Hz?" with it.
+bool sram_eurgb60();
 // The console's reset switch, held or not: the host sets it; the game reads
 // it through OSGetResetSwitchState.
 inline std::atomic<bool> g_reset_button{false};

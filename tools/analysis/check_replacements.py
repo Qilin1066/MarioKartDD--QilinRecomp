@@ -3,7 +3,7 @@
 functions with no replacement, and into dropped code.
 
 A function in a "replace" range of the library plan runs only if mkdd/src
-provides it (a {0x8xxxxxxx, "name", fn} entry); otherwise the call stops the
+provides it (a replacement-table entry, by its place in builds.cpp); otherwise the call stops the
 game with an error naming it. This lists every such function that lifted code
 calls directly, with its callers, so they can be written before the game gets
 there. Calls through function pointers aren't in the call graph; with --dol,
@@ -24,9 +24,13 @@ Exit status 1 if any are missing.
 """
 import argparse
 import json
+import os
 import pathlib
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gcdol  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 NAMES = {}
@@ -70,9 +74,7 @@ def main() -> int:
                 best = (start, end, kind, library)
         return (best[2], best[3]) if best else ("lift", "")
 
-    provided = set()
-    for source in pathlib.Path(args.sources).glob("*.cpp"):
-        provided.update(int(m, 16) for m in re.findall(r"\{0x(8[0-9A-Fa-f]{7})u?,\s*\"", source.read_text()))
+    provided = {a for a, _, _, _ in gcdol.native_tables([args.sources])}
 
     missing = {}
     for f in json.load(open(args.cfg))["functions"]:

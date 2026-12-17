@@ -11,7 +11,11 @@
 #include <optional>
 #include <random>
 #include <string>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
+#include "builds.hpp"
 #include "boot.hpp"
 #include "card.hpp"
 #include "save_history.hpp"
@@ -36,6 +40,7 @@ fs::path user_folder() { return folder; }
 }
 
 int main() {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     // A data folder named outside the system's code page (Japanese, accents), as
     // a player's own %LOCALAPPDATA% can be, and with no UTF-8 manifest in this
     // test: every card file and message goes through it.
@@ -325,6 +330,56 @@ int main() {
           "a second file of the same name is left out, and the one under the game's own name is kept");
     check(call("CARDDelete", 0, name2) == 0 && call("CARDOpen", 0, name2, info) == -4 && fs::exists(folder / "card-a" / "Copied (download).gci"),
           "deleting the save deletes it once; the copy left out stays in the folder");
+
+    // ---- one save for every region (builds.hpp's card_game_codes): another region's release's
+    // file is this game's when the disc's own region has none; the disc's own is preferred.
+    {
+        const auto put = [&](const char* game, const char* file, const char* host, char fill) {
+            std::string save_file(64 + 8192, fill);
+            std::memset(save_file.data(), 0, 64);
+            std::memcpy(save_file.data(), game, 6);
+            std::memcpy(save_file.data() + 8, file, std::strlen(file));
+            save_file[0x34] = 4, save_file[0x39] = 1;
+            std::ofstream(folder / "card-a" / host, std::ios::binary) << save_file;
+        };
+        put("GM4P01", "Region", "GM4P01-Region.gci", '\x33');
+        put("GALE01", "Foreign", "GALE01-Foreign.gci", '\x55');
+        call("CARDUnmount", 0);
+        set(name2, "Region");
+        check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info) == 0 && call("CARDRead", info, buffer2, 0x200, 0) == 0 &&
+                  *rt::guest_ptr(buffer2) == 0x33,
+              "the European release's save opens on the USA release");
+        const uint32_t no = rt::peek32(info + 4);
+        check(call("CARDGetStatus", 0, no, stat) == 0 && std::memcmp(rt::guest_ptr(stat + 0x28), "GM4E01", 6) == 0,
+              "and reads as the running disc's own");
+        set(name2, "Foreign");
+        check(call("CARDOpen", 0, name2, info) == -4, "another game's file isn't this game's");
+        put("GM4E01", "Region", "GM4E01-Region.gci", '\x44');
+        call("CARDUnmount", 0);
+        set(name2, "Region");
+        check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info) == 0 && call("CARDRead", info, buffer2, 0x200, 0) == 0 &&
+                  *rt::guest_ptr(buffer2) == 0x44,
+              "with both regions' saves on the card, the disc's own region's is the one opened");
+        check(call("CARDDelete", 0, name2) == 0 && call("CARDOpen", 0, name2, info) == 0 && call("CARDRead", info, buffer2, 0x200, 0) == 0 &&
+                  *rt::guest_ptr(buffer2) == 0x33 && call("CARDDelete", 0, name2) == 0,
+              "deleting it leaves the other region's, deleted in turn");
+        set(name2, "Copied");
+    }
+
+#if !defined(_WIN32)
+    // ---- a card folder that can't be listed (its permissions changed, a network share's hiccup): the
+    // saves stay as last seen, rather than the card reading as empty and the game offering a new save.
+    // (Not as root, whom permissions don't stop.)
+    if (geteuid() != 0) {
+        call("CARDUnmount", 0);
+        check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info) == 0, "mounted again: the copy left out is now the save");
+        call("CARDUnmount", 0);
+        fs::permissions(folder / "card-a", fs::perms::none);
+        const bool mounted = call("CARDMount", 0, buffer, 0) == 0, opened = call("CARDOpen", 0, name2, info) == 0;
+        fs::permissions(folder / "card-a", fs::perms::owner_all);
+        check(mounted && opened, "a card folder that can't be listed keeps the saves it was last seen with");
+    }
+#endif
 
     fs::remove_all(folder);
     return failures ? 1 : 0;

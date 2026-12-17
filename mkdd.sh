@@ -8,7 +8,8 @@
 #   ./mkdd.sh build              build (or rebuild what changed) without starting
 #   ./mkdd.sh --disc <path>      use this disc (remembered for next time)
 #
-# The disc is your own copy of the game (USA, GM4E01): an image (.iso, .gcm
+# The disc is your own copy of the game (USA, GM4E01; the European GM4P01 is
+# taken too, unchecked: never played here): an image (.iso, .gcm
 # or .ciso) as it is, or a folder extracted from one (the one with sys/ and
 # files/). The build is optimised for this machine's own
 # CPU (QILIN_NATIVE) and runs as many compiles at once as the memory allows
@@ -68,6 +69,20 @@ if [ -z "${CXX:-}" ]; then
     done
 fi
 [ -n "${CXX:-}" ] || stop "no C++ compiler: sudo apt install g++-14 (GCC 14 or newer, or Clang 19 or newer)"
+# Too old a compiler stops CMake only after it has kept that compiler in build-game's cache, where
+# installing a newer one doesn't reach it: said here, before that.
+cxx_major=$("$CXX" -dumpversion 2>/dev/null | cut -d. -f1) || cxx_major=""
+case "$cxx_major" in
+    ''|*[!0-9]*) ;;  # (unknown: let CMake judge it)
+    *)
+        hint="install one (Debian, Ubuntu, Raspberry Pi OS: sudo apt install g++-14, or clang-19), or name it: CXX=g++-14 ./mkdd.sh"
+        if "$CXX" --version 2>/dev/null | grep -q "Apple clang"; then
+            need=16; what="Apple Clang"; hint="update Xcode, or its Command Line Tools (Software Update)"
+        elif "$CXX" --version 2>/dev/null | grep -q clang; then need=19; what=Clang
+        else need=14; what=GCC; fi
+        [ "$cxx_major" -ge "$need" ] || stop "$CXX is $what $cxx_major, and the game needs $what $need or newer (C++23): $hint"
+        ;;
+esac
 if [ -z "${CC:-}" ]; then
 case "$CXX" in
     *clang++*) CC=$(echo "$CXX" | sed 's/clang++/clang/') ;;
@@ -123,14 +138,24 @@ cmake --build "$build" --target qilin_disc_tool --parallel "$jobs" >/dev/null ||
 info=$("$build/qilin-disc" info "$disc" --json) || stop "that isn't a disc this can read (the message above says why)"
 # (One "name": value a line; a value with or without quotes.)
 field() { printf '%s\n' "$info" | tr -d '\r' | sed -n "s/^ *\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\} *\$/\1/p"; }
-[ "$(field id)" = GM4E01 ] && [ "$(field revision)" = 0 ] ||
-    stop "that disc is $(field id), revision $(field revision): this port needs Mario Kart: Double Dash!! for the USA, GM4E01, revision 0"
-[ "$(field dol_sha256)" = e96b8578451b9157e2b68fe5e918ebb572940c3ea54d6c8c7d45c24382bf12ae ] ||
-    stop "that disc's main.dol isn't the supported build's (SHA-256 $(field dol_sha256)): a modified or damaged copy?"
+case "$(field id) $(field revision)" in
+    "GM4E01 0")
+        [ "$(field dol_sha256)" = e96b8578451b9157e2b68fe5e918ebb572940c3ea54d6c8c7d45c24382bf12ae ] ||
+            stop "that disc's main.dol isn't the supported build's (SHA-256 $(field dol_sha256)): a modified or damaged copy?" ;;
+    "GM4P01 0")
+        # The European release: described from the decompilation (builds.hpp), never played here. The lift
+        # takes it only if its main.dol is the one described (by its SHA-1), and stops with a message otherwise.
+        echo "The European release (GM4P01, main.dol SHA-256 $(field dol_sha256)) is taken unchecked: never played here. Please report how it goes." ;;
+    *) stop "that disc is $(field id), revision $(field revision): this port needs Mario Kart: Double Dash!! for the USA, GM4E01, revision 0 (or the European GM4P01, revision 0, unchecked)" ;;
+esac
 "$build/qilin-disc" dol "$disc" "$build/main.dol.new" >/dev/null || stop "the disc's main.dol couldn't be copied out"
 if [ -f "$build/main.dol" ] && cmp -s "$build/main.dol" "$build/main.dol.new"; then rm -f "$build/main.dol.new"
 else mv -f "$build/main.dol.new" "$build/main.dol"; fi
-cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DQILIN_NATIVE=ON -DQILIN_GAME_DOL="$build/main.dol" >/dev/null ||
+# An older build folder kept the USA plan in its cache (QILIN_GAME_PLAN, once data/GM4E01/plan.tsv): cleared, so
+# the lift takes main.dol's own build's plan (--plans data), the European release's too.
+stale_plan=""
+grep -q '^QILIN_GAME_PLAN:FILEPATH=.*data/GM4E01/plan\.tsv$' "$build/CMakeCache.txt" 2>/dev/null && stale_plan="-DQILIN_GAME_PLAN="
+cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DQILIN_NATIVE=ON -DQILIN_GAME_DOL="$build/main.dol" $stale_plan >/dev/null ||
     stop "CMake couldn't configure the build (its messages are above)"
 cmake --build "$build" --target mkdd --parallel "$jobs" || stop "the build failed (its messages are above)"
 # Remember only a successfully built disc. A failed change of disc must not

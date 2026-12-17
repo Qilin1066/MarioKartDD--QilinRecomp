@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <span>
 
+#include "build.hpp"
 #include "gpu.hpp"
 #include "interp.hpp"
 #include "texture.hpp"
@@ -38,14 +39,17 @@ using rt::Cpu;
 
 namespace {
 
-constexpr uint32_t kViewMatrix = 0x803ACF90u;   // j3dSys.mViewMtx: the camera being drawn (48 bytes)
-constexpr uint32_t kShapePacket = 0x803ACFD0u;  // j3dSys + 0x40: the J3DShapePacket being drawn (J3DShapePacket::draw, 80050608)
+// j3dSys (the running build's place; GM4E01's 803ACF90): +0 mViewMtx, the camera being drawn
+// (48 bytes); +0x40 the J3DShapePacket being drawn (J3DShapePacket::draw, 80050608).
+constexpr uint32_t kViewMatrix = 0, kShapePacket = 0x40;
+std::atomic<uint32_t> g_j3d_sys{0};  // set with the replacements (main thread), read by the game's
 
 std::atomic<bool> g_installed{false};
 
 void J3DFifoLoadPosMtxImm(Cpu& c) {
     // The packet's address is a multiple of four: bits 0 and 1 mark the other kinds of tag.
-    load_position_matrix(c, c.r[3], c.r[4] << 2, rt::peek32(kShapePacket) & ~3u, kViewMatrix);
+    const uint32_t sys = g_j3d_sys.load(std::memory_order_relaxed);
+    load_position_matrix(c, c.r[3], c.r[4] << 2, rt::peek32(sys + kShapePacket) & ~3u, sys + kViewMatrix);
 }
 // Call sites of GXLoadPosMtxImm that draw many things of a kind, one call each: which thing it
 // is stands in a register the caller keeps across the call (read from each function's code: the
@@ -53,38 +57,51 @@ void J3DFifoLoadPosMtxImm(Cpu& c) {
 // particle or a course object pairs with itself in the frame before; without it only the n-th
 // load of the site with the n-th, which fails for all of them when one appears or goes (in the
 // demo races: nine particles in ten, and every simple model on one frame in ten).
+// Each by its function (a place) and the call's return offset in it (GM4E01's addresses: a
+// build whose code differs there would need its own offsets).
 struct Site {
-    uint32_t lr;      // the return address
+    const char* function;
+    uint32_t offset;  // the return address's, from the function's start
     uint8_t reg;      // the register that tells
     bool pointer;     // its value is the address of the thing's address (a list iterator)
 };
 constexpr Site kSites[] = {
-    {0x8007D3A0u, 31, false},  // JPADrawBillboard(work, particle): the particle, r4 kept in r31
-    {0x8007D4C0u, 31, false},  // JPADrawRotBillboard: r31
-    {0x8007DDA8u, 29, false},  // JPADrawDirection: r29
-    {0x8007E1B4u, 30, false},  // JPADrawRotDirection: r30
-    {0x8007E408u, 30, false},  // JPADrawDBillboard: r30
-    {0x80200140u, 31, true},   // stParticleDraw::drawParentBillBoard(iterator&): the list link the iterator is at
-    {0x80200870u, 31, true},   // stParticleDraw::drawParentDirectional
-    {0x80183758u, 27, false},  // ExModel::simpleDraw: the model (this), kept in r27
+    {"JPADrawBillboard__FP18JPAEmitterWorkDataP15JPABaseParticle", 0x9C, 31, false},      // 8007D3A0: the particle, r4 kept in r31
+    {"JPADrawRotBillboard__FP18JPAEmitterWorkDataP15JPABaseParticle", 0xD8, 31, false},   // 8007D4C0: r31
+    {"JPADrawDirection__FP18JPAEmitterWorkDataP15JPABaseParticle", 0x31C, 29, false},     // 8007DDA8: r29
+    {"JPADrawRotDirection__FP18JPAEmitterWorkDataP15JPABaseParticle", 0x390, 30, false},  // 8007E1B4: r30
+    {"JPADrawDBillboard__FP18JPAEmitterWorkDataP15JPABaseParticle", 0x1C8, 30, false},    // 8007E408: r30
+    // stParticleDraw::drawParentBillBoard(iterator&) (80200140): the list link the iterator is at
+    {"drawParentBillBoard__14stParticleDrawFR29JSUListIterator<10stParticle>", 0xA0, 31, true},
+    {"drawParentDirectional__14stParticleDrawFR29JSUListIterator<10stParticle>", 0x648, 31, true},  // 80200870
+    {"simpleDraw__7ExModelFUlPA4_fUl", 0x468, 27, false},  // ExModel::simpleDraw (80183758): the model (this), kept in r27
 };
+constexpr size_t kSiteCount = sizeof kSites / sizeof kSites[0];
+// The sites' return addresses in the running build: set with the replacements.
+std::atomic<uint32_t> g_site_lr[kSiteCount];
+// TFlareLine::draw's place (below).
+std::atomic<uint32_t> g_flare{0};
 
 void GXLoadPosMtxImm(Cpu& c) {
     // Who called: one call site is one kind of thing drawn (a particle system's
     // draw, a 2D pane, the course). Bit 1 says so.
     uint32_t id = 0;
-    for (const Site& s : kSites)
-        if (s.lr == c.lr) id = s.pointer ? rt::peek32(c.r[s.reg]) : c.r[s.reg];
-    load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, kViewMatrix, id);
+    for (size_t i = 0; i < kSiteCount; ++i)
+        if (g_site_lr[i].load(std::memory_order_relaxed) == c.lr)
+            id = kSites[i].pointer ? rt::peek32(c.r[kSites[i].reg]) : c.r[kSites[i].reg];
+    load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, g_j3d_sys.load(std::memory_order_relaxed) + kViewMatrix, id);
 }
 
 // Race2D's marks that follow a kart: the lifted function runs as it is (the plan's `wrap`),
 // and the matrices loaded while it does carry the context (its J2D panes' loads: the caller a
 // tag holds is J2D's own, the same for every picture on the screen).
-template <uint32_t Address>
+// (Index: the place in kWrappers below, in the same order.)
+constexpr const char* kFollowsWorld[] = {"drawPlayerMark__6Race2DFv", "drawAlarm__6Race2DFv", "drawBomb__6Race2DFv"};
+template <size_t Index>
 void follows_world_wrapper(Cpu& c) {
+    static const rt::GuestFn original = rt::wrapped(build::at(kFollowsWorld[Index]));
     const uint8_t before = set_matrix_context(gx::kContextFollowsWorld);
-    rt::wrapped(Address)(c);
+    original(c);
     set_matrix_context(before);
 }
 // ZCaptureNode::getZValue (8029582C, a leaf: the first pixel's Z from the node's 2x2 Z24X8
@@ -97,31 +114,40 @@ void z_value_wrapper(Cpu& c) {
     const uint32_t buffer = rt::peek32(c.r[3] + 8);
     sync_decoder();
     gx::await_cpu_copy(buffer & 0x03FFFFFFu);
-    rt::wrapped(0x8029582Cu)(c);
+    static const rt::GuestFn original = rt::wrapped(build::at("getZValue__Q214ZCaptureScreen12ZCaptureNodeFv"));
+    original(c);
 }
 
-const rt::Provided kWrappers[] = {
-    {0x8014573Cu, "Race2D::drawPlayerMark", follows_world_wrapper<0x8014573Cu>},
-    {0x80146CF0u, "Race2D::drawAlarm", follows_world_wrapper<0x80146CF0u>},
-    {0x80147B1Cu, "Race2D::drawBomb", follows_world_wrapper<0x80147B1Cu>},
-    {0x8029582Cu, "ZCaptureNode::getZValue", z_value_wrapper},
+const build::Native kWrappers[] = {
+    {"drawPlayerMark__6Race2DFv", follows_world_wrapper<0>, "Race2D::drawPlayerMark"},
+    {"drawAlarm__6Race2DFv", follows_world_wrapper<1>, "Race2D::drawAlarm"},
+    {"drawBomb__6Race2DFv", follows_world_wrapper<2>, "Race2D::drawBomb"},
+    {"getZValue__Q214ZCaptureScreen12ZCaptureNodeFv", z_value_wrapper, "ZCaptureNode::getZValue"},
 };
 
-const rt::Provided kReplacements[] = {
-    {0x80067A64u, "J3DFifoLoadPosMtxImm", J3DFifoLoadPosMtxImm},
-    {0x800C20D8u, "GXLoadPosMtxImm", GXLoadPosMtxImm},
+const build::Native kReplacements[] = {
+    {"J3DFifoLoadPosMtxImm__FPA4_fUl", J3DFifoLoadPosMtxImm, "J3DFifoLoadPosMtxImm"},
+    {"GXLoadPosMtxImm", GXLoadPosMtxImm},
 };
 
 }  // namespace
 
 std::span<const rt::Provided> replacements() {
+    // The running build's places, for the natives to compare and read (they run later, on the game's threads).
+    g_j3d_sys.store(build::at("j3dSys"), std::memory_order_relaxed);
+    for (size_t i = 0; i < kSiteCount; ++i) g_site_lr[i].store(build::at(kSites[i].function) + kSites[i].offset, std::memory_order_relaxed);
+    g_flare.store(build::at("draw__10TFlareLineFv"), std::memory_order_relaxed);
     g_installed.store(true, std::memory_order_relaxed);
-    return kReplacements;
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
 }
-std::span<const rt::Provided> wrappers() { return kWrappers; }
+std::span<const rt::Provided> wrappers() {
+    static std::vector<rt::Provided> at;
+    return build::resolve(kWrappers, at);
+}
 bool installed() { return g_installed.load(std::memory_order_relaxed); }
 
-// The lens flare (TFlareLine::draw, 8026F5B0, 0x350 bytes) loads its own
+// The lens flare (TFlareLine::draw, GM4E01's 8026F5B0, 0x350 bytes) loads its own
 // matrices: its two calls to GXLoadPosMtxImm return to 8026F668 and 8026F794.
 // The marks over karts, the alarm and the bomb marks (Race2D::drawPlayerMark,
 // drawAlarm, drawBomb) can't be told this way: they draw through J2DPicture,
@@ -130,7 +156,9 @@ bool installed() { return g_installed.load(std::memory_order_relaxed); }
 bool follows_world(const gx::Frame&, const gx::Draw& d) {
     if (gx::draw_context(d) == gx::kContextFollowsWorld) return true;
     const uint32_t tag = gx::draw_tag(d);
-    return (tag & 3u) == 2u && tag - 0x8026F5B0u < 0x350u;
+    uint32_t flare = g_flare.load(std::memory_order_relaxed);
+    if (!flare && qilin::running_build()) g_flare.store(flare = build::at("draw__10TFlareLineFv"), std::memory_order_relaxed);
+    return (tag & 3u) == 2u && tag - flare < 0x350u;
 }
 
 }  // namespace mkdd::mtxtag

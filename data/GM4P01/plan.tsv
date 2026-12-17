@@ -1,0 +1,90 @@
+# The library plan: which code is lifted, replaced or dropped (docs/code-analysis.md).
+# GM4P01 (Europe), unchecked: GM4E01's plan moved by tools/analysis/derive_build.py.
+# Written by tools/analysis/make_plan.py from the ported symbols; read by qilin lift --plan.
+# start	end	plan	library
+80003100	80003400	replace	.init: OS start-up (__start, __init_registers, __init_data)
+80003400	80003458	replace	.init: OS start-up (__init_hardware, __flush_cache)
+80003458	80003590	lift	.init: EABI runtime (memset, __fill_mem, memcpy)
+80003590	80005544	drop	.init: debugger stub and exception vectors
+800056C0	800057B4	lift	game: kartLocale
+800057B4	8000A540	lift	JSystem/J3DU
+8000A540	800173E4	lift	JSystem/JKernel
+800173E4	800180B4	lift	JSystem/JSupport
+800180B4	800182A0	lift	JSystem/JGadget
+800182A0	800240B4	lift	JSystem/JUtility
+800240B4	80026880	lift	JSystem/JUtility (force feedback)
+80026880	80026F0C	lift	JSystem/JMath
+80026F0C	8004D918	lift	JSystem/J2DGraph
+8004D918	80067A64	lift	JSystem/J3D
+80067A64	80067AE8	replace	JSystem J3D: J3DFifoLoadPosMtxImm (tagged matrix loads)
+80067AE8	8007A494	lift	JSystem/J3D
+8007A494	8007AE78	lift	JSystem/JFramework
+8007AE78	8007B1D8	wrap	JSystem: JFWDisplay::endRender (the early frame end)
+8007B1D8	8007BE38	lift	JSystem/JFramework
+8007BE38	8008959C	lift	JSystem/JParticle
+8008959C	8008F938	lift	JSystem/JAudio (JAInterface)
+8008F938	800A1A60	lift	JSystem/JAudio (JASystem)
+800A1A60	800A23EC	lift	JSystem/JAudio (JASystem: DSP driver)
+800A23EC	800A9600	lift	JSystem/JAudio (JAUtility)
+800A9600	800A9714	replace	dolphin/base (CPU registers: HID, L2CR, MMCR ...)
+800A9714	800AA6B8	lift	dolphin/mtx
+800AA6B8	800AEC3C	replace	dolphin/dvd
+800AEC3C	800B0A64	replace	dolphin/vi
+800B0A64	800B1348	lift	dolphin/ai (its registers and DMA are emulated)
+800B1348	800B2E1C	replace	dolphin/ar (ARAM)
+800B2E1C	800B31B8	lift	dolphin/arq (request queue over AR)
+800B31B8	800B37B8	lift	dolphin/dsp (task manager; the DSP's mailboxes are emulated)
+800B37B8	800BA4C0	replace	dolphin/card
+800BA4C0	800C209C	lift	dolphin/gx (its FIFO and registers are emulated)
+800C209C	800C20EC	replace	dolphin/gx: GXLoadPosMtxImm (tagged matrix loads)
+800C20EC	800C2DC4	lift	dolphin/gx (its FIFO and registers are emulated)
+800C2DC4	800C2DFC	drop	debugger link stubs (amcstubs, odenotstub)
+800C2DFC	800C387C	drop	OdemuExi2 (debugger link over EXI2)
+800C387C	800C5258	replace	dolphin/exi
+800C5258	800C5370	lift	dolphin/exi: EXIGetType (a table over EXIGetID)
+800C5370	800C5944	replace	dolphin/exi
+800C5944	800C64C0	lift	dolphin/gd (display-list writer)
+800C64C0	800E111C	lift	dolphin/ip (TCP/IP stack, over eth)
+800E111C	800E4724	replace	dolphin/eth (Broadband Adapter driver)
+800E4724	800E589C	lift	dolphin/ip: md5, base64
+800E589C	800E6B60	replace	dolphin/os
+800E6B60	800E6D94	lift	dolphin/os: OSAlloc (heaps) and OSArena (arena bounds), no hardware access
+800E6D94	800E6F50	lift	dolphin/os: __OSInitAudioSystem (runs its stub program on the emulated DSP)
+800E6F50	800E803C	replace	dolphin/os
+800E803C	800E80BC	lift	dolphin/os: OSReport (formats through MSL's vprintf)
+800E80BC	800EC7E8	replace	dolphin/os
+800EC7E8	800EC87C	lift	dolphin/os: __init_user, __init_cpp, _ExitProcess (the EABI's constructors)
+800EC87C	800ECD74	lift	dolphin/pad: PADClamp (stick clamping, no hardware access)
+800ECD74	800EE6B4	replace	dolphin/pad
+800EE6B4	800EE730	lift	dolphin/pad: __PADDisableRecalibration (a flag in low memory)
+800EE730	800F0744	replace	dolphin/si
+800F0744	800F0830	replace	dolphin/db (debugger hooks)
+800F0830	800F82C8	lift	dolphin/thp (movie decoder)
+800F82C8	800FA500	lift	Logitech steering-wheel force feedback (over SISteering)
+800FA500	800FEFD0	lift	dolphin/upnp (over ip)
+800FEFD0	800FFDCC	lift	EABI runtime
+800FFDCC	8010C500	lift	EABI MSL (C library)
+8010C500	8011170C	drop	MetroTRK (debugger stub)
+8011170C	80111884	replace	MetroTRK: console procedures behind MSL's FILE (no debugger)
+80111884	8011226C	drop	MetroTRK (debugger stub)
+8011226C	801122DC	lift	game: Bando (engine sound)
+801122DC	801231BC	lift	game: Inagaki (audio)
+801231BC	8014576C	lift	game: Kameda (2D screens, scenes)
+8014576C	80145BF8	wrap	game: Race2D::drawPlayerMark (marks that follow a kart)
+80145BF8	80146D20	lift	game: Kameda (2D screens, scenes)
+80146D20	801470D4	wrap	game: Race2D::drawAlarm (marks that follow a kart)
+801470D4	80147B4C	lift	game: Kameda (2D screens, scenes)
+80147B4C	80147EB8	wrap	game: Race2D::drawBomb (marks that follow a kart)
+80147EB8	801775D0	lift	game: Kameda (2D screens, scenes)
+801775D0	801B48A8	lift	game: Kaneshige (race, course, movies)
+801B48A8	801CBE60	lift	game: Kawano (drivers, animation)
+801CBE60	801CFA5C	lift	game: Osako (system, applications, network)
+801CFA5C	801CFFF8	wrap	game: LogoApp::calc (50 or 60 Hz without the question)
+801CFFF8	801D0EDC	lift	game: Osako (system, applications, network)
+801D0EDC	801D0EF4	replace	game: aspect getters (enhancements)
+801D0EF4	801E7A8C	lift	game: Osako (system, applications, network)
+801E7A8C	8024A7B0	lift	game: Sato (items, objects, effects)
+8024A7B0	8029580C	lift	game: Shiraiwa (map objects, wipes)
+8029580C	8029582C	wrap	game: ZCaptureNode::getZValue (the Z read back on time)
+8029582C	80298648	lift	game: Shiraiwa (map objects, wipes)
+80298648	802D848C	lift	game: Yamamoto (kart physics, camera)

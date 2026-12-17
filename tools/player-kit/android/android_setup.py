@@ -292,7 +292,7 @@ def validate_disc(disc, tools):
     except ValueError:
         raise RuntimeError("The game image could not be read. Choose a complete ISO, GCM or CISO image.") from None
     if result.returncode or not identified.get("ok"):
-        raise RuntimeError(identified.get("message", "Choose the USA GM4E01 revision 0 game image."))
+        raise RuntimeError(identified.get("message", "Choose the USA GM4E01 revision 0 game image (or the European GM4P01 revision 0, unchecked)."))
 
 
 def install_apk(root, apk):

@@ -10,7 +10,7 @@
 #                             Frameworks/libMoltenVK.dylib   Vulkan over Metal
 #                             Resources/AppIcon.icns, LICENSES/
 #                             Resources/kit/  qilin, qilin-disc, qilin-dsp,
-#                                             lib/libmkdd_kit.a, include/, plan.tsv,
+#                                             lib/libmkdd_kit.a, include/, plan.tsv, plans/,
 #                                             build-flags.txt, game.txt, files.txt, VERSION
 #                             Resources/ios-kit/  the iOS kit, for "Play on iPad"
 #                                             (package-ios-kit.sh, README-ios.txt)

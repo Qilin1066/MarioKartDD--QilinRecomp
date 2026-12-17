@@ -50,7 +50,9 @@ std::filesystem::path user_data_base() {
 #elif defined(__APPLE__)
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / "Library" / "Application Support";
 #else
-    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p) return p;
+    // Only an absolute XDG_DATA_HOME counts (the XDG Base Directory spec: a relative one is ignored);
+    // one relative to wherever the game was started from would put the saves somewhere else each time.
+    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p == '/') return p;
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / ".local" / "share";
 #endif
     return {};
@@ -101,7 +103,10 @@ bool lock_user_folder(unsigned wait_ms) {
         std::unique_lock lock(g_lock_mutex);
 #if defined(_WIN32)
         // No sharing: a second open fails with a sharing violation while this handle lives.
-        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        // Deleted when the handle closes (on unlock, or by Windows when the process ends, however it ends), so
+        // no .lock is left in the folder after the game for a player to take as a sign it didn't close properly.
+        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             g_lock = h;
             return true;

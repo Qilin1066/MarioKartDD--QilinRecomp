@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "builds.hpp"
 #include "enhance.hpp"
 #include "os.hpp"
 #include "save_history.hpp"
@@ -1035,13 +1036,17 @@ void Menu::display_page() {
     {  // AMD FSR 3: each mode where the render resolution gives the scene it takes twice the console's lines
         static constexpr const char* kFsr3[] = {"Off", "Native (anti-aliasing)", "Quality (1.5x upscaling)", "Balanced (1.7x upscaling)",
                                                 "Performance (2x upscaling)"};
+        // The render resolution chosen here, which the game takes up once the menu closes (auto: the
+        // window's, as now); not the one running, or a player at 2x who picks 4x still found the
+        // modes needing it greyed out until the menu was opened again.
+        const unsigned scale_now = s_.scale ? std::min(s_.scale, 8u) : running_scale_;
         if (ImGui::BeginCombo("AMD FSR 3", kFsr3[unsigned(s_.fsr3)])) {
             for (unsigned m = 0; m < 5; ++m) {
                 const unsigned need = fsr3_min_scale(Fsr3(m));
-                ImGui::BeginDisabled(running_scale_ < need);
+                ImGui::BeginDisabled(scale_now < need);
                 if (ImGui::Selectable(kFsr3[m], unsigned(s_.fsr3) == m)) s_.fsr3 = Fsr3(m);
                 ImGui::EndDisabled();
-                if (running_scale_ < need) {
+                if (scale_now < need) {
                     ImGui::SameLine();
                     ImGui::TextDisabled("(raise internal resolution to %ux for FSR 3)", need);
                 }
@@ -1051,7 +1056,7 @@ void Menu::display_page() {
         const unsigned need = fsr3_min_scale(s_.fsr3);
         if (s_.fsr3 == Fsr3::off)
             ImGui::TextDisabled("Temporal anti-aliasing and upscaling of the 3D scene, before the effects and the HUD.");
-        else if (running_scale_ < need)
+        else if (scale_now < need)
             ImGui::TextDisabled("Raise internal resolution to %ux for FSR 3: until then MSAA is used.", need);
         else if (s_.frame_rate != FrameRate::original && enhance::frame_rate_supported())
             ImGui::TextDisabled("FSR 3 works at the game's own frame rate (60): with pictures between frames, MSAA is used.");
@@ -1116,8 +1121,15 @@ void Menu::game_page() {
                          "%d ms", ImGuiSliderFlags_AlwaysClamp))
         s_.sound_latency_ms = unsigned(latency);
     ImGui::TextDisabled("Sound queued ahead of the device: less is closer to the picture; too little for the PC, gaps (the log says).");
-    if (ImGui::BeginCombo("Language (from the next start)", "English")) {
-        ImGui::Selectable("English", true);  // the only one on the USA disc
+    // The disc's own languages (the build's description: the USA disc has English only, the European
+    // one five); a saved one it hasn't is read as English (os.cpp's set_console).
+    static constexpr const char* kLanguages[] = {"English", "German", "French", "Spanish", "Italian"};
+    const qilin::Build* disc = qilin::running_build();
+    const unsigned shown = s_.language < 5 && (!disc || disc->offers_language(s_.language)) ? s_.language : 0;
+    if (ImGui::BeginCombo("Language (from the next start)", kLanguages[shown])) {
+        for (unsigned code = 0; code < 5; ++code)
+            if (disc ? disc->offers_language(code) : code == 0)
+                if (ImGui::Selectable(kLanguages[code], shown == code)) s_.language = code;
         ImGui::EndCombo();
     }
 
@@ -1125,11 +1137,16 @@ void Menu::game_page() {
     static constexpr const char* kSound[] = {"Mono", "Stereo"};
     int sound = std::clamp(int(s_.sound), 0, 1);
     if (ImGui::Combo("Sound", &sound, kSound, 2)) s_.sound = unsigned(sound);
-    ImGui::Checkbox("Progressive scan (480p; off: interlaced)", &s_.progressive);
-    ImGui::TextDisabled("The game saves its own choice here when it asks at start-up.");
-    ImGui::Checkbox("Component cable plugged in", &s_.component_cable);
-    ImGui::TextDisabled(s_.component_cable ? "While it is saved on, the game starts in progressive scan without asking; hold B at start-up to be asked."
-                                           : "Without one the game never offers progressive scan and stays interlaced.");
+    if (disc && disc->video == qilin::Video::Pal) {  // a PAL console: 50 or 60 Hz, no progressive scan
+        ImGui::Checkbox("60 Hz (EuRGB60; off: 50 Hz)", &s_.eu_rgb60);
+        ImGui::TextDisabled("The game starts at this rate without asking, and saves its own choice here; hold B at start-up to be asked.");
+    } else {
+        ImGui::Checkbox("Progressive scan (480p; off: interlaced)", &s_.progressive);
+        ImGui::TextDisabled("The game saves its own choice here when it asks at start-up.");
+        ImGui::Checkbox("Component cable plugged in", &s_.component_cable);
+        ImGui::TextDisabled(s_.component_cable ? "While it is saved on, the game starts in progressive scan without asking; hold B at start-up to be asked."
+                                               : "Without one the game never offers progressive scan and stays interlaced.");
+    }
 
     ImGui::SeparatorText("Save recovery");
     ImGui::TextWrapped("The five latest previous copies of each save are kept. Restore restarts the game; the current save is backed up first.");
@@ -1142,7 +1159,12 @@ void Menu::game_page() {
             ImGui::TextWrapped("%s", backups[i].label.c_str());
             if (ImGui::Button("Restore and restart")) {
                 s_.fullscreen = display_.fullscreen();
-                if (!save_settings(folder_, s_)) restore_note_ = "Settings could not be saved; restore was not queued.";
+                // The settings are saved first so the restart keeps them; with saving off this run (mkdd.ini
+                // couldn't be read, and is kept as it was) there is nothing to keep, and the restore, which
+                // doesn't need them, goes ahead.
+                std::string why;
+                if (s_.save_allowed && !save_settings(folder_, s_, &why))
+                    restore_note_ = "Settings could not be saved (" + why + "); restore was not queued.";
                 else if (request_save_restore(folder_, backups[i].file, restore_note_)) {
                     restore_pending_ = true;
                     restart_program();
