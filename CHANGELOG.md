@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Android: every release now has an APK (`-android.apk`) that builds the game on the phone from your own disc image, with no PC needed. It's signed with the same key every release, so updates install over it; the earlier on-device preview APK must be uninstalled first. The runtime is now linked without OpenGL ES (it draws with Vulkan), which the phone's build was missing and couldn't finish without. CI builds the APK and runs its on-device toolchain in an Android emulator before each release.
+
 ## [0.7.9] - 2026-12-16
 
 - Let the Controls page's *Add* take a controller's buttons for a player whose controller is chosen by name: the open menu kept those presses from the binding as well as the game, so only a stick or a trigger could be set. Keys, and players on Automatic, were unaffected.

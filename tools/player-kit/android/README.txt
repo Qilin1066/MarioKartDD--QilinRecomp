@@ -6,9 +6,9 @@ Requires a 64-bit Intel/AMD Windows PC, an internet connection, several GB
 of free storage, and your own USA game image (GM4E01, revision 0).
 Your phone needs Android 13+, ARM64 and a Vulkan 1.3 GPU driver.
 This is an experimental Android build; physical-device testing is needed.
-An on-device preview APK, which builds the game on the phone without a
-PC, is on the android-on-device-preview.1 pre-release. It is untested on a
-physical device too.
+Simpler: each release has an APK (-android.apk) that builds the game on
+the phone itself, without a PC. Uninstall the older on-device preview APK
+before installing it. It is untested on a physical device too.
 
 1. Download android-setup-windows-x64.zip and extract the WHOLE ZIP.
    Not every release has it: v0.7.0 is the latest one that does. Open
