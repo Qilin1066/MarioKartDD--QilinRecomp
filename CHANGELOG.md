@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-17
+
 - Tests no longer fail only because other builds are loading the computer: the guest clock's four-reader test waits with atomic wait/notify instead of spinning with yields (10 to 80 s under load, past its 30 s limit; now about 1 s); the thread model's safe-point checks loop until the alarm's thread has run (up to 30 s) instead of a fixed 100 ms; the periodic-backlog check bounds the next firing by times read before and after it instead of one read late; the thread tests' limit is 300 s (0.3 s idle, 107 s measured with every core busy).
 - Groundwork for the European release (GM4P01): every address the lifter, `qilin-dsp` and the runtime used is now a named place in a per-build description (`recomp/src/builds.cpp`), chosen by `main.dol`'s hash; the USA disc's is exactly the old values (its lift is byte-identical), and the European one's is derived from the decomp's symbols and marked unchecked, verified against its own code (start-up registers, `__start`'s calls, every function, every datum's use) before it is lifted or run. Not yet played: it needs a European disc.
 - The console's region comes from the build: a European disc gets a PAL console (50 Hz, or 60 Hz with the new `[console] pal60` setting, which the game saves when it asks), and its five languages (`language = english`, `german`, `french`, `spanish` or `italian`; the menu lists the disc's own). A language the disc hasn't reads as English.
