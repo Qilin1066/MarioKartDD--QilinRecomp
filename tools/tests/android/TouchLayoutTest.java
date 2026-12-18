@@ -15,8 +15,9 @@ public final class TouchLayoutTest {
         l.mode(true,false);
         l.driving(true);
         TouchLayout.Button b=button(l,0x200), r=button(l,0x20), item=button(l,0x400);
-        for (TouchLayout.Button x : l.buttons) check(x.code != 0x100 && x.code != 0x40 && x.code != 0x800 && x.code != 0x1000,
-            "no accelerator, duplicate shoulder/item, or Start button in the driving layout");
+        TouchLayout.Button start=button(l,0x1000);
+        for (TouchLayout.Button x : l.buttons) check(x.code != 0x100 && x.code != 0x40 && x.code != 0x800,
+            "no accelerator or duplicate shoulder/item button in the driving layout");
         check(r.label.equals("Drift"),"one Drift button replaces the shoulders");
         check(item.label.equals("Item"),"one Item button replaces X and Y");
         check(l.down(10,l.stick.x,l.stick.y),"first finger captures the stick");
@@ -32,7 +33,11 @@ public final class TouchLayoutTest {
         l.move(60,b.x,b.y-b.radius*3); check(l.held == 0x20,"dragging off a button releases it");
         l.move(60,b.x,b.y); check(l.held == (0x200|0x20),"dragging back onto a held button restores it");
         l.up(60); check(l.held == 0x20,"releasing B has an independent edge");
+        check(l.down(61,start.x,start.y) && l.held == (0x1000|0x20) && l.stickX == 100,
+            "Start sends the GameCube button while steering and drifting");
+        l.up(61); check(l.held == 0x20,"releasing Start preserves the other fingers");
         l.mode(true,true); check(l.held == 0 && l.stickX == 0,"opening F1 releases all driving fingers");
+        check(!l.down(62,start.x,start.y),"Start is hidden with the F1 settings menu open");
         check(!l.down(1,b.x,b.y),"the overlay does not intercept settings taps at the B position");
         check(!l.down(2,700,300),"settings content receives touch through transparent space");
         check(!l.down(3,l.stick.x,l.stick.y),"the steering area is transparent to settings too");
@@ -42,6 +47,8 @@ public final class TouchLayoutTest {
         l.mode(true,false); l.driving(true);
         check(!l.down(70,l.confirm.x,l.confirm.y),"there is no confirmation hit area during driving");
         l.driving(false);
+        check(l.down(73,start.x,start.y) && l.held == 0x1000,"Start is available at the title and pause menus");
+        l.up(73);
         check(l.down(71,l.confirm.x,l.confirm.y) && l.held == 0x100,"Confirm is available in the game's menus");
         l.down(72,b.x,b.y); l.driving(true);
         check(l.held == 0x200,"starting a race releases Confirm while preserving a held B override");

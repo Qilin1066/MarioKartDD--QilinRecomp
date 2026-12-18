@@ -24,6 +24,12 @@ int main() {
           "B releases A while steering and drifting simultaneously");
     touch::set_input(0,0,0);
     check(sample().buttons == kGcA,"releasing B presses A at the player's chosen start timing");
+    touch::set_input(kGcStart,0,0);
+    check(sample().buttons == (kGcStart|kGcA),"touch Start reaches the game during a race");
+    rt::poke8(0x803CB6DC,1);
+    check(sample().buttons == kGcStart,"touch Start reaches the pause menu without auto A");
+    rt::poke8(0x803CB6DC,0);
+    touch::set_input(0,0,0);
     for (unsigned phase=0;phase<20;++phase) {
         rt::poke32(director+0xc,phase);
         check((sample().buttons == kGcA) == (phase == 17),"auto A is absent from course previews, results and transitions");

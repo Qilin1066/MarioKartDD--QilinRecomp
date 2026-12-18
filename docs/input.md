@@ -50,6 +50,8 @@ both count, and of the two sticks the one pushed further wins.
 - On the right: **Drift** (R, at full pressure), **Item** (X), **Swap** (Z)
   and **B**. There is no A button while driving.
 - **Confirm** (A) appears only in the game's menus, not during a race.
+- **Start**, bottom center, sends the GameCube Start button at the title
+  screen and pauses or resumes a race.
 - **Settings**, top: opens the settings menu (F1's), which takes touch; the
   driving layout is hidden and sends nothing while it is open, and stays
   silent after it closes until every finger has been lifted. Android's Back
