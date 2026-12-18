@@ -1,7 +1,26 @@
 Double Dash for Android — setup guide
 ====================================
 
-START HERE: ON YOUR WINDOWS PC
+START HERE: THE APK (NO PC NEEDED)
+Each release has MarioKartDD--QilinRecomp-<version>-android.apk. It builds
+the game on the phone itself from your own disc image. Your phone needs
+Android 13+, ARM64 and a Vulkan 1.3 GPU driver (the app says which Vulkan
+version the phone has if it is older), and free storage for a copy of the
+image plus the build's files.
+1. Download the APK on the phone and tap it to install (allow installs from
+   your browser or file manager if Android asks). Uninstall the older
+   on-device preview APK first, if you have it.
+2. Open Double Dash, tap Choose game image and pick your image: .iso, .gcm,
+   .ciso, .gcz, .rvz or .wia (a .wia compressed with bzip2 must first be
+   converted to .rvz in Dolphin on a PC). The app copies it and checks it.
+3. Tap Build game. The screen stays on while it builds; keep the app open.
+   If the build stops, the message says why (another disc, low memory, low
+   space); tap Build game to try again.
+4. Tap Play.
+The APK is experimental and untested on a physical device: please report
+how it goes (REPORTING RESULTS below).
+
+OLDER: BUILD THE APP ON A WINDOWS PC
 Requires a 64-bit Intel/AMD Windows PC, an internet connection, several GB
 of free storage, and your own USA game image (GM4E01, revision 0); the
 European one (GM4P01, revision 0) is taken too, unchecked: never played here.
@@ -14,8 +33,8 @@ before installing it. It is untested on a physical device too.
 1. Download android-setup-windows-x64.zip and extract the WHOLE ZIP.
    Not every release has it: v0.7.0 is the latest one that does. Open
    Set up Double Dash for Android.exe on your Windows PC.
-2. Choose your game image (.iso, .gcm or .ciso). Convert RVZ/WIA to ISO
-   with Dolphin first.
+2. Choose your game image (.iso, .gcm, .ciso, .gcz, .rvz or .wia; releases
+   up to v0.7.0 take .iso, .gcm and .ciso only).
 3. Click Create Android app. Missing tools are installed automatically.
    Review the Android SDK licences when asked. This first setup downloads
    Python, Java and the Android build tools; allow time for it to finish.
@@ -64,8 +83,10 @@ Use touch controls or connect a controller. Touch driving auto-accelerates;
 hold B during the countdown to release the accelerator, then let B go at your
 boost timing. Drift handles drifting, Item uses an item and Swap changes
 characters. Confirm selects in game menus; B goes back. Tap Settings in-game
-for the touch-operated settings menu. Controls & setup help has the details.
-Reset and restoring a save close the app; open it again to restart.
+(or use Android's Back) for the touch-operated settings menu, which pauses
+the game and has Quit the game. Controls & setup help has the details.
+The game's reset and restoring a save close the game for a moment and open
+it again.
 
 MANUAL BUILD: WINDOWS, LINUX OR MACOS
 Advanced users can download android-arm64.zip instead of the Windows setup.
@@ -101,7 +122,8 @@ PC; they are not included in the ZIP. Android SDK Manager verifies the SDK
 packages it installs. Gradle's download also has its pinned checksum.
 
 REPORTING RESULTS
-Use Export last run's log on the start screen. Report the phone/tablet
+Tap Save troubleshooting log on the app's start screen and attach the saved
+file: it has the phone's details, the build's log and the game's log. Report the phone/tablet
 model, Android version, chipset/GPU, driver version if known, kit version,
 and what worked or failed. Test launching, racing, sound, touch steering,
 multi-finger button presses, B-release starts, controller input, touching

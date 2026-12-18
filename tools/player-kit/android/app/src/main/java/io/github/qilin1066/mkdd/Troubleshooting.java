@@ -96,6 +96,99 @@ final class Troubleshooting {
         }
     }
 
+    // ---- messages for the player (the launcher's dialogs and status line)
+
+    // An error's own words, never an empty dialog: its message, or its kind when it has none.
+    static String errorText(Throwable error) {
+        String text = error.getMessage();
+        if (text != null && !text.trim().isEmpty()) {
+            // Android's file errors read "write failed: ENOSPC (No space left on device)".
+            if (text.contains("ENOSPC")) return "This phone ran out of storage space. Free some space, then try again.";
+            return text.trim();
+        }
+        return error.getClass().getSimpleName();
+    }
+
+    // What a tool said about its failure, from its output: a disc check's "message" (qilin
+    // identify --json), or else its last non-empty line. At most 400 characters; "" if nothing.
+    static String failureDetail(byte[] output) {
+        String text = new String(output, StandardCharsets.UTF_8);
+        int key = text.lastIndexOf("\"message\": \"");
+        if (key >= 0) {
+            StringBuilder message = new StringBuilder();
+            for (int i = key + 12; i < text.length(); ++i) {
+                char c = text.charAt(i);
+                if (c == '"') return clip(message.toString());
+                if (c == '\\' && i + 1 < text.length()) {
+                    char e = text.charAt(++i);
+                    if (e == 'u' && i + 4 < text.length()) {
+                        try {
+                            message.append((char) Integer.parseInt(text.substring(i + 1, i + 5), 16));
+                            i += 4;
+                            continue;
+                        } catch (NumberFormatException ignored) {}
+                    }
+                    message.append(e == 'n' ? ' ' : e == 't' ? ' ' : e);
+                } else {
+                    message.append(c);
+                }
+            }
+        }
+        String[] lines = text.split("\r?\n");
+        for (int i = lines.length - 1; i >= 0; --i)
+            if (!lines[i].trim().isEmpty()) return clip(lines[i].trim());
+        return "";
+    }
+
+    private static String clip(String text) {
+        return text.length() <= 400 ? text : text.substring(0, 397) + "...";
+    }
+
+    // A build step that ended with `code` (Process.exitValue), with what it said. A tool ended by
+    // a signal (128 + its number: Android's low-memory killer sends SIGKILL, 9) says why it most
+    // likely stopped, rather than a bare number.
+    static String stageFailure(String stage, int code, String detail) {
+        String text;
+        if (code == 137 || code == 9 || code == -9)
+            text = stage + " was stopped by Android, most likely for lack of memory. Close other apps, then try again.";
+        else if (code > 128 && code < 160)
+            text = stage + " stopped on signal " + (code - 128) + ".";
+        else
+            text = stage + " failed (exit code " + code + ").";
+        if (detail != null && !detail.isEmpty()) text += "\n\n" + detail;
+        return text + "\n\nTap Save troubleshooting log for the whole log.";
+    }
+
+    // Whether a copy of `size` bytes fits in `free` (with room to spare for the build), or the
+    // message that says what is needed; null when it fits or the size is unknown (negative).
+    static final long SPARE = 256L * 1024 * 1024;
+    static String spaceShortfall(long size, long free) {
+        if (size < 0 || size + SPARE <= free) return null;
+        return "Copying this image needs about " + megabytes(size + SPARE) + " MB of free storage; this phone has "
+            + megabytes(free) + " MB free. Free some space, then choose the image again.";
+    }
+
+    static long megabytes(long bytes) { return (bytes + 1024 * 1024 - 1) / (1024 * 1024); }
+
+    // The copy's progress line: with the whole size when the picker said it.
+    static String copyProgress(long copied, long size) {
+        long mb = copied / (1024 * 1024);
+        if (size <= 0) return "Copying your game image… " + mb + " MB";
+        return "Copying your game image… " + mb + " of " + megabytes(size) + " MB (" + Math.min(100, copied * 100 / size) + "%)";
+    }
+
+    // A Vulkan version as Android's FEATURE_VULKAN_HARDWARE_VERSION gives it (VK_MAKE_API_VERSION's
+    // bits), as text; "none" for 0.
+    static String vulkanVersion(int version) {
+        return version == 0 ? "none" : (version >>> 22) + "." + ((version >>> 12) & 0x3ff) + "." + (version & 0xfff);
+    }
+
+    // The launcher's line on a phone without Vulkan 1.3, naming what it has.
+    static String vulkanMissing(int version) {
+        return version == 0 ? "This phone has no Vulkan driver; the game needs Vulkan 1.3."
+            : "This phone's graphics driver offers Vulkan " + vulkanVersion(version) + "; the game needs Vulkan 1.3. A system update may bring a newer driver.";
+    }
+
     // What a disc image is by its first bytes, as the game reads it (qilin-disc): the copy is
     // always named disc.iso, whatever it holds.
     // `head`: the image's first IMAGE_HEAD bytes (fewer for a smaller file).

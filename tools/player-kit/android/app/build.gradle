@@ -14,7 +14,9 @@ android {
         // installs over the one before it.
         versionCode providers.gradleProperty('qilinVersionCode').getOrElse('1').toInteger()
         versionName providers.gradleProperty('qilinVersion').getOrElse('development')
-        manifestPlaceholders = [qilinGameProcess: deviceBuilder == null ? 'io.github.qilin1066.mkdd' : ':game']
+        // The game in its own process in both APKs: SDL runs its main once per process (a second
+        // Play in the launcher's process would end the app), and the process ends with the game.
+        manifestPlaceholders = [qilinGameProcess: ':game']
         // arm64-v8a for phones; x86_64 only for CI's self-test APK (the on-device builder),
         // which the emulator runs natively
         ndk { abiFilters providers.gradleProperty('qilinAbi').getOrElse('arm64-v8a') }

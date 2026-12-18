@@ -139,6 +139,9 @@ final class DeviceBuild {
         process.redirectOutput(ProcessBuilder.Redirect.appendTo(log(context)));
         Files.write(log(context).toPath(), ("\n" + stage + "\n").getBytes(StandardCharsets.UTF_8),
             StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        // Where this stage's output starts in the log: a failure quotes what the tool said (the
+        // disc check's own message: another game, another revision), not only its exit code.
+        final long outputStart = log(context).length();
         Process child;
         try {
             child = process.start();
@@ -147,7 +150,7 @@ final class DeviceBuild {
         }
         try {
             int code = child.waitFor();
-            if (code != 0) throw new IOException(stage + " failed (" + code + "). See the build log.");
+            if (code != 0) throw new IOException(Troubleshooting.stageFailure(stage, code, stageOutput(context, outputStart)));
         } catch (InterruptedException e) {
             child.destroyForcibly();
             // Keep the job directory and lock until the native process has actually stopped.
@@ -161,6 +164,18 @@ final class DeviceBuild {
             }
             Thread.currentThread().interrupt();
             throw e;
+        }
+    }
+
+    // What a failed stage wrote to the log from `start` (its last 64 KB at most), as one line.
+    private static String stageOutput(Context context, long start) {
+        try {
+            Path file = log(context).toPath();
+            long size = Files.size(file);
+            byte[] end = Troubleshooting.readEnd(file, Math.min(64 * 1024, Math.max(0, size - start)));
+            return Troubleshooting.failureDetail(end);
+        } catch (IOException | RuntimeException e) {
+            return "";
         }
     }
 

@@ -4,6 +4,16 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Android: a failed build says why: the disc check's own words (another game or revision), or the step's last line, instead of an exit code; a compiler stopped by Android's low-memory killer is named as running out of memory, with what to do.
+- Android: error messages read plainly (no empty dialog, no "java.io.IOException:" prefix, "This phone ran out of storage space" for a full phone), and a failed log save has its own title.
+- Android: choosing an image checks there is room for its copy first and says how much is needed; the copy shows "N of M MB" as it goes.
+- Android: the screen stays on while the game image is copied and the game is built, and a build survives the launcher's screen being re-created (rotation, font size, language): its progress and result reach the screen that is showing.
+- Android: a phone whose driver offers an older Vulkan than 1.3 is told which version it has (and that a system update may bring a newer one).
+- Android: Back opens the settings menu (with Quit the game) instead of closing the game mid-race.
+- Android (PC-built app): playing a second time no longer closes the app: the game runs in its own process, as in the APK.
+- Android: touch buttons work while another finger rests elsewhere on the screen.
+- Android: the game's reset and restoring a save reopen the game instead of leaving you on the launcher.
+- Android: the in-app help, `tools/player-kit/android/README.txt` and the PC builder (`build-apk.py`, `android_setup.py`, the Windows setup's picker) take .gcz, .rvz and .wia images as well; the README starts with the APK, and names the *Save troubleshooting log* button rightly.
 - Fix the game standing still on the Nintendo logo: the console's audio initialisation (during the logo) times one step of the audio interface's sample counter and tries again until it is right, and its wait woke only at the next of the game's other deadlines, so it came out right by chance. On a busy PC that took half a minute (31 s measured with every core busy; none now), and on a phone, whose wake-ups are coarser, it could last indefinitely (issue #7). While the game reads the counter, its next step is now a deadline the wait wakes at.
 - Android: *Save troubleshooting log* saves one file with everything a report needs: the phone (model, chip, Android version, Vulkan version, memory, free space), the copied game image (its size and what it holds, read from its first bytes), the app's own events, the build's log, the game's log and the one before it, and the app's recent logcat (the system's, SDL's and the GPU driver's messages). It works before anything is built, too.
 - Android: an exception that closes the app (the launcher or the game) is written to the app's events first, with its stack, as are a failed build or copy and the game's screen opening and closing; an Android re-creation of the game's screen, which SDL answers by closing the app, is named there too.

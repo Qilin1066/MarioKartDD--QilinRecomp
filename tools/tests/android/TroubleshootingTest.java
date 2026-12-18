@@ -70,6 +70,36 @@ public final class TroubleshootingTest {
 
             check(Troubleshooting.describe(new IllegalStateException("boom")).startsWith("java.lang.IllegalStateException: boom"),
                 "an exception with its stack");
+
+            // The launcher's messages. A failed step quotes the disc check's own message...
+            String identify = "{\"ok\": false, \"code\": 3, \"title\": \"\", \"message\": \"This is Mario Kart: Double Dash!! for Japan (GM4J01 revision 0), \\\"x\\\" \\u00e9.\"}\n";
+            check(Troubleshooting.failureDetail(ascii("Disc check\n" + identify))
+                .equals("This is Mario Kart: Double Dash!! for Japan (GM4J01 revision 0), \"x\" \u00e9."), "a disc check's message, unescaped");
+            // ...or the tool's last line, clipped.
+            check(Troubleshooting.failureDetail(ascii("Native compilation\nerror: out of memory\n\n")).equals("error: out of memory"),
+                "the last non-empty line");
+            check(Troubleshooting.failureDetail(new byte[0]).isEmpty(), "nothing said");
+            check(Troubleshooting.failureDetail(ascii("x".repeat(1000))).length() == 400, "a long line is clipped");
+            String killed = Troubleshooting.stageFailure("Native compilation", 137, "");
+            check(killed.contains("lack of memory") && killed.contains("Save troubleshooting log"), "a compiler killed by Android says why");
+            String failed = Troubleshooting.stageFailure("Disc check", 3, "This is another game.");
+            check(failed.startsWith("Disc check failed (exit code 3).") && failed.contains("\n\nThis is another game."), "a failure with its detail");
+            // Errors are never an empty dialog, and a full disk says so.
+            check(Troubleshooting.errorText(new NullPointerException()).equals("NullPointerException"), "an error without a message");
+            check(Troubleshooting.errorText(new java.io.IOException("write failed: ENOSPC (No space left on device)")).contains("ran out of storage"),
+                "no space left");
+            // Free space before a copy: with room to spare, unknown sizes allowed.
+            long mb = 1024 * 1024;
+            check(Troubleshooting.spaceShortfall(1400 * mb, 4000 * mb) == null, "an image that fits");
+            check(Troubleshooting.spaceShortfall(-1, 0) == null, "a size the picker didn't give");
+            String shortfall = Troubleshooting.spaceShortfall(1400 * mb, 1500 * mb);
+            check(shortfall != null && shortfall.contains("1656 MB") && shortfall.contains("1500 MB free"), "an image that doesn't fit");
+            check(Troubleshooting.copyProgress(700 * mb, 1400 * mb).equals("Copying your game image… 700 of 1400 MB (50%)"), "progress with a size");
+            check(Troubleshooting.copyProgress(8 * mb, -1).equals("Copying your game image… 8 MB"), "progress without one");
+            // Vulkan: the version as text, and the launcher's line naming what the phone has.
+            check(Troubleshooting.vulkanVersion((1 << 22) | (1 << 12) | 128).equals("1.1.128"), "a Vulkan version");
+            check(Troubleshooting.vulkanMissing((1 << 22) | (1 << 12)).contains("Vulkan 1.1.0; the game needs Vulkan 1.3"), "an older driver named");
+            check(Troubleshooting.vulkanMissing(0).contains("no Vulkan driver"), "no driver");
         } finally {
             try (var files = Files.walk(dir)) {
                 files.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());

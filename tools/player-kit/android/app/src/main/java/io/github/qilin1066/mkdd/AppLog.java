@@ -48,11 +48,16 @@ final class AppLog {
         });
     }
 
-    private static String vulkan(Context context) {
+    // The highest Vulkan version the phone's driver declares (0: none).
+    static int vulkanVersion(Context context) {
         int version = 0;
         for (FeatureInfo f : context.getPackageManager().getSystemAvailableFeatures())
             if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name)) version = Math.max(version, f.version);
-        return version == 0 ? "none" : (version >>> 22) + "." + ((version >>> 12) & 0x3ff) + "." + (version & 0xfff);
+        return version;
+    }
+
+    private static String vulkan(Context context) {
+        return Troubleshooting.vulkanVersion(vulkanVersion(context));
     }
 
     private static String image(File disc) {
