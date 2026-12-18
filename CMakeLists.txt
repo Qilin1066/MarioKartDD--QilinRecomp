@@ -1041,6 +1041,8 @@ if(Python3_FOUND)
     add_test(NAME mkdd_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
     # Every place the runtime names is in each build's description (builds.cpp, builds_gm4p01.inc).
     add_test(NAME mkdd_build_places_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/build_places_test.py)
+    # kit/game.txt's old_files spares what the launcher keeps (work/built-with.txt: else a rebuild at every start).
+    add_test(NAME mkdd_game_txt_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/game_txt_test.py)
     find_package(Java QUIET COMPONENTS Runtime Development)
     if(Java_FOUND)
         add_test(NAME mkdd_android_touch_layout_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py

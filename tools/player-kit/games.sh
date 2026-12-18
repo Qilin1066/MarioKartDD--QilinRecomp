@@ -85,9 +85,11 @@ write_game_txt() {
         printf 'compile_memory_mb=2400\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
         # What the downloads before the launcher (Play Double Dash.bat and
         # kit/play.ps1, up to 0.1.6) left, and where play.ps1 remembered the
-        # disc: removed, and the disc taken over (launcher 2).
+        # disc: removed, and the disc taken over (launcher 2). Not
+        # work/built-with.txt: the launcher keeps its own record of the build
+        # there (build.cpp), and tidying it away rebuilt the game at every start.
         printf 'old_files=Play Double Dash.bat;kit/play.ps1;kit/ninja.exe;kit/kit.ninja;work/build.ninja;work/.ninja_log;work/.ninja_deps;'
-        printf 'work/built-with.txt;work/disc-folder.txt.tmp;work/dsp_ucode.new;work/mkdd.exe;Double Dash.exe.new;Double Dash.exe.previous\n'
+        printf 'work/disc-folder.txt.tmp;work/dsp_ucode.new;work/mkdd.exe;Double Dash.exe.new;Double Dash.exe.previous\n'
         printf 'old_input_file=work/disc-folder.txt\n'
         printf 'compiler=%s\n' "$3"
         if [ -n "${4:-}" ]; then printf 'compiler_args=%s\n' "$4"; fi
