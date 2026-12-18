@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-18
+
+- Fix compiler compatibility for the Windows UTF-16 path fallback.
+
 ## [0.8.2] - 2026-12-18
 
 - The sun's glare and other effects that read the picture's depth back no longer go wrong for a frame on a slow or busy computer: the game's read of such a copy waits for the renderer as long as it keeps going (a second without progress, five seconds at most), not a fixed quarter of a second after which it read stale memory. A new test, `mkdd_cpu_copy_test`, runs without a GPU.
