@@ -229,6 +229,7 @@ static void start_watchdog() {
                 rt::log("watchdog: the game has drawn no new frame for %u s (stuck, or a long load); %s; the main loop: %s", game_still,
                         mkdd::dvd_last_open().c_str(), g_main_doing.load(std::memory_order_relaxed));
                 mkdd::request_stuck_report();
+                mkdd::request_masked_poll_report();  // (a loop with interrupts off, where no retrace comes)
             }
             const uint64_t p = g_main_passes.load(std::memory_order_relaxed);
             if (p != passes) {

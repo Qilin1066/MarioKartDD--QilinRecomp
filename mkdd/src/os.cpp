@@ -34,6 +34,7 @@
 #include "guest_clock.hpp"
 #include "priority.hpp"
 #include "qilin/rt/report.hpp"
+#include "threads.hpp"
 
 namespace mkdd {
 namespace rt = qilin::rt;
@@ -459,8 +460,12 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
     // As the OS's first call: no other thread runs while the reset functions
     // do, though interrupts come (what they wait for), at a lifted loop too.
     rt::call(c, build::at("OSDisableScheduler"));
-    for (unsigned tries = 0; !call_reset_functions(c, false); ++tries) {
-        if (tries == 10000) rt::fatal(&c, "OSResetSystem: a reset function never says it's ready");
+    // Given ten seconds of the game's time, not a count of waits: each wait ends at the next
+    // timer's deadline, which can be microseconds away (the audio counter's steps), so ten
+    // thousand of them could pass in a fraction of a second on one machine and not on another.
+    const uint64_t give_up = time_base() + 10 * kTimerHz;
+    while (!call_reset_functions(c, false)) {
+        if (time_base() >= give_up) rt::fatal(&c, "OSResetSystem: a reset function never says it's ready (10 s)");
         poll_loop(c);  // what it waits for arrives as an interrupt
     }
     set_interrupts_enabled(false);
@@ -914,6 +919,11 @@ void deliver_interrupts(Cpu& c) {
     if (run_pending(c)) preempt(c);
 }
 
+namespace {
+std::atomic<bool> g_masked_poll_report{false};
+}
+void request_masked_poll_report() { g_masked_poll_report.store(true, std::memory_order_release); }
+
 void poll_loop(Cpu& c) {
     if (g_enabled && !g_in_interrupt) {
         if (run_pending(c)) {
@@ -922,6 +932,13 @@ void poll_loop(Cpu& c) {
         }
     } else {
         poll_timers();  // the hardware's state moves on; delivery waits
+        // A game standing still in a loop with interrupts off (the AI library's timing of the
+        // sample counter, issue #7) never takes the retrace that would report it: said here.
+        if (g_masked_poll_report.load(std::memory_order_relaxed) && g_masked_poll_report.exchange(false, std::memory_order_acq_rel)) {
+            rt::log("the game's thread is in a loop polling the hardware with interrupts %s (lr %08X); its threads:",
+                    g_in_interrupt ? "being handled" : "off", c.lr);
+            log_threads();
+        }
     }
     // Nothing came: wait for the next timed event, a millisecond at most, rather than spin.
     // Only a timer's own deadline needs meeting on time; the millisecond is a bound. Every

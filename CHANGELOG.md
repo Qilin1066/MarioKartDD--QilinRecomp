@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- A game that stands still in a loop with interrupts off (where no retrace comes to report it, as on the Nintendo logo in issue #7) now says so in the log at the watchdog's 10 s and 60 s, with what each of the game's threads waits on.
+- The game's reset waits for its reset functions for ten seconds of game time, not ten thousand short waits, which could pass in well under a second when timers fell close together and stop the game with "a reset function never says it's ready".
+- A disc of another region or revision is refused with a message that names both supported releases (USA GM4E01 and Europe GM4P01), not the USA one alone.
+- Source build on Windows (`Play Double Dash.bat`, `Update Double Dash.bat`): checking whether the disc's main.dol changed takes 0.1 s instead of 25 s, and the disc picker shows .gcz, .rvz and .wia images, which the build reads (`mkdd.sh` names them too).
 - Android: a failed build says why: the disc check's own words (another game or revision), or the step's last line, instead of an exit code; a compiler stopped by Android's low-memory killer is named as running out of memory, with what to do.
 - Android: error messages read plainly (no empty dialog, no "java.io.IOException:" prefix, "This phone ran out of storage space" for a full phone), and a failed log save has its own title.
 - Android: choosing an image checks there is room for its copy first and says how much is needed; the copy shows "N of M MB" as it goes.

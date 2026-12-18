@@ -115,6 +115,9 @@ bool has_pending_interrupts();
 // The back edge of a lifted poll loop (rt::set_idle): deliver what's due, or
 // sleep until the next timed event (a millisecond at most).
 void poll_loop(qilin::rt::Cpu& c);
+// For the watchdog's report of a game that stands still (any thread): the next poll loop that
+// runs with interrupts off (where the retrace's own report can't come) logs the guest's threads.
+void request_masked_poll_report();
 // The back edge of any other lifted loop, when rt::g_poll_due is set
 // (rt::set_poll): a safe point like the others, so a loop that calls nothing
 // (a file being decompressed, a movie frame decoded) can't hold the sound's

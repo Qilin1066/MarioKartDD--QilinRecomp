@@ -9,8 +9,8 @@
 #   ./mkdd.sh --disc <path>      use this disc (remembered for next time)
 #
 # The disc is your own copy of the game (USA, GM4E01; the European GM4P01 is
-# taken too, unchecked: never played here): an image (.iso, .gcm
-# or .ciso) as it is, or a folder extracted from one (the one with sys/ and
+# taken too, unchecked: never played here): an image (.iso, .gcm,
+# .ciso, .gcz, .rvz or .wia) as it is, or a folder extracted from one (the one with sys/ and
 # files/). The build is optimised for this machine's own
 # CPU (QILIN_NATIVE) and runs as many compiles at once as the memory allows
 # (about 1.5 GB each: a 4 GB Pi 4 runs two), so the first build takes 10 to
@@ -37,7 +37,7 @@ stop() { printf '\nStopped: %s\n' "$1" >&2; exit 1; }
 # The disc: given, or the one used last.
 remembered=""
 if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); remembered=yes; fi
-[ -n "$disc" ] || stop "which disc? Run ./mkdd.sh --disc <your disc image (.iso, .gcm, .ciso), or an extracted disc's folder>"
+[ -n "$disc" ] || stop "which disc? Run ./mkdd.sh --disc <your disc image (.iso, .gcm, .ciso, .gcz, .rvz, .wia), or an extracted disc's folder>"
 if [ -d "$disc" ]; then
     disc=$(cd "$disc" && pwd)
     [ -d "$disc/files" ] || stop "$disc has no files folder: extract the whole disc, or use the image itself"
