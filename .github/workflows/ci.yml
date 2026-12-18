@@ -31,6 +31,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+      - name: Set up Java for Android JVM tests
+        if: runner.os == 'Windows'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
       # Nothing .gitignore names is in the repository: game data and build output can't be committed by a slip.
       - name: Check for tracked local data and build files
         shell: bash

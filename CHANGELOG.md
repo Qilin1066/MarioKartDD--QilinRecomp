@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-18
+
+- Run the Android JVM tests on Java 17 in Windows CI.
+
 ## [0.8.3] - 2026-12-18
 
 - Fix compiler compatibility for the Windows UTF-16 path fallback.
