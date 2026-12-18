@@ -2,11 +2,13 @@
 // the same, edits are read, and mistakes are reported with their line.
 #include <array>
 #include <chrono>
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -14,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "settings.hpp"
@@ -29,6 +32,7 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++g_failures;
 }
+void check(bool ok, const std::string& what) { check(ok, what.c_str()); }
 
 bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
     if ( a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
@@ -237,7 +241,7 @@ int main() {
     // [display]
     check(error_of("[display]\nrender_resolution = 9\n").rfind("line 2: render_resolution is auto or a whole number from 1 to 8", 0) == 0,
           "a resolution out of range");
-    check(error_has("[display]\nrender_resolution = 2x\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
+    check(error_has("[display]\nrender_resolution = x2\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
               error_has("[display]\nrender_resolution =\n", "whole number") && error_has("[display]\nrender_resolution = 99999\n", "whole number"),
           "a resolution that isn't a number");
     {
@@ -285,7 +289,7 @@ int main() {
             m.msaa = 8;
             check(mkdd::parse_settings(mkdd::settings_text(m), back, e) && back.msaa == 8, "msaa = 8 read back from the file written");
             check(error_has("[display]\nmsaa = 3\n", "msaa is off, 2, 4 or 8") && error_has("[display]\nmsaa = 16\n", "msaa is off, 2, 4 or 8") &&
-                      error_has("[display]\nmsaa = 0\n", "msaa is off, 2, 4 or 8") && error_has("[display]\nmsaa = 4x\n", "msaa is off, 2, 4 or 8"),
+                      error_has("[display]\nmsaa = 0\n", "msaa is off, 2, 4 or 8") && error_has("[display]\nmsaa = x4\n", "msaa is off, 2, 4 or 8"),
                   "msaa that isn't off or a power of two up to 8");
             mkdd::Settings kept;
             mkdd::parse_settings("[display]\nmsaa = 16\n", kept, e);
@@ -442,8 +446,23 @@ int main() {
                   mkdd::settings_text(s).find("\ntexture_lod_bias = -0.75\n") != std::string::npos,
               "texture_lod_bias reads in quarters, and reads back as written");
         check(mkdd::parse_settings("[display]\ntexture_lod_bias = 2\n", s, e) && s.lod_bias == 8, "a whole number of levels");
-        for (const char* bad : {"0.3", "2.25", "-3", "x", "nan", ""})
-            check(error_has(std::string("[display]\ntexture_lod_bias = ") + bad + "\n", "in quarters"), "a LOD bias out of range or between quarters");
+        for (const char* bad : {"0.3", "2.25", "-3", "x", "nan", "", "inf", "0x0.4", "1e0", "-", ".", "0.5.5", "1 2", "0.250000000000000000001"})
+            check(error_has(std::string("[display]\ntexture_lod_bias = ") + bad + "\n", "in quarters"), std::string("a LOD bias out of range, between quarters or not a decimal: ") + bad);
+        for (const auto& [given, quarters] : std::initializer_list<std::pair<const char*, int>>{
+                 {"+0.25", 1}, {".75", 3}, {"-1.50", -6}, {"0,5", 2}, {"-0", 0}, {"2.000", 8}, {"-2", -8}})
+            check(mkdd::parse_settings(std::string("[display]\ntexture_lod_bias = ") + given + "\n", s, e) && s.lod_bias == quarters,
+                  std::string("texture_lod_bias = ") + given);
+        // In a locale whose decimal point is a comma (the C library's, set by a library or a
+        // launcher), the file is still written and read with a point.
+        for (const char* name : {"de_DE.UTF-8", "de_DE.utf8", "German_Germany.1252", "fr_FR.UTF-8"}) {
+            if (!std::setlocale(LC_NUMERIC, name)) continue;
+            s = d, s.lod_bias = -3;
+            check(mkdd::settings_text(s).find("\ntexture_lod_bias = -0.75\n") != std::string::npos &&
+                      mkdd::parse_settings(mkdd::settings_text(s), back, e) && back.lod_bias == -3,
+                  std::string("texture_lod_bias written and read with a point in locale ") + name);
+            std::setlocale(LC_NUMERIC, "C");
+            break;
+        }
     }
     check(error_has("[console]\nlanguage = dutch\n", "language is english, german"), "a language no release of the game has");
     {
@@ -687,6 +706,63 @@ int main() {
               }(),
               "and mkdd.ini is written back clean");
         std::filesystem::remove_all(dir);
+    }
+    {
+        // Lines ended by CR alone (old Mac endings) or a mix: each its own line, numbered as such.
+        mkdd::Settings cr;
+        std::string cr_error;
+        check(mkdd::parse_settings("[display]\rvsync = false\r\n[sound]\rvolume = 40\r", cr, cr_error) && !cr.vsync && cr.volume == 40,
+              "a settings file with CR line endings reads");
+        check(error_of("[display]\rvsync = false\rvsync = maybe\r").find("line 3") != std::string::npos,
+              "... and its errors name the line: " + error_of("[display]\rvsync = false\rvsync = maybe\r"));
+        // A file saved as UTF-16 (Notepad's "Unicode", PowerShell 5's Out-File) reads as the same text in UTF-8.
+        const std::string text = "[display]\nvsync = false\ngpu = \xC3\x89" "cran \xF0\x9F\x8E\xAE\n[sound]\nvolume = 40\n";
+        const auto utf16 = [&](bool little) {
+            std::string out = little ? std::string("\xFF\xFE") : std::string("\xFE\xFF");
+            const auto unit = [&](uint32_t u) {
+                out += char(little ? u & 0xFF : u >> 8), out += char(little ? u >> 8 : u & 0xFF);
+            };
+            for (size_t i = 0; i < text.size();) {  // (the UTF-8 above decoded: one, two and four bytes)
+                const auto b = static_cast<unsigned char>(text[i]);
+                uint32_t cp = b;
+                size_t n = 1;
+                if (b >= 0xF0) cp = b & 0x07u, n = 4;
+                else if (b >= 0xE0) cp = b & 0x0Fu, n = 3;
+                else if (b >= 0xC0) cp = b & 0x1Fu, n = 2;
+                for (size_t k = 1; k < n; ++k) cp = cp << 6 | (static_cast<unsigned char>(text[i + k]) & 0x3Fu);
+                i += n;
+                if (cp >= 0x10000) unit(0xD800 + ((cp - 0x10000) >> 10)), unit(0xDC00 + ((cp - 0x10000) & 0x3FF));
+                else unit(cp);
+            }
+            return out;
+        };
+        for (bool little : {true, false}) {
+            mkdd::Settings s;
+            std::string e;
+            check(mkdd::parse_settings(utf16(little), s, e) && !s.vsync && s.volume == 40 && s.gpu == "\xC3\x89" "cran \xF0\x9F\x8E\xAE",
+                  little ? "a settings file saved as UTF-16 (little-endian, with its mark) reads" : "and as UTF-16 big-endian");
+        }
+        std::string odd = utf16(true);
+        odd += 'x';  // half a character at the end
+        std::vector<std::string> errors;
+        const mkdd::Settings kept = mkdd::parse_settings_keeping_going(odd, errors);
+        check(!kept.vsync && kept.volume == 40 && errors.size() == 1, "a UTF-16 file cut in half a character keeps the lines before it");
+    }
+    {
+        // Values written as the menu and the README show them: a percent sign, an x, ms.
+        mkdd::Settings s;
+        std::string e;
+        check(mkdd::parse_settings("[display]\nrender_resolution = 4x\nmsaa = 8x\nanisotropy = 16x\nsharpness = 30%\nscanlines = 40 %\n"
+                                   "hud_inset_x = 5%\n[sound]\nvolume = 80%\nlatency = 40 ms\n[controls]\nstick_deadzone = 12%\n"
+                                   "rumble_strength = 70%\n",
+                                   s, e) &&
+                  s.scale == 4 && s.msaa == 8 && s.anisotropy == 16 && s.sharpness == 30 && s.scanlines == 40 && s.hud_inset_x == 5 &&
+                  s.volume == 80 && s.sound_latency_ms == 40 && s.stick_deadzone == 12 && s.rumble_strength == 70,
+              "settings: 4x, 8x, 16x, 80% and 40 ms read as the numbers");
+        check(error_has("[sound]\nlatency = 40%\n", "latency is a whole number") && error_has("[sound]\nvolume = 80x\n", "volume is a whole number") &&
+                  error_has("[display]\nrender_resolution = 9x\n", "render_resolution is auto") && error_has("[display]\nmsaa = x\n", "msaa is") &&
+                  error_has("[sound]\nvolume = %\n", "volume is a whole number"),
+              "settings: only a setting's own unit is taken, and a unit alone is still a mistake");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

@@ -244,7 +244,7 @@ int main() {
     check(mkdd::save_backups(folder).size() == 5, "a backup that would restore outside the cards is not offered");
     check(!mkdd::request_save_restore(folder, folder / "save-backups/elsewhere/file.history/00000000000000000001-000000.bak", error),
           "nor accepted");
-    check(mkdd::save_backups(folder).front().label.starts_with("Card A: GM4E01-save / "), "labels name the card and the file");
+    check(mkdd::save_backups(folder).front().label.starts_with("Card A: save / "), "labels name the card and the card file (not its host name's game code)");
     {
         // Only regular backups count toward retention, even if a link's name looks like a backup.
         const auto saved = mkdd::save_backups(folder);
@@ -370,6 +370,21 @@ int main() {
         const auto sorted = mkdd::save_backups(test_folder);
         check(sorted.size() == 2 && sorted[0].file == z && sorted[1].file == a,
               "backups with matching timestamps have a stable path order");
+    }
+    {
+        // Previous saves by the names the player knows: the game's file, and a ghost (its record uuencoded; docs/saves.md).
+        const fs::path test_folder = folder / "labels";
+        const fs::path history = test_folder / "save-backups" / "card-a";
+        const fs::path game = history / "GM4E01-MarioKart Double Dash!!.gci.history" / "00000000000000000001-000000.bak";
+        const fs::path ghost = history / "GM4E01-5%22QA!%2A%25&%2211!!!O)TG#`+'5%3E%2A2)M!aa.gci.history" / "00000000000000000002-000000.bak";
+        for (const fs::path& p : {game, ghost}) {
+            fs::create_directories(p.parent_path());
+            std::ofstream(p, std::ios::binary) << "x";
+        }
+        const auto labels = mkdd::save_backups(test_folder);
+        check(labels.size() == 2 && labels[0].label.starts_with("Card A: Time trial ghost / ") &&
+                  labels[1].label.starts_with("Card A: MarioKart Double Dash!! / "),
+              "previous saves are named as the game's save and a time trial ghost, not by their host file names");
     }
     fs::remove_all(folder);
     return failures ? 1 : 0;

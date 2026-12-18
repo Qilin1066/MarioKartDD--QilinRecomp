@@ -231,9 +231,9 @@ class BuildTests(unittest.TestCase):
             self.assertIn("assembleRelease", args)
             apk = self.work / "app/build/outputs/apk/release/app-release.apk"; apk.parent.mkdir(parents=True, exist_ok=True); apk.write_bytes(b"synthetic APK")
 
-    def invoke(self, resume=False):
+    def invoke(self, resume=False, identified='{"ok":true}'):
         args = ["build-apk.py", str(self.disc), "--tools", str(self.tools), "--work", str(self.work)] + (["--resume"] if resume else [])
-        result = subprocess.CompletedProcess([], 0, '{"ok":true}', "")
+        result = subprocess.CompletedProcess([], 0, identified, "")
         with patch.object(build, "__file__", str(self.kit / "build-apk.py")), patch.object(sys, "argv", args), \
                 patch.dict(os.environ, {"JAVA_HOME": str(self.root / "Java 17"), "ANDROID_HOME": str(self.root / "sdk")}), \
                 patch.object(build.subprocess, "run", return_value=result), patch.object(build, "run", side_effect=self.fake_run), \
@@ -250,6 +250,22 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(Path(self.calls[0][0]).stem, "java")
         self.assertEqual(Path(self.calls[0][self.calls[0].index("-classpath") + 1]).resolve(),
                          (self.work / "gradle/wrapper/gradle-wrapper.jar").resolve())
+
+    def test_compressed_images_are_taken(self):
+        # The kit's qilin-disc and the game read GCZ, RVZ and WIA by their contents, as the desktop does.
+        for suffix in (".gcz", ".rvz", ".wia"):
+            self.disc = self.root / ("compressed" + suffix); self.disc.write_bytes(b"synthetic disc")
+            self.invoke()
+            self.assertEqual((self.work / "DoubleDash-Android.apk").read_bytes(), b"synthetic APK")
+            shutil.rmtree(build.file_path(self.work)); self.calls.clear()
+
+    def test_a_disc_check_without_an_answer_is_a_message(self):
+        # A JSON value that isn't an object (or nothing) is said plainly, not a Python traceback.
+        for output in ("[]", "null", ""):
+            with self.assertRaises(SystemExit) as stop:
+                self.invoke(identified=output)
+            self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(self.calls, [])
 
     def test_empty_folder_from_the_folder_picker_is_accepted(self):
         self.work.mkdir(); self.invoke(resume=True)

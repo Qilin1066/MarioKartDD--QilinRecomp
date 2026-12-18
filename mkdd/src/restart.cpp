@@ -2,8 +2,10 @@
 // process with the original command line replaces this one. The game's state,
 // threads, window and sound go with the old process; saves are already on disk
 // (NAND writes are synchronous).
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -24,6 +26,9 @@
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
 #endif
+#if defined(QILIN_ANDROID)
+#include <SDL3/SDL_system.h>
+#endif
 
 namespace mkdd {
 namespace {
@@ -41,7 +46,17 @@ void set_command_line(int argc, char** argv) {
 void restart_program() {
     before_exit();  // the pipeline cache, for the program started next
 #if defined(QILIN_ANDROID)
-    qilin::rt::log("reset: closing the Android app; open it again to restart");
+    // An app can't start its process again; the launcher (LauncherActivity, in its own
+    // process) sees this file when it comes back in front as the game's process ends, and opens
+    // the game again: the reset (or a save restore) lands in the game, not on the launcher.
+    if (const char* files = SDL_GetAndroidInternalStoragePath(); files && *files) {
+        const std::string marker = std::string(files) + "/restart-game";
+        if (std::FILE* f = std::fopen(marker.c_str(), "w")) {
+            std::fputs("the game's reset\n", f);
+            std::fclose(f);
+        }
+    }
+    qilin::rt::log("reset: closing the game's Android process; the launcher opens it again");
     std::fflush(nullptr);
     std::_Exit(0);
 #elif defined(QILIN_IOS)
@@ -74,7 +89,9 @@ void restart_program() {
     for (std::string& a : g_args) argv.push_back(a.data());
     argv.push_back(nullptr);
     execvp(argv[0], argv.data());  // returns only on failure
-    qilin::rt::fatal(nullptr, "reset: cannot start %s again", argv[0]);
+    // With the system's reason: the program moved or deleted since it started (an update), or no
+    // longer executable, is something the player can put right.
+    qilin::rt::fatal(nullptr, "reset: cannot start %s again (%s)", argv[0], std::strerror(errno));
 #endif
 }
 

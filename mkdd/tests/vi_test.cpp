@@ -44,6 +44,7 @@ void guest_callback(rt::Cpu&, uint32_t, uint32_t, uint32_t) {}
 void wait_on(rt::Cpu&, uint32_t) {}
 void wake_all(rt::Cpu&, uint32_t) {}
 void log_threads() {}
+void log_dvd_state() {}
 bool sram_eurgb60() { return false; }  // (os.cpp's: a console saved at 50 Hz)
 }  // namespace mkdd
 

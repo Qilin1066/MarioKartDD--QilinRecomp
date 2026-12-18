@@ -1198,6 +1198,8 @@ std::unique_ptr<Frame> next_frame_us(uint64_t timeout_us, bool (*stop)()) {
     auto f = std::move(g_queue.front());
     g_queue.pop_front();
     g_queue_cv.notify_all();
+    l.unlock();
+    cpu_copies_progress();  // (a game's thread waiting for a copy in a later frame waits on)
     return f;
 }
 

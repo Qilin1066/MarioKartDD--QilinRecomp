@@ -6,8 +6,8 @@
 #   powershell -ExecutionPolicy Bypass -File tools\build-mkdd.ps1 [-Disc <image or folder>] [-Run] [-Pull] [-ChooseDisc]
 #
 # The disc is your own copy (USA, GM4E01; the European GM4P01 is taken too,
-# unchecked: never played here): an image (.iso, .gcm, .ciso) as it is, or a
-# folder extracted from one (docs/disc.md).
+# unchecked: never played here): an image (.iso, .gcm, .ciso, .gcz, .rvz, .wia) as
+# it is, or a folder extracted from one (docs/disc.md).
 #
 # On Windows, "Play Double Dash.bat" and "Update Double Dash.bat" in the
 # project's folder run it for you: double-click them. It needs Visual Studio
@@ -120,8 +120,8 @@ function Resolve-Disc([string]$path) {
 function Select-Disc {
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
-    $dialog.Title = "Choose your Mario Kart: Double Dash!! disc: the image (.iso, .gcm, .ciso), or sys\main.dol of an extracted disc"
-    $dialog.Filter = "GameCube discs (*.iso;*.gcm;*.ciso;main.dol)|*.iso;*.gcm;*.ciso;main.dol|All files (*.*)|*.*"
+    $dialog.Title = "Choose your Mario Kart: Double Dash!! disc: the image (.iso, .gcm, .ciso, .gcz, .rvz, .wia), or sys\main.dol of an extracted disc"
+    $dialog.Filter = "GameCube discs (*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia;main.dol)|*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia;main.dol|All files (*.*)|*.*"
     if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return "" }
     return $dialog.FileName
 }
@@ -180,8 +180,9 @@ $Disc = (Resolve-Path -LiteralPath $Disc).Path
 # Its main.dol, replaced only when it differs: the game's code is lifted again only for a different disc.
 $dol = Join-Path $build "main.dol"
 Invoke-Step "Reading the disc's main.dol" $discTool @("dol", $Disc, "$dol.new")
+# (Compared by SHA-256: Compare-Object over its 3.5 million bytes took 25 s each run, this 0.1 s.)
 $same = (Test-Path -LiteralPath $dol) -and ((Get-Item -LiteralPath $dol).Length -eq (Get-Item -LiteralPath "$dol.new").Length) -and
-        (-not (Compare-Object ([System.IO.File]::ReadAllBytes($dol)) ([System.IO.File]::ReadAllBytes("$dol.new")) -SyncWindow 0))
+        ((Get-FileHash -LiteralPath $dol -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath "$dol.new" -Algorithm SHA256).Hash)
 if ($same) { Remove-Item -LiteralPath "$dol.new" -Force } else { Move-Item -LiteralPath "$dol.new" -Destination $dol -Force }
 # An older build folder kept the USA plan in its cache (QILIN_GAME_PLAN, once data/GM4E01/plan.tsv): cleared, so
 # the lift takes main.dol's own build's plan (--plans data), the European release's too.

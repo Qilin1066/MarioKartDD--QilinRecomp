@@ -11,6 +11,7 @@
 # cross sysroot has none of their headers): the result is for checking, not
 # for playing; on a Pi, build natively (./mkdd.sh).
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 cd "$(dirname "$0")/../.."
 dol=${1:-}
 out=${2:-build-arm64}

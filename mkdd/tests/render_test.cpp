@@ -2519,11 +2519,75 @@ int shader_journal_test(host::Gpu& gpu) {
     return g_failures ? 1 : 0;
 }
 
+// mkdd_render_test --cpu-copy-test: how long the game's read of a copy for the CPU waits
+// (texture.hpp's await_cpu_copy), without a GPU: a stand-in renderer hands the copy over late.
+// A renderer slower than a quarter of a second (a busy or slow machine) is still waited for, as
+// is one that keeps taking frames before the copy's; one that stands still is given up on.
+namespace cpu_copy {
+std::atomic<uint64_t> g_reached{0};
+bool wait(void*, uint64_t ticket, uint64_t timeout_ns) {
+    const uint64_t until = gx::now_ns() + timeout_ns;
+    while (g_reached.load() < ticket)
+        if (gx::now_ns() >= until) return false;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return true;
+}
+}  // namespace cpu_copy
+int cpu_copy_test() {
+    constexpr uint32_t kTile = 0x00994000u;
+    gx::Frame frame;
+    gx::Copy& c = frame.copies.emplace_back();
+    c = {};
+    c.dest = kTile, c.to_memory = true, c.dest_width = c.dest_height = 1;
+    uint8_t pixel[64] = {0x11, 0x22, 0x33, 0x44};
+    gx::set_ticket_wait(cpu_copy::wait, nullptr);
+    // The renderer: `frames` frames taken `every` ms apart, then the copy handed over and drawn.
+    const auto run = [&](uint64_t ticket, int frames, int every) {
+        return std::thread([=, &pixel] {
+            for (int i = 0; i < frames; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(every));
+                gx::cpu_copies_progress();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(every));
+            gx::cpu_copy_submitted(kTile, ticket, pixel, 1, 1);
+            cpu_copy::g_reached.store(ticket);
+        });
+    };
+    const auto read = [&](const char* what, bool want, double at_least_ms, double at_most_ms) {
+        const uint64_t t0 = gx::now_ns();
+        const bool ok = gx::await_cpu_copy(kTile);
+        const double ms = double(gx::now_ns() - t0) / 1e6;
+        char got[64];
+        std::snprintf(got, sizeof got, " (%s after %.0f ms)", ok ? "read" : "given up", ms);
+        check(ok == want && ms >= at_least_ms && ms <= at_most_ms, what + std::string(got));
+    };
+    std::memset(guest(kTile), 0, 64);
+    gx::cpu_copies_queued(frame);
+    std::thread late = run(1, 0, 400);
+    read("a copy drawn 400 ms late is waited for", true, 300, 2000);
+    late.join();
+    check(guest(kTile)[0] == 0x44 && guest(kTile)[1] == 0x11, "... and is in memory");
+    gx::cpu_copies_queued(frame);
+    std::thread busy = run(2, 5, 300);
+    read("a renderer taking frames for 1.8 s before the copy's is waited for", true, 1500, 4000);
+    busy.join();
+    gx::cpu_copies_queued(frame);
+    read("a renderer that stands still is given up on after a second", false, 900, 2500);
+    gx::set_ticket_wait(nullptr, nullptr);  // (and what it never drew forgotten)
+    read("... and with no renderer, a read doesn't wait", true, 0, 50);
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     if (argc >= 2 && std::strcmp(argv[1], "--pe") == 0) {  // (no GPU needed)
         rt::init({kNoFunctions, {}});
         return pe_interrupts();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--cpu-copy-test") == 0) {  // (no GPU needed)
+        rt::init({kNoFunctions, {}});
+        return cpu_copy_test();
     }
     if (argc >= 2 && std::strcmp(argv[1], "--pack-test") == 0) {  // (no GPU needed)
         rt::init({kNoFunctions, {}});  // guest memory, for textures
@@ -2648,6 +2712,15 @@ int main(int argc, char** argv) {
         constant_alpha(t, st, "a second pass by stencil", 0x00C00000u);
         stream_begin(st), st.end_frame(), st.send();
         t.shown();
+    }
+    {
+        // As on a GPU whose images are 4096 pixels each way at most (a Pi 4's): 8x (528 x 8 = 4224
+        // lines) can't be made, so the renderer takes the largest that fits (7x is 4480 across).
+        host::Gpu small = gpu;
+        small.properties.limits.maxImageDimension2D = small.properties.limits.maxFramebufferWidth =
+            small.properties.limits.maxFramebufferHeight = 4096;
+        mkdd::Renderer renderer(small, 8, 1);
+        check(renderer.scale() == 6 && renderer.requested_scale() == 8, "an 8x EFB past the GPU's 4096 pixels is made at 6x");
     }
     gpu.destroy();
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

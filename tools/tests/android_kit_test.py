@@ -26,7 +26,7 @@ with zipfile.ZipFile(a.kit) as z:
     for n in names:
         path = PurePosixPath(n)
         assert '..' not in path.parts and not path.is_absolute(), n
-        assert path.suffix.lower() not in ('.dol', '.iso', '.gcm', '.ciso', '.apk'), n
+        assert path.suffix.lower() not in ('.dol', '.iso', '.gcm', '.ciso', '.gcz', '.rvz', '.wia', '.apk'), n  # no game data
         assert 'generated' not in path.parts and not path.name.startswith('lifted_'), n
     ns = '{http://schemas.android.com/apk/res/android}'
     manifest = ET.fromstring(z.read(top + 'app/src/main/AndroidManifest.xml'))

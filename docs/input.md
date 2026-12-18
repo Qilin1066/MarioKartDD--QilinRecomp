@@ -39,8 +39,37 @@ response (0x08).
 
 ## Touch controls (Android)
 
-**Start**, at the bottom center of the touch layout, sends the GameCube Start
-button at the title screen and pauses or resumes a race.
+On Android the launcher's **Use touch controls** box (on by default) puts a
+driving layout over the game (`TouchLayout.java`, `TouchControls.java`). It
+feeds port 1 only, together with any controller there
+(`mkdd/src/android_touch.cpp`, `touch.hpp`'s `compose_touch`): the buttons of
+both count, and of the two sticks the one pushed further wins.
+
+- **Steer**, bottom left: the main stick, as far as the finger is from its
+  middle (full at its edge).
+- On the right: **Drift** (R, at full pressure), **Item** (X), **Swap** (Z)
+  and **B**. There is no A button while driving.
+- **Confirm** (A) appears only in the game's menus, not during a race.
+- **Start**, bottom center, sends the GameCube Start button at the title
+  screen and pauses or resumes a race.
+- **Settings**, top: opens the settings menu (F1's), which takes touch; the
+  driving layout is hidden and sends nothing while it is open, and stays
+  silent after it closes until every finger has been lifted. Android's Back
+  (or edge swipe) does the same.
+
+Accelerating is automatic. While the game is racing (its race director in
+phase 17, its race mode 1 to 7: the races and battles, not the award scene), and the
+race isn't paused, a replay, the attract demo or finished, A is held for the
+player; holding B lets go of A (B brakes, or reverses). During the countdown,
+hold B and let go of it at the moment you choose for a rocket start. The race
+state is read from the game's `RaceMgr` on the game's own thread when the pad
+is read. Outside a race (menus, course previews, results) touch gives only the
+buttons pressed. With the app in the background, every touch input is
+released.
+
+`mkdd_touch_test` checks the race-state rules and the merge with a controller
+on a fake race; `tools/tests/android_touch_test.py` runs the layout's
+multi-finger model on a desktop JVM.
 
 ## The steering wheel
 

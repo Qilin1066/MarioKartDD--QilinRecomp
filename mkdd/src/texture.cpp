@@ -37,6 +37,7 @@
 
 #include "priority.hpp"
 #include "qilin/host/image.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace mkdd::gx {
@@ -549,10 +550,7 @@ bool make_levels(Replacement& r) {
     return true;
 }
 
-std::string utf8(const std::filesystem::path& p) {
-    const std::u8string s = p.u8string();
-    return std::string(reinterpret_cast<const char*>(s.data()), s.size());
-}
+std::string utf8(const std::filesystem::path& p) { return qilin::utf8_path(p); }  // (never throws: odd Windows names)
 
 // The packs' thread. Never destroyed (a dump still queued at exit is lost; the game's thread may
 // be using it as static destructors run).
@@ -742,7 +740,7 @@ private:
             PackFile candidate{it->path(), stamp, size};
             const auto [at, added] = files->emplace(id, candidate);
             if (!added) {
-                if (candidate.path.lexically_relative(load).generic_u8string() < at->second.path.lexically_relative(load).generic_u8string())
+                if (utf8(candidate.path.lexically_relative(load)) < utf8(at->second.path.lexically_relative(load)))
                     std::swap(candidate, at->second);
                 rt::log("texture packs: using %s; ignoring duplicate %s", utf8(at->second.path).c_str(), utf8(candidate.path).c_str());
             }
@@ -1256,6 +1254,7 @@ std::deque<CpuCopy> g_cpu_submitted;                       // in the order submi
 TicketWait g_ticket_wait = nullptr;
 void* g_ticket_context = nullptr;
 uint64_t g_cpu_waits = 0, g_cpu_wait_ns = 0;
+uint64_t g_cpu_progress = 0;  // the renderer's steps: a frame taken, copies handed over or written
 
 // As the console writes a copy in RGBA8's layout (Z24X8's too: X, Z high | Z middle, low):
 // a 4x4 tile, alpha and red of each pixel, then green and blue. (Under g_cpu_lock.)
@@ -1277,7 +1276,7 @@ void reach(uint64_t ticket) {  // (under g_cpu_lock)
         write_tile(c);
         return true;
     });
-    if (g_cpu_submitted.size() != before) g_cpu_cv.notify_all();
+    if (g_cpu_submitted.size() != before) ++g_cpu_progress, g_cpu_cv.notify_all();
 }
 }  // namespace
 
@@ -1289,6 +1288,7 @@ void cpu_copies_queued(const Frame& frame) {
 void cpu_copy_submitted(uint32_t dest, uint64_t ticket, const uint8_t* rgba, uint32_t width, uint32_t height) {
     std::lock_guard l(g_cpu_lock);
     g_cpu_submitted.push_back({dest, ticket, rgba, width, height});
+    ++g_cpu_progress;
     g_cpu_cv.notify_all();
 }
 void cpu_copies_reached(uint64_t ticket) {
@@ -1304,39 +1304,56 @@ void set_ticket_wait(TicketWait wait, void* context) {
         g_cpu_cv.notify_all();
     }
 }
+void cpu_copies_progress() {
+    std::lock_guard l(g_cpu_lock);
+    ++g_cpu_progress;
+    g_cpu_cv.notify_all();
+}
 bool await_cpu_copy(uint32_t dest) {
     std::unique_lock l(g_cpu_lock);
     const uint32_t key = cpu_key(dest);
     if (!g_cpu_outstanding.contains(key)) return true;
-    const uint64_t t0 = now_ns(), deadline = t0 + 250'000'000ull;
+    // How long: while the renderer is still on its way to the copy (frames before it, a shader
+    // compiled), as long as it keeps going, kQuiet at a time; once the copy is on the GPU, the
+    // GPU's time. Never past kMost. (A fixed 250 ms gave up on a slow or busy machine, and the
+    // game read what memory held: the sun's glare drawn or hidden wrongly for that frame.)
+    constexpr uint64_t kQuiet = 1'000'000'000ull, kMost = 5'000'000'000ull, kStep = 50'000'000ull;
+    const uint64_t t0 = now_ns();
+    uint64_t seen = g_cpu_progress, quiet_from = t0;
     bool ok = true;
     while (g_cpu_outstanding.contains(key)) {
         const uint64_t now = now_ns();
-        if (now >= deadline || !g_ticket_wait) {
-            ok = false;
-            break;
-        }
+        if (g_cpu_progress != seen) seen = g_cpu_progress, quiet_from = now;
         uint64_t ticket = 0;
         for (const CpuCopy& c : g_cpu_submitted)
             if (cpu_key(c.dest) == key) {
                 ticket = c.ticket;
                 break;
             }
+        const uint64_t deadline = ticket ? t0 + kMost : std::min(t0 + kMost, quiet_from + kQuiet);
+        if (now >= deadline || !g_ticket_wait) {
+            ok = false;
+            break;
+        }
+        const uint64_t step = std::min(deadline - now, kStep);
         if (!ticket) {  // the renderer hasn't reached it yet
-            g_cpu_cv.wait_for(l, std::chrono::nanoseconds(deadline - now));
+            g_cpu_cv.wait_for(l, std::chrono::nanoseconds(step));
             continue;
         }
         const TicketWait wait = g_ticket_wait;
         void* context = g_ticket_context;
         l.unlock();
-        const bool passed = wait(context, ticket, deadline - now);
+        const bool passed = wait(context, ticket, step);
         l.lock();
         if (passed) reach(ticket);
     }
-    ++g_cpu_waits, g_cpu_wait_ns += now_ns() - t0;
+    const uint64_t waited = now_ns() - t0;
+    ++g_cpu_waits, g_cpu_wait_ns += waited;
     if (!ok) {
         static unsigned said = 0;
-        if (++said <= 5) rt::log("render: a copy the CPU reads (to %08X) wasn't drawn within 250 ms: the game reads what memory held", dest);
+        if (++said <= 5)
+            rt::log("render: a copy the CPU reads (to %08X) wasn't drawn after %llu ms: the game reads what memory held", dest,
+                    static_cast<unsigned long long>(waited / 1'000'000));
     }
     return ok;
 }

@@ -89,7 +89,7 @@ void load_game(const std::filesystem::path& path) {
     bool described = false;  // a release this port has a description of (builds.hpp)
     for (const qilin::Build& b : qilin::builds()) described = described || (header.game_id == b.disc_id && header.revision == b.revision);
     if (!described)
-        rt::fatal(nullptr, "%s is %s revision %u, not Mario Kart: Double Dash!!'s USA disc (GM4E01, revision 0)", qilin::utf8_path(path).c_str(),
+        rt::fatal(nullptr, "%s is %s revision %u, not Mario Kart: Double Dash!!'s USA disc (GM4E01, revision 0) or its European one (GM4P01, revision 0)", qilin::utf8_path(path).c_str(),
                   header.game_id.c_str(), header.revision);
     const auto file = g_disc->dol();
     if (!file) rt::fatal(nullptr, "%s", file.error().c_str());
@@ -98,7 +98,8 @@ void load_game(const std::filesystem::path& path) {
     // main.dol chooses the description, never the disc ID alone.
     const qilin::Build* chosen = qilin::build_for(*dol);
     if (!chosen || chosen->disc_id != header.game_id || chosen->revision != header.revision)
-        rt::fatal(nullptr, "%s: main.dol isn't the supported build (Mario Kart: Double Dash!! USA, GM4E01 revision 0): SHA-256 %s",
+        rt::fatal(nullptr, "%s: main.dol isn't a supported build (Mario Kart: Double Dash!! USA, GM4E01 revision 0, or Europe, GM4P01 revision 0): "
+                      "SHA-256 %s (a modified or damaged copy?)",
                   qilin::utf8_path(path).c_str(), dol->sha256.c_str());
     if (!chosen->checked()) {
         // Unchecked (builds.hpp): what its own code can confirm of its description, before anything runs.

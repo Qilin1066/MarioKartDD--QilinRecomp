@@ -31,6 +31,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "builds.hpp"
@@ -1040,7 +1041,10 @@ int main(int raw_argc, char** raw_argv) {
 
     const std::string text = out.str();
     const std::filesystem::path path = qilin::native_path(output);
-    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    // (A folder that can't be made, its name taken by a file say, is a message, not an uncaught
+    // exception ending the program.)
+    if (std::error_code ec; path.has_parent_path() && !std::filesystem::create_directories(path.parent_path(), ec) && ec)
+        fail("can't make the folder for " + output + ": " + ec.message());
     {   // Leave an unchanged file alone, so nothing rebuilds for it.
         std::ifstream old(path, std::ios::binary);
         std::stringstream have;
