@@ -1030,8 +1030,8 @@ static int run(int argc, char** argv) {
                 if (!scale_override) {
                     int ww = 0, wh = 0;
                     if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
-                    const unsigned want = wh > 0 || settings.scale ? mkdd::render_scale(settings, wh) : renderer->scale();
-                    if (want != renderer->scale()) {
+                    const unsigned want = wh > 0 || settings.scale ? mkdd::render_scale(settings, wh) : renderer->requested_scale();
+                    if (want != renderer->requested_scale()) {
                         rt::log("render resolution: %ux (was %ux)", want, renderer->scale());
                         renderer->request_scale(want);
                         renderer_scale = want;

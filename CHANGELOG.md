@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- On GPUs whose images can't be as large as the render resolution asks (a Raspberry Pi 4 at 7x or 8x, many phones at the highest settings with a wide picture), the game uses the largest resolution that fits and says so in the log, instead of stopping with a Vulkan error.
 - A game that stands still in a loop with interrupts off (where no retrace comes to report it, as on the Nintendo logo in issue #7) now says so in the log at the watchdog's 10 s and 60 s, with what each of the game's threads waits on.
 - The game's reset waits for its reset functions for ten seconds of game time, not ten thousand short waits, which could pass in well under a second when timers fell close together and stop the game with "a reset function never says it's ready".
 - A disc of another region or revision is refused with a message that names both supported releases (USA GM4E01 and Europe GM4P01), not the USA one alone.

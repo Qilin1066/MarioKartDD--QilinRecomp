@@ -2649,6 +2649,15 @@ int main(int argc, char** argv) {
         stream_begin(st), st.end_frame(), st.send();
         t.shown();
     }
+    {
+        // As on a GPU whose images are 4096 pixels each way at most (a Pi 4's): 8x (528 x 8 = 4224
+        // lines) can't be made, so the renderer takes the largest that fits (7x is 4480 across).
+        host::Gpu small = gpu;
+        small.properties.limits.maxImageDimension2D = small.properties.limits.maxFramebufferWidth =
+            small.properties.limits.maxFramebufferHeight = 4096;
+        mkdd::Renderer renderer(small, 8, 1);
+        check(renderer.scale() == 6 && renderer.requested_scale() == 8, "an 8x EFB past the GPU's 4096 pixels is made at 6x");
+    }
     gpu.destroy();
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
