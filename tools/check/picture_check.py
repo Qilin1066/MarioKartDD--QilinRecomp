@@ -129,7 +129,7 @@ def render_ours(dff, args, out, name, true_colour):
 
 def set_ini(path, values):
     """Set keys in a Dolphin .ini file ({section: {key: value}}), keeping the rest of it."""
-    lines = path.read_text().splitlines() if path.exists() else []
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     for section, keys in values.items():
         start = next((i for i, l in enumerate(lines) if l.strip() == f"[{section}]"), None)
         if start is None:
@@ -144,7 +144,7 @@ def set_ini(path, values):
             else:
                 lines[at] = f"{key} = {value}"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def render_dolphin(dff, args, out, name, true_colour):
@@ -213,7 +213,7 @@ def main():
     args = ap.parse_args()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    scenes = json.loads(Path(args.scenes).read_text())["scenes"]
+    scenes = json.loads(Path(args.scenes).read_text(encoding="utf-8"))["scenes"]
     if args.only:
         wanted = set(args.only.split(","))
         scenes = [s for s in scenes if s["name"] in wanted]
@@ -257,7 +257,7 @@ def main():
         imgs = "" if nums is None else (f'<img src="{n}.ours.png" title="ours"><img src="{n}.dolphin.png" title="Dolphin">'
                                         f'<img src="{n}.diff.png" title="difference x16">')
         rows.append(f"<h2>{n}: {verdict}</h2><p>{text}</p><p>{imgs}</p>")
-    (out / "report.html").write_text("<!DOCTYPE html><meta charset=utf-8><title>Picture check</title>"
+    (out / "report.html").write_text(encoding="utf-8", data="<!DOCTYPE html><meta charset=utf-8><title>Picture check</title>"
                                      "<style>body{font-family:sans-serif;background:#222;color:#eee}img{width:32%;margin:2px}</style>"
                                      "<h1>Ours, Dolphin's, and the difference (x16)</h1>" + "".join(rows))
     print(f"report: {out / 'report.html'}")

@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <string>
 
+#include "qilin/path.hpp"
+
 int main() {
     namespace fs = std::filesystem;
     int failures = 0;
@@ -17,6 +19,11 @@ int main() {
         if (!ok) ++failures;
     };
     check(GetACP() == CP_UTF8, "the process's code page is UTF-8");
+    // A name NTFS allows but UTF-8 can't hold (a lone surrogate: a .gci in a card folder, a texture
+    // pack's file): written with U+FFFD, no exception (MSVC's u8string threw, ending the game).
+    check(qilin::utf8_path(std::filesystem::path(L"a\xD800.png")) == "a\xEF\xBF\xBD.png" &&
+              qilin::utf8_path(std::filesystem::path(L"\xD83D\xDE00\x00E9")) == "\xF0\x9F\x98\x80\xC3\xA9",
+          "utf8_path writes a lone surrogate as U+FFFD instead of throwing");
     // Cyrillic, CJK and an emoji: outside every legacy code page at once.
     fs::path folder = fs::temp_directory_path() / fs::path(u8"mkdd-Дмитрий-測試-\U0001F3CE");
     folder += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it

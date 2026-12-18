@@ -96,6 +96,31 @@ public final class TroubleshootingTest {
             check(shortfall != null && shortfall.contains("1656 MB") && shortfall.contains("1500 MB free"), "an image that doesn't fit");
             check(Troubleshooting.copyProgress(700 * mb, 1400 * mb).equals("Copying your game image… 700 of 1400 MB (50%)"), "progress with a size");
             check(Troubleshooting.copyProgress(8 * mb, -1).equals("Copying your game image… 8 MB"), "progress without one");
+            // Free space before a build: the kit's room only while it isn't unpacked.
+            check(Troubleshooting.buildSpaceShortfall(false, 1000 * mb) == null, "a build that fits");
+            check(Troubleshooting.buildSpaceShortfall(true, 450 * mb) == null, "a build with its kit unpacked already");
+            check(Troubleshooting.buildSpaceShortfall(true, -1) == null, "free space unknown");
+            String build = Troubleshooting.buildSpaceShortfall(false, 450 * mb);
+            check(build != null && build.contains("608 MB") && build.contains("450 MB free") && build.contains("Build game"), "a build that doesn't fit: " + build);
+            // Compiles at once: by the cores, the memory free and the files there are.
+            final long gb = 1L << 30;
+            check(Troubleshooting.compileWorkers(8 * gb, gb / 2, 8, 96) == 4, "8 cores, 8 GB free: four at once");
+            check(Troubleshooting.compileWorkers(3 * gb, gb / 2, 8, 96) == 1, "little memory: one");
+            check(Troubleshooting.compileWorkers(4 * gb, gb / 2, 8, 96) == 2, "some memory: two");
+            check(Troubleshooting.compileWorkers(16 * gb, gb / 2, 2, 96) == 1, "two cores: one");
+            check(Troubleshooting.compileWorkers(0, 0, 8, 96) == 1, "nothing known: one");
+            check(Troubleshooting.compileWorkers(16 * gb, gb / 2, 8, 2) == 2, "two files: two");
+            // A kept compiled file is taken only for the same source, compile and app.
+            String keptName = Troubleshooting.objectName(ascii("int f();"), List.of("clang", "-O2"), "apk:1");
+            check(keptName.matches("[0-9a-f]{64}\\.o"), "a kept file's name: " + keptName);
+            check(keptName.equals(Troubleshooting.objectName(ascii("int f();"), List.of("clang", "-O2"), "apk:1")), "the same compile, the same name");
+            check(!keptName.equals(Troubleshooting.objectName(ascii("int g();"), List.of("clang", "-O2"), "apk:1")), "another source");
+            check(!keptName.equals(Troubleshooting.objectName(ascii("int f();"), List.of("clang", "-O1"), "apk:1")), "other flags");
+            check(!keptName.equals(Troubleshooting.objectName(ascii("int f();"), List.of("clang", "-O2"), "apk:2")), "another app's kit");
+            check(!keptName.equals(Troubleshooting.objectName(ascii("int f();"), List.of("clang", "-O", "2"), "apk:1")), "arguments split differently");
+            check(Troubleshooting.compileProgress(3, 96, 0, 4).equals("Compiling the game: 3 of 96 files, 4 at a time…"), "compile progress");
+            check(Troubleshooting.compileProgress(50, 96, 40, 1).equals("Compiling the game: 50 of 96 files (40 kept from the last try)…"), "compile progress, resumed");
+            check(Troubleshooting.compileProgress(96, 96, 0, 4).equals("Compiling the game: 96 of 96 files…"), "compile progress, done");
             // Vulkan: the version as text, and the launcher's line naming what the phone has.
             check(Troubleshooting.vulkanVersion((1 << 22) | (1 << 12) | 128).equals("1.1.128"), "a Vulkan version");
             check(Troubleshooting.vulkanMissing((1 << 22) | (1 << 12)).contains("Vulkan 1.1.0; the game needs Vulkan 1.3"), "an older driver named");

@@ -4,6 +4,18 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- The sun's glare and other effects that read the picture's depth back no longer go wrong for a frame on a slow or busy computer: the game's read of such a copy waits for the renderer as long as it keeps going (a second without progress, five seconds at most), not a fixed quarter of a second after which it read stale memory. A new test, `mkdd_cpu_copy_test`, runs without a GPU.
+- mkdd.ini's `texture_lod_bias` is written and read with a decimal point whatever the system's number format (where a comma is the decimal point it was written "-0,5" and then refused), and "0,5" is taken too; values like "inf" or "0x0.4" are refused. A settings file whose lines end in CR alone (old Mac line endings) is read line by line instead of all its settings going back to their defaults.
+- Disc images: an image another program also has open (a download manager, a sync client, a copy still being made) is read on Windows instead of being reported as damaged; on Linux and macOS a pipe or device given as the disc is refused at once instead of waiting for ever; `qilin-disc dol` and `extract` leave no half-written file or folder behind after a failure; a GCZ whose last block was compressed with its padding is read; the disc check says when a folder can't be opened (closed to the player, or the drive not answering) rather than calling it moved or deleted.
+- `qilin`, `qilin-dsp` and `qilin-disc`: `--help` prints the usage and succeeds; a listing written over its own main.dol is refused; a folder that can't be made is said plainly instead of an internal error or a crash; `identify --build` without a title says so.
+- Windows: a game started without `LOCALAPPDATA` in its environment uses the profile's AppData\Local instead of stopping; the data folder's lock still held for a moment by a virus scanner after the last run is waited for, so a second copy of the game on the same folder is still noticed.
+- The game's reset (when the game resets itself through the console's OS, as it does with the memory card busy) lets a memory card write under way finish first, up to ten seconds, as the console's card library does: before, resetting during "Saving..." lost that save.
+- Android: **Back now opens the settings menu.** SDL's game view took the Back key (and the edge swipe) as a key of its own, so the earlier change never ran and Back did nothing; it is now taken before SDL (a controller's or mouse's Back is still the game's).
+- Android: copying the game image and building the game run under a foreground service with a notification showing the progress, so they go on when you switch to another app or the screen turns off (Android could end the app and lose the build); the app asks once for permission to show the notification.
+- Android: the build compiles several of the game's files at a time (up to four, as the phone's cores and free memory allow) instead of one by one, and a build that is interrupted (the app closed, the phone restarted) goes on from where it stopped: files already compiled are kept until the build finishes. Before starting, it checks there are about 600 MB free and says how much is needed if not.
+- Android: a new **Export saves** button puts the game's saves (the memory cards' `.gci` files, which Dolphin reads too, the previous saves and `mkdd.ini`) in a zip wherever you choose: the app's own storage is private and is deleted when the app is uninstalled.
+- docs/input.md describes the Android touch controls: the layout, automatic acceleration and when it applies, B and the rocket start, the Settings button and Back.
+
 - Scripts: `mkdd.sh` and the packaging and check scripts clear `CDPATH`, so with it set a relative `cd` no longer goes to a folder of that name elsewhere or prints the folder into a path (`$(cd ... && pwd)` held it twice); a new test, `mkdd_shell_syntax_test`, parses every shell script with sh and bash (bash alone for bash scripts)
 - mkdd.ini saved as UTF-16 (Notepad's "Unicode", PowerShell's Out-File) is read; before, every setting in it went back to its default.
 - mkdd.ini takes values as the menu and README show them: render_resolution = 4x, msaa = 8x, anisotropy = 16x, volume = 80%, latency = 40 ms (a wrong unit is still reported).
@@ -22,7 +34,6 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: choosing an image checks there is room for its copy first and says how much is needed; the copy shows "N of M MB" as it goes.
 - Android: the screen stays on while the game image is copied and the game is built, and a build survives the launcher's screen being re-created (rotation, font size, language): its progress and result reach the screen that is showing.
 - Android: a phone whose driver offers an older Vulkan than 1.3 is told which version it has (and that a system update may bring a newer one).
-- Android: Back opens the settings menu (with Quit the game) instead of closing the game mid-race.
 - Android (PC-built app): playing a second time no longer closes the app: the game runs in its own process, as in the APK.
 - Android: touch buttons work while another finger rests elsewhere on the screen.
 - Android: the game's reset and restoring a save reopen the game instead of leaving you on the launcher.

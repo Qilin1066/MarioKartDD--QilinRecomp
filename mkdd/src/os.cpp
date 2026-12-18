@@ -468,6 +468,11 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
         if (time_base() >= give_up) rt::fatal(&c, "OSResetSystem: a reset function never says it's ready (10 s)");
         poll_loop(c);  // what it waits for arrives as an interrupt
     }
+    // A memory card write still under way (committed when its time is up, card.cpp) is let
+    // finish, as the SDK's own card reset function (CARDInit's, which card.cpp replaces) would
+    // have it: a reset during "Saving..." lost the save. (A write takes a second or so.)
+    if (g_reset_waits_for)
+        for (const uint64_t card_give_up = time_base() + 10 * kTimerHz; g_reset_waits_for() && time_base() < card_give_up;) poll_loop(c);
     set_interrupts_enabled(false);
     call_reset_functions(c, true);
     c = saved;
@@ -738,6 +743,13 @@ struct IdleTimer {
         fine = h != nullptr;
         if (!h) h = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);  // older Windows: the 1 ms tick's
     }
+    // (thread_local: closed as its thread ends. Before, every guest thread that ended left its
+    // timers' handles behind for the rest of the run.)
+    ~IdleTimer() {
+        if (h) CloseHandle(h);
+    }
+    IdleTimer(const IdleTimer&) = delete;
+    IdleTimer& operator=(const IdleTimer&) = delete;
 };
 }  // namespace
 static void idle_sleep_for(uint64_t ns, bool on_time) {

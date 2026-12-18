@@ -13,10 +13,19 @@ image plus the build's files.
 2. Open Double Dash, tap Choose game image and pick your image: .iso, .gcm,
    .ciso, .gcz, .rvz or .wia (a .wia compressed with bzip2 must first be
    converted to .rvz in Dolphin on a PC). The app copies it and checks it.
-3. Tap Build game. The screen stays on while it builds; keep the app open.
-   If the build stops, the message says why (another disc, low memory, low
-   space); tap Build game to try again.
-4. Tap Play.
+3. Tap Build game. It needs about 600 MB of free storage (the app says
+   so first if there isn't), and compiles several files at a time on a
+   phone with the cores and memory for it. The build goes on if you switch
+   to another app; its notification shows how far it is (allow the app's
+   notifications to see it). If the build stops, the message says why
+   (another disc, low memory, low space); tap Build game to try again: it
+   goes on from where it stopped, without compiling the finished files
+   again.
+4. Tap Play. In the game, Settings (or Back) opens the settings menu, which
+   has Quit the game.
+Your saves are in the app's private storage and go with it if you uninstall
+it: tap Export saves first to keep them (a zip with the memory card's .gci
+files, which Dolphin reads too, the previous saves and your settings).
 The APK is experimental and untested on a physical device: please report
 how it goes (REPORTING RESULTS below).
 

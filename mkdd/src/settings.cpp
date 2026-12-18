@@ -148,10 +148,32 @@ const char* scaling_name(host::Scaling s) {
 }
 // In their enumerations' order.
 // A LOD bias in quarters as the file writes it: "0", "-0.5", "1.25".
+// Without the C library's locale (where a comma is the decimal point, %g wrote "-0,5" and strtod
+// stopped at the "."): always a point.
 std::string lod_text(int quarters) {
-    char text[16];
-    std::snprintf(text, sizeof text, "%g", quarters / 4.0);
-    return text;
+    static constexpr const char* kFractions[] = {"", ".25", ".5", ".75"};
+    const int whole = std::abs(quarters) / 4, part = std::abs(quarters) % 4;
+    return (quarters < 0 ? "-" : "") + std::to_string(whole) + kFractions[part];
+}
+// "-0.5", "1", "+0.25", ".75" (a comma taken for the point too, as such players write it) to
+// quarters; false for anything else, or what isn't a whole number of quarters.
+bool lod_quarters(const std::string& v, int& out) {
+    size_t at = 0;
+    const bool negative = at < v.size() && v[at] == '-';
+    if (at < v.size() && (v[at] == '-' || v[at] == '+')) ++at;
+    long long whole = 0;
+    size_t digits = 0;
+    for (; at < v.size() && v[at] >= '0' && v[at] <= '9' && whole < 1000; ++at, ++digits) whole = whole * 10 + (v[at] - '0');
+    long long fraction = 0, scale = 1;  // fraction / scale, to eighteen places at most
+    if (at < v.size() && (v[at] == '.' || v[at] == ',')) {
+        for (++at; at < v.size() && v[at] >= '0' && v[at] <= '9'; ++at, ++digits)
+            if (scale < 1'000'000'000'000'000'000LL) fraction = fraction * 10 + (v[at] - '0'), scale *= 10;
+            else if (v[at] != '0') return false;
+    }
+    if (digits == 0 || at != v.size() || whole >= 1000 || fraction * 4 % scale != 0) return false;
+    const long long q = whole * 4 + fraction * 4 / scale;
+    out = int(negative ? -q : q);
+    return true;
 }
 constexpr const char* kFrameRates[] = {"original", "display", "unlimited"};
 constexpr const char* kFsr3Modes[] = {"off", "native", "quality", "balanced", "performance"};
@@ -392,8 +414,15 @@ std::string utf8_from_utf16(const std::string& text) {
 }
 
 // Every line; a bad one stops it, or with keep_going is said and skipped (the rest still read).
-bool parse_lines(const std::string& text, Settings& out, std::vector<std::string>& errors, bool keep_going) {
+bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>& errors, bool keep_going) {
     Settings s = default_settings();
+    // Lines end with LF, CRLF, or CR alone (an editor's old Mac endings): with CR alone the whole
+    // file was one line, its first error stopping it and every setting at its default.
+    std::string text;
+    text.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i)
+        if (raw[i] != '\r') text += raw[i];
+        else if (i + 1 >= raw.size() || raw[i + 1] != '\n') text += '\n';
     std::istringstream in(text);
     std::string line, section;
     std::set<std::string> seen;
@@ -560,11 +589,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 else return fail("msaa is off, 2, 4 or 8");
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
-                char* end = nullptr;
-                const double q = std::strtod(v.c_str(), &end) * 4.0;
-                if (v.empty() || end != v.c_str() + v.size() || !(q >= -8.0 && q <= 8.0) || q != std::floor(q))
-                    return fail("texture_lod_bias is -2 to 2, in quarters (-0.5, 0, 0.25, 1)");
-                s.lod_bias = int(q);
+                int q = 0;
+                if (!lod_quarters(v, q) || q < -8 || q > 8) return fail("texture_lod_bias is -2 to 2, in quarters (-0.5, 0, 0.25, 1)");
+                s.lod_bias = q;
             } else if (name == "true_color") {
                 if (!boolean(s.true_color)) return false;
             } else if (name == "vsync") {

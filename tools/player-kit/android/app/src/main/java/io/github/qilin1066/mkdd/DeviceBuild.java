@@ -94,10 +94,15 @@ final class DeviceBuild {
         return file.isFile() && file.length() > 0;
     }
 
+    private static boolean kitUnpacked(Context context, Path kit) throws IOException {
+        Path marker = kit.resolve("apk-version");
+        return presentFile(marker) && readText(marker).equals(kitId(context)) && kitComplete(kit);
+    }
+
     private static void unpack(Context context, Path kit) throws IOException {
         Path marker = kit.resolve("apk-version");
         String version = kitId(context);
-        if (presentFile(marker) && readText(marker).equals(version) && kitComplete(kit)) return;
+        if (kitUnpacked(context, kit)) return;
         // An interrupted extraction or an APK update can leave files the new kit no longer supplies.
         clearTree(kit);
         try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(
@@ -308,8 +313,11 @@ final class DeviceBuild {
     }
 
     // The generated code compiled and linked with the runtime into libmain.so in the stage folder:
-    // the same steps for the game and for the self-test.
-    private static Path compileAndLink(Context context, Path kit, Path stage, Path generated, Consumer<String> progress)
+    // the same steps for the game and for the self-test. `kept` (the game's build; null for the
+    // self-test): a folder where each compiled file stays, named by what it was compiled from,
+    // until the build is done, so a build interrupted (the app closed, the phone restarted) goes
+    // on where it stopped instead of compiling every file again.
+    private static Path compileAndLink(Context context, Path kit, Path stage, Path generated, Path kept, Consumer<String> progress)
             throws IOException, InterruptedException {
         List<Path> sources;
         try (Stream<Path> entries = Files.list(generated)) {
@@ -320,10 +328,11 @@ final class DeviceBuild {
         String clang = tool(context, "qilin_clang").getPath();
         Path include = kit.resolve("sysroot/usr/include");
         List<String> objects = new ArrayList<>();
+        List<List<String>> compiles = new ArrayList<>();
+        List<Path[]> moves = new ArrayList<>();  // {compiled, kept}: a compile's output, kept once whole
+        int reused = 0;
         for (int i = 0; i < sources.size(); ++i) {
             Path source = sources.get(i);
-            String object = stage.resolve("chunk-" + i + ".o").toString();
-            progress.accept("Compiling " + (i + 1) + " of " + sources.size() + " files…");
             List<String> compile = new ArrayList<>(List.of(clang, "clang", "--target=" + PLATFORM,
                 "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
                 "-isystem", include.resolve("c++/v1").toString(),
@@ -331,9 +340,71 @@ final class DeviceBuild {
                 "-isystem", include.resolve(TRIPLE).toString(), "-isystem", include.toString(),
                 "-I", kit.resolve("include").toString()));
             compile.addAll(DeviceRecipe.compilerFlags());
-            compile.addAll(List.of("-c", source.toString(), "-o", object));
-            run(context, stage, "Native compilation", compile);
-            objects.add(object);
+            Path object = stage.resolve("chunk-" + i + ".o");
+            if (kept != null) {
+                Path keep = kept.resolve(Troubleshooting.objectName(Files.readAllBytes(source), compile, kitId(context)));
+                if (presentFile(keep)) {
+                    objects.add(keep.toString());
+                    ++reused;
+                    continue;
+                }
+                moves.add(new Path[] {object, keep});  // (compiled in the stage, then kept)
+                objects.add(keep.toString());
+            } else {
+                objects.add(object.toString());
+            }
+            compile.addAll(List.of("-c", source.toString(), "-o", object.toString()));
+            compiles.add(compile);
+        }
+        // Several files at once, as many as the processor's cores and the free memory allow
+        // (Troubleshooting.compileWorkers): one at a time left most of a phone's cores idle for
+        // the longest step of the build.
+        android.app.ActivityManager.MemoryInfo memory = new android.app.ActivityManager.MemoryInfo();
+        android.app.ActivityManager manager = context.getSystemService(android.app.ActivityManager.class);
+        if (manager != null) manager.getMemoryInfo(memory);
+        int workers = Troubleshooting.compileWorkers(memory.availMem, memory.threshold, Runtime.getRuntime().availableProcessors(),
+            Math.max(1, compiles.size()));
+        final int total = sources.size(), before = reused;
+        progress.accept(Troubleshooting.compileProgress(before, total, before, workers));
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(workers);
+        java.util.concurrent.atomic.AtomicInteger compiled = new java.util.concurrent.atomic.AtomicInteger(before);
+        try {
+            List<java.util.concurrent.Future<Void>> jobs = new ArrayList<>();
+            for (int i = 0; i < compiles.size(); ++i) {
+                List<String> compile = compiles.get(i);
+                Path[] move = kept != null ? moves.get(i) : null;
+                jobs.add(pool.submit(() -> {
+                    run(context, stage, "Native compilation", compile);
+                    // Kept only whole: a compile cut short leaves nothing under the kept name.
+                    if (move != null) Files.move(move[0], move[1], StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                    progress.accept(Troubleshooting.compileProgress(compiled.incrementAndGet(), total, before, workers));
+                    return null;
+                }));
+            }
+            for (java.util.concurrent.Future<Void> job : jobs) {
+                try {
+                    job.get();
+                } catch (java.util.concurrent.ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    if (cause instanceof IOException) throw (IOException) cause;
+                    if (cause instanceof InterruptedException) throw (InterruptedException) cause;
+                    if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+                    throw new IOException(cause);
+                }
+            }
+        } finally {
+            // The others stopped (run destroys its compiler when interrupted) before the stage
+            // folder they write in is removed.
+            pool.shutdownNow();
+            boolean interrupted = false;
+            for (;;) {
+                try {
+                    if (pool.awaitTermination(1, java.util.concurrent.TimeUnit.MINUTES)) break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
         }
         progress.accept("Linking the game runtime…");
         Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
@@ -380,7 +451,7 @@ final class DeviceBuild {
                     "lift", program.toString(), "-o", generated.toString()));
                 // The program has no sound microcode for qilin-dsp: its empty table stands in.
                 Files.copy(kit.resolve("selftest/dsp_no_ucode.cpp"), generated.resolve("dsp_ucode.cpp"));
-                Path output = compileAndLink(context, kit, job.stage, generated, progress);
+                Path output = compileAndLink(context, kit, job.stage, generated, null, progress);
                 if (Files.size(output) == 0) throw new IOException("The self-test linked an empty library.");
             }
         });
@@ -393,16 +464,28 @@ final class DeviceBuild {
         String input = inputId(context);
         writeText(log(context).toPath(), "Preparing the game on this device\n");
         File disc = DeviceRecipe.input(context);
+        // Room for the build first: a phone that fills up partway fails late, with a stranger error.
+        String shortfall = Troubleshooting.buildSpaceShortfall(kitUnpacked(context, kit), root.toFile().getUsableSpace());
+        if (shortfall != null) throw new IOException(shortfall);
         progress.accept("Checking your game image…");
         checkDisc(context, disc);
         progress.accept("Preparing compiler files…");
         unpack(context, kit);
+        // The compiled files an interrupted build of this same image kept (compileAndLink).
+        Path kept = root.resolve("compiled");
+        Path keptFor = root.resolve("compiled-for");
+        if (!presentFile(keptFor) || !readText(keptFor).equals(input)) {
+            clearTree(kept);
+            Files.deleteIfExists(keptFor);
+        }
+        Files.createDirectories(kept);
+        writeText(keptFor, input);
         try (BuildJob job = new BuildJob(root.resolve("job"))) {
             Path stage = job.stage;
             Path generated = Files.createDirectory(stage.resolve("generated"));
             progress.accept("Recompiling your game image…");
             DeviceRecipe.generate(context, disc, kit, stage, generated);
-            Path output = compileAndLink(context, kit, stage, generated, progress);
+            Path output = compileAndLink(context, kit, stage, generated, kept, progress);
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
@@ -412,6 +495,13 @@ final class DeviceBuild {
             Files.move(output, library(context).toPath(), StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE);
             Files.move(receipt, done, StandardCopyOption.ATOMIC_MOVE);
+        }
+        // Built: the kept files are no longer needed (they'd only take the phone's space).
+        try {
+            clearTree(kept);
+            Files.deleteIfExists(keptFor);
+        } catch (IOException e) {
+            Log.w("QilinBuild", "Cannot remove the kept compiled files", e);
         }
     }
 }

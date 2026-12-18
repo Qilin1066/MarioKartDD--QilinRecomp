@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the actual Android overlay's pointer model, and the app's troubleshooting log, on a desktop JVM."""
+"""Run the actual Android overlay's pointer model, the app's troubleshooting log and its save export, on a desktop JVM."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -20,3 +20,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/Troubleshooting.java'),
                     str(root/'tools/tests/android/TroubleshootingTest.java')],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.TroubleshootingTest'],check=True)
+    # Export saves' zip (SaveExport.java).
+    subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/SaveExport.java'),
+                    str(root/'tools/tests/android/SaveExportTest.java')],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.SaveExportTest'],check=True)

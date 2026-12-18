@@ -21,8 +21,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_LOG = 2;
-    private Button play, choose, log;
+    private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFICATIONS = 3, EXPORT_SAVES = 4;
+    private Button play, choose, log, saves;
     private TextView status;
     // A copy, build or self-test runs on its own thread and can outlast this screen (Android
     // re-creates it, or the player leaves and comes back): its state is the process's, and its
@@ -36,12 +36,14 @@ public final class LauncherActivity extends Activity {
         main.post(() -> {
             busyStatus = text;
             if (current != null && busy) current.status.setText(text);
+            if (busy) WorkService.progress(text);
         });
     }
     private static void finished(String title, String text) {
         main.post(() -> {
             busy = false;
             busyStatus = "";
+            WorkService.stop();
             if (current == null) {
                 if (title != null) pendingMessage = new String[] {title, text};
                 return;
@@ -50,10 +52,28 @@ public final class LauncherActivity extends Activity {
             if (title != null) current.message(title, text);
         });
     }
-    private static void start(String text) {
+    // A copy, build or self-test starting (main thread, from the screen the player is using): it
+    // runs under a foreground service (WorkService, its notification), so Android doesn't end the
+    // app while the player is in another one or the screen is off. Before it, a build left in the
+    // background could be lost halfway.
+    private static void start(String text, boolean longWork) {
         busy = true;
         busyStatus = text;
-        if (current != null) current.update();
+        if (current != null) {
+            current.update();
+            if (!longWork) return;  // (saving the log: a moment)
+            WorkService.start(current, text);
+            current.askForNotifications();
+        }
+    }
+    // The service's notification shows the progress only with this permission (Android 13+);
+    // the work goes on without it. Asked once a run of the app, never in the way.
+    private static boolean askedForNotifications;
+    private void askForNotifications() {
+        if (askedForNotifications || getIntent().getBooleanExtra("qilin.selftest", false)  // (CI's emulator: no dialog)
+            || checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+        askedForNotifications = true;
+        requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS);
     }
     static File discFile(Context c) {
         return DeviceBuild.importedImage(c, importDestination(c));
@@ -95,7 +115,7 @@ public final class LauncherActivity extends Activity {
         });
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
-            if (DeviceBuild.ready(this)) startActivity(new Intent(this, GameActivity.class));
+            if (DeviceBuild.ready(this)) startActivity(gameIntent());
             else buildGame();
         });
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
@@ -105,7 +125,7 @@ public final class LauncherActivity extends Activity {
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Double Dash",
             (DeviceBuild.installed(this)
-              ? "Choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; the European GM4P01 revision 0 is taken too, unchecked) and tap Build game. The app copies it, so it needs that much free space. Keep the app open during the build: the screen stays on meanwhile.\n\n"
+              ? "Choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; the European GM4P01 revision 0 is taken too, unchecked) and tap Build game. The app copies it, so it needs that much free space. The build takes a while; it goes on if you switch to another app (its notification shows how far it is), and if it is interrupted, Build game goes on from where it stopped.\n\n"
               : "Game image: choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; or the European GM4P01 revision 0, unchecked), the same one used to create this app.\n\n")
             + "Touch driving accelerates automatically. Hold B during the countdown to release the accelerator, then let go at your boost timing. B also brakes. Drift handles drifting; Item uses an item; Swap switches characters.\n\n"
             + "In game menus, steer to choose and tap Confirm; B goes back. Tap Settings in-game for the touch-operated settings menu.\n\n"
@@ -116,6 +136,12 @@ public final class LauncherActivity extends Activity {
         // game's logs, and the app's logcat. Always there, even before a build.
         log.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
             .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "double-dash-troubleshooting.txt"), EXPORT_LOG));
+        // The saves (the memory cards' .gci files, which Dolphin reads too, the previous saves and
+        // mkdd.ini) in one zip kept where the player likes: the app's own folder goes with the app
+        // when it is uninstalled (SaveExport).
+        saves = new Button(this); saves.setText("Export saves"); saves.setAllCaps(false); view.addView(saves);
+        saves.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
+            .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "double-dash-saves.zip"), EXPORT_SAVES));
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         update();
@@ -125,7 +151,7 @@ public final class LauncherActivity extends Activity {
     }
     private void selfTest() {
         if (busy) return;
-        start("Self-test…");
+        start("Self-test…", true);
         Context app = getApplicationContext();
         new Thread(() -> {
             String result;
@@ -140,7 +166,7 @@ public final class LauncherActivity extends Activity {
                     java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
             } catch (java.io.IOException ignored) {}
             String shown = result.trim();
-            main.post(() -> { busy = false; if (current != null) { current.update(); current.status.setText(shown); } });
+            main.post(() -> { busy = false; WorkService.stop(); if (current != null) { current.update(); current.status.setText(shown); } });
         }, "self-test").start();
     }
     private void update() {
@@ -148,7 +174,7 @@ public final class LauncherActivity extends Activity {
         // app's work, and Android may close it in the background, losing the build.
         if (busy) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        choose.setEnabled(!busy); log.setEnabled(!busy);
+        choose.setEnabled(!busy); log.setEnabled(!busy); saves.setEnabled(!busy);
         if (busy) { play.setEnabled(false); status.setText(busyStatus); return; }
         boolean supported = hasVulkan13();
         boolean imported = discFile(this).isFile();
@@ -161,7 +187,7 @@ public final class LauncherActivity extends Activity {
     }
     private void buildGame() {
         if (busy) return;
-        start("Starting the build…");
+        start("Starting the build…", true);
         Context app = getApplicationContext();
         new Thread(() -> {
             try {
@@ -174,6 +200,14 @@ public final class LauncherActivity extends Activity {
             }
         }, "device-build").start();
     }
+    // The game, told whether to show the touch controls: the game runs in a process of its own
+    // (:game), which read "Use touch controls" from its own copy of the preferences file, and a
+    // change made just before Play (written to the file in the background, apply()) could reach it
+    // too late, the game starting with the old setting.
+    private Intent gameIntent() {
+        return new Intent(this, GameActivity.class)
+            .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", true));
+    }
     // The game's reset (or a save restore) ends the game's process after writing this file
     // (mkdd/src/restart.cpp): the game is opened again rather than leaving the player here.
     static File restartMarker(Context c) { return new File(c.getFilesDir(), "restart-game"); }
@@ -183,7 +217,7 @@ public final class LauncherActivity extends Activity {
         File restart = restartMarker(this);
         if (restart.isFile() && restart.delete() && !busy && hasVulkan13() && discFile(this).isFile() && DeviceBuild.ready(this)) {
             AppLog.event(this, "the game reset itself: opening it again");
-            startActivity(new Intent(this, GameActivity.class));
+            startActivity(gameIntent());
             return;
         }
         update();
@@ -213,9 +247,10 @@ public final class LauncherActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
-        if (busy || (request != IMPORT && request != EXPORT_LOG)) return;
+        if (busy || (request != IMPORT && request != EXPORT_LOG && request != EXPORT_SAVES)) return;
         Uri uri = data.getData();
-        start(request == IMPORT ? "Copying your game image…" : "Saving the troubleshooting log…");
+        start(request == IMPORT ? "Copying your game image…" : request == EXPORT_SAVES ? "Exporting your saves…" : "Saving the troubleshooting log…",
+            request == IMPORT);
         Context app = getApplicationContext();
         new Thread(() -> {
             try {
@@ -246,6 +281,16 @@ public final class LauncherActivity extends Activity {
                         }
                     });
                     AppLog.event(app, "a game image was copied (" + size + " bytes)");
+                } else if (request == EXPORT_SAVES) {
+                    int files;
+                    try (OutputStream out = app.getContentResolver().openOutputStream(uri)) {
+                        if (out == null) throw new java.io.IOException("Cannot write the saves' file.");
+                        files = SaveExport.write(new File(app.getFilesDir(), "qilin/mkdd"), "qilin/mkdd/", out);
+                    }
+                    AppLog.event(app, "saves exported (" + files + " files)");
+                    finished(files == 0 ? "No saves yet" : "Saves exported",
+                        files == 0 ? "The game hasn't saved anything yet: play it first." : files + " files saved in the zip: the memory cards (.gci, which Dolphin reads too), previous saves and settings.");
+                    return;
                 } else {
                     try (OutputStream out = app.getContentResolver().openOutputStream(uri)) {
                         if (out == null) throw new java.io.IOException("Cannot write the log.");
@@ -254,8 +299,10 @@ public final class LauncherActivity extends Activity {
                 }
                 finished(null, null);
             } catch (Exception e) {
-                AppLog.event(app, (request == IMPORT ? "the image copy failed: " : "saving the log failed: ") + Troubleshooting.describe(e));
-                finished(request == IMPORT ? "Could not copy the game image" : "Could not save the troubleshooting log", Troubleshooting.errorText(e));
+                AppLog.event(app, (request == IMPORT ? "the image copy failed: " : request == EXPORT_SAVES ? "exporting saves failed: " : "saving the log failed: ")
+                    + Troubleshooting.describe(e));
+                finished(request == IMPORT ? "Could not copy the game image" : request == EXPORT_SAVES ? "Could not export the saves" : "Could not save the troubleshooting log",
+                    Troubleshooting.errorText(e));
             }
         }, "disc-copy").start();
     }

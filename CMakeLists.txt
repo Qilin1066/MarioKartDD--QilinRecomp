@@ -421,6 +421,9 @@ if(QILIN_HOST)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
     # ... and from QILIN_SAVE_DIR, as the player kit's launcher names it.
     add_test(NAME qilin_paths_launcher_test COMMAND qilin_paths_test launcher)
+    if(WIN32)  # without LOCALAPPDATA: USERPROFILE's AppData\Local
+        add_test(NAME qilin_paths_profile_test COMMAND qilin_paths_test --profile)
+    endif()
 
     # One copy of the game to a data folder (paths.hpp's lock).
     add_executable(qilin_folder_lock_test host/tests/folder_lock_test.cpp)
@@ -468,6 +471,9 @@ if(QILIN_HOST)
     # The pixel engine's token and draw-done interrupts, one per acknowledgement (no GPU needed).
     add_test(NAME mkdd_pe_test COMMAND mkdd_render_test --pe)
     set_tests_properties(mkdd_pe_test PROPERTIES TIMEOUT 60)
+    # The game's read of a copy for the CPU waits for a slow renderer, not a fixed quarter second (no GPU needed).
+    add_test(NAME mkdd_cpu_copy_test COMMAND mkdd_render_test --cpu-copy-test)
+    set_tests_properties(mkdd_cpu_copy_test PROPERTIES TIMEOUT 60)
     add_test(NAME mkdd_pack_test COMMAND mkdd_render_test --pack-test)  # (texture packs: names, PNG files, dumps, replacements; no GPU)
     set_tests_properties(mkdd_pack_test PROPERTIES TIMEOUT 60)
     # More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer
@@ -582,7 +588,7 @@ set_tests_properties(mkdd_threads_test_shutdown PROPERTIES TIMEOUT 300 ENVIRONME
                      PASS_REGULAR_EXPRESSION "the game chose the console's menu: closing" FAIL_REGULAR_EXPRESSION "FAIL")
 add_test(NAME mkdd_threads_test_restart COMMAND mkdd_threads_test)
 set_tests_properties(mkdd_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
-                     PASS_REGULAR_EXPRESSION "OSResetSystem started the program again(.|\n)*all passed")
+                     PASS_REGULAR_EXPRESSION "OSResetSystem started the program again(.|\n)*all passed" FAIL_REGULAR_EXPRESSION "FAIL")
 # The guest's clock: pauses and host stops (sleep, a debugger) left out of the time base.
 add_executable(mkdd_guest_clock_test mkdd/tests/guest_clock_test.cpp)
 target_include_directories(mkdd_guest_clock_test PRIVATE mkdd/src)
@@ -730,6 +736,7 @@ endfunction()
 if(WIN32 AND (MSVC OR QILIN_WINDOWS_RESOURCES))  # the manifest at work: paths in any script through the narrow APIs
     add_executable(mkdd_utf8_paths_test mkdd/tests/utf8_paths_test.cpp)
     target_link_libraries(mkdd_utf8_paths_test PRIVATE qilin_warnings)
+    target_include_directories(mkdd_utf8_paths_test PRIVATE runtime/include)  # (qilin/path.hpp)
     mkdd_manifest(mkdd_utf8_paths_test)
     add_test(NAME mkdd_utf8_paths_test COMMAND mkdd_utf8_paths_test)
 endif()

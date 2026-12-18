@@ -2,11 +2,13 @@
 // the same, edits are read, and mistakes are reported with their line.
 #include <array>
 #include <chrono>
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -14,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "settings.hpp"
@@ -29,6 +32,7 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++g_failures;
 }
+void check(bool ok, const std::string& what) { check(ok, what.c_str()); }
 
 bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
     if ( a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
@@ -442,8 +446,23 @@ int main() {
                   mkdd::settings_text(s).find("\ntexture_lod_bias = -0.75\n") != std::string::npos,
               "texture_lod_bias reads in quarters, and reads back as written");
         check(mkdd::parse_settings("[display]\ntexture_lod_bias = 2\n", s, e) && s.lod_bias == 8, "a whole number of levels");
-        for (const char* bad : {"0.3", "2.25", "-3", "x", "nan", ""})
-            check(error_has(std::string("[display]\ntexture_lod_bias = ") + bad + "\n", "in quarters"), "a LOD bias out of range or between quarters");
+        for (const char* bad : {"0.3", "2.25", "-3", "x", "nan", "", "inf", "0x0.4", "1e0", "-", ".", "0.5.5", "1 2", "0.250000000000000000001"})
+            check(error_has(std::string("[display]\ntexture_lod_bias = ") + bad + "\n", "in quarters"), std::string("a LOD bias out of range, between quarters or not a decimal: ") + bad);
+        for (const auto& [given, quarters] : std::initializer_list<std::pair<const char*, int>>{
+                 {"+0.25", 1}, {".75", 3}, {"-1.50", -6}, {"0,5", 2}, {"-0", 0}, {"2.000", 8}, {"-2", -8}})
+            check(mkdd::parse_settings(std::string("[display]\ntexture_lod_bias = ") + given + "\n", s, e) && s.lod_bias == quarters,
+                  std::string("texture_lod_bias = ") + given);
+        // In a locale whose decimal point is a comma (the C library's, set by a library or a
+        // launcher), the file is still written and read with a point.
+        for (const char* name : {"de_DE.UTF-8", "de_DE.utf8", "German_Germany.1252", "fr_FR.UTF-8"}) {
+            if (!std::setlocale(LC_NUMERIC, name)) continue;
+            s = d, s.lod_bias = -3;
+            check(mkdd::settings_text(s).find("\ntexture_lod_bias = -0.75\n") != std::string::npos &&
+                      mkdd::parse_settings(mkdd::settings_text(s), back, e) && back.lod_bias == -3,
+                  std::string("texture_lod_bias written and read with a point in locale ") + name);
+            std::setlocale(LC_NUMERIC, "C");
+            break;
+        }
     }
     check(error_has("[console]\nlanguage = dutch\n", "language is english, german"), "a language no release of the game has");
     {
@@ -689,6 +708,13 @@ int main() {
         std::filesystem::remove_all(dir);
     }
     {
+        // Lines ended by CR alone (old Mac endings) or a mix: each its own line, numbered as such.
+        mkdd::Settings cr;
+        std::string cr_error;
+        check(mkdd::parse_settings("[display]\rvsync = false\r\n[sound]\rvolume = 40\r", cr, cr_error) && !cr.vsync && cr.volume == 40,
+              "a settings file with CR line endings reads");
+        check(error_of("[display]\rvsync = false\rvsync = maybe\r").find("line 3") != std::string::npos,
+              "... and its errors name the line: " + error_of("[display]\rvsync = false\rvsync = maybe\r"));
         // A file saved as UTF-16 (Notepad's "Unicode", PowerShell 5's Out-File) reads as the same text in UTF-8.
         const std::string text = "[display]\nvsync = false\ngpu = \xC3\x89" "cran \xF0\x9F\x8E\xAE\n[sound]\nvolume = 40\n";
         const auto utf16 = [&](bool little) {

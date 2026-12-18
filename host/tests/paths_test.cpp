@@ -22,6 +22,23 @@
 // it; without, MKDD_SAVE_DIR's, which wins over QILIN_SAVE_DIR when both are set.
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
+#if defined(_WIN32)
+    // --profile: an environment without LOCALAPPDATA (a program that starts the game with one of its
+    // own): the profile's AppData\Local, from USERPROFILE, rather than stopping at once.
+    if (argc > 1 && std::string(argv[1]) == "--profile") {
+        fs::path profile = fs::temp_directory_path() / u8"qilin-profile-プロファイル-";
+        profile += std::to_string(std::random_device{}());
+        if (_wputenv_s(L"MKDD_SAVE_DIR", L"") != 0 || _wputenv_s(L"QILIN_SAVE_DIR", L"") != 0 ||
+            _wputenv_s(L"LOCALAPPDATA", L"") != 0 || _wputenv_s(L"USERPROFILE", profile.c_str()) != 0)
+            return 2;
+        const fs::path got = qilin::host::user_folder();
+        const bool ok = got == profile / "AppData" / "Local" / "qilin" / "mkdd" && fs::is_directory(got);
+        std::printf("%s the data folder is USERPROFILE's AppData\\Local without LOCALAPPDATA\n", ok ? "ok" : "FAIL");
+        std::error_code ec;
+        fs::remove_all(profile, ec);
+        return ok ? 0 : 1;
+    }
+#endif
     const bool launcher = argc > 1 && std::string(argv[1]) == "launcher";
     fs::path want = fs::temp_directory_path() / u8"qilin-paths-データ-Ærøskøbing-";
     want += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());

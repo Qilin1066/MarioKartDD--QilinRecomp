@@ -168,6 +168,53 @@ final class Troubleshooting {
             + megabytes(free) + " MB free. Free some space, then choose the image again.";
     }
 
+    // The room a build takes in the app's own storage: the compiler kit unpacked (146 MB from
+    // device-kit.zip, measured) when it isn't already, and the job (the game's recompiled source,
+    // about 60 MB; its compiled files, kept until the build ends so an interrupted build goes on
+    // where it stopped; the linked game), with room to spare. Null when `free` has it (or is
+    // unknown, negative), else the message that says what is needed.
+    static final long BUILD_KIT = 160L * 1024 * 1024, BUILD_JOB = 448L * 1024 * 1024;
+    static String buildSpaceShortfall(boolean kitUnpacked, long free) {
+        long needed = BUILD_JOB + (kitUnpacked ? 0 : BUILD_KIT);
+        if (free < 0 || needed <= free) return null;
+        return "Building the game needs about " + megabytes(needed) + " MB of free storage; this phone has "
+            + megabytes(free) + " MB free. Free some space, then tap Build game again.";
+    }
+
+    // How many of the game's files the device build compiles at once: half the cores (the rest for
+    // the system), at most four, and only as many as fit in the memory free above the system's
+    // low-memory line with 512 MB to spare, 1.2 GB each; at least one, at most the files there are.
+    static int compileWorkers(long availableMemory, long lowMemoryLine, int cores, int files) {
+        long perCompile = 1200L << 20;
+        long byMemory = (availableMemory - lowMemoryLine - (512L << 20)) / perCompile;
+        long workers = Math.min(Math.min(byMemory, cores / 2), Math.min(4, files));
+        return (int) Math.max(1, workers);
+    }
+
+    // The name a compiled file is kept under by an interrupted build (DeviceBuild.compileAndLink):
+    // SHA-256 of its source, how it is compiled and the app that compiled it (another APK's kit,
+    // another name), so only the same compile of the same source is ever taken from it.
+    static String objectName(byte[] source, List<String> compile, String kit) {
+        try {
+            java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
+            sha.update(source);
+            sha.update((String.join("\0", compile) + "\0" + kit).getBytes(StandardCharsets.UTF_8));
+            StringBuilder name = new StringBuilder();
+            for (byte b : sha.digest()) name.append(String.format(Locale.ROOT, "%02x", b));
+            return name.append(".o").toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);  // (every Java has SHA-256)
+        }
+    }
+
+    // The build's progress line while compiling: `reused` of them compiled by a build that was
+    // interrupted (kept, not compiled again).
+    static String compileProgress(int done, int files, int reused, int workers) {
+        String text = "Compiling the game: " + done + " of " + files + " files";
+        if (reused > 0) text += " (" + reused + " kept from the last try)";
+        return text + (done < files && workers > 1 ? ", " + workers + " at a time…" : "…");
+    }
+
     static long megabytes(long bytes) { return (bytes + 1024 * 1024 - 1) / (1024 * 1024); }
 
     // The copy's progress line: with the whole size when the picker said it.

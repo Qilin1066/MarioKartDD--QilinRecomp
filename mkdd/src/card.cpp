@@ -834,6 +834,8 @@ uint32_t info_slot(uint32_t info) { return std::min(rt::peek32(info + kInfoChan)
 // ---- the API
 void CARDInit(Cpu&) {
     configure_card_pull(std::getenv("MKDD_CARD_PULL_AT"));
+    // A reset waits for a card call under way (os.hpp).
+    set_reset_waits_for([] { return std::any_of(g_cards.begin(), g_cards.end(), [](const Card& k) { return k.busy; }); });
     std::error_code ec;
     fs::create_directories(card_folder(0), ec);
     if (ec) rt::fatal(nullptr, "can't create the memory card's folder %s: %s", qilin::utf8_path(card_folder(0)).c_str(), ec.message().c_str());
