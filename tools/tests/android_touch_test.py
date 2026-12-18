@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the actual Android overlay's pointer model on a desktop JVM."""
+"""Run the actual Android overlay's pointer model, and the app's troubleshooting log, on a desktop JVM."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -15,3 +15,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/TouchLayout.java'),
                     str(root/'tools/tests/android/TouchLayoutTest.java')],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.TouchLayoutTest'],check=True)
+    # The troubleshooting log's plain-Java part (AppLog.java is its Android side).
+    subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/Troubleshooting.java'),
+                    str(root/'tools/tests/android/TroubleshootingTest.java')],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.TroubleshootingTest'],check=True)

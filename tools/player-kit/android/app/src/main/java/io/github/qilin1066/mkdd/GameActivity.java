@@ -32,9 +32,20 @@ public final class GameActivity extends SDLActivity {
             handler.postDelayed(this,33);
         }
     };
+    // SDL's activity runs the game once per process: created again in the same process (Android
+    // re-creating the screen), SDL ends the process at once (SDLActivity.onCreate), which looks
+    // like the app not opening. The manifest's configChanges keep that rare; this says when.
+    private static boolean created;
     @Override protected void onCreate(Bundle state) {
+        AppLog.catchErrors(this);
+        if (created) AppLog.event(this, "the game's screen was created again in the same process: SDL closes the app (open it again)");
+        else AppLog.event(this, "the game starts: " + LauncherActivity.discFile(this).getAbsolutePath());
+        created = true;
         super.onCreate(state);
-        if (mLayout == null) return;
+        if (mLayout == null) {
+            AppLog.event(this, "SDL couldn't start the game (its library didn't load, or the screen was re-created)");
+            return;
+        }
         boolean enabled = getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", true);
         nativeConfigure(enabled);
         controls = new TouchControls(this, enabled);
@@ -65,6 +76,7 @@ public final class GameActivity extends SDLActivity {
         super.onPause();
     }
     @Override protected void onDestroy() {
+        AppLog.event(this, isFinishing() ? "the game closes" : "Android closes the game's screen (not finishing)");
         super.onDestroy();
         if (isFinishing() && DeviceBuild.installed(this)) android.os.Process.killProcess(android.os.Process.myPid());
     }

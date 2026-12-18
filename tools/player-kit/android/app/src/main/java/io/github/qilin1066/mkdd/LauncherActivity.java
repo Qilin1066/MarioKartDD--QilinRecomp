@@ -13,7 +13,6 @@ import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -36,6 +35,7 @@ public final class LauncherActivity extends Activity {
         return false;
     }
     @Override public void onCreate(Bundle state) {
+        AppLog.catchErrors(this);
         super.onCreate(state);
         LinearLayout view = new LinearLayout(this);
         view.setOrientation(LinearLayout.VERTICAL);
@@ -78,11 +78,10 @@ public final class LauncherActivity extends Activity {
             + "Switch off touch controls to use a controller. Settings stays available either way.\n\n"
             + "Reset and restoring a save close the app. Open it again to restart. Device testing is still needed."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
-        log.setOnClickListener(v -> {
-            if (!logFile().isFile()) { message("No log yet", "Build or start the game first."); return; }
-            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
-                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile().getName()), EXPORT_LOG);
-        });
+        // Everything in one file (AppLog.save): this phone, the app's events, the build's and the
+        // game's logs, and the app's logcat. Always there, even before a build.
+        log.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+            .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "double-dash-troubleshooting.txt"), EXPORT_LOG));
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         update();
@@ -108,11 +107,6 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> { copying = false; update(); status.setText(shown); });
         }, "self-test").start();
     }
-    private File logFile() {
-        File game = new File(getFilesDir(), "qilin/mkdd/mkdd.log");
-        return !DeviceBuild.installed(this) || game.isFile() && DeviceBuild.ready(this)
-            ? game : DeviceBuild.log(this);
-    }
     private void update() {
         choose.setEnabled(!copying); log.setEnabled(!copying);
         if (copying) { play.setEnabled(false); return; }
@@ -133,6 +127,7 @@ public final class LauncherActivity extends Activity {
                 DeviceBuild.build(this, value -> runOnUiThread(() -> status.setText(value)));
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
+                AppLog.event(this, "the build failed: " + Troubleshooting.describe(e));
                 runOnUiThread(() -> {
                     copying = false;
                     update();
@@ -142,6 +137,9 @@ public final class LauncherActivity extends Activity {
         }, "device-build").start();
     }
     private void message(String title, String text) {
+        // A build or copy can end after Android has closed this screen (the app left during a long
+        // build): a dialog on a closed screen would crash the app.
+        if (isFinishing() || isDestroyed()) return;
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -171,15 +169,14 @@ public final class LauncherActivity extends Activity {
                         if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
                     });
                 } else if (request == EXPORT_LOG) {
-                    try (InputStream in = new FileInputStream(logFile());
-                         OutputStream out = getContentResolver().openOutputStream(uri)) {
+                    try (OutputStream out = getContentResolver().openOutputStream(uri)) {
                         if (out == null) throw new java.io.IOException("Cannot write the log.");
-                        byte[] buffer = new byte[65536]; int n;
-                        while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                        AppLog.save(this, out);
                     }
                 }
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
+                AppLog.event(this, (request == IMPORT ? "the image copy failed: " : "saving the log failed: ") + Troubleshooting.describe(e));
                 runOnUiThread(() -> { copying = false; update(); message("Could not complete the copy", e.toString()); });
             }
         }, "disc-copy").start();
