@@ -109,6 +109,10 @@ uint32_t g_dma_rate = 32000;
 // AI.
 uint32_t g_ai_control = 0, g_ai_volume = 0, g_ai_counter = 0, g_ai_timing = 0;
 uint64_t g_ai_counter_t0 = 0;
+// When the game last read the running sample counter (time base; 0: not lately). While it reads it
+// (a loop waiting for its next step), that step is a timer deadline (deadline below).
+uint64_t g_ai_counter_read = 0;
+constexpr uint64_t kAiCounterWatch = kTimerHz / 10000;  // 100 us: longer than a step, at 32 kHz 31 us
 
 // Lateness, to tell a busy host from a fault of ours (time-base ticks; the worst since last asked):
 // the longest stretch without the timers being polled at all (the game's thread not running, or
@@ -496,9 +500,22 @@ void poll() {
     if (!g_dma_blocks) rt::fatal(nullptr, "the audio DMA reloaded a buffer of 0 blocks");
     raise_flag(kAid);
 }
+uint64_t ai_counter_next_step();
 uint64_t deadline() {
     uint64_t t = UINT64_MAX;
     if (dma_on()) t = dma_end();
+    // The sample counter's next step, while the game polls the running counter. The SDK's AI
+    // initialisation (__AI_SRC_INIT, in AIInit and AISetDSPSampleRate, interrupts off) times one
+    // step after a rate change with OSGetTime and tries again until it took 20.8 us at 48 kHz (or
+    // 31.25 at 32 kHz), to within a few microseconds. Its wait for the step is a poll loop, which
+    // sleeps until the next deadline (a millisecond at most): with the step no deadline, the
+    // measurement came out right only when another timer happened to fall due within it, and on
+    // a busy PC the game stood still after the Nintendo logo for half a minute (on a phone,
+    // with coarser wake-ups, longer). As a deadline, the loop wakes at the step itself.
+    if (g_ai_counter_read && (g_ai_control & 1)) {
+        if (time_base() - g_ai_counter_read <= kAiCounterWatch) t = std::min(t, ai_counter_next_step());
+        else g_ai_counter_read = 0;
+    }
     return t;
 }
 
@@ -607,6 +624,14 @@ uint32_t ai_counter() {
     }
     return n;
 }
+// When the running counter steps next (time base): the first tick after its current count's.
+uint64_t ai_counter_next_step() {
+    const uint64_t ticks = time_base() - g_ai_counter_t0;
+    const unsigned rate = ai_stream_rate();
+    const uint64_t frames = ticks / kTimerHz * rate + ticks % kTimerHz * rate / kTimerHz + 1;
+    // The fewest ticks that count `frames` (ai_counter's sum, solved; no product overflows).
+    return g_ai_counter_t0 + frames / rate * kTimerHz + (frames % rate * kTimerHz + rate - 1) / rate;
+}
 void ai_counter_restart(uint32_t value) {
     g_ai_counter = value;
     g_ai_counter_t0 = time_base();
@@ -616,7 +641,9 @@ uint32_t ai_read(Cpu& c, uint32_t a, unsigned size) {
     switch (a & 0x1F) {
         case 0x00: return g_ai_control;
         case 0x04: return g_ai_volume;
-        case 0x08: return ai_counter();
+        case 0x08:
+            if (g_ai_control & 1) g_ai_counter_read = std::max<uint64_t>(1, time_base());  // (deadline: its next step)
+            return ai_counter();
         case 0x0C: return g_ai_timing;
         default: rt::fatal(&c, "load from AI register %08X: not handled", a);
     }
