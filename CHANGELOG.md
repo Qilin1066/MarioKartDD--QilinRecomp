@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-18
+
 - The sun's glare and other effects that read the picture's depth back no longer go wrong for a frame on a slow or busy computer: the game's read of such a copy waits for the renderer as long as it keeps going (a second without progress, five seconds at most), not a fixed quarter of a second after which it read stale memory. A new test, `mkdd_cpu_copy_test`, runs without a GPU.
 - mkdd.ini's `texture_lod_bias` is written and read with a decimal point whatever the system's number format (where a comma is the decimal point it was written "-0,5" and then refused), and "0,5" is taken too; values like "inf" or "0x0.4" are refused. A settings file whose lines end in CR alone (old Mac line endings) is read line by line instead of all its settings going back to their defaults.
 - Disc images: an image another program also has open (a download manager, a sync client, a copy still being made) is read on Windows instead of being reported as damaged; on Linux and macOS a pipe or device given as the disc is refused at once instead of waiting for ever; `qilin-disc dol` and `extract` leave no half-written file or folder behind after a failure; a GCZ whose last block was compressed with its padding is read; the disc check says when a folder can't be opened (closed to the player, or the drive not answering) rather than calling it moved or deleted.
