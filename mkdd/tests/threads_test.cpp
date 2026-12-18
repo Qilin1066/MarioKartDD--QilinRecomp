@@ -859,6 +859,15 @@ int main(int argc, char** argv) {
 #else
             setenv("THREADS_TEST_LEAVE", "restarted", 1);
 #endif
+            // A memory card write under way (card.cpp's busy card) for 300 ms of the game's time:
+            // the reset lets it finish before restarting (it cut the save short).
+            static uint64_t card_done_at = 0;
+            card_done_at = mkdd::time_base() + mkdd::kTimerHz * 3 / 10;
+            mkdd::set_reset_waits_for([] {
+                if (mkdd::time_base() < card_done_at) return true;
+                std::printf("ok   the reset waited for the memory card's write\n");
+                return false;
+            });
             os(c, kResetSystem, 0, 0, 0);
         }
         if (std::strcmp(mode, "restarted") == 0) std::printf("ok   OSResetSystem started the program again\n");

@@ -118,6 +118,12 @@ void poll_loop(qilin::rt::Cpu& c);
 // For the watchdog's report of a game that stands still (any thread): the next poll loop that
 // runs with interrupts off (where the retrace's own report can't come) logs the guest's threads.
 void request_masked_poll_report();
+// What a reset (OSResetSystem) lets finish first, up to 10 s of the game's time: the memory
+// card's call under way (card.cpp: a write is committed when its time is up), as the SDK's own
+// card reset function has it. Null: nothing.
+// (Inline: card.cpp is linked without os.cpp in its test, os.cpp without card.cpp in its own.)
+inline bool (*g_reset_waits_for)() = nullptr;
+inline void set_reset_waits_for(bool (*busy)()) { g_reset_waits_for = busy; }
 // The back edge of any other lifted loop, when rt::g_poll_due is set
 // (rt::set_poll): a safe point like the others, so a loop that calls nothing
 // (a file being decompressed, a movie frame decoded) can't hold the sound's
