@@ -37,6 +37,11 @@ A port follows the SDK's states, which is how controllers come and go:
 `SIProbe` says what a port holds: a standard controller (0x09000000) or no
 response (0x08).
 
+## Touch controls (Android)
+
+**Start**, at the bottom center of the touch layout, sends the GameCube Start
+button at the title screen and pauses or resumes a race.
+
 ## The steering wheel
 
 The SDK's Logitech wheel library is linked in, and JUTGamePad opens a wheel

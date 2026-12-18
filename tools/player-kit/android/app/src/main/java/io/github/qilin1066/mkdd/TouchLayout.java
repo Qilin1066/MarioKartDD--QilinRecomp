@@ -40,7 +40,8 @@ final class TouchLayout {
             new Button("Drift", 0x20, mainX, mainY, driftRadius),
             new Button("Item", 0x400, sideX, mainY-spacing*.5f, secondaryRadius),
             new Button("Swap", 0x10, sideX, mainY+spacing*.5f, secondaryRadius),
-            new Button("B", 0x200, mainX, mainY-spacing, secondaryRadius)
+            new Button("B", 0x200, mainX, mainY-spacing, secondaryRadius),
+            new Button("Start", 0x1000, left+w/2, edge-48*scale, 29*scale)
         };
     }
     void mode(boolean enabled, boolean menu) {
