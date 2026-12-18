@@ -99,6 +99,7 @@ jobs:
         run: |
           sudo apt-get install -y glslang-tools
           python3 tools/build_shaders.py --check
+          python3 tools/tests/shader_build_test.py
 
   # Every test with AddressSanitizer (and LeakSanitizer) and UndefinedBehaviorSanitizer: GCC 14,
   # the first report fails the run. Graphical tests draw with Mesa's lavapipe under Xvfb, as the
