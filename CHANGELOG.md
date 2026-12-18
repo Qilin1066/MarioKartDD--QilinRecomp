@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-18
+
 - Add **Start** to Android touch controls for the title screen and race pause menu.
 
 - Fix the game standing still on the Nintendo logo: the console's audio initialisation (during the logo) times one step of the audio interface's sample counter and tries again until it is right, and its wait woke only at the next of the game's other deadlines, so it came out right by chance. On a busy PC that took half a minute (31 s measured with every core busy; none now), and on a phone, whose wake-ups are coarser, it could last indefinitely (issue #7). While the game reads the counter, its next step is now a deadline the wait wakes at.
