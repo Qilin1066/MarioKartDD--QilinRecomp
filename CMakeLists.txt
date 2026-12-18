@@ -1060,6 +1060,12 @@ if(QILIN_POWERSHELL)
     add_test(NAME mkdd_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
              -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
 endif()
+# The shell scripts (the build script, the packaging and checks) parsed by sh and bash: bash once
+# failed to parse a quote inside ${...} that sh took (Simpsons Road Rage's build script).
+if(Python3_Interpreter_FOUND)
+    add_test(NAME mkdd_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
+    set_tests_properties(mkdd_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 
 

@@ -11,6 +11,7 @@
 # build-game/_deps; or pass the folder as the second argument), it also
 # checks that every hand-written game and host file compiles for Windows.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 cd "$(dirname "$0")/../.."
 out=${1:-build-windows-check}
 mkdir -p "$out"

@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Scripts: `mkdd.sh` and the packaging and check scripts clear `CDPATH`, so with it set a relative `cd` no longer goes to a folder of that name elsewhere or prints the folder into a path (`$(cd ... && pwd)` held it twice); a new test, `mkdd_shell_syntax_test`, parses every shell script with sh and bash (bash alone for bash scripts)
 - mkdd.ini saved as UTF-16 (Notepad's "Unicode", PowerShell's Out-File) is read; before, every setting in it went back to its default.
 - mkdd.ini takes values as the menu and README show them: render_resolution = 4x, msaa = 8x, anisotropy = 16x, volume = 80%, latency = 40 ms (a wrong unit is still reported).
 - Previous saves (settings menu) names the game's save and time trial ghosts plainly ("Card A: MarioKart Double Dash!!", "Time trial ghost"), not by their encoded file names.
