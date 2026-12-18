@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Fix the game standing still on the Nintendo logo: the console's audio initialisation (during the logo) times one step of the audio interface's sample counter and tries again until it is right, and its wait woke only at the next of the game's other deadlines, so it came out right by chance. On a busy PC that took half a minute (31 s measured with every core busy; none now), and on a phone, whose wake-ups are coarser, it could last indefinitely (issue #7). While the game reads the counter, its next step is now a deadline the wait wakes at.
+
 ## [0.8.0] - 2026-12-17
 
 - Tests no longer fail only because other builds are loading the computer: the guest clock's four-reader test waits with atomic wait/notify instead of spinning with yields (10 to 80 s under load, past its 30 s limit; now about 1 s); the thread model's safe-point checks loop until the alarm's thread has run (up to 30 s) instead of a fixed 100 ms; the periodic-backlog check bounds the next firing by times read before and after it instead of one read late; the thread tests' limit is 300 s (0.3 s idle, 107 s measured with every core busy).

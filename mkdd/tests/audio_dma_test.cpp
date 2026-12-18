@@ -89,6 +89,25 @@ int main(int argc, char**) {
     now += long_seconds * mkdd::kTimerHz;
     check(counter() == static_cast<uint32_t>(long_seconds * 48000), "the AI sample counter tracks long runs modulo 32 bits");
 
+    // A loop polling the running counter (the SDK's AI initialisation, timing one step after a rate
+    // change) wakes at its next step: while it is read, that step is a deadline.
+    now += ms(1);  // (the reads above are past)
+    ai_write(0x63);
+    check(next_deadline() == UINT64_MAX, "a counter nobody reads sets no deadline");
+    const uint64_t reset_at = now;
+    check(counter() == 0 && next_deadline() == reset_at + 844, "a read counter's next step at 48 kHz (20.8 us) is a deadline");
+    now = next_deadline();
+    check(counter() == 1, "the counter has stepped at that deadline");
+    check(next_deadline() == reset_at + 1688, "and the step after it is the next");
+    ai_write(0x41);  // the stream at 32 kHz, the count kept
+    const uint64_t changed_at = now;
+    check(counter() == 1 && next_deadline() == changed_at + 1266, "after a rate change, the step at 32 kHz (31.25 us)");
+    now += ms(1);
+    check(next_deadline() == UINT64_MAX, "no deadline once the counter isn't being read");
+    ai_write(0x40);  // stopped
+    (void)counter();
+    check(next_deadline() == UINT64_MAX, "a stopped counter's reads set none");
+
     mkdd::dsp::trace::take_lateness();
     ai_write(0x40);
     write(0x36, 0x8000 | 20);
