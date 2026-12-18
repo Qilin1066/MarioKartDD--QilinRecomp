@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- mkdd.ini saved as UTF-16 (Notepad's "Unicode", PowerShell's Out-File) is read; before, every setting in it went back to its default.
+- mkdd.ini takes values as the menu and README show them: render_resolution = 4x, msaa = 8x, anisotropy = 16x, volume = 80%, latency = 40 ms (a wrong unit is still reported).
+- Previous saves (settings menu) names the game's save and time trial ghosts plainly ("Card A: MarioKart Double Dash!!", "Time trial ghost"), not by their encoded file names.
+- Android: the game's log also goes to the system log (fatal errors and crashes as errors), so *Save troubleshooting log* has it even when mkdd.log couldn't be written; the start-up hint names the Settings button, and restoring a save says the game reopens.
+- Linux and macOS: a restart after the game's reset that can't start the program again says why (the system's reason).
+- The settings menu's About credits AMD FSR 3 as well as FSR 1; the README lists .gcz, .rvz and .wia for the disc reader and the APK, says where Android keeps saves (uninstalling deletes them) and what to send when the app stops on the logo.
 - **The launcher no longer rebuilds the game at every start** (Windows and Linux downloads): `game.txt`'s list of old files to tidy away named `work/built-with.txt`, the launcher's own record of the build, so it was deleted before being checked.
 - On GPUs whose images can't be as large as the render resolution asks (a Raspberry Pi 4 at 7x or 8x, many phones at the highest settings with a wide picture), the game uses the largest resolution that fits and says so in the log, instead of stopping with a Vulkan error.
 - A game that stands still in a loop with interrupts off (where no retrace comes to report it, as on the Nintendo logo in issue #7) now says so in the log at the watchdog's 10 s and 60 s, with what each of the game's threads waits on.

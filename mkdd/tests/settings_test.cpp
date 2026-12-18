@@ -237,7 +237,7 @@ int main() {
     // [display]
     check(error_of("[display]\nrender_resolution = 9\n").rfind("line 2: render_resolution is auto or a whole number from 1 to 8", 0) == 0,
           "a resolution out of range");
-    check(error_has("[display]\nrender_resolution = 2x\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
+    check(error_has("[display]\nrender_resolution = x2\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
               error_has("[display]\nrender_resolution =\n", "whole number") && error_has("[display]\nrender_resolution = 99999\n", "whole number"),
           "a resolution that isn't a number");
     {
@@ -285,7 +285,7 @@ int main() {
             m.msaa = 8;
             check(mkdd::parse_settings(mkdd::settings_text(m), back, e) && back.msaa == 8, "msaa = 8 read back from the file written");
             check(error_has("[display]\nmsaa = 3\n", "msaa is off, 2, 4 or 8") && error_has("[display]\nmsaa = 16\n", "msaa is off, 2, 4 or 8") &&
-                      error_has("[display]\nmsaa = 0\n", "msaa is off, 2, 4 or 8") && error_has("[display]\nmsaa = 4x\n", "msaa is off, 2, 4 or 8"),
+                      error_has("[display]\nmsaa = 0\n", "msaa is off, 2, 4 or 8") && error_has("[display]\nmsaa = x4\n", "msaa is off, 2, 4 or 8"),
                   "msaa that isn't off or a power of two up to 8");
             mkdd::Settings kept;
             mkdd::parse_settings("[display]\nmsaa = 16\n", kept, e);
@@ -687,6 +687,56 @@ int main() {
               }(),
               "and mkdd.ini is written back clean");
         std::filesystem::remove_all(dir);
+    }
+    {
+        // A file saved as UTF-16 (Notepad's "Unicode", PowerShell 5's Out-File) reads as the same text in UTF-8.
+        const std::string text = "[display]\nvsync = false\ngpu = \xC3\x89" "cran \xF0\x9F\x8E\xAE\n[sound]\nvolume = 40\n";
+        const auto utf16 = [&](bool little) {
+            std::string out = little ? std::string("\xFF\xFE") : std::string("\xFE\xFF");
+            const auto unit = [&](uint32_t u) {
+                out += char(little ? u & 0xFF : u >> 8), out += char(little ? u >> 8 : u & 0xFF);
+            };
+            for (size_t i = 0; i < text.size();) {  // (the UTF-8 above decoded: one, two and four bytes)
+                const auto b = static_cast<unsigned char>(text[i]);
+                uint32_t cp = b;
+                size_t n = 1;
+                if (b >= 0xF0) cp = b & 0x07u, n = 4;
+                else if (b >= 0xE0) cp = b & 0x0Fu, n = 3;
+                else if (b >= 0xC0) cp = b & 0x1Fu, n = 2;
+                for (size_t k = 1; k < n; ++k) cp = cp << 6 | (static_cast<unsigned char>(text[i + k]) & 0x3Fu);
+                i += n;
+                if (cp >= 0x10000) unit(0xD800 + ((cp - 0x10000) >> 10)), unit(0xDC00 + ((cp - 0x10000) & 0x3FF));
+                else unit(cp);
+            }
+            return out;
+        };
+        for (bool little : {true, false}) {
+            mkdd::Settings s;
+            std::string e;
+            check(mkdd::parse_settings(utf16(little), s, e) && !s.vsync && s.volume == 40 && s.gpu == "\xC3\x89" "cran \xF0\x9F\x8E\xAE",
+                  little ? "a settings file saved as UTF-16 (little-endian, with its mark) reads" : "and as UTF-16 big-endian");
+        }
+        std::string odd = utf16(true);
+        odd += 'x';  // half a character at the end
+        std::vector<std::string> errors;
+        const mkdd::Settings kept = mkdd::parse_settings_keeping_going(odd, errors);
+        check(!kept.vsync && kept.volume == 40 && errors.size() == 1, "a UTF-16 file cut in half a character keeps the lines before it");
+    }
+    {
+        // Values written as the menu and the README show them: a percent sign, an x, ms.
+        mkdd::Settings s;
+        std::string e;
+        check(mkdd::parse_settings("[display]\nrender_resolution = 4x\nmsaa = 8x\nanisotropy = 16x\nsharpness = 30%\nscanlines = 40 %\n"
+                                   "hud_inset_x = 5%\n[sound]\nvolume = 80%\nlatency = 40 ms\n[controls]\nstick_deadzone = 12%\n"
+                                   "rumble_strength = 70%\n",
+                                   s, e) &&
+                  s.scale == 4 && s.msaa == 8 && s.anisotropy == 16 && s.sharpness == 30 && s.scanlines == 40 && s.hud_inset_x == 5 &&
+                  s.volume == 80 && s.sound_latency_ms == 40 && s.stick_deadzone == 12 && s.rumble_strength == 70,
+              "settings: 4x, 8x, 16x, 80% and 40 ms read as the numbers");
+        check(error_has("[sound]\nlatency = 40%\n", "latency is a whole number") && error_has("[sound]\nvolume = 80x\n", "volume is a whole number") &&
+                  error_has("[display]\nrender_resolution = 9x\n", "render_resolution is auto") && error_has("[display]\nmsaa = x\n", "msaa is") &&
+                  error_has("[sound]\nvolume = %\n", "volume is a whole number"),
+              "settings: only a setting's own unit is taken, and a unit alone is still a mistake");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

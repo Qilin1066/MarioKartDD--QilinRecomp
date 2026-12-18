@@ -40,7 +40,11 @@ constexpr uint64_t kHintMs = 10000;    // how long the hint shows at the start
 constexpr uint64_t kBannerMs = 6000;   // and a capture's file name
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
 constexpr unsigned kCaptureFrames = 4; // F9: this many pictures in a row
+#if defined(QILIN_ANDROID)  // (a phone has no F1 or Esc: the game's screen has a Settings button, GameActivity.java)
+constexpr const char* kHint = "The Settings button, top right (controller: Back + Start; keyboard: F1 or Esc): settings";
+#else
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
+#endif
 // What an option that needs the game patched says beside it (enhance.hpp).
 constexpr const char* kNeedsAspect = "(not yet: needs the game's cameras, culling and HUD patched; the picture is 4:3)";
 constexpr const char* kNeedsFrameRate = "(not in this build: the game's two matrix loaders aren't replaced, so no pictures can be drawn between its frames)";
@@ -1150,6 +1154,10 @@ void Menu::game_page() {
 
     ImGui::SeparatorText("Save recovery");
     ImGui::TextWrapped("The five latest previous copies of each save are kept. Restore restarts the game; the current save is backed up first.");
+#if defined(QILIN_ANDROID)
+    // (An app can't start its process again: restart_program ends it, and the launcher opens the game again.)
+    ImGui::TextWrapped("On Android the game closes for a moment to restore, and opens again with the save restored.");
+#endif
     if (ImGui::TreeNode("Previous saves")) {
         if (!history_loaded_ || ImGui::Button("Refresh previous saves")) { save_history_ = save_backups(folder_); history_loaded_ = true; }
         const auto& backups = save_history_;
@@ -1185,7 +1193,7 @@ void Menu::game_page() {
     ImGui::TextWrapped("Mario Kart: Double Dash!! QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        MKDD_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT). SMAA (MIT, Jimenez et al.). "
-                       "AMD FidelityFX FSR 1 (MIT).");
+                       "AMD FidelityFX FSR 1 and FSR 3 (MIT).");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
     ImGui::TextWrapped("Saves, captures and the pipeline cache: %s", qilin::utf8_path(folder_).c_str());
 }

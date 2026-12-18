@@ -348,6 +348,49 @@ Fsr3 fsr3_in_effect(const Settings& s, unsigned scale) { return scale >= fsr3_mi
 
 namespace {
 
+// A file saved as UTF-16 with its byte-order mark (Notepad's "Unicode" and "Unicode big endian",
+// PowerShell 5's Out-File) as UTF-8; anything else as it is. Read as bytes, every line of such a
+// file had a NUL in it and went back to its default. An odd byte at the end, or a half of a
+// surrogate pair alone, is a character that can't be: U+FFFD, which the line's own check names.
+std::string utf8_from_utf16(const std::string& text) {
+    if (text.size() < 2) return text;
+    const auto b0 = static_cast<unsigned char>(text[0]), b1 = static_cast<unsigned char>(text[1]);
+    const bool le = b0 == 0xFF && b1 == 0xFE, be = b0 == 0xFE && b1 == 0xFF;
+    if (!le && !be) return text;
+    std::string out;
+    out.reserve(text.size());
+    const auto put = [&](uint32_t cp) {
+        if (cp < 0x80) {
+            out += static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            out += static_cast<char>(0xC0 | cp >> 6), out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += static_cast<char>(0xE0 | cp >> 12), out += static_cast<char>(0x80 | (cp >> 6 & 0x3F)), out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | cp >> 18), out += static_cast<char>(0x80 | (cp >> 12 & 0x3F));
+            out += static_cast<char>(0x80 | (cp >> 6 & 0x3F)), out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    };
+    const auto unit = [&](size_t at) {
+        const auto lo = static_cast<unsigned char>(text[at + (le ? 0 : 1)]), hi = static_cast<unsigned char>(text[at + (le ? 1 : 0)]);
+        return static_cast<uint32_t>(hi << 8 | lo);
+    };
+    size_t at = 2;
+    for (; at + 1 < text.size(); at += 2) {
+        const uint32_t u = unit(at);
+        if (u >= 0xD800 && u < 0xDC00 && at + 3 < text.size()) {
+            if (const uint32_t next = unit(at + 2); next >= 0xDC00 && next < 0xE000) {
+                put(0x10000 + ((u - 0xD800) << 10) + (next - 0xDC00));
+                at += 2;
+                continue;
+            }
+        }
+        put(u >= 0xD800 && u < 0xE000 ? 0xFFFD : u);
+    }
+    if (at < text.size()) put(0xFFFD);
+    return out;
+}
+
 // Every line; a bad one stops it, or with keep_going is said and skipped (the rest still read).
 bool parse_lines(const std::string& text, Settings& out, std::vector<std::string>& errors, bool keep_going) {
     Settings s = default_settings();
@@ -411,10 +454,14 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             else ok = false;
             return ok ? true : fail(name + " is true or false");
         };
-        const auto number = [&](unsigned& to, unsigned lo, unsigned hi) {
+        // A whole number; `unit`, if given, may follow it, as the menu and the README write it
+        // ("volume = 80%", "anisotropy = 16x", "latency = 40 ms"), so a value copied from there reads.
+        const auto number = [&](unsigned& to, unsigned lo, unsigned hi, const char* unit = nullptr) {
+            std::string digits = v;
+            if (unit && digits.ends_with(unit)) digits = trim(digits.substr(0, digits.size() - std::char_traits<char>::length(unit)));
             unsigned x = 0;
-            ok = !v.empty() && v.size() <= 4;
-            for (char ch : v) ok = ok && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + unsigned(ch - '0');
+            ok = !digits.empty() && digits.size() <= 4;
+            for (char ch : digits) ok = ok && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + unsigned(ch - '0');
             if (!ok || x < lo || x > hi) return fail(name + " is a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
             to = x;
             return true;
@@ -464,9 +511,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!choice(kHudPlacements, pick)) return false;
                 s.hud_placement = HudPlacement(pick);
             } else if (name == "hud_inset_x") {
-                if (!number(s.hud_inset_x, 0, kHudInsetMost)) return false;
+                if (!number(s.hud_inset_x, 0, kHudInsetMost, "%")) return false;
             } else if (name == "hud_inset_y") {
-                if (!number(s.hud_inset_y, 0, kHudInsetMost)) return false;
+                if (!number(s.hud_inset_y, 0, kHudInsetMost, "%")) return false;
             } else if (name == "scaling") {
                 if (v == "integer") s.scaling = host::Scaling::integer;
                 else if (v == "fit") s.scaling = host::Scaling::fit;
@@ -479,7 +526,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "fsr") {
                 if (!boolean(s.fsr)) return false;
             } else if (name == "sharpness") {
-                if (!number(s.sharpness, 0, 100)) return false;
+                if (!number(s.sharpness, 0, 100, "%")) return false;
             } else if (name == "fsr3") {
                 if (!choice(kFsr3Modes, pick)) return false;
                 s.fsr3 = Fsr3(pick);
@@ -490,23 +537,26 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 else if (v == "crt") s.look = host::Look::crt;
                 else return fail("look is plain or crt");
             } else if (name == "scanlines") {
-                if (!number(s.scanlines, 0, 100)) return false;
+                if (!number(s.scanlines, 0, 100, "%")) return false;
             } else if (name == "mask") {
-                if (!number(s.mask, 0, 100)) return false;
+                if (!number(s.mask, 0, 100, "%")) return false;
             } else if (name == "render_resolution") {
                 // (Said here, not by number(): the message names auto, the default this file is written with.)
-                const size_t digit = v.find_first_not_of('0');
-                if (v == "auto" || (!v.empty() && digit == std::string::npos)) s.scale = 0;
-                else if (digit == v.size() - 1 && v.size() <= 4 && v[digit] >= '1' && v[digit] <= '8') s.scale = unsigned(v[digit] - '0');
+                // ("4x", as the menu shows it, reads as 4.)
+                const std::string given = v.size() > 1 && v.back() == 'x' ? trim(v.substr(0, v.size() - 1)) : v;
+                const size_t digit = given.find_first_not_of('0');
+                if (given == "auto" || (!given.empty() && digit == std::string::npos)) s.scale = 0;
+                else if (digit == given.size() - 1 && given.size() <= 4 && given[digit] >= '1' && given[digit] <= '8') s.scale = unsigned(given[digit] - '0');
                 else return fail("render_resolution is auto or a whole number from 1 to 8");
             } else if (name == "anisotropy") {
                 unsigned a = 0;
-                if (!number(a, 1, 16)) return false;
+                if (!number(a, 1, 16, "x")) return false;
                 if (a & (a - 1)) return fail("anisotropy is 1, 2, 4, 8 or 16");
                 s.anisotropy = a;
             } else if (name == "msaa") {
-                if (v == "off" || v == "1") s.msaa = 1;
-                else if (v == "2" || v == "4" || v == "8") s.msaa = unsigned(v[0] - '0');
+                const std::string given = v.size() > 1 && v.back() == 'x' ? trim(v.substr(0, v.size() - 1)) : v;  // ("4x", as the menu shows it)
+                if (given == "off" || given == "1") s.msaa = 1;
+                else if (given == "2" || given == "4" || given == "8") s.msaa = unsigned(given[0] - '0');
                 else return fail("msaa is off, 2, 4 or 8");
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
@@ -550,7 +600,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (section == "sound") {
             unsigned pick = 0;
             if (name == "volume") {
-                if (!number(s.volume, 0, 100)) return false;
+                if (!number(s.volume, 0, 100, "%")) return false;
             } else if (name == "mute_unfocused") {
                 if (!boolean(s.mute_unfocused)) return false;
             } else if (name == "output") {
@@ -559,7 +609,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "device") {
                 s.sound_device = value;
             } else if (name == "latency") {
-                if (!number(s.sound_latency_ms, host::AudioOut::kLeastLatencyMs, host::AudioOut::kMostLatencyMs)) return false;
+                if (!number(s.sound_latency_ms, host::AudioOut::kLeastLatencyMs, host::AudioOut::kMostLatencyMs, "ms")) return false;
             } else {
                 return fail("[sound] has no '" + name + "' (volume mute_unfocused output device latency)");
             }
@@ -590,13 +640,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         }
         if (section == "controls") {
             if (name == "stick_deadzone") {
-                if (!number(s.stick_deadzone, 0, 50)) return false;
+                if (!number(s.stick_deadzone, 0, 50, "%")) return false;
             } else if (name == "stick_threshold") {
-                if (!number(s.stick_threshold, 5, 95)) return false;
+                if (!number(s.stick_threshold, 5, 95, "%")) return false;
             } else if (name == "trigger_threshold") {
-                if (!number(s.trigger_threshold, 5, 95)) return false;
+                if (!number(s.trigger_threshold, 5, 95, "%")) return false;
             } else if (name == "rumble_strength") {
-                if (!number(s.rumble_strength, 0, 100)) return false;
+                if (!number(s.rumble_strength, 0, 100, "%")) return false;
             } else if (name == "reset") {
                 std::string why;
                 if (!parse_bindings(value, s.reset, why)) return fail(why);
@@ -651,7 +701,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
 bool parse_settings(const std::string& text, Settings& out, std::string& error) {
     std::vector<std::string> errors;
     Settings s;
-    if (!parse_lines(text, s, errors, false)) {
+    if (!parse_lines(utf8_from_utf16(text), s, errors, false)) {
         error = errors.empty() ? std::string("unreadable") : errors.front();
         return false;
     }
@@ -663,7 +713,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
 Settings parse_settings_keeping_going(const std::string& text, std::vector<std::string>& errors) {
     errors.clear();
     Settings s;
-    parse_lines(text, s, errors, true);
+    parse_lines(utf8_from_utf16(text), s, errors, true);
     return s;
 }
 

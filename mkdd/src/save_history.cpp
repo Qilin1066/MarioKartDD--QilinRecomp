@@ -409,6 +409,28 @@ bool move_save_history(const fs::path& folder, const fs::path& from, const fs::p
     return prune(folder, dir, error);
 }
 
+// A card file's host name (card.cpp's host_name: game and maker code, '-', the card file's name with
+// bytes a host name can't hold as %XX) as the player knows it: the card file's own name, and a time
+// trial's ghost (its record uuencoded: '5', 28 characters, "aa"; docs/saves.md) as that.
+std::string save_name(const std::string& host) {
+    std::string name;
+    for (size_t i = 0; i < host.size(); ++i) {
+        const auto hex = [&](size_t at) {
+            const char c = host[at];
+            return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        };
+        if (host[i] == '%' && i + 2 < host.size() && hex(i + 1) >= 0 && hex(i + 2) >= 0) {
+            name += static_cast<char>(hex(i + 1) * 16 + hex(i + 2));
+            i += 2;
+        } else {
+            name += host[i];
+        }
+    }
+    if (name.size() > 7 && name[6] == '-') name.erase(0, 7);
+    if (name.size() == 31 && name.front() == '5' && name.ends_with("aa")) return "Time trial ghost";
+    return name;
+}
+
 std::vector<SaveBackup> save_backups(const fs::path& folder) {
     std::vector<SaveBackup> out;
     const fs::path root = folder / "save-backups";
@@ -439,7 +461,7 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
                     label = formatted;
             }
             const std::string kind = *target.lexically_relative(folder).begin() == "card-a" ? "Card A: " : "Card B: ";
-            out.push_back({it->path(), kind + qilin::utf8_path(target.stem()) + " / " + label});
+            out.push_back({it->path(), kind + save_name(qilin::utf8_path(target.stem())) + " / " + label});
         }
     }
     std::sort(out.begin(), out.end(), [](const SaveBackup& a, const SaveBackup& b) {

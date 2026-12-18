@@ -153,7 +153,7 @@ int main() {
           bytes(mkdd::save_backups(folder)[0].file) == before, "the first write after opening keeps the old file");
     check(call("CARDWrite", info, buffer, 0x2000, 0x4000) == 0 && call("CARDSetStatus", 0, 0, stat) == 0 &&
           mkdd::save_backups(folder).size() == 1, "the rest of that save adds nothing to the history");
-    check(mkdd::save_backups(folder)[0].label.starts_with("Card A: GM4E01-MarioKart Double Dash!! / "), "the history names the card and the file");
+    check(mkdd::save_backups(folder)[0].label.starts_with("Card A: MarioKart Double Dash!! / "), "the history names the card and the file");
     {
         // The copy a write goes through can't be made (its name taken by a folder: as a read-only or
         // full disk): the write fails with an I/O error, and the save is as it was.
@@ -211,7 +211,7 @@ int main() {
     {
         const auto renamed = mkdd::save_backups(folder);
         check(renamed.size() == 2 && std::all_of(renamed.begin(), renamed.end(), [](const auto& b) {
-                  return b.label.starts_with("Card A: GM4E01-Other / ");
+                  return b.label.starts_with("Card A: Other / ");
               }) && bytes(renamed[0].file) == renamed_before,
               "the rename keeps the file as it was, and the save's history goes with it: a restore replaces it, not a copy beside it");
     }
