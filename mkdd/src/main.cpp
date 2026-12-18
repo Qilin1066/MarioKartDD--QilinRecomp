@@ -199,8 +199,11 @@ void match_retrace_to_display(qilin::host::Display& display) {
 }
 }  // namespace
 
-// Passes of the main loop, for the watchdog.
+// Passes of the main loop, for the watchdog, and what the loop is doing (a phrase that lives
+// for the program), for its report of a loop that has stopped.
 static std::atomic<uint64_t> g_main_passes{0};
+static std::atomic<const char*> g_main_doing{"starting"};
+static void main_doing(const char* what) { g_main_doing.store(what, std::memory_order_relaxed); }
 
 // A thread that only watches: says in the log when the game draws no new
 // frame for 10 s while not paused (stuck, or a long load), and when the main
@@ -220,15 +223,20 @@ static void start_watchdog() {
             if (f != frames || mkdd::game_parked()) {
                 if (game_still >= 10) rt::log("watchdog: the game draws again, after %u s without a new frame", game_still);
                 frames = f, game_still = 0;
-            } else if (++game_still == 10) {
-                rt::log("watchdog: the game has drawn no new frame for 10 s (stuck, or a long load)");
+            } else if (++game_still == 10 || game_still == 60) {
+                // With what the game was doing: its threads and the drive at the next retrace
+                // (vi.cpp), the last file it opened, and the main loop's state.
+                rt::log("watchdog: the game has drawn no new frame for %u s (stuck, or a long load); %s; the main loop: %s", game_still,
+                        mkdd::dvd_last_open().c_str(), g_main_doing.load(std::memory_order_relaxed));
+                mkdd::request_stuck_report();
             }
             const uint64_t p = g_main_passes.load(std::memory_order_relaxed);
             if (p != passes) {
                 if (main_still >= 5) rt::log("watchdog: the main loop runs again, after %u s stopped", main_still);
                 passes = p, main_still = 0;
             } else if (++main_still == 5) {
-                rt::log("watchdog: the main loop (input, drawing, presenting) has been stopped for 5 s");
+                rt::log("watchdog: the main loop (input, drawing, presenting) has been stopped for 5 s, at: %s",
+                        g_main_doing.load(std::memory_order_relaxed));
             }
         }
     }).detach();
@@ -732,6 +740,7 @@ static int run(int argc, char** argv) {
 #endif
     for (;;) {
         g_main_passes.fetch_add(1, std::memory_order_relaxed);
+        main_doing("the window's events, input and settings");
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
             const int stereo = mkdd::g_game_set_stereo.exchange(-1, std::memory_order_relaxed);
             const int progressive = mkdd::g_game_set_progressive.exchange(-1, std::memory_order_relaxed);
@@ -963,6 +972,7 @@ static int run(int argc, char** argv) {
                         xfb_aspects[c.dest & 0x1FFFFFFFu] = f->aspect();
                         newest_xfb = c.dest, newest_foretold = f->foretold;
                     }
+                main_doing("drawing a frame of the game (the GPU, compiling a pipeline new to this run)");
                 if (between) {  // drawn as ever, and kept: the pictures until the next one are blended towards it
                     mkdd::gx::Frame* kept = f.get();
                     renderer->render_held(std::move(f));
@@ -1059,6 +1069,7 @@ static int run(int argc, char** argv) {
         // A frame buffer the CPU wrote (the crash screen), copies having stopped: VI's, from memory.
         const bool cpu_xfb = vi_xfb && renderer->cpu_wrote_xfb(vi_xfb);
         bool presented = false;
+        main_doing("showing the picture (presenting to the display)");
         if (newest && vi_xfb && !cpu_xfb) {
             const bool vsynced = display->sdl_window() && display->picture().vsync;
             uint64_t now = clock_ns(), seen = now;

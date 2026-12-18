@@ -5,6 +5,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ## [Unreleased]
 
 - Fix the game standing still on the Nintendo logo: the console's audio initialisation (during the logo) times one step of the audio interface's sample counter and tries again until it is right, and its wait woke only at the next of the game's other deadlines, so it came out right by chance. On a busy PC that took half a minute (31 s measured with every core busy; none now), and on a phone, whose wake-ups are coarser, it could last indefinitely (issue #7). While the game reads the counter, its next step is now a deadline the wait wakes at.
+- A game that stands still says where: the watchdog's line after 10 s (and 60 s) without a new frame names the last file the game opened on the disc and what the main loop was doing, and at the next retrace the log lists what each of the game's threads waits on and the drive's state. The log names each movie the game opens, a stage of the start-up (the opening movie follows the logos), and the main loop's stop after 5 s says where it stopped (drawing, presenting).
 
 ## [0.8.0] - 2026-12-17
 
