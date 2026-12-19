@@ -256,6 +256,9 @@ void default_controls(Settings& s, unsigned player) {
 
 Settings default_settings() {
     Settings s;
+#if defined(QILIN_ANDROID)
+    s.frame_rate = FrameRate::original;
+#endif
     for (unsigned p = 0; p < kPlayers; ++p) default_controls(s, p);
     return s;
 }
@@ -348,9 +351,15 @@ void hud_insets(const Settings& s, float& across, float& down) {
 
 unsigned render_scale(const Settings& s, int height_pixels) {
     if (s.scale) return s.scale < 8 ? s.scale : 8;
+#if defined(QILIN_ANDROID)
+    // The phone's display resolution says little about what its GPU can render at 60 Hz.
+    (void)height_pixels;
+    return 1;
+#else
     if (height_pixels <= 0) return 3;
     const int k = height_pixels / 480 + (height_pixels % 480 != 0);
     return unsigned(k < 1 ? 1 : k > 8 ? 8 : k);
+#endif
 }
 
 float fsr3_ratio(Fsr3 mode) {
@@ -807,10 +816,9 @@ std::string settings_text(const Settings& s) {
         "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"
         "scanlines = " + std::to_string(s.scanlines) + "\n"
         "mask = " + std::to_string(s.mask) + "\n"
-        "# The resolution the game is drawn at, as a multiple of the GameCube's 640x480: 1 to 8, or auto (the\n"
-        "# smallest that fills the window line for line, following the window's size). Higher is sharper and\n"
-        "# needs a faster GPU: the work grows with the square (8x is 64 times 1x's pixels). MKDD_SCALE in the\n"
-        "# environment overrides it.\n"
+        "# Internal resolution as a multiple of the GameCube's 640x480: 1 to 8, or auto. Auto uses 1x on\n"
+        "# Android and follows the window's height elsewhere. Higher is sharper and needs a faster GPU:\n"
+        "# 8x is 64 times 1x's pixels. MKDD_SCALE in the environment overrides it.\n"
         "render_resolution = " + (s.scale ? std::to_string(s.scale) : std::string("auto")) + "\n"
         "# Texture filtering at an angle: 1 (the console's), 2, 4, 8 or 16.\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"

@@ -780,11 +780,9 @@ struct Display::Impl {
 
     // Before a frame's commands, with nothing in flight: the passes before the
     // look made ready for this picture and size, and the look's source set.
-    void prepare(VkImageView view, uint32_t sw, uint32_t sh, VkExtent2D dst_size, float aspect, uint32_t lines) {
-        const VkRect2D r = place(dst_size, aspect, lines);
+    void prepare(VkImageView view, uint32_t sw, uint32_t sh, VkRect2D r) {
         // FSR where the picture is shown larger than it is: at whole multiples its pixels are the point.
-        const bool fsr = picture.fsr && picture.scaling != Scaling::integer &&
-                         post.fsr_upscales(sw, sh, r.extent.width, r.extent.height);
+        const bool fsr = picture.fsr && picture.scaling != Scaling::integer;
         const Post::Result shown = post.prepare(view, sw, sh, picture.smaa, fsr, r.extent.width, r.extent.height, picture.sharpness);
         VkDescriptorImageInfo ii{picture.smooth || picture.look == Look::crt ? linear : nearest, shown.view,
                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -798,7 +796,7 @@ struct Display::Impl {
 
     // Record: the source ready to sample (uploading the frame if it's ours),
     // the passes on it, then the drawing into dst, left in final_layout.
-    VkRect2D record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkImageLayout final_layout, float aspect, uint32_t lines,
+    void record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkRect2D r, VkImageLayout final_layout, float aspect, uint32_t lines,
                 VkImage src, const VkPipeline* looks, bool with_overlay) {
         if (src == VK_NULL_HANDLE) {
             transition(cmd, frame.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -815,7 +813,8 @@ struct Display::Impl {
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = dst_view;
         color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        const bool fills_target = r.offset.x == 0 && r.offset.y == 0 && r.extent.width == dst_size.width && r.extent.height == dst_size.height;
+        color.loadOp = fills_target ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         color.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -824,15 +823,18 @@ struct Display::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        const VkRect2D r = place(dst_size, aspect, lines);
         const VkViewport vp{float(r.offset.x), float(r.offset.y), float(r.extent.width), float(r.extent.height), 0, 1};
         const VkRect2D whole{{0, 0}, dst_size};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &whole);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, looks[picture.look == Look::crt ? 1 : 0]);
+        const bool use_crt = picture.look == Look::crt;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, looks[use_crt ? 1 : 0]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-        const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : vp.width, lines ? float(lines) : vp.height}, picture.scanlines, picture.mask};
-        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        if (use_crt) {
+            const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : vp.width,
+                          lines ? float(lines) : vp.height}, picture.scanlines, picture.mask};
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        }
         vkCmdDraw(cmd, 3, 1, 0, 0);
         if (overlay && with_overlay) {
             const VkViewport full{0, 0, float(dst_size.width), float(dst_size.height), 0, 1};
@@ -843,7 +845,6 @@ struct Display::Impl {
         transition(cmd, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
         if (src != VK_NULL_HANDLE)  // back as the caller gave it
             transition(cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        return r;
     }
 };
 
@@ -1300,13 +1301,15 @@ bool Display::poll() {
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
-    if (SDL_GetMouseFocus() == d.window && (((SDL_GetMouseState(nullptr, nullptr) & ~d.consumed_mouse) | mouse_pressed) & SDL_BUTTON_LMASK)) b |= kPadClick;
+    if (SDL_GetMouseFocus() == d.window) {
+        const auto mouse = SDL_GetMouseState(nullptr, nullptr);
+        if ((((mouse & ~d.consumed_mouse) | mouse_pressed) & SDL_BUTTON_LMASK) != 0) b |= kPadClick;
+        d.menu_mouse_buttons |= mouse;
+    } else {
+        d.menu_mouse_buttons = 0;
+    }
     if (d.log_input && b != d.logged) say("input: buttons 0x%05x", b);
     d.logged = b;
-    if (SDL_GetMouseFocus() == d.window)
-        d.menu_mouse_buttons |= SDL_GetMouseState(nullptr, nullptr);
-    else
-        d.menu_mouse_buttons = 0;
     d.buttons = b;
     return true;
 }
@@ -1477,15 +1480,16 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
     }
     // The source, through the passes and the sampler the settings ask for
     // (the fence was waited for: the sets aren't in use).
-    d.prepare(src ? view : d.frame.view, sw, sh, dst_size, aspect, lines);
+    const auto picture_rect = d.place(dst_size, aspect, lines);
+    d.prepare(src ? view : d.frame.view, sw, sh, picture_rect);
 
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
-    const auto picture_rect = d.record(dst, dst_view, dst_size, d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect,
-             lines, src, d.pipelines, true);
+    d.record(dst, dst_view, dst_size, picture_rect,
+             d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect, lines, src, d.pipelines, true);
     check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
 
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
@@ -1673,13 +1677,14 @@ std::vector<uint8_t> Display::capture(uint32_t& width, uint32_t& height) {
     }
     if (!d.shot_pipelines[0]) d.build_pipelines(kFrameFormat, d.shot_pipelines);
     // The last picture again, as show() draws it, into the capture's own image.
-    d.prepare(d.last_image ? d.last_view : d.frame.view, d.last_w, d.last_h, size, d.last_aspect, d.last_lines);
+    const auto picture_rect = d.place(size, d.last_aspect, d.last_lines);
+    d.prepare(d.last_image ? d.last_view : d.frame.view, d.last_w, d.last_h, picture_rect);
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
-    d.record(d.shot.image, d.shot.view, size, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.last_aspect, d.last_lines, d.last_image,
+    d.record(d.shot.image, d.shot.view, size, picture_rect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.last_aspect, d.last_lines, d.last_image,
              d.shot_pipelines, false);
     check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};

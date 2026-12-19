@@ -11,5 +11,13 @@ void test_cross_game_settings() {
         if (mkdd::parse_settings(text, settings, error)) { ++g_failures; std::fprintf(stderr, "accepted NUL in GPU setting\n"); }
     }
     settings.scale = 0;
-    if (mkdd::render_scale(settings, std::numeric_limits<int>::max()) != 8) { ++g_failures; std::fprintf(stderr, "render scale overflows on a large height\n"); }
+#if defined(QILIN_ANDROID)
+    constexpr unsigned expected_scale = 1;
+#else
+    constexpr unsigned expected_scale = 8;
+#endif
+    if (mkdd::render_scale(settings, std::numeric_limits<int>::max()) != expected_scale) {
+        ++g_failures;
+        std::fprintf(stderr, "unexpected automatic render scale at maximum height\n");
+    }
 }

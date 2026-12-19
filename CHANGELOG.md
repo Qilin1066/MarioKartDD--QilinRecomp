@@ -4,6 +4,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-19
+
+- Android uses the GameCube's 1× internal resolution on Auto, including on existing installs. New settings use the game's own frame rate to avoid drawing extra frames on high-refresh phones. Update the APK and tap **Build game** to pick up the new runtime. ([#8](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues/8))
+- ARM64 decodes full RGB565 and RGB5A3 texture tiles with NEON. The renderer also skips redundant work during presentation, and the texture cache skips locking the pack worker when it has no updates.
+
 ## [0.8.4] - 2026-12-18
 
 - Run the Android JVM tests on Java 17 in Windows CI.
