@@ -23,9 +23,11 @@ void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, u
 // State changed (all of it, as far as the recorder knows, the CP's registers
 // too): the next draw snapshots it again.
 void state_changed();
-// A CP register changed (vertex descriptors, attribute tables, array bases
-// and strides, matrix indices): the next primitive reads its format again.
+// Vertex descriptors or array bindings changed, or the CP was reset.
 void cp_changed();
+// Only one vertex attribute table or the shared matrix indices changed.
+void cp_vat_changed(unsigned vat);
+void cp_matrices_changed();
 // XF memory or registers [address, address + count) changed: the next draw
 // snapshots what that affects.
 void xf_changed(uint32_t address, uint32_t count);

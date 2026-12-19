@@ -38,7 +38,7 @@ public:
         if (sample == 0) return;  // a positive double can still underflow the stored float
         if (count_ == kWindow) discard_oldest();
         ring_[next_] = sample;
-        next_ = (next_ + 1) % kWindow;
+        if (++next_ == kWindow) next_ = 0;
         ++count_;
         elapsed_ms_ += contribution(sample);
         // Keep an interval that ends inside the window, including a long
@@ -58,11 +58,11 @@ public:
     // Fill caller-owned storage with the most recent frame times, oldest first.
     std::span<const float> recent(std::span<float> out) const {
         const size_t n = std::min(out.size(), count_);
-        size_t first = (next_ + kWindow - n) % kWindow;
-        for (size_t i = 0; i < n; ++i) {
-            out[i] = ring_[first];
-            first = (first + 1) % kWindow;
-        }
+        if (!n) return out.first(0);
+        const size_t first = previous(n);
+        const size_t tail = std::min(n, kWindow - first);
+        std::copy_n(ring_.data() + first, tail, out.data());
+        if (tail != n) std::copy_n(ring_.data(), n - tail, out.data() + tail);
         return out.first(n);
     }
 
@@ -77,7 +77,8 @@ public:
         if (summary_current_) return cached_summary_;
         Summary s;
         s.frames = count_;
-        std::array<float, kWindow> t;
+        auto& t = scratch_;
+        if (t.size() < count_) t.resize(count_);
         recent(std::span<float>(t).first(count_));
         const auto end = t.begin() + count_;
         double sum = 0;
@@ -106,7 +107,8 @@ private:
     // Bounding the bookkeeping also avoids losing short intervals in sums
     // that contain an extremely large recorded stall.
     static double contribution(float sample) { return std::min(double(sample), kHistoryMs); }
-    size_t oldest() const { return (next_ + kWindow - count_) % kWindow; }
+    size_t previous(size_t n) const { return n <= next_ ? next_ - n : kWindow - (n - next_); }
+    size_t oldest() const { return previous(count_); }
     void discard_oldest() {
         elapsed_ms_ -= contribution(ring_[oldest()]);
         --count_;
@@ -115,6 +117,7 @@ private:
     std::array<float, kWindow> ring_{};
     size_t next_ = 0, count_ = 0;
     double elapsed_ms_ = 0;
+    mutable std::vector<float> scratch_;
     mutable Summary cached_summary_;
     mutable bool summary_current_ = false;
 };

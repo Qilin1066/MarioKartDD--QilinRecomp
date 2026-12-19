@@ -872,6 +872,12 @@ void publish_deadline(uint64_t t, uint64_t now) {
     // the deadline again, this exchanges the deadline and then reads the wait (all four
     // sequentially consistent): one of the two sees the other's, so no sooner deadline is
     // missed. A wake made before the clock's wait starts stays set.
+    // Refresh the age even if the devices have kept the same deadline. Only a
+    // change needs the read-modify-write and wake handshake with the poll clock.
+    if (g_due_at.load(std::memory_order_relaxed) == t) {
+        g_published_at.store(now, std::memory_order_relaxed);
+        return;
+    }
     const uint64_t was = g_due_at.exchange(t);
     g_published_at.store(now, std::memory_order_relaxed);
     if (t < was && t < g_clock_until.load() && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
@@ -882,23 +888,27 @@ void note_deadline(uint64_t t) {
     if (t < g_due_at.load(std::memory_order_relaxed)) publish_deadline(t, time_base());
 }
 
-uint64_t next_timer_deadline(bool& exact) {
+namespace {
+template<bool ReportExact>
+uint64_t find_timer_deadline(bool* exact) {
     uint64_t t = UINT64_MAX, t_exact = UINT64_MAX;
     for (const auto& timer : g_timers) {
         const uint64_t d = timer.deadline();
         t = std::min(t, d);
-        if (timer.exact) t_exact = std::min(t_exact, d);
+        if constexpr (ReportExact)
+            if (timer.exact) t_exact = std::min(t_exact, d);
     }
-    // An inexact one just before an exact one is met on time too: a wake as late as the OS's
-    // slack (up to a couple of milliseconds) would make the exact one late with it.
-    exact = t_exact != UINT64_MAX && t_exact - t <= kTimerHz / 500;
+    if constexpr (ReportExact) {
+        // An inexact one just before an exact one is met on time too: a wake as late as the OS's
+        // slack (up to a couple of milliseconds) would make the exact one late with it.
+        *exact = t_exact != UINT64_MAX && t_exact - t <= kTimerHz / 500;
+    }
     publish_deadline(t, time_base());
     return t;
 }
-uint64_t next_timer_deadline() {
-    bool exact;
-    return next_timer_deadline(exact);
-}
+}  // namespace
+uint64_t next_timer_deadline(bool& exact) { return find_timer_deadline<true>(&exact); }
+uint64_t next_timer_deadline() { return find_timer_deadline<false>(nullptr); }
 bool has_pending_interrupts() { return !g_pending.empty(); }
 void set_interrupts_enabled(bool on) { g_enabled = on; }
 bool in_interrupt() { return g_in_interrupt; }

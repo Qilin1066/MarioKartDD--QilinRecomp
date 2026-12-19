@@ -123,5 +123,25 @@ int main(int argc, char**) {
     check(remaining() == 19, "the reloaded buffer starts with all blocks remaining");
     now += uint64_t{1} << 58;
     check(remaining() == 0, "a long unpolled interval cannot make DMA blocks reappear");
+
+    write(0x36, 0);
+    std::vector<size_t> delivered_frames;
+    mkdd::set_audio_sink([](const int16_t*, size_t frames, unsigned rate, void* user) {
+        check(rate == 48000, "the active DMA buffer uses the new rate");
+        static_cast<std::vector<size_t>*>(user)->push_back(frames);
+    }, &delivered_frames);
+    write(0x36, 0x8000 | 20);
+    const uint64_t started = now;
+    ai_write(0);  // keep the stream stopped and change the active DMA rate to 48 kHz
+    write(0x36, 0x8000 | 12);  // the current buffer stays at 20 blocks until it finishes
+    constexpr uint64_t first_ticks = 160 * mkdd::kTimerHz / 48000;
+    constexpr uint64_t second_ticks = 96 * mkdd::kTimerHz / 48000;
+    check(next_deadline() == started + first_ticks, "a rate change updates the current DMA deadline");
+    advance(c, first_ticks - 1);
+    check(delivered_frames.empty(), "the active buffer has not ended one tick before the deadline");
+    advance(c, 1);
+    check(next_deadline() == now + second_ticks, "reloading a different block count updates the DMA deadline");
+    advance(c, second_ticks);
+    check(delivered_frames == std::vector<size_t>{160, 96}, "both the current and reloaded DMA buffers play");
     return failures ? 1 : 0;
 }

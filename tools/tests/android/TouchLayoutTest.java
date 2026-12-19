@@ -52,6 +52,14 @@ public final class TouchLayoutTest {
         check(l.down(71,l.confirm.x,l.confirm.y) && l.held == 0x100,"Confirm is available in the game's menus");
         l.down(72,b.x,b.y); l.driving(true);
         check(l.held == 0x200,"starting a race releases Confirm while preserving a held B override");
+        check(l.down(75,l.stick.x,l.stick.y), "a second pointer takes the stick");
+        check(l.position(72,b.x,b.y-b.radius*2) && l.position(75,l.stick.x+l.stick.radius,l.stick.y),
+            "a motion event can update two pointers");
+        check(l.held == 0x200 && l.stickX == 0, "the sample stays stable until all pointers are updated");
+        l.sample();
+        check(l.held == 0 && l.stickX == 100, "one sample sees braking released and steering moved");
+        check(!l.position(75,l.stick.x+l.stick.radius,l.stick.y) && !l.position(999,0,0),
+            "identical motion and untracked fingers need no sample");
         for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1}}) {
             l=new TouchLayout(size[0],size[1],size[2],32,16,24,16);
             for (TouchLayout.Button x : l.buttons) {

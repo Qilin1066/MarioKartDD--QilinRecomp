@@ -51,6 +51,11 @@ static constexpr GamepadButton kGamepadButtons[] = {
     {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kPadRB},  {SDL_GAMEPAD_BUTTON_LEFT_STICK, kPadL3},
     {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kPadR3},
 };
+constexpr auto kButtonBits = [] {
+    std::array<uint32_t, SDL_GAMEPAD_BUTTON_COUNT> bits{};
+    for (const auto& mapping : kGamepadButtons) bits[mapping.sdl] = mapping.bit;
+    return bits;
+}();
 
 // The face buttons by the letters printed on them (pad.hpp, face_buttons): SDL's are by position,
 // so a Switch Pro controller's A (east) would otherwise play the GameCube's X.
@@ -77,9 +82,8 @@ uint32_t bit_for(const std::array<uint32_t, 4>& faces, SDL_GamepadButton button)
     case SDL_GAMEPAD_BUTTON_NORTH: return faces[3];
     default: break;
     }
-    for (const auto& m : kGamepadButtons)
-        if (m.sdl == button) return m.bit;
-    return 0;
+    const auto index = static_cast<unsigned>(button);
+    return index < kButtonBits.size() ? kButtonBits[index] : 0;
 }
 
 // Keep a completed squeeze for one update; a trigger still held uses
@@ -279,6 +283,8 @@ struct Display::Impl {
         std::array<uint32_t, 4> faces{kPadA, kPadB, kPadX, kPadY};  // south, east, west, north (pad_faces)
     };
     std::vector<Pad> pads;                // every controller, as opened
+    std::array<Pad*, kPlayerPlaces> port_pads{};
+    bool port_pads_current = false;
     uint64_t next_pad_scan = 0;
     bool pad_topology_changed = false;
     // Controllers SDL lists but can't open (held by another program, say): tried again at each
@@ -326,6 +332,7 @@ struct Display::Impl {
         entry.faces = pad_faces(pad);
         entry.pressed = std::find(joined.begin(), joined.end(), key) != joined.end();
         pads.push_back(std::move(entry));
+        port_pads_current = false;
         pad_topology_changed = true;
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
@@ -339,6 +346,7 @@ struct Display::Impl {
                 SDL_RumbleGamepad(pads[i].pad, 0, 0, 0);
                 SDL_CloseGamepad(pads[i].pad);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
+                port_pads_current = false;
                 pad_topology_changed = true;
                 return;
             }
@@ -387,6 +395,7 @@ struct Display::Impl {
     }
     // The controller at a place (display.hpp, set_player_controllers).
     void fill_automatic_places() {
+        port_pads_current = false;
         const auto automatic = [&](const std::string& key) {
             return std::find(selected.begin(), selected.end(), key) == selected.end();
         };
@@ -418,7 +427,15 @@ struct Display::Impl {
     }
     Pad* pad_at(int place) {
         if (place < 0 || place >= kPlayerPlaces) return nullptr;
-        const std::string* key = &selected[static_cast<size_t>(place)];  // (not a copy: a pass asks for each place twice)
+        if (!port_pads_current) {
+            for (int p = 0; p < kPlayerPlaces; ++p) port_pads[static_cast<size_t>(p)] = find_pad_at(p);
+            port_pads_current = true;
+        }
+        return port_pads[static_cast<size_t>(place)];
+    }
+
+    Pad* find_pad_at(int place) {
+        const std::string* key = &selected[static_cast<size_t>(place)];
         // Saved bindings can contain duplicates. The first explicit port owns the pad.
         if (!key->empty() && std::find(selected.begin(), selected.begin() + place, *key) != selected.begin() + place)
             return nullptr;
@@ -1092,11 +1109,10 @@ bool Display::poll() {
     d.menu_mouse_buttons = 0;
     d.tapped_keys.fill(false);
     SDL_MouseButtonFlags mouse_pressed = 0;
-    const SDL_WindowID keyboard_window = SDL_GetWindowID(d.window);
+    const SDL_WindowID window_id = SDL_GetWindowID(d.window);
     bool accepts_keys = focused();
     SDL_Event e;
-    const SDL_WindowID window_id = SDL_GetWindowID(d.window);
-    bool accepts_presses = focused();
+    bool accepts_presses = accepts_keys;
     for (Impl::Pad& pad : d.pads) pad.tapped = pad.trigger_tap_l = pad.trigger_tap_r = 0;
     const auto clear_focus_input = [&] {
         for (Impl::Pad& pad : d.pads) pad.tapped = pad.trigger_tap_l = pad.trigger_tap_r = 0;
@@ -1107,14 +1123,14 @@ bool Display::poll() {
     bool refresh_pads = false;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
-            (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == keyboard_window)) {
+            (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == window_id)) {
             d.tapped_keys.fill(false);
             d.menu_mouse_buttons = 0;
             mouse_pressed = 0;
             for (Impl::Pad& pad : d.pads) pad.menu_tapped = 0;
             accepts_keys = false;
         } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND ||
-                   (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID == keyboard_window)) {
+                   (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID == window_id)) {
             accepts_keys = focused();
         }
         if (!accepts_event(e, window_id)) continue;
@@ -1181,7 +1197,7 @@ bool Display::poll() {
         }
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
         const bool local_key = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
-            e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT;
+            e.key.windowID == window_id && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT;
         // A non-repeating down starts a new press even if focus changes hid
         // the preceding release. Repeats keep the original press's owner.
         if (local_key && (e.type == SDL_EVENT_KEY_UP || !e.key.repeat))
@@ -1195,7 +1211,7 @@ bool Display::poll() {
         }
         const SDL_MouseButtonFlags mouse_button = [&] {
             if ((e.type != SDL_EVENT_MOUSE_BUTTON_DOWN && e.type != SDL_EVENT_MOUSE_BUTTON_UP) ||
-                e.button.windowID != keyboard_window) return SDL_MouseButtonFlags{0};
+                e.button.windowID != window_id) return SDL_MouseButtonFlags{0};
             switch (e.button.button) {
             case SDL_BUTTON_LEFT: return SDL_BUTTON_LMASK;
             case SDL_BUTTON_RIGHT: return SDL_BUTTON_RMASK;
@@ -1205,7 +1221,7 @@ bool Display::poll() {
         }();
         // A press starts fresh, and a release clears any menu ownership.
         d.consumed_mouse &= ~mouse_button;
-        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == keyboard_window)
+        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == window_id)
             d.menu_mouse_buttons = 0;
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && accepts_keys) d.menu_mouse_buttons |= mouse_button;
         const bool handled = d.hook && d.hook(&e);
@@ -1229,7 +1245,7 @@ bool Display::poll() {
             continue;
         }
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && accepts_keys) mouse_pressed |= mouse_button;
-        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == keyboard_window) mouse_pressed = 0;
+        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == window_id) mouse_pressed = 0;
         // SDL's held state is already up for a press and release in this poll.
         if (local_key && e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && accepts_keys)
             d.tapped_keys[e.key.scancode] = true;
@@ -1251,8 +1267,10 @@ bool Display::poll() {
     }
     int key_count = 0;
     const bool* held_keys = SDL_GetKeyboardState(&key_count);
-    for (int i = 0; i < SDL_SCANCODE_COUNT; ++i)
-        d.game_keys[i] = d.tapped_keys[i] || (held_keys && i < key_count && held_keys[i] && !d.consumed_keys[i]);
+    const int available = held_keys ? std::clamp(key_count, 0, int(SDL_SCANCODE_COUNT)) : 0;
+    for (int i = 0; i < available; ++i)
+        d.game_keys[i] = d.tapped_keys[i] || (held_keys[i] && !d.consumed_keys[i]);
+    std::copy(d.tapped_keys.begin() + available, d.tapped_keys.end(), d.game_keys.begin() + available);
     d.refresh_gamepads(refresh_pads);
     if (!focused()) {
         clear_focus_input();
@@ -1359,6 +1377,7 @@ void Display::set_player_controllers(const std::array<std::string, kPlayerPlaces
 void Display::reset_player_order() {
     rumble_off();
     impl_->joined.clear();
+    impl_->port_pads_current = false;
     for (auto& pad : impl_->pads) {
         pad.pressed = false;
         pad.awaiting_release = pad.state.buttons != 0;

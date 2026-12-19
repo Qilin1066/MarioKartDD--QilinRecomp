@@ -79,7 +79,7 @@ Stats g_stats;
 gx::Registers regs() { return {g_cpmem.data(), g_xf.data(), g_bp.data()}; }
 bool g_xfb_copied = false;  // set by the XFB copy just decoded (MKDD_DFF)
 bool g_dff_recording = false;  // MKDD_DFF is recording a frame
-std::atomic<uint32_t> g_gp_fifo_base{0}, g_gp_fifo_end{0};  // the CPU's FIFO while linked to the GPU (for MKDD_DFF)
+std::atomic<uint64_t> g_gp_fifo_range{0};  // linked FIFO's base and end, published together for MKDD_DFF
 uint32_t g_primitive_serial = 0;  // every primitive decoded
 uint32_t g_dl_address = 0;        // the display list being decoded (physical), or 0
 uint32_t g_bp_from[256] = {};     // where each BP register was last written: a place in a display list (physical), or 0 for the FIFO
@@ -108,7 +108,7 @@ struct MatrixTag {
 constexpr size_t kTagRing = 1u << 14;
 MatrixTag g_tag_ring[kTagRing];
 std::atomic<uint64_t> g_tags_written{0}, g_tags_read{0};
-std::atomic<uint64_t> g_forwarded{0};  // bytes sent on to the decoder (the guest's side; whole bursts)
+uint64_t g_forwarded = 0;  // bytes sent on to the decoder (the guest's side; whole bursts)
 uint64_t g_stream_base = 0;           // the stream offset of g_fifo's first byte (the decoder's side)
 
 // What the guest is drawing under (gx.hpp's kContext...): set and cleared by mtxtag.cpp's wrappers
@@ -128,6 +128,7 @@ void push_tag(uint64_t at, uint32_t tag, const float* view, uint32_t id = 0, uin
 bool take_tag(uint64_t at, MatrixTag& out) {
     uint64_t r = g_tags_read.load(std::memory_order_relaxed);
     const uint64_t w = g_tags_written.load(std::memory_order_acquire);
+    if (r == w || g_tag_ring[r % kTagRing].at > at) return false;
     bool found = false;
     while (r != w && g_tag_ring[r % kTagRing].at <= at) {
         if (g_tag_ring[r % kTagRing].at == at) out = g_tag_ring[r % kTagRing], found = true;
@@ -180,8 +181,17 @@ void cp_written() {
 // and vertex arrays 0-11 (0xA0-0xAB, 0xB0-0xBB). Arrays 12-15 hold the indexed loads' matrices, read by
 // the loads themselves: a race frame changes array 12's base 600 times, between shapes of one format.
 void cp_register_written(uint32_t reg) {
-    if (reg >= 0x50 && reg < 0xA0) g_vertex_size_known = 0;
-    if (reg == 0x30 || reg == 0x40 || (reg >= 0x50 && reg < 0xA0) || (reg & 0xEF) - 0xA0 < 12) gx::cp_changed();
+    if (reg == 0x50 || reg == 0x60) {
+        cp_written();
+    } else if (reg >= 0x70 && reg < 0xA0 && (reg & 0xF) < 8) {
+        const unsigned vat = reg & 7;
+        g_vertex_size_known &= uint8_t(~(1u << vat));
+        gx::cp_vat_changed(vat);
+    } else if (reg == 0x30 || reg == 0x40) {
+        gx::cp_matrices_changed();
+    } else if ((reg & 0xEF) - 0xA0 < 12) {
+        gx::cp_changed();
+    }
 }
 static_assert((0xACu & 0xEF) - 0xA0 >= 12 && (0xBBu & 0xEF) - 0xA0 < 12 && (0xBCu & 0xEF) - 0xA0 >= 12 && (0xA0u & 0xEF) - 0xA0 == 0);
 
@@ -204,19 +214,24 @@ struct PeEvent {
 };
 std::vector<PeEvent> g_pe_events;  // the GPU thread adds, the guest's timer polls them
 std::mutex g_pe_lock;
+std::atomic<uint64_t> g_pe_deadline{UINT64_MAX};  // updated under g_pe_lock
 
 void hand_over();
 void poll_pe() {
     hand_over();  // what the guest has written reaches the GPU before the guest can wait on it
+    const uint64_t deadline = g_pe_deadline.load(std::memory_order_acquire);
+    if (deadline == UINT64_MAX) return;
     const uint64_t now = time_base();
+    if (deadline > now) return;
     std::lock_guard l(g_pe_lock);
-    for (size_t i = 0; i < g_pe_events.size();) {
-        const PeEvent e = g_pe_events[i];
+    size_t pending = 0;
+    uint64_t next = UINT64_MAX;
+    for (const PeEvent e : g_pe_events) {
         if (e.at > now) {
-            ++i;
+            g_pe_events[pending++] = e;
+            next = std::min(next, e.at);
             continue;
         }
-        g_pe_events.erase(g_pe_events.begin() + static_cast<long>(i));
         // Each interrupt is a level (its status bit) until GX acknowledges it, as on the console:
         // draw-dones or tokens that arrive before then make one interrupt, whose handler reads the
         // last token, not one each that all read it and call the game's callback again.
@@ -231,29 +246,32 @@ void poll_pe() {
             }
         }
     }
+    g_pe_events.resize(pending);
+    g_pe_deadline.store(next, std::memory_order_release);
 }
 uint64_t pe_deadline() {
-    std::lock_guard l(g_pe_lock);
-    uint64_t t = UINT64_MAX;
-    for (const auto& e : g_pe_events) t = std::min(t, e.at);
-    return t;
+    return g_pe_deadline.load(std::memory_order_acquire);
+}
+
+void queue_pe_event(bool finish, uint16_t token, bool interrupt) {
+    {
+        std::lock_guard l(g_pe_lock);
+        const uint64_t at = time_base() + kGpuLatency;
+        g_pe_events.push_back({at, finish, token, interrupt});
+        const uint64_t pending = g_pe_deadline.load(std::memory_order_relaxed);
+        if (at < pending) g_pe_deadline.store(at, std::memory_order_release);
+    }
+    wake_idle();  // a guest thread may be asleep waiting for it
 }
 
 void pe_finish() {
     if (g_trace) rt::log("GPU: draw done");
-    {
-        std::lock_guard l(g_pe_lock);
-        g_pe_events.push_back({time_base() + kGpuLatency, true, 0, false});
-    }
-    wake_idle();  // a guest thread may be asleep waiting for it
+    queue_pe_event(true, 0, false);
 }
+
 void pe_token(uint16_t token, bool interrupt) {
     if (g_trace) rt::log("GPU: token %04X%s", token, interrupt ? " with interrupt" : "");
-    {
-        std::lock_guard l(g_pe_lock);
-        g_pe_events.push_back({time_base() + kGpuLatency, false, token, interrupt});
-    }
-    wake_idle();
+    queue_pe_event(false, token, interrupt);
 }
 
 // The CPU a decoding error is reported with. On the GPU thread, none: the guest's thread runs on
@@ -298,7 +316,8 @@ void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
     (void)c;
 }
 
-void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_display_list);
+enum class Commands { replay, display_list, fifo };
+void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands source);
 
 void call_display_list(Cpu& c, uint32_t address, uint32_t size) {
     // A physical address in MEM1, cached at +0x80000000. The GPU ignores the
@@ -310,7 +329,7 @@ void call_display_list(Cpu& c, uint32_t address, uint32_t size) {
     ++g_stats.display_lists;
     size_t used = 0;
     g_dl_address = physical;
-    decode(c, rt::guest_ptr(0x80000000u | physical), size, used, true);
+    decode(c, rt::guest_ptr(0x80000000u | physical), size, used, Commands::display_list);
     g_dl_address = 0;
 }
 
@@ -353,6 +372,19 @@ uint32_t be32(const uint8_t* p) {  // (a load and a byte swap, which MSVC doesn'
     std::memcpy(&v, p, 4);
     if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
     return v;
+}
+
+bool write_xf(uint32_t addr, const uint8_t* source, unsigned count) {
+    if (addr >= g_xf.size()) return false;
+    const size_t words = std::min<size_t>(count, g_xf.size() - addr);
+    uint32_t* dst = g_xf.data() + addr;
+    uint32_t changed = 0;
+    for (size_t i = 0; i < words; ++i) {
+        const uint32_t word = be32(source + 4 * i);
+        changed |= dst[i] ^ word;
+        dst[i] = word;
+    }
+    return changed != 0;
 }
 
 // Decode whole commands from data[used..size); stop at one that isn't complete.
@@ -498,19 +530,19 @@ void replay_dff(const char* dff_path, unsigned loops, const std::function<void(g
         bp(0x4F, 0), bp(0x50, 0), bp(0x51, 0xFFFFFF);      // with nothing, and the far depth
         whole_efb_clear();
         size_t used = 0;
-        decode(c, start.data(), start.size(), used, false);
+        decode(c, start.data(), start.size(), used, Commands::replay);
         start.clear();
         dff.registers();
         gx::state_changed();
         whole_efb_clear();
         used = 0;
-        decode(c, start.data(), start.size(), used, false);
+        decode(c, start.data(), start.size(), used, Commands::replay);
     }
     for (unsigned i = 0; i < loops; ++i) {
         dff.registers();
         gx::state_changed();
         size_t used = 0;
-        decode(c, dff.commands.data(), dff.commands.size(), used, false);
+        decode(c, dff.commands.data(), dff.commands.size(), used, Commands::replay);
         while (auto f = gx::next_frame(0)) {
             draw(*f);
             gx::recycle_frame(std::move(f));
@@ -531,7 +563,7 @@ int bench_recording(const char* dff_path, unsigned times) {
         gx::state_changed();
         const uint64_t t0 = gx::now_ns();
         size_t used = 0;
-        decode(c, commands.data(), commands.size(), used, false);
+        decode(c, commands.data(), commands.size(), used, Commands::replay);
         const uint64_t t1 = gx::now_ns();
         while (auto f = gx::next_frame(0)) {
             if (i >= 5) draws += f->draws.size(), vertices += f->vertices.size() + f->small.size() + f->tiny.size(), states += f->states.size(), state_bytes += f->states.blocks() * gx::States::kBlock;
@@ -580,7 +612,8 @@ void dff_write(const DffCapture& d) {
     // last went to the GPU. (Not the PI's registers as they are now: while the game builds a
     // display list they point the pipe at the list's buffer, base 0, and a player given that
     // has no FIFO to stream through; one capture in a few caught the game there.)
-    const uint32_t fifo_base = g_gp_fifo_base.load(std::memory_order_relaxed), fifo_end = g_gp_fifo_end.load(std::memory_order_relaxed);
+    const uint64_t fifo_range = g_gp_fifo_range.load(std::memory_order_relaxed);
+    const uint32_t fifo_base = uint32_t(fifo_range >> 32), fifo_end = uint32_t(fifo_range);
     u64le(fifo_at), u32le(uint32_t(d.bytes.size())), u32le(fifo_base), u32le(fifo_end), u64le(upd_at),
         u32le(uint32_t(1 + d.updates.size())), u8s(0, 32);
     for (uint32_t v : d.bp) u32le(v);
@@ -647,7 +680,8 @@ void dff_after(const uint8_t* p, size_t n) {
     }
 }
 
-void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_display_list) {
+void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands source) {
+    const bool in_display_list = source == Commands::display_list;
     while (used < size) {
         const uint8_t* p = data + used;
         const size_t left = size - used;
@@ -677,24 +711,17 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             if (left < 5) return;
             const uint32_t h = be32(p + 1), count = ((h >> 16) & 0xF) + 1, addr = h & 0xFFFF;
             if (left < 5 + 4 * count) return;
-            bool changed = false;
-            for (uint32_t i = 0; i < count; ++i)
-                if (addr + i < g_xf.size()) {
-                    const uint32_t v = be32(p + 5 + 4 * i);
-                    changed |= g_xf[addr + i] != v;
-                    g_xf[addr + i] = v;
-                }
+            const bool changed = write_xf(addr, p + 5, count);
             // The matrix indices, XF's 0x1018 and 0x1019, are the CP's 0x30 and 0x40 as well: a vertex
             // without indices of its own takes the last written of either (as Dolphin's XF state has it).
-            for (uint32_t i = 0; i < count; ++i)
-                if (const uint32_t a = addr + i; a == 0x1018 || a == 0x1019) {
-                    const uint32_t reg = a == 0x1018 ? 0x30 : 0x40;
-                    if (g_cpmem[reg] != g_xf[a]) g_cpmem[reg] = g_xf[a], cp_register_written(reg);
-                }
+            for (uint32_t a = std::max(addr, 0x1018u); a < std::min(addr + count, 0x101Au); ++a) {
+                const uint32_t reg = a == 0x1018 ? 0x30 : 0x40;
+                if (g_cpmem[reg] != g_xf[a]) g_cpmem[reg] = g_xf[a], cp_register_written(reg);
+            }
             if (changed || addr < 120) gx::xf_changed(addr, count);  // position writes replace provenance even when their bits agree
             if (addr < 120 && count == 12) {  // a position matrix: with its tag, if the loader gave one
                 MatrixTag tag;
-                const MatrixTag* t = !in_display_list && data == g_fifo.data() && take_tag(g_stream_base + used, tag) ? &tag : nullptr;
+                const MatrixTag* t = source == Commands::fifo && take_tag(g_stream_base + used, tag) ? &tag : nullptr;
                 gx::matrix_loaded(addr, &g_xf[addr], t ? t->tag : 0, t ? t->view : nullptr, t ? t->id : 0, t ? t->context : uint8_t(0));
             }
             n = 5 + 4 * count;
@@ -711,13 +738,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             if (!gx::in_memory(src, 4 * words)) rt::fatal(reported(c), "GX indexed load from %08X is outside MEM1", src);
             if (g_dff_recording) gx::dff_use_memory(src, 4 * words);
             const uint8_t* m = rt::guest_ptr(0x80000000u | src);
-            bool changed = false;
-            for (uint32_t i = 0; i < words; ++i)
-                if (addr + i < g_xf.size()) {
-                    const uint32_t word = be32(m + 4 * i);
-                    changed |= g_xf[addr + i] != word;
-                    g_xf[addr + i] = word;
-                }
+            const bool changed = write_xf(addr, m, words);
             if (changed || addr < 120) gx::xf_changed(addr, words);
             if (addr < 120 && words == 12) gx::matrix_loaded(addr, &g_xf[addr], src | 1u, nullptr);  // tagged by where it comes from
             n = 5;
@@ -835,7 +856,8 @@ bool g_gpu_busy = false;  // the GPU thread is decoding a batch (under g_gpu_loc
 std::atomic<uint64_t> g_fifo_wait_ns{0};
 std::vector<uint8_t> g_incoming;  // bursts not yet decoded
 // The guest's CPU the bursts come from, which the GPU thread passes on without reading it (reported).
-std::atomic<Cpu*> g_guest_cpu{nullptr};
+Cpu* g_outgoing_cpu = nullptr;  // guest's side
+Cpu* g_incoming_cpu = nullptr;  // under g_gpu_lock
 std::mutex g_stats_lock;
 Stats g_stats_seen;  // g_stats as of the last batch, for other threads
 
@@ -888,12 +910,13 @@ void send_burst(Cpu& c) {
     const uint32_t cp_write = g_pi[kPiFifoWrite] & kFifoAddress;
     g_cp[kCpWriteLo] = static_cast<uint16_t>(cp_write);
     g_cp[kCpWriteHi] = static_cast<uint16_t>(cp_write >> 16);
-    g_gp_fifo_base.store(base, std::memory_order_relaxed), g_gp_fifo_end.store(end, std::memory_order_relaxed);
-    g_forwarded.store(g_forwarded.load(std::memory_order_relaxed) + 32, std::memory_order_relaxed);
+    const uint64_t range = uint64_t{base} << 32 | end;
+    if (g_gp_fifo_range.load(std::memory_order_relaxed) != range) g_gp_fifo_range.store(range, std::memory_order_relaxed);
+    g_forwarded += 32;
     if (!g_gpu_threaded) return consume(c, g_gather, 32);
     // To the GPU thread, a few bursts at a time: a fight's frame is 13,000 of
     // them, and each trip takes the queue's lock and may wake the thread.
-    g_guest_cpu.store(&c, std::memory_order_relaxed);
+    g_outgoing_cpu = &c;
     std::memcpy(g_outgoing + g_outgoing_size, g_gather, 32);
     if ((g_outgoing_size += 32) == sizeof g_outgoing) hand_over();
 }
@@ -911,25 +934,35 @@ void hand_over() {
         g_fifo_wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                                  std::memory_order_relaxed);
     }
-    const bool was_empty = g_incoming.empty();
+    const bool wake_gpu = g_incoming.empty() && !g_gpu_busy;
     g_incoming.insert(g_incoming.end(), g_outgoing, g_outgoing + g_outgoing_size);
+    g_incoming_cpu = g_outgoing_cpu;
     g_outgoing_size = 0;
-    if (was_empty) g_gpu_cv.notify_all();
+    if (wake_gpu) g_gpu_cv.notify_all();
 }
 
 // The GPU's side of the FIFO: decode what has arrived (the GPU thread, or the
 // guest's own with MKDD_GPU_THREAD=0).
 void consume(Cpu& c, const uint8_t* bytes, size_t n) {
-    g_fifo.insert(g_fifo.end(), bytes, bytes + n);
+    // The decoder owns the worker's batch until it returns. Copy only an unfinished
+    // command when no earlier bytes need to be joined to the batch.
+    const bool direct = tl_gpu_thread && g_fifo.empty();
+    if (!direct) g_fifo.insert(g_fifo.end(), bytes, bytes + n);
+    size_t used = g_fifo_at;
     g_stats.fifo_bytes += n;
     gx::g_bp_source = bp_source, gx::g_decoding_cpu = reported(c);
     {  // (timed here, a batch at a time, less any wait for the main thread inside)
         auto& st = gx::recorder_stats();
         const uint64_t t0 = gx::now_ns(), w0 = st.wait_ns.load(std::memory_order_relaxed);
-        decode(c, g_fifo.data(), g_fifo.size(), g_fifo_at, false);
+        decode(c, direct ? bytes : g_fifo.data(), direct ? n : g_fifo.size(), used, Commands::fifo);
         st.record_ns.fetch_add(gx::now_ns() - t0 - (st.wait_ns.load(std::memory_order_relaxed) - w0), std::memory_order_relaxed);
     }
-    if (g_fifo_at == g_fifo.size()) {
+    g_fifo_at = used;
+    if (direct) {
+        g_stream_base += used;
+        g_fifo_at = 0;
+        if (used != n) g_fifo.assign(bytes + used, bytes + n);
+    } else if (g_fifo_at == g_fifo.size()) {
         g_stream_base += g_fifo.size();
         g_fifo.clear();
         g_fifo_at = 0;
@@ -955,9 +988,9 @@ void gpu_thread() {
             g_gpu_cv.wait(l, [] { return !g_incoming.empty(); });
             batch.swap(g_incoming);
             g_gpu_busy = true;
-            c = g_guest_cpu.load(std::memory_order_relaxed);
+            c = g_incoming_cpu;
         }
-        g_gpu_cv.notify_all();  // room again
+        if (batch.size() >= kMaxIncoming) g_gpu_cv.notify_all();  // producer may have waited for room
         consume(*c, batch.data(), batch.size());
         batch.clear();
     }
@@ -980,7 +1013,7 @@ void abort_fifo() {
     }
     dropped += g_fifo.size() - g_fifo_at;
     g_fifo.clear(), g_fifo_at = 0;
-    g_stream_base = g_forwarded.load(std::memory_order_relaxed);  // what was sent is decoded or dropped
+    g_stream_base = g_forwarded;  // what was sent is decoded or dropped
     rt::log("GPU: the FIFO is reset (GXAbortFrame), %llu bytes of commands dropped", static_cast<unsigned long long>(dropped));
 }
 
@@ -1073,7 +1106,7 @@ uint64_t fifo_wait_ns() { return g_fifo_wait_ns.load(std::memory_order_relaxed);
 
 void sync_decoder() {
     static uint64_t synced = ~0ull;  // the bytes forwarded when it last returned (the guest's thread only)
-    const uint64_t forwarded = g_forwarded.load(std::memory_order_relaxed);
+    const uint64_t forwarded = g_forwarded;
     if (!g_gpu_threaded || (forwarded == synced && g_outgoing_size == 0)) return;
     hand_over();
     std::unique_lock l(g_gpu_lock);
@@ -1082,16 +1115,17 @@ void sync_decoder() {
 }
 
 void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t tag, uint32_t view, uint32_t id) {
+    const uint8_t* const ram = rt::guest_base();
     // Where the command will start in the decoder's stream: the bursts sent on so far and the
     // bytes gathered since. (Unlinked, nothing reaches the decoder and there is nothing to tag.)
     if (linked()) {
         float v[12];
-        for (unsigned i = 0; i < 12; ++i) v[i] = std::bit_cast<float>(rt::peek32(view + 4 * i));
-        push_tag(g_forwarded.load(std::memory_order_relaxed) + g_gathered, tag, v, id, g_matrix_context);
+        for (unsigned i = 0; i < 12; ++i) v[i] = std::bit_cast<float>(be32(ram + uint32_t(view + 4 * i)));
+        push_tag(g_forwarded + g_gathered, tag, v, id, g_matrix_context);
     }
     pipe_write(c, 0x10, 1);
     pipe_write(c, (11u << 16) | (xf_address & 0xFFFFu), 4);
-    for (unsigned i = 0; i < 12; ++i) pipe_write(c, rt::peek32(matrix + 4 * i), 4);
+    for (unsigned i = 0; i < 12; ++i) pipe_write(c, be32(ram + uint32_t(matrix + 4 * i)), 4);
 }
 
 void tag_matrix_at(uint64_t stream_offset, uint32_t tag, const float view[12], uint32_t id, uint8_t context) {

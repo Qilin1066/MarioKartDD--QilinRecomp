@@ -194,6 +194,8 @@ void vreport(Cpu* c, const char* format, va_list args) {
 
 }  // namespace
 
+uint8_t* detail::guest_memory_base = nullptr;
+
 void init(const Program& program) {
     if (g) fatal(nullptr, "init called twice");
     g = new State;
@@ -205,6 +207,7 @@ void init(const Program& program) {
         fatal(nullptr, "cannot commit the guest's MEM1 and locked cache");
     for (size_t i = 1; i < program.functions.size(); ++i)
         if (program.functions[i - 1].address >= program.functions[i].address) fatal(nullptr, "function table isn't sorted");
+    detail::guest_memory_base = g->memory.base();
 }
 
 void provide(std::span<const Provided> replacements) {
@@ -232,12 +235,12 @@ void set_mmio(MmioRead read, MmioWrite write) {
 
 Cpu new_cpu() {
     Cpu c;
-    c.mem = g->memory.base();
+    c.mem = detail::guest_memory_base;
     c.hooks = &kHooks;
     return c;
 }
 
-uint8_t* guest_base() { return g->memory.base(); }
+uint8_t* guest_base() { return detail::guest_memory_base; }
 
 // Indirect calls (virtual functions, callbacks) go through a direct-mapped
 // cache of recent targets in front of the binary search over every function:

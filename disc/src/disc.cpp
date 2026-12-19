@@ -63,8 +63,22 @@ struct CisoSource final : Source {
     Result<void> read(uint64_t offset, std::span<uint8_t> out) const override {
         while (!out.empty()) {
             const uint64_t block = offset / block_size, within = offset % block_size;
-            const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), block_size - within));
-            if (block < stored.size() && stored[block] != kAbsent) {
+            if (block >= stored.size()) {
+                zero(out);
+                return {};
+            }
+            // Adjacent present blocks are consecutive in the image file. Read the whole run at
+            // once, and fill runs of absent blocks in one operation.
+            const bool present = stored[block] != kAbsent;
+            uint64_t next = block + 1;
+            uint64_t run = block_size - within;
+            while (run < out.size() && next < stored.size() && (stored[next] != kAbsent) == present) {
+                run += block_size;
+                ++next;
+            }
+            if (!present && next == stored.size()) run = out.size();
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), run));
+            if (present) {
                 const uint64_t at = kCisoHeaderSize + uint64_t{stored[block]} * block_size + within;
                 if (auto r = file.read_at(at, out.first(n)); !r) return r;
             } else {

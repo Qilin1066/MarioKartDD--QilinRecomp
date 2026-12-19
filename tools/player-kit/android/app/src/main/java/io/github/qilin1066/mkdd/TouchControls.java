@@ -14,7 +14,20 @@ final class TouchControls extends View {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private Insets safe = Insets.NONE;
     private TouchLayout layout;
+    private Label[] buttonLabels;
+    private Label confirmLabel;
     private boolean menu, driving;
+
+    private static final class Label {
+        final String text;
+        final float size, shift;
+
+        Label(String text, float size, float shift) {
+            this.text = text;
+            this.size = size;
+            this.shift = shift;
+        }
+    }
     TouchControls(Context context, boolean enabled) {
         super(context); this.enabled=enabled;
         setContentDescription("Game controls and settings");
@@ -22,37 +35,51 @@ final class TouchControls extends View {
         setVisibility(enabled ? VISIBLE : INVISIBLE);
     }
     private void rebuild() {
+        if (!enabled) return;
         release();
         if (getWidth() <= 0 || getHeight() <= 0) return;
         layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom);
         layout.mode(enabled,menu);
         layout.driving(driving);
+        buttonLabels = new Label[layout.buttons.length];
+        for (int i = 0; i < layout.buttons.length; ++i) buttonLabels[i] = measure(layout.buttons[i]);
+        confirmLabel = measure(layout.confirm);
+    }
+
+    private Label measure(TouchLayout.Button button) {
+        paint.setTextSize(button.radius * .55f);
+        float width = paint.measureText(button.label);
+        if (width > button.radius * 1.5f) paint.setTextSize(paint.getTextSize() * button.radius * 1.5f / width);
+        return new Label(button.label, paint.getTextSize(), -(paint.ascent() + paint.descent()) / 2);
     }
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-        safe=insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-        rebuild(); return super.onApplyWindowInsets(insets);
+        Insets updated = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+        if (!safe.equals(updated)) {
+            safe = updated;
+            rebuild();
+        }
+        return super.onApplyWindowInsets(insets);
     }
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { super.onSizeChanged(w,h,oldw,oldh); rebuild(); }
     void release() { if (layout != null) layout.clear(); GameActivity.nativeTouch(0,0,0); invalidate(); }
     void setState(boolean open, boolean onTrack) {
-        boolean changed=menu != open || driving != onTrack;
-        if (menu != open) { menu=open; release(); }
-        driving=onTrack;
+        if (!enabled || (menu == open && driving == onTrack)) return;
+        menu = open;
+        driving = onTrack;
         // A separate Android Settings button stays visible. Making this
         // layer invisible also lets new fingers reach SDL's menu surface
         // even if another finger was holding the steering stick.
         setVisibility(enabled && !open ? VISIBLE : INVISIBLE);
-        if (layout != null) { layout.mode(enabled,open); layout.driving(onTrack); }
-        if (changed) invalidate();
-    }
-    private void sync() {
-        if (layout == null) return;
-        layout.mode(enabled,menu);
-        GameActivity.nativeTouch(layout.held,layout.stickX,layout.stickY);
+        if (layout != null) {
+            layout.mode(enabled, open);
+            layout.driving(onTrack);
+            GameActivity.nativeTouch(layout.held, layout.stickX, layout.stickY);
+        }
+        invalidate();
     }
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (layout == null) return false;
-        sync();
+        int held = layout.held, stickX = layout.stickX, stickY = layout.stickY;
         int action=event.getActionMasked(), at=event.getActionIndex();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             // The gesture's first finger is taken even off the buttons (a thumb resting on the
@@ -61,38 +88,47 @@ final class TouchControls extends View {
             // is shown only while driving controls are (invisible with the menu open or touch off).
             layout.down(event.getPointerId(at),event.getX(at),event.getY(at));
         } else if (action == MotionEvent.ACTION_MOVE) {
-            for (int i=0;i<event.getPointerCount();++i) layout.move(event.getPointerId(i),event.getX(i),event.getY(i));
+            boolean moved = false;
+            for (int i = 0; i < event.getPointerCount(); ++i)
+                moved |= layout.position(event.getPointerId(i), event.getX(i), event.getY(i));
+            if (moved) layout.sample();
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
-            layout.move(event.getPointerId(at),event.getX(at),event.getY(at));
             layout.up(event.getPointerId(at));
             if (action == MotionEvent.ACTION_UP) performClick();
         } else if (action == MotionEvent.ACTION_CANCEL) layout.clear();
-        GameActivity.nativeTouch(layout.held,layout.stickX,layout.stickY); invalidate(); return true;
+        if (held != layout.held || stickX != layout.stickX || stickY != layout.stickY) {
+            GameActivity.nativeTouch(layout.held, layout.stickX, layout.stickY);
+            invalidate();
+        }
+        return true;
     }
     @Override public boolean performClick() { super.performClick(); return true; }
-    private void button(Canvas canvas, TouchLayout.Button b, String label, boolean pressed) {
+    private void button(Canvas canvas, TouchLayout.Button b, Label label, boolean pressed) {
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(pressed ? Color.argb(215,70,145,110)
             : b.code == 0x20 ? Color.argb(185,35,48,65) : Color.argb(145,24,28,35));
         canvas.drawCircle(b.x,b.y,b.radius,paint);
         paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f*layout.scale); paint.setColor(Color.argb(210,240,240,245));
         canvas.drawCircle(b.x,b.y,b.radius,paint);
-        paint.setStyle(Paint.Style.FILL); paint.setTextAlign(Paint.Align.CENTER); paint.setTextSize(b.radius*.55f);
-        float width=paint.measureText(label);
-        if (width > b.radius*1.5f) paint.setTextSize(paint.getTextSize()*b.radius*1.5f/width);
-        canvas.drawText(label,b.x,b.y-(paint.ascent()+paint.descent())/2,paint);
+        paint.setStyle(Paint.Style.FILL);
+        if (label == null) return;
+        paint.setTextAlign(Paint.Align.CENTER);
+        paint.setTextSize(label.size);
+        canvas.drawText(label.text, b.x, b.y + label.shift, paint);
     }
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (layout == null) return;
-        sync();
         if (enabled && !layout.menu) {
-            button(canvas,layout.stick,"",false);
+            button(canvas, layout.stick, null, false);
             paint.setColor(Color.argb(200,220,225,235));
             canvas.drawCircle(layout.stick.x+layout.stickX/100f*layout.stick.radius*.6f,
                               layout.stick.y-layout.stickY/100f*layout.stick.radius*.6f,25*layout.scale,paint);
-            for (TouchLayout.Button b : layout.buttons) button(canvas,b,b.label,(layout.held & b.code) != 0);
-            if (!layout.driving) button(canvas,layout.confirm,"Confirm",(layout.held & 0x100) != 0);
+            for (int i = 0; i < layout.buttons.length; ++i) {
+                TouchLayout.Button b = layout.buttons[i];
+                button(canvas, b, buttonLabels[i], (layout.held & b.code) != 0);
+            }
+            if (!layout.driving) button(canvas, layout.confirm, confirmLabel, (layout.held & 0x100) != 0);
         }
     }
     @Override protected void onDetachedFromWindow() { release(); super.onDetachedFromWindow(); }
