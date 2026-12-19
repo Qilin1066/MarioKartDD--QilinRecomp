@@ -7,8 +7,9 @@ struct TouchRace {
     unsigned phase = 0, mode = 0;
     bool paused = false, replay = false, demo = false, finished = false;
 };
+inline constexpr unsigned kDrivingRacePhase = 17;
 inline bool touch_can_accelerate(const TouchRace& r) {
-    return r.phase == 17 && r.mode >= 1 && r.mode <= 7 && !r.paused && !r.replay && !r.demo && !r.finished;
+    return r.phase == kDrivingRacePhase && r.mode >= 1 && r.mode <= 7 && !r.paused && !r.replay && !r.demo && !r.finished;
 }
 inline GcPad compose_touch(GcPad physical, const GcPad& touch, bool driving) {
     physical.connected = true;

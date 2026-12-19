@@ -10,6 +10,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
@@ -194,16 +196,34 @@ final class Troubleshooting {
     // The name a compiled file is kept under by an interrupted build (DeviceBuild.compileAndLink):
     // SHA-256 of its source, how it is compiled and the app that compiled it (another APK's kit,
     // another name), so only the same compile of the same source is ever taken from it.
-    static String objectName(byte[] source, List<String> compile, String kit) {
-        try {
-            java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
-            sha.update(source);
-            sha.update((String.join("\0", compile) + "\0" + kit).getBytes(StandardCharsets.UTF_8));
-            StringBuilder name = new StringBuilder();
-            for (byte b : sha.digest()) name.append(String.format(Locale.ROOT, "%02x", b));
+    static final class ObjectNames {
+        private static final String HEX = "0123456789abcdef";
+        private final MessageDigest digest;
+        private final byte[] recipe;
+        private final byte[] buffer = new byte[64 * 1024];
+
+        ObjectNames(List<String> compile, String kit) {
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e);
+            }
+            recipe = (String.join("\0", compile) + "\0" + kit).getBytes(StandardCharsets.UTF_8);
+        }
+
+        String name(Path source) throws IOException {
+            digest.reset();
+            try (InputStream in = Files.newInputStream(source)) {
+                for (int read; (read = in.read(buffer)) != -1;) digest.update(buffer, 0, read);
+            }
+            digest.update(recipe);
+            byte[] hash = digest.digest();
+            StringBuilder name = new StringBuilder(hash.length * 2 + 2);
+            for (byte b : hash) {
+                name.append(HEX.charAt((b & 0xff) >>> 4));
+                name.append(HEX.charAt(b & 15));
+            }
             return name.append(".o").toString();
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);  // (every Java has SHA-256)
         }
     }
 

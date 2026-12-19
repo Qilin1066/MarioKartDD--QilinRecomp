@@ -179,6 +179,12 @@ void arithmetic() {
     c.hw_write(0xFFD8, 0x8000), c.hw_write(0xFFD9, 0x0040);
     c.hw_write(0xFFD3, 0xBEEF);
     CHECK(aram[0x80] == 0xBE && aram[0x81] == 0xEF);
+    aram[aram.size() - 2] = 0x89, aram.back() = 0xAB;
+    c.acc_current = uint32_t(aram.size() / 2 - 1);
+    CHECK_EQ(c.hw_read(0xFFD3), 0x89AB);  // the last word in ARAM
+    c.hw_write(0xFFD3, 0xCDEF);          // the mirrored address at the start
+    CHECK(aram[0] == 0xCD && aram[1] == 0xEF);
+
     c.dram[0x0100] = 1, c.dram[0x0120] = 2, c.dram[0x0500] = 3;
     CHECK_EQ(c.rd_second(0x0100, 0x0120), 1);
     CHECK_EQ(c.rd_second(0x0100, 0x0500), 3);

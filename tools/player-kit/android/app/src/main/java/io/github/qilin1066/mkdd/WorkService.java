@@ -22,6 +22,9 @@ public final class WorkService extends Service {
     private static boolean wanted;
     private static String text = "";
 
+    private NotificationManager manager;
+    private Notification.Builder builder;
+
     // From a screen the player is using (a foreground service can't be started from the background).
     static void start(Context c, String what) {
         wanted = true;
@@ -36,6 +39,7 @@ public final class WorkService extends Service {
         }
     }
     static void progress(String what) {
+        if (what.equals(text)) return;
         text = what;
         if (running != null) running.show();
     }
@@ -47,24 +51,23 @@ public final class WorkService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         running = this;
-        NotificationManager manager = getSystemService(NotificationManager.class);
+        manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Copying and building", NotificationManager.IMPORTANCE_LOW));
+        Intent open = new Intent(this, LauncherActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        builder = new Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE));
         startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         if (!wanted) end();
         return START_NOT_STICKY;
     }
     private Notification notification() {
-        Intent open = new Intent(this, LauncherActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        return new Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
-            .setContentText(text.isEmpty() ? "Working…" : text)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
-            .build();
+        return builder.setContentText(text.isEmpty() ? "Working…" : text).build();
     }
-    private void show() { getSystemService(NotificationManager.class).notify(NOTIFICATION, notification()); }
+    private void show() { manager.notify(NOTIFICATION, notification()); }
     private void end() {
         if (running == this) running = null;
         stopForeground(STOP_FOREGROUND_REMOVE);

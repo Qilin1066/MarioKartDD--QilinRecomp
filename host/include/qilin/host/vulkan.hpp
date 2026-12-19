@@ -138,6 +138,9 @@ struct Image {
     void destroy(const Gpu& gpu);
 };
 
+// Make the same synchronization2 barrier for either a single transition or a batch.
+VkImageMemoryBarrier2 image_barrier(VkImage image, VkImageLayout from, VkImageLayout to,
+                                    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
 // One layout transition with synchronization2, for everything the image needs
 // (and an execution and memory dependency on all earlier work on the queue).
 void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,

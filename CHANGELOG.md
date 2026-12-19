@@ -4,6 +4,15 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-19
+
+- Batch Vulkan texture uploads and post-processing descriptor updates, reuse copy descriptors, samplers and recently used pipelines, and create multisample shaders only when multisampling is used.
+- Decode more GX texture formats with ARM64 NEON, skip redundant allocation and initialization, and retain palette and texture-cache metadata across frames.
+- Reduce work in GX FIFO, vertex decoding, HUD classification, guest memory access, controller polling and Android touch handling.
+- Reduce scratch copies and repeated timer work in audio, and accelerate CPU-drawn screens on ARM64.
+- Read contiguous CISO and GCZ blocks together, reduce RVZ padding and decode overhead, and improve compressed-disc caching.
+- Use less memory hashing Android compilation inputs, carry forward completed generation and compilation work when restarting a build, and reduce kit extraction and launcher overhead.
+
 ## [0.8.5] - 2026-12-19
 
 - Android uses the GameCube's 1× internal resolution on Auto, including on existing installs. New settings use the game's own frame rate to avoid drawing extra frames on high-refresh phones. Update the APK and tap **Build game** to pick up the new runtime. ([#8](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues/8))

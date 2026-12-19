@@ -20,33 +20,51 @@ TouchRace race_state() {
     // RaceDirector+C. tstPause at 80127158 loads r13-5D44 (PauseManager::mIsPause).
     // Read the other race fields on this same guest thread, never the UI.
     // The managers' places are the running build's (builds.cpp).
-    const uint32_t race = rt::peek32(mkdd::build::at("sRaceManager__7RaceMgr"));
+    struct Places {
+        const qilin::Build* build = nullptr;
+        uint32_t manager = 0;
+        uint32_t pause = 0;
+    };
+    static thread_local Places places;
+    const auto& build = mkdd::build::current();
+    if (places.build != &build)
+        places = {&build, mkdd::build::at("sRaceManager__7RaceMgr"), mkdd::build::at("mIsPause__12PauseManager")};
+    const uint32_t race = rt::peek32(places.manager);
     if (!in_ram(race, 0x3c)) return out;
-    const uint32_t director = rt::peek32(race + 0x18), info = rt::peek32(race + 0x38);
-    if (!in_ram(director, 0x48) || !in_ram(info, 0x2c)) return out;
-    out.phase = rt::peek32(director + 0xc);
+    const uint32_t director = rt::peek32(race + 0x18);
+    if (!in_ram(director, 0x48) || rt::peek32(director + 0xc) != kDrivingRacePhase) return out;
+    const uint32_t info = rt::peek32(race + 0x38);
+    if (!in_ram(info, 0x2c)) return out;
+    out.phase = kDrivingRacePhase;
     out.mode = rt::peek32(info + 8);
     out.finished = *rt::guest_ptr(director + 0x2a) != 0;
     out.replay = (rt::peek16(race + 0x2c) & 1) != 0;
     out.demo = rt::peek32(info + 0x28) != 0;
-    out.paused = *rt::guest_ptr(mkdd::build::at("mIsPause__12PauseManager")) != 0;
+    out.paused = *rt::guest_ptr(places.pause) != 0;
     return out;
 }
 }
 void apply(GcPad& pad) {
     if (!g_enabled.load(std::memory_order_acquire) || !g_resumed.load() || g_blocked.load()) return;
     const uint32_t word = g_input.load(std::memory_order_acquire);
-    const GcPad touch{true, uint16_t(word), int8_t(word >> 16), int8_t(word >> 24), 0, 0, 0, 0};
     const bool on_track = touch_can_accelerate(race_state());
-    g_driving.store(on_track);
-    pad = compose_touch(pad, touch, on_track);
+    if (g_driving.load(std::memory_order_relaxed) != on_track) g_driving.store(on_track);
+    if (!word) {
+        pad = compose_touch(pad, GcPad{}, on_track);
+    } else {
+        const GcPad touch{true, uint16_t(word), int8_t(word >> 16), int8_t(word >> 24), 0, 0, 0, 0};
+        pad = compose_touch(pad, touch, on_track);
+    }
 }
 void update_ui(bool settings, bool blocked) {
-    g_settings.store(settings);
-    g_blocked.store(blocked || g_request.load());
+    if (g_settings.load(std::memory_order_relaxed) != settings) g_settings.store(settings);
+    const bool block_input = blocked || g_request.load();
+    if (g_blocked.load(std::memory_order_relaxed) != block_input) g_blocked.store(block_input);
     if (settings) g_input.store(0);
 }
-bool take_menu_request() { return g_request.exchange(false); }
+bool take_menu_request() {
+    return g_request.load(std::memory_order_relaxed) && g_request.exchange(false);
+}
 bool manual_held() { return g_enabled.load() && g_input.load() != 0; }
 void set_input(int buttons, int x, int y) {
     const uint32_t word = uint16_t(buttons) | (uint32_t(uint8_t(std::clamp(int(x), -100, 100))) << 16)

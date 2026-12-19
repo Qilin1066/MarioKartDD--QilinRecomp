@@ -103,9 +103,13 @@ int main() {
     SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, true);
     check(reaches(d, h::kPadA), "A (south) reaches the game: the pad was opened at start-up");
     SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    check(reaches(d, 0) && d.pad_connected(0), "the automatic port remembers a released controller");
+    d.reset_player_order();
+    check(!d.pad_connected(0), "reset clears a previously cached automatic port");
     SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_EAST, true);
     SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, true);
-    check(reaches(d, h::kPadB | h::kPadRB), "B and RB together");
+    check(reaches(d, h::kPadB | h::kPadRB) && d.pad_state(0).buttons == (h::kPadB | h::kPadRB),
+          "B and RB together rejoin the controller after reset");
     SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_EAST, false);
     SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, false);
     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFTX, -32767);

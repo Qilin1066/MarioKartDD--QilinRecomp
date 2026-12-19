@@ -35,13 +35,21 @@ using rt::Cpu;
 
 namespace {
 
-// Small data, at the running build's places (builds.cpp; GM4E01's: r13 = 803D1420).
-uint32_t aspect() { return build::at("scAspect__10SystemData"); }           // stored at 801D65D0
-uint32_t aspect_div2() { return build::at("scAspectDiv2__10SystemData"); }  // stored at 801D6660
-uint32_t jfw_display() { return build::at("mspDisplay__6System"); }         // the JFWDisplay
-// RaceMgr's manager: set as its constructor starts (801879E4), cleared by its destructor (8018A164).
-uint32_t race_mgr() { return build::at("sRaceManager__7RaceMgr"); }
-uint32_t kart_ctrl() { return build::at("mCtrl__8KartCtrl"); }  // set by makeKartCtrl (8029F64C), never cleared
+// These places are fixed for a build. The frame and native getters are hot paths,
+// so resolve their addresses only when this thread first sees the build.
+struct Places {
+    const qilin::Build* build = nullptr;
+    uint32_t aspect = 0, half_aspect = 0, display = 0, race_manager = 0, kart_controller = 0;
+};
+const Places& places() {
+    static thread_local Places cached;
+    const auto& selected = build::current();
+    if (cached.build != &selected) {
+        cached = {&selected, build::at("scAspect__10SystemData"), build::at("scAspectDiv2__10SystemData"),
+                  build::at("mspDisplay__6System"), build::at("sRaceManager__7RaceMgr"), build::at("mCtrl__8KartCtrl")};
+    }
+    return cached;
+}
 
 constexpr uint32_t kDrawInterval = 0x38;  // JFWDisplay: draw every n-th pass of the main loop (8007ADB4)
 constexpr uint32_t kRaceInfo = 0x38;      // RaceMgr: its RaceInfo
@@ -63,9 +71,9 @@ bool in_ram(uint32_t a) { return a >= 0x80000000u && a < 0x81800000u - 0x200u; }
 void give(Cpu& c, float f) { c.ps0[1] = c.ps1[1] = f; }  // lfs f1 fills both halves
 
 // 801D0F50, 801D0F58, 801D0F60: each a load of the float and a return.
-void getPerspAspect(Cpu& c) { give(c, peekf(aspect()) * g_widening); }
-void getPerspAspectDiv2(Cpu& c) { give(c, peekf(aspect_div2()) * g_widening); }
-void getPerspAspectDiv4(Cpu& c) { give(c, peekf(aspect()) * g_widening); }
+void getPerspAspect(Cpu& c) { give(c, peekf(places().aspect) * g_widening); }
+void getPerspAspectDiv2(Cpu& c) { give(c, peekf(places().half_aspect) * g_widening); }
+void getPerspAspectDiv4(Cpu& c) { give(c, peekf(places().aspect) * g_widening); }
 
 const build::Native kReplacements[] = {
     {"getPerspAspect__6SystemFv", getPerspAspect, "System::getPerspAspect"},
@@ -80,11 +88,14 @@ const build::Native kReplacements[] = {
 // end a race's pointers are whole; what they hold is still checked, because a
 // wrong one would be a write into something else.
 void rescale_cameras(float change) {
-    const uint32_t race = rt::peek32(race_mgr()), ctrl = rt::peek32(kart_ctrl());
+    const Places& addresses = places();
+    const uint32_t race = rt::peek32(addresses.race_manager);
     if (!race) return;
-    if (!in_ram(race) || !in_ram(ctrl) || !in_ram(rt::peek32(race + kRaceInfo)))
+    const uint32_t ctrl = rt::peek32(addresses.kart_controller);
+    const uint32_t info = in_ram(race) ? rt::peek32(race + kRaceInfo) : 0;
+    if (!in_ram(info) || !in_ram(ctrl))
         rt::fatal(nullptr, "enhance: a race is on (RaceMgr %08X) but KartCtrl is %08X: the cameras can't be widened", race, ctrl);
-    const int count = static_cast<int16_t>(rt::peek16(rt::peek32(race + kRaceInfo) + kCameraCount));
+    const int count = static_cast<int16_t>(rt::peek16(info + kCameraCount));
     for (int i = 0; i < std::min(count, 4); ++i) {
         const uint32_t cam = rt::peek32(ctrl + kCameras + 4 * static_cast<uint32_t>(i));
         const float now = in_ram(cam) ? peekf(cam + kCameraAspect) : 0.0f;
@@ -105,7 +116,7 @@ void set_aspect(float aspect, Hud hud) {
 
 float shown_aspect() { return kOriginal * g_shown.load(std::memory_order_relaxed); }
 
-bool in_race() { return rt::peek32(race_mgr()) != 0; }
+bool in_race() { return rt::peek32(places().race_manager) != 0; }
 float widening() { return g_current.load(std::memory_order_relaxed); }
 
 float end_frame() {
@@ -125,7 +136,7 @@ float end_frame() {
 // 801CD9A4) to spare the console's GPU; its logic runs on every pass either
 // way.
 void draw_every_tick() {
-    const uint32_t display = rt::peek32(jfw_display());
+    const uint32_t display = rt::peek32(places().display);
     if (display && rt::peek32(display + kDrawInterval) > 1) rt::poke32(display + kDrawInterval, 1);
 }
 

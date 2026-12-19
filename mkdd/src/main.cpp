@@ -28,6 +28,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <span>
 #include <thread>
@@ -244,7 +245,7 @@ static void start_watchdog() {
 }
 
 // Pictures presented (the game's frames, and those between them), for the readout.
-static std::atomic<uint64_t> g_pictures_shown{0};
+static uint64_t g_pictures_shown = 0;  // counted and reported on the render thread
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
 static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin::host::AudioOut* audio, mkdd::Renderer* renderer = nullptr) {
@@ -272,7 +273,7 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
     last = now;
     // Pictures between frames: how many were shown, and what the newest frame's matrices paired with.
     static uint64_t shown_last = 0;
-    const uint64_t shown_now = g_pictures_shown.load(std::memory_order_relaxed);
+    const uint64_t shown_now = g_pictures_shown;
     const unsigned shown_fps = unsigned(shown_now - shown_last);
     shown_last = shown_now;
     const bool between = renderer && mkdd::interp::between_frames();
@@ -735,17 +736,27 @@ static int run(int argc, char** argv) {
         return uint64_t(std::max(0, rt::env_integer<int>("MKDD_INPUT_LEAD_US").value_or(2000))) * 1000;
     }();
     std::vector<uint8_t> rgba;
+    std::array<std::string, qilin::host::kPlayerPlaces> chosen_controllers;
+    mkdd::Hud applied_hud = settings.hud;
+    float applied_hud_across = -1.0f, applied_hud_down = -1.0f;
+    unsigned audio_volume = std::numeric_limits<unsigned>::max();
+    bool audio_muted = false;
     if (display) start_watchdog();
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     bool parked_for_background = false;  // the app in the background: the game parked, its sound paused
 #endif
+    uint64_t main_pass = 0;
     for (;;) {
-        g_main_passes.fetch_add(1, std::memory_order_relaxed);
+        g_main_passes.store(++main_pass, std::memory_order_relaxed);
         main_doing("the window's events, input and settings");
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
-            const int stereo = mkdd::g_game_set_stereo.exchange(-1, std::memory_order_relaxed);
-            const int progressive = mkdd::g_game_set_progressive.exchange(-1, std::memory_order_relaxed);
-            const int pal60 = mkdd::g_game_set_eurgb60.exchange(-1, std::memory_order_relaxed);
+            const auto take_change = [](std::atomic<int>& setting) {
+                if (setting.load(std::memory_order_relaxed) < 0) return -1;
+                return setting.exchange(-1, std::memory_order_relaxed);
+            };
+            const int stereo = take_change(mkdd::g_game_set_stereo);
+            const int progressive = take_change(mkdd::g_game_set_progressive);
+            const int pal60 = take_change(mkdd::g_game_set_eurgb60);
             const bool sound_changed = stereo >= 0 && settings.sound != unsigned(stereo);
             const bool progressive_changed = progressive >= 0 && settings.progressive != (progressive != 0);
             const bool pal60_changed = pal60 >= 0 && settings.eu_rgb60 != (pal60 != 0);
@@ -759,13 +770,22 @@ static int run(int argc, char** argv) {
             }
         }
         if (display) {
-            std::array<std::string, qilin::host::kPlayerPlaces> chosen;
-            for (unsigned p = 0; p < mkdd::kPlayers; ++p) chosen[p] = settings.players[p].controller;
-            display->set_player_controllers(chosen);
+            for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
+                const std::string& selected = settings.players[p].controller;
+                if (chosen_controllers[p] != selected) chosen_controllers[p] = selected;
+            }
+            display->set_player_controllers(chosen_controllers);
             display->set_input_thresholds(settings.stick_threshold, settings.trigger_threshold);
             display->set_rumble_strength(settings.rumble_strength);
         }
-        if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
+        if (audio) {
+            const bool muted = settings.mute_unfocused && display && display->sdl_window() && !display->focused();
+            if (audio_volume != settings.volume || audio_muted != muted) {
+                audio_volume = settings.volume;
+                audio_muted = muted;
+                audio->set_volume(audio_volume, audio_muted);
+            }
+        }
         if (audio)  // a sound device unplugged: on to the default one
             if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());
         if (display && (window_closed || !display->poll())) {
@@ -835,20 +855,30 @@ static int run(int argc, char** argv) {
                 continue;
             }
         }
-        if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
-        if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
-        if (renderer) renderer->set_true_color(settings.true_color);
+        if (renderer) {
+            renderer->set_texture_filtering(settings.anisotropy, float(settings.lod_bias) / 4.0f);
+            renderer->set_true_color(settings.true_color);
+        }
         apply_texture_packs();
         if (display && mkdd::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
             int ww = 0, wh = 0;
-            if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
-            aspect = mkdd::aspect_ratio(settings, wh > 0 ? float(ww) / float(wh) : 4.0f / 3.0f);
-            mkdd::enhance::set_aspect(aspect, settings.hud);
+            if (!settings.aspect_w || !settings.aspect_h)
+                if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
+            const float next_aspect = mkdd::aspect_ratio(settings, wh > 0 ? float(ww) / float(wh) : 4.0f / 3.0f);
+            if (aspect != next_aspect || applied_hud != settings.hud) {
+                aspect = next_aspect;
+                applied_hud = settings.hud;
+                mkdd::enhance::set_aspect(aspect, applied_hud);
+            }
         }
         {
             float across = 0, down = 0;
             mkdd::hud_insets(settings, across, down);
-            mkdd::hud::set_insets(across, down);
+            if (across != applied_hud_across || down != applied_hud_down) {
+                applied_hud_across = across;
+                applied_hud_down = down;
+                mkdd::hud::set_insets(across, down);
+            }
         }
         const auto sample_input = [&] {  // (without a display, --headless: the scripts alone)
             // The four controller ports (input.hpp), each from its player's bindings: the controller
@@ -888,8 +918,10 @@ static int run(int argc, char** argv) {
             const bool block_controls = wait_control_release;
             if (focused && !any) wait_control_release = false;
             if (block_controls) reset = false;
-            if (mkdd::g_reset_button.exchange(reset, std::memory_order_relaxed) != reset)
+            if (mkdd::g_reset_button.load(std::memory_order_relaxed) != reset) {
+                mkdd::g_reset_button.store(reset, std::memory_order_relaxed);
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
+            }
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
                 if (block_controls) pads[p] = mkdd::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
                 mkdd::apply_input_script(scripts[p], now, pads[p]);
@@ -1118,7 +1150,7 @@ static int run(int argc, char** argv) {
                 if (mkdd::latency::checking()) mkdd::latency::check_picture(px, dump_w, dump_h);
                 if (mkdd::latency::hashing()) mkdd::latency::hash_picture(px, mkdd::frame_count() / 60.0, "shown");
             }
-            if (presented) g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+            if (presented) ++g_pictures_shown;
             if (presented && frame_came) steer_to_vblank();
             if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
         } else {
@@ -1137,7 +1169,7 @@ static int run(int argc, char** argv) {
                 if (const qilin::host::Image* m = renderer->take_made(xfb)) {
                     renderer->set_shown(m);
                     if (display->present_image(m->image, m->view, m->width, m->height, aspect_for(xfb), h))
-                        g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                        ++g_pictures_shown;
                 }
                 renderer->set_shown(x);
                 presented = display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h);
@@ -1147,7 +1179,7 @@ static int run(int argc, char** argv) {
                     if (mkdd::latency::checking()) mkdd::latency::check_picture(px, dump_w, dump_h);
                     if (mkdd::latency::hashing()) mkdd::latency::hash_picture(px, mkdd::frame_count() / 60.0, "shown");
                 }
-                if (presented) g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                if (presented) ++g_pictures_shown;
                 if (presented) steer_to_vblank();
                 if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
             } else {
@@ -1155,7 +1187,7 @@ static int run(int argc, char** argv) {
                 if (mkdd::take_frame(&s2, 0, rgba, w, h)) {
                     renderer->set_shown(nullptr);
                     presented = display->present(w, h, rgba.data(), 4.0f / 3.0f, h);  // CPU-drawn console screens
-                    if (presented) g_pictures_shown.fetch_add(1, std::memory_order_relaxed);
+                    if (presented) ++g_pictures_shown;
                     if (menu && presented) menu->frame_shown();
                 }
             }

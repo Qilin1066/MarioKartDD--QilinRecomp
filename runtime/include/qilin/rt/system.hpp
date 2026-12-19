@@ -92,8 +92,13 @@ uint32_t function_containing(uint32_t address);
 void on_fatal(void (*show)(const char* message));
 void log(const char* format, ...) QILIN_PRINTF(1, 2);
 
+namespace detail {
+// The runtime sets this once in init(), before starting any guest threads.
+extern uint8_t* guest_memory_base;
+}
+
 // Guest memory from native code, in the guest's byte order.
-inline uint8_t* guest_ptr(uint32_t a) { return guest_base() + a; }
+inline uint8_t* guest_ptr(uint32_t a) { return detail::guest_memory_base + a; }
 inline uint32_t peek32(uint32_t a) {
     uint32_t v;
     std::memcpy(&v, guest_ptr(a), 4);

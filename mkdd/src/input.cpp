@@ -62,6 +62,10 @@ float pad_amount(uint32_t bit, const host::PadState& pad, float lx, float ly, fl
 
 // A stick's two axes for the console, from how far each direction is pressed.
 void gc_stick(float right, float up, int8_t& x, int8_t& y) {
+    if (right == 0.0f && up == 0.0f) {
+        x = y = 0;
+        return;
+    }
     const float m = std::sqrt(right * right + up * up);
     if (m <= 0.0f) {
         x = y = 0;
@@ -89,9 +93,15 @@ bool gc_rumble_wanted(int port) { return port >= 0 && port < kGcPorts && g_motor
 
 GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const KeySource& keys, unsigned stick_deadzone,
                  unsigned trigger_threshold, uint8_t& clicks) {
+    if (!pad.connected && !keys.key_down && !keys.mouse) {
+        clicks &= 0xFCu;
+        return {};
+    }
     float lx = pad.lx, ly = pad.ly, rx = pad.rx, ry = pad.ry;
-    host::stick_deadzone(lx, ly, stick_deadzone);
-    host::stick_deadzone(rx, ry, stick_deadzone);
+    if (pad.connected) {
+        if (lx != 0.0f || ly != 0.0f) host::stick_deadzone(lx, ly, stick_deadzone);
+        if (rx != 0.0f || ry != 0.0f) host::stick_deadzone(rx, ry, stick_deadzone);
+    }
     // How far a control is pressed: the furthest of its inputs.
     const auto amount = [&](Control c) {
         float most = 0.0f;
