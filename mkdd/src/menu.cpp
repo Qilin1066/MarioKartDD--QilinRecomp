@@ -920,9 +920,16 @@ void Menu::display_page() {
     }
     {
         // The render resolution, with the size it gives.
-        const auto name = [&](unsigned k) {
-            if (k == 0) std::snprintf(label, sizeof label, "Auto (the window's size: %ux now)", running_scale_);
-            else std::snprintf(label, sizeof label, k == 1 ? "%ux, %ux%u (the original)" : "%ux, %ux%u", k, 640 * k, 480 * k);
+        const auto name = [&](unsigned k) -> const char* {
+            if (k == 0) {
+#if defined(QILIN_ANDROID)
+                return "Auto (1x)";
+#else
+                std::snprintf(label, sizeof label, "Auto (the window's size: %ux now)", running_scale_);
+                return label;
+#endif
+            }
+            std::snprintf(label, sizeof label, k == 1 ? "%ux, %ux%u (the original)" : "%ux, %ux%u", k, 640 * k, 480 * k);
             return label;
         };
         const std::string current = name(std::min(s_.scale, 8u));
@@ -931,8 +938,10 @@ void Menu::display_page() {
                 if (ImGui::Selectable(name(k), s_.scale == k)) s_.scale = k;
             ImGui::EndCombo();
         }
+#if !defined(QILIN_ANDROID)
         ImGui::TextDisabled(s_.scale == 0 ? "Auto follows the window's height. The GPU's work grows with the square."
                                           : "The GPU's work grows with the square: 4x is 16 times the pixels of 1x.");
+#endif
     }
     int mode = int(s_.scaling);
     ImGui::RadioButton("Whole multiples (sharpest)", &mode, int(host::Scaling::integer));
@@ -1040,10 +1049,12 @@ void Menu::display_page() {
     {  // AMD FSR 3: each mode where the render resolution gives the scene it takes twice the console's lines
         static constexpr const char* kFsr3[] = {"Off", "Native (anti-aliasing)", "Quality (1.5x upscaling)", "Balanced (1.7x upscaling)",
                                                 "Performance (2x upscaling)"};
-        // The render resolution chosen here, which the game takes up once the menu closes (auto: the
-        // window's, as now); not the one running, or a player at 2x who picks 4x still found the
-        // modes needing it greyed out until the menu was opened again.
+        // Use the selected resolution before the renderer adopts it when the menu closes.
+#if defined(QILIN_ANDROID)
+        const unsigned scale_now = render_scale(s_, 0);
+#else
         const unsigned scale_now = s_.scale ? std::min(s_.scale, 8u) : running_scale_;
+#endif
         if (ImGui::BeginCombo("AMD FSR 3", kFsr3[unsigned(s_.fsr3)])) {
             for (unsigned m = 0; m < 5; ++m) {
                 const unsigned need = fsr3_min_scale(Fsr3(m));

@@ -225,6 +225,39 @@ void decode_rgb16_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (y + 1) * pitch), _mm_unpackhi_epi16(rg, ba));
     }
 }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+template<bool HasAlpha>
+void decode_rgb16_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
+    const auto expand5 = [](uint16x8_t v) {
+        v = vandq_u16(v, vdupq_n_u16(31));
+        return vorrq_u16(vshlq_n_u16(v, 3), vshrq_n_u16(v, 2));
+    };
+    const auto expand4 = [](uint16x8_t v) {
+        return vmulq_n_u16(vandq_u16(v, vdupq_n_u16(15)), 17);
+    };
+    const auto pair = [](uint16x8_t low, uint16x8_t high) { return vsliq_n_u16(low, high, 8); };
+    const uint16x8_t opaque = vdupq_n_u16(255);
+    for (unsigned y = 0; y < 4; y += 2) {
+        const uint16x8_t v = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(src + y * 8)));
+        uint16x8_t rg, ba;
+        if constexpr (HasAlpha) {
+            const uint16x8_t rgb555 = vcgeq_u16(v, vdupq_n_u16(0x8000));
+            const uint16x8_t a3 = vandq_u16(vshrq_n_u16(v, 12), vdupq_n_u16(7));
+            const uint16x8_t alpha = vorrq_u16(vmulq_n_u16(a3, 36), vshrq_n_u16(a3, 1));
+            rg = vbslq_u16(rgb555, pair(expand5(vshrq_n_u16(v, 10)), expand5(vshrq_n_u16(v, 5))),
+                           pair(expand4(vshrq_n_u16(v, 8)), expand4(vshrq_n_u16(v, 4))));
+            ba = vbslq_u16(rgb555, pair(expand5(v), opaque), pair(expand4(v), alpha));
+        } else {
+            const uint16x8_t g6 = vandq_u16(vshrq_n_u16(v, 5), vdupq_n_u16(63));
+            const uint16x8_t green = vorrq_u16(vshlq_n_u16(g6, 2), vshrq_n_u16(g6, 4));
+            rg = pair(expand5(vshrq_n_u16(v, 11)), green);
+            ba = pair(expand5(v), opaque);
+        }
+        const uint16x8x2_t rows = vzipq_u16(rg, ba);
+        vst1q_u8(dst + y * pitch, vreinterpretq_u8_u16(rows.val[0]));
+        vst1q_u8(dst + (y + 1) * pitch, vreinterpretq_u8_u16(rows.val[1]));
+    }
+}
 #endif
 
 struct Layout {
@@ -282,7 +315,7 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
                     for (unsigned i = 0; i < 16; ++i) ia8(px(x0 + i % 4, y0 + i / 4), src[2 * i], src[2 * i + 1]);
                     break;
                 case 4:  // RGB565
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
                     if (w - x0 >= 4 && h - y0 >= 4) {
                         decode_rgb16_tile<false>(src, px(x0, y0), size_t(w) * 4);
                         break;
@@ -291,7 +324,7 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
                     for (unsigned i = 0; i < 16; ++i) rgb565(px(x0 + i % 4, y0 + i / 4), uint16_t((src[2 * i] << 8) | src[2 * i + 1]));
                     break;
                 case 5:  // RGB5A3
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
                     if (w - x0 >= 4 && h - y0 >= 4) {
                         decode_rgb16_tile<true>(src, px(x0, y0), size_t(w) * 4);
                         break;
@@ -584,10 +617,12 @@ public:
         wanted_load_ = load, wanted_dump_ = dump, ++wanted_;
         loads_.clear();
         loaded_.clear();
+        has_loaded_.store(false, std::memory_order_relaxed);
         cv_.notify_all();
     }
     // The configuration, if it is newer than `have`.
     bool take_config(uint64_t have, Config& out) {
+        if (published_.load(std::memory_order_relaxed) == have) return false;
         std::lock_guard l(lock_);
         if (config_.generation == have) return false;
         out = config_;
@@ -607,9 +642,11 @@ public:
         return can_request_locked(generation);
     }
     std::vector<Loaded> take_loaded() {
+        if (!has_loaded_.load(std::memory_order_relaxed)) return {};
         std::lock_guard l(lock_);
         std::vector<Loaded> out;
         out.swap(loaded_);
+        has_loaded_.store(false, std::memory_order_relaxed);
         return out;
     }
     // A texture to write (its first level). False if 64 MB are already waiting to be written.
@@ -668,6 +705,7 @@ private:
                 if (generation == wanted_) {
                     g_pack_files.store(c.files ? c.files->size() : 0, std::memory_order_relaxed);
                     config_ = std::move(c);
+                    published_.store(config_.generation, std::memory_order_relaxed);
                 }
             } else if (!loads_.empty() && (dumps_.empty() || loads_before_dump < kLoadsBeforeDump)) {
                 if (!dumps_.empty()) ++loads_before_dump;
@@ -678,7 +716,10 @@ private:
                 Loaded done{job.generation, job.id, prepare(job)};
                 l.lock();
                 loading_ = false;
-                if (job.generation == wanted_) loaded_.push_back(std::move(done));
+                if (job.generation == wanted_) {
+                    loaded_.push_back(std::move(done));
+                    has_loaded_.store(true, std::memory_order_relaxed);
+                }
             } else {
                 loads_before_dump = 0;
                 Dump job = std::move(dumps_.front());
@@ -812,6 +853,9 @@ private:
     uint64_t dump_generation_ = 0;
     std::filesystem::path wanted_load_, wanted_dump_;
     Config config_;
+    // The game can skip locking while there's nothing to take. The queues and config are still read under the lock.
+    std::atomic<uint64_t> published_{0};
+    std::atomic<bool> has_loaded_{false};
     std::deque<Load> loads_;
     std::deque<Dump> dumps_;
     std::vector<PackId> failed_dumps_;

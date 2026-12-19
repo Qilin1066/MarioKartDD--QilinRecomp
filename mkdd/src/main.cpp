@@ -1067,11 +1067,9 @@ static int run(int argc, char** argv) {
         // below, which shows each frame as VI shows it and nothing else.
         const mkdd::gx::Frame* newest = between ? renderer->held() : nullptr;
         if (newest) renderer->take_real_copy();  // (a wrong foretold copy's real one, once it has come)
-        // A frame buffer the CPU wrote (the crash screen), copies having stopped: VI's, from memory.
-        const bool cpu_xfb = vi_xfb && renderer->cpu_wrote_xfb(vi_xfb);
         bool presented = false;
         main_doing("showing the picture (presenting to the display)");
-        if (newest && vi_xfb && !cpu_xfb) {
+        if (newest && vi_xfb && !renderer->cpu_wrote_xfb(vi_xfb)) {
             const bool vsynced = display->sdl_window() && display->picture().vsync;
             uint64_t now = clock_ns(), seen = now;
             if (mkdd::interp::unlimited()) {

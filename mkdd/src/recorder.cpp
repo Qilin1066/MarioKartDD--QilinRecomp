@@ -1119,14 +1119,14 @@ void bind_textures(const Registers& r, Draw& d) {
     for (auto& t : d.textures) t = -1;
     const uint32_t gen = r.bp[0x00];
     const unsigned stages = ((gen >> 10) & 15) + 1, ind_stages = (gen >> 16) & 7;
-    bool used[8] = {};
+    unsigned used = 0;
     for (unsigned s = 0; s < stages; ++s) {
         const uint32_t order = r.bp[0x28 + s / 2] >> ((s & 1) ? 12 : 0);
-        if ((order >> 6) & 1) used[order & 7] = true;
+        if ((order >> 6) & 1) used |= 1u << (order & 7);
     }
-    for (unsigned i = 0; i < ind_stages; ++i) used[(r.bp[0x27] >> (6 * i)) & 7] = true;
-    for (unsigned m = 0; m < 8; ++m) {
-        if (!used[m]) continue;
+    for (unsigned i = 0; i < ind_stages; ++i) used |= 1u << ((r.bp[0x27] >> (6 * i)) & 7);
+    for (; used; used &= used - 1) {
+        const unsigned m = static_cast<unsigned>(std::countr_zero(used));
         uint32_t w, h;
         d.textures[m] = texture_for(r.bp, m, *g_frame, w, h);
         const uint32_t mode0 = r.bp[(m < 4 ? 0x80 : 0xA0) + m % 4], mode1 = r.bp[(m < 4 ? 0x84 : 0xA4) + m % 4];
@@ -1193,7 +1193,8 @@ static std::unique_ptr<Frame> spare_frame() {
 std::unique_ptr<Frame> next_frame(unsigned timeout_ms) { return next_frame_us(uint64_t{timeout_ms} * 1000); }
 std::unique_ptr<Frame> next_frame_us(uint64_t timeout_us, bool (*stop)()) {
     std::unique_lock l(g_queue_lock);
-    g_queue_cv.wait_for(l, std::chrono::microseconds(timeout_us), [stop] { return !g_queue.empty() || (stop && stop()); });
+    if (timeout_us)
+        g_queue_cv.wait_for(l, std::chrono::microseconds(timeout_us), [stop] { return !g_queue.empty() || (stop && stop()); });
     if (g_queue.empty()) return nullptr;
     auto f = std::move(g_queue.front());
     g_queue.pop_front();

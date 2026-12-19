@@ -23,6 +23,13 @@ image plus the build's files.
    again.
 4. Tap Play. In the game, Settings (or Back) opens the settings menu, which
    has Quit the game.
+
+For the lightest default graphics load, Settings > Display should show
+Auto (1x) for Render resolution and 60 (original) for Frame rate. Auto now
+uses 1x on Android. If you already have an mkdd.ini, check the frame rate
+setting after updating: the app keeps your selected settings. After
+installing an APK update, tap Build game to use the new runtime.
+
 Your saves are in the app's private storage and go with it if you uninstall
 it: tap Export saves first to keep them (a zip with the memory card's .gci
 files, which Dolphin reads too, the previous saves and your settings).

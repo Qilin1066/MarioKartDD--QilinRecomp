@@ -46,8 +46,11 @@ void show_frame(uint32_t xfb, uint32_t width, uint32_t height) {
 uint64_t xfb_sequence() { return g_sequence_seen.load(std::memory_order_acquire); }
 
 bool take_xfb(uint64_t* sequence, unsigned timeout_ms, uint32_t& xfb, uint32_t& width, uint32_t& height) {
+    if (timeout_ms == 0 && xfb_sequence() == *sequence) return false;
     std::unique_lock l(g_lock);
-    if (!g_cv.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return g_sequence != *sequence; })) return false;
+    if (g_sequence == *sequence &&
+        (timeout_ms == 0 || !g_cv.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return g_sequence != *sequence; })))
+        return false;
     *sequence = g_sequence;
     xfb = g_xfb;
     width = g_width;
@@ -57,14 +60,7 @@ bool take_xfb(uint64_t* sequence, unsigned timeout_ms, uint32_t& xfb, uint32_t& 
 
 bool take_frame(uint64_t* sequence, unsigned timeout_ms, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
     uint32_t xfb;
-    {
-        std::unique_lock l(g_lock);
-        if (!g_cv.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return g_sequence != *sequence; })) return false;
-        *sequence = g_sequence;
-        xfb = g_xfb;
-        width = g_width;
-        height = g_height;
-    }
+    if (!take_xfb(sequence, timeout_ms, xfb, width, height)) return false;
     if (xfb == 0 || width == 0 || height == 0 || width % 2) {  // black
         width = width ? width : 640;
         height = height ? height : 480;
