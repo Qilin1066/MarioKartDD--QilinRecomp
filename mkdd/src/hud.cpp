@@ -263,8 +263,8 @@ void place(gx::Frame& f) {
         // Read back by a texture copy later in the frame: something's work area.
         while (next_copy != copies.cend() && next_copy->packet <= pi) ++next_copy;
         if (std::any_of(next_copy, copies.cend(), [&](const ColourCopy& copy) {
-                const Box& source = copy.box;
-                return source.x0 < fl.x1 && source.x1 > fl.x0 && source.y0 < fl.y1 && source.y1 > fl.y0;
+                const Box& copy_region = copy.box;
+                return copy_region.x0 < fl.x1 && copy_region.x1 > fl.x0 && copy_region.y0 < fl.y1 && copy_region.y1 > fl.y0;
             })) continue;
         fl.follows = follows && follows(f, d);
         float anchor;
