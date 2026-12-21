@@ -1247,7 +1247,8 @@ bool Display::poll() {
         const bool trigger_motion = axis_motion &&
             (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
         const uint32_t stick_tap = axis_motion ? stick_direction(e.gaxis.axis, e.gaxis.value, d.stick_threshold) : 0;
-        const uint32_t trigger_bit = trigger_motion ? (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? kPadLT : kPadRT) : 0;
+        const uint32_t trigger_bit = trigger_motion
+            ? uint32_t(e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? kPadLT : kPadRT) : 0u;
         if (axis_motion && accepts_presses && (trigger_motion || e.gaxis.axis < kStickButtons.size())) {
             const auto pad = std::find_if(d.pads.begin(), d.pads.end(), [&](const Impl::Pad& item) { return item.id == e.gaxis.which; });
             if (pad != d.pads.end()) {
