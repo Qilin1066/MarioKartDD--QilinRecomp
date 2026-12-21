@@ -720,8 +720,8 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         write(dol, previous);
         if (disc) {
             CHECK(!write_dol(*disc, dol) && contents(dir).at("partial main.dol") == previous);
-            CHECK(std::ranges::none_of(fs::directory_iterator(dir), [](const fs::directory_entry& entry) {
-                return entry.path().filename().string().starts_with(".qilin-dol-");
+            CHECK(std::ranges::none_of(fs::directory_iterator(dir), [](const fs::directory_entry& candidate) {
+                return candidate.path().filename().string().starts_with(".qilin-dol-");
             }));
         }
         const fs::path fresh = dir / "partial extraction";
@@ -940,10 +940,10 @@ int main() {
     const auto entries = parse_fst(fst);
     CHECK(entries && entries->size() == 6 + kMany + 4 + 1 && (*entries)[0].directory && (*entries)[0].end == entries->size());
     const auto parse_tree = [](const Node& node) {
-        Bytes entries, names;
-        flatten(node, 0, entries, names);
-        entries.insert(entries.end(), names.begin(), names.end());
-        return parse_fst(entries);
+        Bytes records, names;
+        flatten(node, 0, records, names);
+        records.insert(records.end(), names.begin(), names.end());
+        return parse_fst(records);
     };
     const auto maximum = parse_tree(make_folder("", {make_file(std::string(4096, 'a'), 0, {})}));
     CHECK(maximum && maximum->back().path.size() == 4096);
