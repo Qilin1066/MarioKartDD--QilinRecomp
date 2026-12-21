@@ -504,7 +504,7 @@ class InstallerTests(unittest.TestCase):
 class BuildTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.kit, self.tools = self.root / "kit", self.root / "tools"
         self.kit.mkdir(); self.tools.mkdir()
         self.disc = self.root / "my disc & unicode-\u00e9.iso"; self.disc.write_bytes(b"synthetic disc")
