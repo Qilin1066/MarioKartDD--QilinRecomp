@@ -346,7 +346,7 @@ Known and open:
 - **The movie plays slowly.** Its decode thread uses nearly all of the wall time while it plays (17.4 s of CPU in about 20 s of movie; `MKDD_THREADS` shows each thread's time), the game falls to about 155–190 frames in every 300 retraces, and the sound is skipped ahead. The decoder's inverse DCT is paired-single code, lifted with the exact single-precision and quantised load/store helpers; making that fast is the recompiler's work (`recompiler-core.md`). Measured with an MSVC build while other builds were running on the same PC.
 - **The reset switch**: bound to nothing by default (`[controls] reset`): a stray press loses the race or cup being played, and a key combination such as Ctrl+R can't be written as a binding (an input presses one control).
 - **Sound during loads**: a 15-minute run before safe points in loops logged "audio: 100-420 ms behind, skipping ahead" eleven times, nine of them at the load before a demo race; with them, none (above). What remains is the host: stalls of 30–50 ms with the PC fully loaded, logged as "frames missed: the host stalled".
-- **`OSResetSystem`'s shutdown form**, drive errors and the cover, the DVD's 512 KB steps: not modelled; the first stops the runtime if reached. The eight ETH functions have no native code: they are reached only with a Broadband Adapter, which no port reports.
+- **Drive errors, the cover, and the DVD's 512 KB steps** are outside the drive model. The game calls the ETH functions only when it detects a Broadband Adapter. The EXI implementation reports the devices supported by this port.
 
 ## Finding what a game that stands still waits for
 

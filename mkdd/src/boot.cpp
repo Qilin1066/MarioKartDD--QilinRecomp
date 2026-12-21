@@ -16,6 +16,10 @@
 #include "threads.hpp"
 #include "qilin/rt/system.hpp"
 
+namespace qilin::gen {
+extern const char kDolSha256[];
+}
+
 namespace mkdd {
 namespace rt = qilin::rt;
 
@@ -86,21 +90,21 @@ void load_game(const std::filesystem::path& path) {
     if (!disc) rt::fatal(nullptr, "%s", disc.error().c_str());
     g_disc.emplace(std::move(*disc));
     const qilin::disc::Header& header = g_disc->header();
-    bool described = false;  // a release this port has a description of (builds.hpp)
-    for (const qilin::Build& b : qilin::builds()) described = described || (header.game_id == b.disc_id && header.revision == b.revision);
-    if (!described)
-        rt::fatal(nullptr, "%s is %s revision %u, not Mario Kart: Double Dash!!'s USA disc (GM4E01, revision 0) or its European one (GM4P01, revision 0)", qilin::utf8_path(path).c_str(),
-                  header.game_id.c_str(), header.revision);
     const auto file = g_disc->dol();
     if (!file) rt::fatal(nullptr, "%s", file.error().c_str());
     auto dol = qilin::Dol::parse(*file);
     if (!dol) rt::fatal(nullptr, "%s: main.dol: %s", qilin::utf8_path(path).c_str(), dol.error().c_str());
     // main.dol chooses the description, never the disc ID alone.
     const qilin::Build* chosen = qilin::build_for(*dol);
-    if (!chosen || chosen->disc_id != header.game_id || chosen->revision != header.revision)
-        rt::fatal(nullptr, "%s: main.dol isn't a supported build (Mario Kart: Double Dash!! USA, GM4E01 revision 0, or Europe, GM4P01 revision 0): "
-                      "SHA-256 %s (a modified or damaged copy?)",
+    if (!chosen || chosen->disc_id != header.game_id)
+        rt::fatal(nullptr, "%s: %s revision %u has no matching build description (main.dol SHA-256 %s)",
+                  qilin::utf8_path(path).c_str(), header.game_id.c_str(), unsigned(header.revision), dol->sha256.c_str());
+    if (dol->sha256 != qilin::gen::kDolSha256)
+        rt::fatal(nullptr, "%s: main.dol (SHA-256 %s) differs from the one used to build this executable. Rebuild with this disc.",
                   qilin::utf8_path(path).c_str(), dol->sha256.c_str());
+    if (chosen->revision != header.revision)
+        rt::log("disc: %s revision %u has the same main.dol as revision %u", header.game_id.c_str(),
+                unsigned(header.revision), chosen->revision);
     if (!chosen->checked()) {
         // Unchecked (builds.hpp): what its own code can confirm of its description, before anything runs.
         const std::string problems =

@@ -25,10 +25,9 @@
 // takes the time a card takes (rough figures, below): the synchronous forms,
 // which are what the game uses from its own card thread, sleep the calling
 // thread; the asynchronous ones return and call back as an interrupt. A read
-// fills the guest's buffer when the call is made; a change reaches the host
-// file when the card's time is over, and only if the card is still in: one
-// pulled out meanwhile ends the call with NOCARD, as the SDK's does, and the
-// files stay as they were (a real card would hold the sectors written so far).
+// fills the guest's buffer and a write changes the host file when the card's
+// time is over. If the card was pulled out meanwhile, the call ends with
+// NOCARD and leaves the guest's buffer and the files as they were.
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -37,6 +36,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -173,15 +173,14 @@ bool own(const Entry& f) {
     const auto* disc = reinterpret_cast<const char*>(rt::guest_ptr(kDiscId));
     return build::current().shares_card_file(f.e.data(), std::string_view(disc + 4, 2));
 }
-bool name_is(const Entry& f, const std::string& name) {
-    char padded[kNameLength] = {};
-    std::memcpy(padded, name.data(), std::min<size_t>(name.size(), kNameLength));
-    return std::memcmp(f.e.data() + kName, padded, kNameLength) == 0;
+std::string_view card_file_name(const Entry& f) {
+    const std::string_view field(reinterpret_cast<const char*>(f.e.data() + kName), kNameLength);
+    return field.substr(0, field.find('\0'));
 }
 std::string host_name(const Entry& f) {
     std::string raw(reinterpret_cast<const char*>(f.e.data()), 6);
     raw += '-';
-    for (size_t i = 0; i < kNameLength && f.e[kName + i]; ++i) raw += static_cast<char>(f.e[kName + i]);
+    raw += card_file_name(f);
     std::string out;
     for (const char ch : raw) {
         const auto u = static_cast<unsigned char>(ch);
@@ -225,54 +224,64 @@ void scan(uint32_t slot) {
         return;
     }
     std::sort(found.begin(), found.end());
-    for (auto& f : k.dir)
-        if (f && std::find(found.begin(), found.end(), f->host) == found.end()) f.reset();
-    uint32_t used = 0;
-    for (const auto& f : k.dir)
-        if (f) used += blocks_of(*f);
+    std::array<std::optional<Entry>, kMaxFiles> indexed;
     std::vector<Entry> fresh;
     for (const fs::path& p : found) {
-        if (std::any_of(k.dir.begin(), k.dir.end(), [&](const auto& f) { return f && f->host == p; })) continue;
+        const auto known = std::find_if(k.dir.begin(), k.dir.end(), [&](const auto& f) { return f && f->host == p; });
         Entry f;
         f.host = p;
         FILE* in = rt::open_file(p, "rb");
         const bool read = in && std::fread(f.e.data(), 1, kEntrySize, in) == kEntrySize;
-        if (in) std::fclose(in);
+        bool io_error = !in;
+        if (in) {
+            io_error = std::ferror(in) != 0;
+            io_error = std::fclose(in) != 0 || io_error;
+        }
         ec.clear();
         const uintmax_t size = fs::file_size(p, ec);
+        if ((io_error || ec) && known != k.dir.end()) {
+            rt::log("saves: %s cannot be read during this mount; its entry is kept as last seen", qilin::utf8_path(p).c_str());
+            indexed[known - k.dir.begin()] = *known;
+            continue;
+        }
         const uint32_t blocks = blocks_of(f);
-        if (!read || ec || f.e[kGame] == 0xFF || f.e[kGame] == 0 || blocks == 0 ||
+        if (!read || io_error || ec || f.e[kGame] == 0xFF || f.e[kGame] == 0 || blocks == 0 ||
             size != kEntrySize + uintmax_t{blocks} * kCardSectorSize) {
             rt::log("saves: %s isn't a card file (.gci: a 64-byte entry and its 8 KiB blocks): left alone", qilin::utf8_path(p).c_str());
             continue;
         }
-        fresh.push_back(std::move(f));
+        if (known != k.dir.end()) indexed[known - k.dir.begin()] = std::move(f);
+        else fresh.push_back(std::move(f));
     }
-    // A file under the name this program gives it first: of two copies of one save (a download
-    // beside the game's own), the game's is the one kept.
-    std::stable_partition(fresh.begin(), fresh.end(), [](const Entry& f) { return f.host.filename() == fs::path(host_name(f) + kSuffix); });
-    for (Entry& f : fresh) {
+    std::array<std::optional<Entry>, kMaxFiles> next;
+    uint32_t used = 0;
+    const auto add = [&](Entry& f, size_t file_no) {
         const fs::path& p = f.host;
         const uint32_t blocks = blocks_of(f);
         // A card holds one file of a name for each game and maker; a second would be opened,
         // written and deleted in place of the first by turns.
         const auto same_name = [&](const auto& other) {
             return other && std::memcmp(other->e.data() + kGame, f.e.data() + kGame, 6) == 0 &&
-                   std::memcmp(other->e.data() + kName, f.e.data() + kName, kNameLength) == 0;
+                   card_file_name(*other) == card_file_name(f);
         };
-        if (const auto first = std::find_if(k.dir.begin(), k.dir.end(), same_name); first != k.dir.end()) {
+        if (const auto first = std::find_if(next.begin(), next.end(), same_name); first != next.end()) {
             rt::log("saves: %s is the same save as %s (one game's file of one name per card): left out", qilin::utf8_path(p).c_str(),
                     qilin::utf8_path((*first)->host).c_str());
-            continue;
+            return;
         }
-        const auto free = std::find(k.dir.begin(), k.dir.end(), std::nullopt);
-        if (free == k.dir.end() || used + blocks > kCardBlocks) {
+        if (file_no >= kMaxFiles || used + blocks > kCardBlocks) {
             rt::log("saves: %s doesn't fit on the card in slot %c (251 blocks, 127 files): left out", qilin::utf8_path(p).c_str(), 'A' + slot);
-            continue;
+            return;
         }
         used += blocks;
-        *free = std::move(f);
-    }
+        next[file_no] = std::move(f);
+    };
+    for (size_t i = 0; i < indexed.size(); ++i)
+        if (indexed[i]) add(*indexed[i], i);
+    // For two newly imported copies of the same save, prefer the canonical filename.
+    std::stable_partition(fresh.begin(), fresh.end(), [](const Entry& f) { return f.host.filename() == fs::path(host_name(f) + kSuffix); });
+    for (Entry& f : fresh) add(f, std::find(next.begin(), next.end(), std::nullopt) - next.begin());
+    k.dir = std::move(next);
 }
 
 // The free space of the host disk a card's folder is on (std::filesystem::space's available
@@ -427,7 +436,7 @@ int32_t writable(const Entry& f) { return own(f) ? kReady : kNoPerm; }
 int32_t find(Card& k, const std::string& name) {
     int32_t shared = -1;  // another region's, if the disc's own region has none
     for (uint32_t i = 0; i < kMaxFiles; ++i) {
-        if (!k.dir[i] || !own(*k.dir[i]) || !name_is(*k.dir[i], name)) continue;
+        if (!k.dir[i] || !own(*k.dir[i]) || card_file_name(*k.dir[i]) != name) continue;
         if (own_region(*k.dir[i])) return static_cast<int32_t>(i);
         if (shared < 0) shared = static_cast<int32_t>(i);
     }
@@ -512,6 +521,7 @@ Outcome do_format(uint32_t slot) {
     });
 }
 Outcome do_open(uint32_t slot, const std::string& name, uint32_t info) {
+    rt::poke32(info + kInfoChan, 0xFFFFFFFFu);
     Card* k = nullptr;
     if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
     const int32_t no = find(*k, name);
@@ -523,6 +533,7 @@ Outcome do_open(uint32_t slot, const std::string& name, uint32_t info) {
 }
 Outcome do_fast_open(uint32_t slot, uint32_t no, uint32_t info) {
     if (no >= kMaxFiles) return refuse(kFatal);
+    rt::poke32(info + kInfoChan, 0xFFFFFFFFu);
     Card* k = nullptr;
     if (const int32_t r = card_for(slot, k); r < 0) return refuse(r);
     if (!k->dir[no]) return refuse(kNoFile);
@@ -567,8 +578,7 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
     for (unsigned n = 2; fs::exists(f.host, ec); ++n) f.host = folder / (base + "~" + std::to_string(n) + kSuffix);
     f.kept = true;  // nothing before it to keep
     const auto no = static_cast<uint32_t>(free - k->dir.begin());
-    fill_info(info, slot, no, f);
-    return after(write_ticks(2), [slot, no, size, f = std::move(f)] {  // the block map, then the directory
+    return after(write_ticks(2), [slot, no, size, info, f = std::move(f)] {  // the block map, then the directory
         if (!g_cards[slot].mounted) return kNoCard;
         std::vector<uint8_t> image(kEntrySize + size, 0xFF);  // its blocks as a formatted card's: erased
         std::memcpy(image.data(), f.e.data(), kEntrySize);
@@ -577,8 +587,15 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
             return kIoError;
         }
         g_cards[slot].dir[no] = f;
+        fill_info(info, slot, no, f);
         return kReady;
     });
+}
+uint8_t* transfer_buffer(uint32_t address, uint32_t length) {
+    constexpr uint32_t begin = 0x80000000u, end = 0x81800000u;
+    if (const uint32_t cached = rt::plain_memory(address, length)) address = cached;
+    if (address < begin || address >= end || length > end - address) return nullptr;
+    return rt::guest_ptr(address);
 }
 // CARDRead works in 512-byte segments, CARDWrite in whole sectors.
 Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset) {
@@ -589,16 +606,22 @@ Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset
     const uint32_t size = blocks_of(*f) * kCardSectorSize;
     if (size <= offset || size < uint64_t{offset} + length) return refuse(kLimit);
     if (const int32_t r = readable(*f); r < 0) return refuse(r);
+    uint8_t* output = length ? transfer_buffer(buffer, length) : nullptr;
+    if (length && !output) return refuse(kFatal);
+    std::vector<uint8_t> bytes(length);
     FILE* in = rt::open_file(f->host, "rb");
-    const bool ok = in && rt::seek_file(in, static_cast<int64_t>(kEntrySize + offset), SEEK_SET) &&
-                    std::fread(rt::guest_ptr(buffer), 1, length, in) == length;
-    if (in) std::fclose(in);
+    bool ok = in && rt::seek_file(in, static_cast<int64_t>(kEntrySize + offset), SEEK_SET) &&
+              (!length || std::fread(bytes.data(), 1, length, in) == length);
+    if (in) ok = std::fclose(in) == 0 && ok;
     if (!ok) {
         rt::log("saves: %s can't be read", qilin::utf8_path(f->host).c_str());
         return after(read_ticks(length), kIoError);
     }
-    rt::poke32(info + kInfoOffset, offset + length);
-    return after(read_ticks(length));
+    return after(read_ticks(length), [output, info, offset, bytes = std::move(bytes)] {
+        if (!bytes.empty()) std::memcpy(output, bytes.data(), bytes.size());
+        rt::poke32(info + kInfoOffset, offset + static_cast<uint32_t>(bytes.size()));
+        return kReady;
+    });
 }
 Outcome do_write(Cpu& c, uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset) {
     if (offset % kCardSectorSize || length % kCardSectorSize) return refuse(kFatal);
@@ -608,18 +631,23 @@ Outcome do_write(Cpu& c, uint32_t info, uint32_t buffer, uint32_t length, uint32
     const uint32_t size = blocks_of(*f) * kCardSectorSize;
     if (size <= offset || size < uint64_t{offset} + length) return refuse(kLimit);
     if (const int32_t r = writable(*f); r < 0) return refuse(r);
+    const uint8_t* input = length ? transfer_buffer(buffer, length) : nullptr;
+    if (length && !input) return refuse(kFatal);
     const uint64_t ticks = write_ticks(length / kCardSectorSize + 1);  // its sectors, then the directory (the time)
     const uint32_t slot = rt::peek32(info + kInfoChan), no = rt::peek32(info + kInfoFile), time = now_seconds(c);
-    std::vector<uint8_t> data(rt::guest_ptr(buffer), rt::guest_ptr(buffer) + length);
-    rt::poke32(info + kInfoOffset, offset + length);
+    std::vector<uint8_t> data;
+    if (length) data.assign(input, input + length);
     if (g_pull_at && ++g_writes == g_pull_at) run_after(ticks / 2, [slot](Cpu&) { pull_card(slot); });
-    return after(ticks, [slot, no, offset, time, data = std::move(data)] {
+    return after(ticks, [slot, no, info, offset, time, data = std::move(data)] {
         Entry* entry = entry_at(slot, no);
         if (!entry) return kNoCard;
         Entry stamped;
         stamped.e = entry->e;
         put32(stamped, kTime, time);
-        return keep(*entry) && rewrite(*entry, stamped.e, data.data(), offset, static_cast<uint32_t>(data.size())) ? kReady : kIoError;
+        const auto written = static_cast<uint32_t>(data.size());
+        if (!keep(*entry) || !rewrite(*entry, stamped.e, data.data(), offset, written)) return kIoError;
+        rt::poke32(info + kInfoOffset, offset + written);
+        return kReady;
     });
 }
 Outcome do_delete(Card& k, uint32_t no) {
@@ -787,25 +815,31 @@ int32_t settle(uint32_t slot, const Outcome& o) {
     if (!present || (o.commit && !k.mounted)) return kNoCard;
     return o.commit ? o.commit() : o.result;
 }
-void finish(Cpu& c, uint32_t slot, const Outcome& o, const char* who) {
+void finish(Cpu& c, uint32_t slot, Outcome o, const char* who) {
     int32_t result = o.result;
-    if (o.transfer && o.ticks) {
+    const bool waited = o.transfer && o.ticks;
+    if (waited) {
         if (in_interrupt()) rt::fatal(&c, "%s from an interrupt: it would wait for the card there for ever", who);
-        Card& k = g_cards[slot];
-        k.busy = true;
-        run_after(o.ticks, [slot](Cpu& cc) {
+        g_cards[slot].busy = true;
+        const uint64_t ticks = o.ticks;
+        // The interrupt owns completion even if the waiting guest thread is cancelled.
+        const auto completed = std::make_shared<std::optional<int32_t>>();
+        run_after(ticks, [slot, o = std::move(o), completed](Cpu& cc) {
+            *completed = settle(slot, o);
             g_cards[slot].busy = false;
             wake_all(cc, kWaitKey + slot);
         });
-        while (k.busy) wait_on(c, kWaitKey + slot);
+        while (!*completed) wait_on(c, kWaitKey + slot);
+        result = **completed;
+    } else if (o.transfer) {
+        result = settle(slot, o);
     }
-    if (o.transfer) result = settle(slot, o);
     if (devices_log()) {
         // (The game probes both slots every frame: only a change of answer is worth a line.)
         static int32_t probed[kSlots] = {1, 1};
         const bool probe = std::strcmp(who, "CARDProbeEx") == 0 && slot < kSlots;
         if (!probe || probed[slot] != result)
-            rt::log("card: %s (slot %u) = %d%s", who, slot, result, o.transfer && o.ticks ? ", after the card's time" : "");
+            rt::log("card: %s (slot %u) = %d%s", who, slot, result, waited ? ", after the card's time" : "");
         if (probe) probed[slot] = result;
     }
     c.r[3] = static_cast<uint32_t>(result);

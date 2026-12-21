@@ -67,23 +67,32 @@ jobs:
       # and files.txt naming exactly what is there.
       - name: Check the zip
         run: |
-          set -eu
+          set -euo pipefail
           zip="$PACKAGE-$VERSION-windows-x64.zip"
-          mkdir -p "$RUNNER_TEMP/check" && unzip -q "$zip" -d "$RUNNER_TEMP/check"
-          top="$RUNNER_TEMP/check/$PACKAGE"
-          for f in "Play $TITLE.exe" README.txt kit/qilin.exe kit/qilin-disc.exe kit/qilin-dsp.exe kit/plan.tsv kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv \
+          check=$(mktemp -d "$RUNNER_TEMP/windows-kit.XXXXXXXX")
+          trap 'rm -rf "$check"' EXIT
+          unzip -q "$zip" -d "$check/unpacked"
+          shopt -s dotglob nullglob
+          entries=("$check"/unpacked/*)
+          top="$check/unpacked/$PACKAGE"
+          [[ ${#entries[@]} -eq 1 && "${entries[0]}" == "$top" && -d "$top" && ! -L "$top" ]] ||
+            { echo "The ZIP must contain only the $PACKAGE folder" >&2; exit 1; }
+          for f in "Play $TITLE.exe" README.txt recomplauncher.json kit/qilin.exe kit/qilin-disc.exe kit/qilin-dsp.exe kit/plan.tsv kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv \
                    kit/lib/libmkdd_kit.a kit/lib/mkdd_manifest.o kit/lib/icon.o kit/include/qilin/rt/system.hpp kit/include/dsp_core.hpp \
                    kit/build-flags.txt kit/game.txt kit/files.txt kit/VERSION kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe \
+                   "kit/arcade/Play Mario Kart Arcade GP.bat" kit/arcade/tools/play-arcade.ps1 \
                    "LICENSES/$PACKAGE/LICENSE.txt" LICENSES/mkdd-decomp/LICENSE.txt LICENSES/llvm-mingw/LLVM-LICENSE.TXT \
                    LICENSES/SDL3/LICENSE.txt LICENSES/SMAA/LICENSE.txt LICENSES/FidelityFX-FSR/license.txt; do
-            [ -f "$top/$f" ] || { echo "missing: $f" >&2; exit 1; }
+            [ -f "$top/$f" ] && [ -s "$top/$f" ] || { echo "Missing or empty: $f" >&2; exit 1; }
           done
+          [[ "$(tr -d '\r' < "$top/kit/VERSION")" == "$VERSION" ]] ||
+            { echo "The kit's VERSION does not match the ZIP version $VERSION" >&2; exit 1; }
           tr -d '\r' < "$top/kit/game.txt" | grep -qx "release_asset_prefix=$PACKAGE-"
           tr -d '\r' < "$top/kit/game.txt" | grep -qx 'release_tag_prefix=v'
           tr -d '\r' < "$top/kit/game.txt" | grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia'
-          (cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$RUNNER_TEMP/present.txt"
-          tr -d '\r' < "$top/kit/files.txt" | LC_ALL=C sort > "$RUNNER_TEMP/listed.txt"
-          diff "$RUNNER_TEMP/listed.txt" "$RUNNER_TEMP/present.txt"
+          (cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$check/present.txt"
+          tr -d '\r' < "$top/kit/files.txt" | LC_ALL=C sort > "$check/listed.txt"
+          diff "$check/listed.txt" "$check/present.txt"
           tr -d '\r' < "$top/kit/game.txt"
       - uses: actions/upload-artifact@v4
         with:

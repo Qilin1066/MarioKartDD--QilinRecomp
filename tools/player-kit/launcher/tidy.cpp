@@ -63,9 +63,10 @@ bool cleanup_path(const fs::path& top, const fs::path& path) {
 }
 
 std::string_view remembered_line(std::string_view text) {
-    text = trim(text);
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
-    return trim(text.substr(0, text.find('\n')));
+    auto line = text.substr(0, text.find('\n'));
+    if (line.ends_with('\r')) line.remove_suffix(1);
+    return trim(line).empty() ? std::string_view{} : line;
 }
 
 // Only remove a legacy record after a successful migration or after confirming
@@ -82,15 +83,19 @@ bool migrate_disc(const Kit& kit, const fs::path& old, Tidied& out) {
     if (fs::exists(status)) {
         if (!fs::is_regular_file(status)) { out.problems.push_back("remembered disc destination is not a regular file"); return false; }
         if (fs::equivalent(long_path(old), long_path(destination), ec)) return false;
-        const auto remembered = read_file(destination);
+        const auto remembered = read_file(destination, 64 * 1024);
         if (!remembered) { out.problems.push_back(remembered.error()); return false; }
-        if (!remembered_line(*remembered).empty()) return true;
+        if (!remembered->contains('\0') && !remembered_line(*remembered).empty()) return true;
     }
-    const auto text = read_file(old);
+    const auto text = read_file(old, 64 * 1024);
     if (!text) { out.problems.push_back(text.error()); return false; }
     const auto line = remembered_line(*text);
     if (line.empty()) return true;
-    if (const auto result = write_file(destination, line); !result) {
+    if (line.contains('\0')) {
+        out.problems.push_back("remembered disc path contains a NUL byte: " + show(old));
+        return false;
+    }
+    if (const auto result = write_user_file(destination, line); !result) {
         out.problems.push_back(result.error()); return false;
     }
     return true;
@@ -151,7 +156,7 @@ Tidied tidy_folder(const std::vector<Kit>& kits) {
 
     // kit\ and LICENSES\: exactly what this release holds.
     std::set<std::string> listed;
-    if (const auto text = read_file(kit.kit / "files.txt")) {
+    if (const auto text = read_file(kit.kit / "files.txt", 16 * 1024 * 1024)) {
         bool valid = true;
         std::string_view rest = *text;
         if (rest.starts_with("\xEF\xBB\xBF")) rest.remove_prefix(3);
@@ -222,8 +227,9 @@ void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out)
         const auto path = kit.work / name;
         remove_legacy(path);
     }
-    for (fs::directory_iterator it(kit.work / "obj", ec), end; !ec && it != end; it.increment(ec))
-        if (it->path().extension() == ".d") remove_legacy(it->path());  // Ninja's dependency files
+    const auto objects = kit.work / "obj";
+    for (fs::directory_iterator it(long_path(objects), ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().extension() == ".d") remove_legacy(objects / it->path().filename());
 #endif
 
     // This project's own leftovers, as its game.txt names them: where an

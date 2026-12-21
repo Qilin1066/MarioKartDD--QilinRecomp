@@ -35,7 +35,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from shader_build_common import checked_words, write_bytes, write_generated
+from shader_build_common import checked_words, validate_spirv, write_bytes, write_generated
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "mkdd/src/fsr3"
@@ -55,10 +55,11 @@ DXC = {
 K = "Kits/FidelityFX/"
 UP = K + "upscalers/fsr3/"
 FG = K + "framegeneration/fsr3/"
+SDK_LICENCE = K + "docs/license.md"
 
 # Every file the passes include, with its SHA-256 (python3 tools/fsr3_sdk.py --pin).
 FILES = {
-    "Kits/FidelityFX/docs/license.md": "32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb",
+    SDK_LICENCE: "32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb",
     "Kits/FidelityFX/api/internal/gpu/ffx_common_types.h": "30b4f299e48eddaa64d9ad56c259fc13688fa5bc5735475c84d9ae10fd94907c",
     "Kits/FidelityFX/api/internal/gpu/ffx_core.h": "db3268fc71b7663ca4b51504998602dde9e91262385efbf81acdc9a790133a4d",
     "Kits/FidelityFX/api/internal/gpu/ffx_core_cpu.h": "f22644d3942e7ae05c9986d93e8c1527effb9741e4f6e4766d15a6be40cee96f",
@@ -198,7 +199,7 @@ def roots():
 
 def fetch_sdk(src, pinning):
     """Fetches the pinned files into src (or, pinning, the include closure of the passes)."""
-    todo = list(FILES) if not pinning else roots()
+    todo = list(FILES) if not pinning else [SDK_LICENCE, *roots()]
     seen = {}
     while todo:
         rel = todo.pop()
@@ -248,25 +249,45 @@ def fetch_dxc(work):
     system = platform.system()
     if system not in DXC:
         sys.exit("no pinned DXC for this OS: pass --dxc")
+    if system == "Linux" and platform.machine().lower() not in ("x86_64", "amd64"):
+        sys.exit("the pinned Linux DXC is for x86-64; pass --dxc for this architecture")
     url, digest, exe = DXC[system]
-    root = work / f"dxc-{DXC_VERSION}"
-    if not (root / exe).exists():
-        data = download(url)
-        if sha256(data) != digest:
-            sys.exit(f"{url}: SHA-256 mismatch")
-        if url.endswith(".zip"):
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                for info in z.infolist():
-                    name = info.filename.replace("\\", "/")
-                    if name.endswith("/"):
-                        continue
-                    (root / name).parent.mkdir(parents=True, exist_ok=True)
-                    (root / name).write_bytes(z.read(info))
-        else:
-            with tarfile.open(fileobj=io.BytesIO(data)) as t:
-                t.extractall(root, filter="data")
-        os.chmod(root / exe, 0o755)
-    return str(root / exe)
+    root = work / f"dxc-{DXC_VERSION}-{system.lower()}-{digest[:12]}"
+    compiler = root / exe
+
+    def installed(binary):
+        return binary.is_file() and binary.stat().st_size > 0
+
+    if installed(compiler):
+        return str(compiler)
+    if root.exists():
+        raise ValueError(f"incomplete DXC installation at {root}; use a different --work directory or pass --dxc")
+    data = download(url)
+    if sha256(data) != digest:
+        raise ValueError(f"{url}: SHA-256 mismatch")
+    work.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=work, prefix="dxc-extract-") as temporary:
+        staged = Path(temporary) / "compiler"
+        staged.mkdir()
+        try:
+            if url.endswith(".zip"):
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    archive.extractall(staged)
+            else:
+                with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+                    archive.extractall(staged, filter="data")
+        except (zipfile.BadZipFile, tarfile.TarError) as error:
+            raise ValueError(f"{url}: cannot unpack the DXC release: {error}") from error
+        executable = staged / exe
+        if not installed(executable):
+            raise ValueError(f"{url}: DXC release is missing a nonempty {exe}")
+        executable.chmod(0o755)
+        try:
+            staged.rename(root)
+        except OSError:
+            if not installed(compiler):  # another process may have published this release
+                raise
+    return str(compiler)
 
 
 def compile_pass(dxc, src, hlsl, defines, tmp):
@@ -286,10 +307,18 @@ def compile_pass(dxc, src, hlsl, defines, tmp):
     for d in gpu:
         cmd += ["-I", str(d)]
     cmd.append(str(src / hlsl))
-    r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+    try:
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"dxc timed out compiling {hlsl} {defines}") from error
     if r.returncode:
         sys.exit(f"dxc failed on {hlsl} {defines}:\n{r.stdout}{r.stderr}")
-    spv = image_formats(widen_writes(out.read_bytes()))
+    try:
+        spv = image_formats(widen_writes(out.read_bytes()))
+    except FileNotFoundError as error:
+        raise ValueError(f"dxc reported success on {hlsl} without writing SPIR-V") from error
+    except ValueError as error:
+        raise ValueError(f"{hlsl} {defines}: {error}") from error
     out.write_bytes(spv)
     return spv
 
@@ -300,10 +329,10 @@ _MIN_WORDS = {5: 3, 16: 3, 17: 2, 21: 4, 22: 3, 23: 4, 25: 9, 26: 2,
               61: 4, 71: 3, 98: 5, 99: 4}
 
 
-def decode_spirv(spv):
+def decode_spirv(spv, stage=None):
     if len(spv) % 4:
         raise ValueError("FSR3: compiler output is missing a complete SPIR-V word")
-    words = checked_words(struct.unpack(f"<{len(spv) // 4}I", spv), "FSR3")
+    words = checked_words(struct.unpack(f"<{len(spv) // 4}I", spv), "FSR3", stage)
     offset = 5
     while offset < len(words):
         op, count = words[offset] & 0xFFFF, words[offset] >> 16
@@ -343,6 +372,8 @@ def widen_writes(spv):
     widen = [at for at in writes if result_type.get(words[at + 3]) in vec3]
     if not widen:
         return spv
+    if bound + len(widen) + (vec4 is None) + (one is None) > 0xFFFFFFFF:
+        raise ValueError("FSR3: widening storage writes exceeds the SPIR-V ID range")
     extra = []
     if vec4 is None:
         vec4, bound = bound, bound + 1
@@ -375,7 +406,7 @@ def image_formats(spv):
             caps.add(words[i + 1])
             first_cap = i if first_cap is None else first_cap
         elif op == 21:  # OpTypeInt
-            ints[words[i + 1]] = words[i + 3]
+            ints[words[i + 1]] = (words[i + 2], words[i + 3])
         elif op == 25 and words[i + 7] == 2:  # OpTypeImage, Sampled 2: a storage image
             images[words[i + 1]] = i
         elif op == 32:  # OpTypePointer
@@ -394,10 +425,13 @@ def image_formats(spv):
     for image in atomic & images.keys():
         at = images[image]
         if words[at + 8] == 0:
-            if words[at + 2] not in ints:
-                sys.exit("an atomic image of floats")
-            words[at + 8] = 24 if ints[words[at + 2]] else 33  # R32i, R32ui
+            width, signed = ints.get(words[at + 2], (0, 0))
+            if width != 32 or signed not in (0, 1):
+                raise ValueError("FSR3: atomic storage image requires a 32-bit integer type")
+            words[at + 8] = 24 if signed else 33  # R32i, R32ui
     need = sorted({cap for cap, image in accesses if image in images and words[images[image] + 8] == 0} - caps)
+    if need and first_cap is None:
+        raise ValueError("FSR3: storage image access in SPIR-V without any capabilities")
     for cap in need:  # StorageImageReadWithoutFormat, StorageImageWriteWithoutFormat
         words[first_cap:first_cap] = [(2 << 16) | 17, cap]
     return struct.pack(f"<{len(words)}I", *words)
@@ -408,22 +442,34 @@ KINDS = ("FSR3_SAMPLED", "FSR3_STORAGE_IMAGE", "FSR3_UNIFORM", "FSR3_SAMPLER", "
 
 def reflect(spv):
     """Returns (local size, [(set, binding, kind, name)]) from a SPIR-V module."""
-    words = decode_spirv(spv)
+    words = decode_spirv(spv, "comp")
     names, deco, types, ptrs, variables, block = {}, {}, {}, {}, [], set()
-    local = None
+    entries, sizes = set(), {}
     i = 5
     while i < len(words):
         op, n = words[i] & 0xFFFF, words[i] >> 16
         a = words[i + 1:i + n]
         if op == 5:  # OpName
-            names[a[0]] = struct.pack(f"<{n - 2}I", *a[1:]).split(b"\0")[0].decode()
+            name, terminator, _ = struct.pack(f"<{n - 2}I", *a[1:]).partition(b"\0")
+            if not terminator:
+                raise ValueError(f"FSR3: unterminated resource name for id {a[0]}")
+            if name:
+                names[a[0]] = name.decode()
+        elif op == 15 and a[0] == 5:  # OpEntryPoint GLCompute
+            entries.add(a[1])
         elif op == 16 and a[1] == 17:  # OpExecutionMode LocalSize
-            local = tuple(a[2:5])
+            local = tuple(a[2:])
+            if len(local) != 3 or not all(local):
+                raise ValueError(f"FSR3: invalid local workgroup size for id {a[0]}")
+            if sizes.setdefault(a[0], local) != local:
+                raise ValueError(f"FSR3: conflicting workgroup sizes for id {a[0]}")
         elif op == 71:  # OpDecorate
             if a[1] in (33, 34):
                 if len(a) < 3:
                     raise ValueError("FSR3: incomplete descriptor decoration")
-                deco.setdefault(a[0], {})[a[1]] = a[2]
+                value = deco.setdefault(a[0], {}).setdefault(a[1], a[2])
+                if value != a[2]:
+                    raise ValueError(f"FSR3: conflicting descriptor decoration on id {a[0]}")
             elif a[1] == 3:  # BufferBlock
                 block.add(a[0])
         elif op in (25, 26, 27, 28, 29, 30):
@@ -437,13 +483,20 @@ def reflect(spv):
     for ptype, var, storage in variables:
         if var not in deco or 33 not in deco[var]:
             continue
-        t = ptrs[ptype][1]
+        pointer = ptrs.get(ptype)
+        if pointer is None:
+            raise ValueError(f"FSR3: {names.get(var, f'id{var}')} has no SPIR-V pointer type")
+        if pointer[0] != storage:
+            raise ValueError(f"FSR3: {names.get(var, f'id{var}')} has inconsistent SPIR-V storage classes")
+        t = pointer[1]
         if types.get(t, (0,))[0] in (28, 29):
-            sys.exit(f"{names.get(var)}: descriptor arrays aren't handled")
+            raise ValueError(f"{names.get(var, f'id{var}')}: descriptor arrays aren't handled")
         op, args = types.get(t, (0, ()))
         if storage == 0 and op == 25:
             if args[1] == 5:  # Dim Buffer
-                sys.exit(f"{names.get(var)}: texel buffers aren't handled")
+                raise ValueError(f"{names.get(var, f'id{var}')}: texel buffers aren't handled")
+            if args[5] not in (1, 2):
+                raise ValueError(f"{names.get(var, f'id{var}')}: SPIR-V image must identify its descriptor type")
             kind = 0 if args[5] == 1 else 1
         elif storage == 0 and op == 26:
             kind = 3
@@ -452,17 +505,20 @@ def reflect(spv):
         elif storage in (2, 12):
             kind = 4
         else:
-            sys.exit(f"{names.get(var)}: unhandled resource (storage {storage}, type op {op})")
+            raise ValueError(f"{names.get(var, f'id{var}')}: unhandled resource (storage {storage}, type op {op})")
         out.append((deco[var].get(34, 0), deco[var][33], kind, names.get(var, f"id{var}")))
     out.sort()
     seen = set()
     for s, b, _, name in out:
         if (s, b) in seen:
-            sys.exit(f"{name}: binding {s}.{b} used twice")
+            raise ValueError(f"{name}: binding {s}.{b} used twice")
         seen.add((s, b))
-    if local is None or len(local) != 3 or any(size == 0 for size in local):
-        raise ValueError("FSR3: compute shader has no valid local workgroup size")
-    return local, out
+    if len(entries) != 1:
+        raise ValueError("FSR3: expected one compute entry point")
+    entry, = entries
+    if entry not in sizes:
+        raise ValueError("FSR3: compute entry point has no local workgroup size")
+    return sizes[entry], out
 
 
 def emit(lines, name, spv, local, binds, note):
@@ -498,36 +554,94 @@ def defs(d):
     return " ".join(f"{k.split('OPTION_')[-1]}={v}" for k, v in d.items())
 
 
+def read_generated_header(path):
+    text = path.read_text(encoding="utf-8-sig")
+
+    def arrays(pattern):
+        entries = re.findall(pattern, text)
+        result = dict(entries)
+        if len(entries) != len(result):
+            raise ValueError(f"{path}: duplicate FSR 3 shader metadata")
+        return result
+
+    modules = arrays(r"static const uint32_t fsr3_(\w+)\[\] = \{([^}]*)\};")
+    sizes = arrays(r"static const uint32_t fsr3_(\w+)_local_size\[3\] = \{([^}]*)\};")
+    bindings = arrays(r"static const Fsr3Binding fsr3_(\w+)_bindings\[\] = \{([^;]*)\};")
+    names = arrays(r'static const char\* const fsr3_(\w+)_names\[\] = \{((?:\s*"(?:\\.|[^"\\])*"\s*,)*)\s*\};')
+    if not modules or any(table.keys() != modules.keys() for table in (sizes, bindings, names)):
+        raise ValueError(f"{path}: every FSR 3 shader needs one workgroup size, binding list and name list")
+
+    def body_lines(body):
+        return [line.strip() for line in body.splitlines() if line.strip()]
+
+    for module, body in modules.items():
+        if not re.fullmatch(r"(?:\s*0x[0-9a-fA-F]{8}\s*,)+\s*", body):
+            raise ValueError(f"{path}: malformed SPIR-V words for {module}")
+        words = [int(word, 16) for word in re.findall(r"0x[0-9a-fA-F]{8}", body)]
+        local, descriptors = reflect(struct.pack(f"<{len(words)}I", *words))
+        if tuple(sizes[module].replace(" ", "").split(",")) != tuple(map(str, local)):
+            raise ValueError(f"{path}: workgroup size differs from SPIR-V for {module}")
+        if body_lines(bindings[module]) != [f"{{{s}, {b}, {KINDS[kind]}}}," for s, b, kind, _ in descriptors]:
+            raise ValueError(f"{path}: bindings differ from SPIR-V for {module}")
+        if body_lines(names[module]) != [f"{c_string(name)}," for *_, name in descriptors]:
+            raise ValueError(f"{path}: descriptor names differ from SPIR-V for {module}")
+    return set(modules)
+
+
+def check_generated_headers(directory):
+    up = read_generated_header(directory / "fsr3_upscale_spirv.inc")
+    expected = set()
+    for name, _, _ in UP_PASSES:
+        expected.update((name,) if name in up else (f"{name}_ldr", f"{name}_hdr"))
+    if up != expected:
+        raise ValueError("FSR 3 upscaler shaders differ from the required passes and variants")
+    fg = read_generated_header(directory / "fsr3_fg_spirv.inc")
+    if fg != {name for name, _ in FG_PASSES}:
+        raise ValueError("FSR 3 frame-generation shaders differ from the required passes")
+    return len(up), len(fg)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work", type=Path, default=ROOT / "build/fsr3_sdk")
     ap.add_argument("--dxc")
-    ap.add_argument("--spirv-val", dest="spirv_val", default=shutil.which("spirv-val"))
-    ap.add_argument("--pin", action="store_true")
+    ap.add_argument("--spirv-val", dest="spirv_val")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--pin", action="store_true")
+    mode.add_argument("--check", action="store_true")
     args = ap.parse_args()
+    if args.check:
+        if args.dxc or args.spirv_val:
+            ap.error("--dxc and --spirv-val are only used when generating shaders")
+        up, fg = check_generated_headers(OUT)
+        print(f"checked {up} upscaling and {fg} frame-generation shaders")
+        return
     src = args.work / f"FidelityFX-SDK-{SDK_COMMIT[:12]}"
     if args.pin:
-        for rel, digest in sorted(fetch_sdk(src, True).items()):
-            print(f'    "{rel}": "{digest}",')
+        # Generate pins from the upstream sources, independently of the build cache.
+        args.work.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=args.work, prefix="sdk-pin-") as scratch:
+            for rel, digest in sorted(fetch_sdk(Path(scratch), True).items()):
+                print(f'    "{rel}": "{digest}",')
         return
     fetch_sdk(src, False)
     # docs/license.md puts the SDK's sources under MIT by listing them; check that each used file is listed.
-    mit = (src / K / "docs/license.md").read_text(encoding="utf-8").split("These source files", 1)[1]
+    _, heading, mit = (src / SDK_LICENCE).read_text(encoding="utf-8").partition("These source files")
+    if not heading:
+        raise ValueError(f"{SDK_LICENCE}: cannot find the MIT source-file list")
     for rel in FILES:
         if not rel.endswith("license.md") and f"- `{rel.replace('/', chr(92))}`" not in mit:
             sys.exit(f"{rel} isn't listed under the MIT licence")
     dxc = args.dxc or fetch_dxc(args.work)
+    validator = args.spirv_val or shutil.which("spirv-val")
     args.work.mkdir(parents=True, exist_ok=True)
 
     def build(hlsl, defines):
         with tempfile.TemporaryDirectory(dir=args.work, prefix="pass-") as scratch:
             tmp = Path(scratch)
             spv = compile_pass(dxc, src, hlsl, defines, tmp)
-            if args.spirv_val:
-                r = subprocess.run([args.spirv_val, "--target-env", "vulkan1.1", str(tmp / "out.spv")],
-                                   capture_output=True, encoding="utf-8", errors="replace")
-                if r.returncode:
-                    sys.exit(f"spirv-val failed on {hlsl} {defines}:\n{r.stdout}{r.stderr}")
+            if validator:
+                validate_spirv(validator, tmp / "out.spv", "vulkan1.1", f"{hlsl} {defines}")
         return spv, *reflect(spv)
 
     up = header("FSR 3.1.6 upscaler: render-resolution unjittered motion, depth not inverted, 32-bit math")

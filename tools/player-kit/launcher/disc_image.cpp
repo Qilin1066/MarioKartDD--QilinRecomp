@@ -1,5 +1,6 @@
 // Disc images unpacked into a folder: by the player's Dolphin, or by the kit's own recompiler (disc_image.hpp).
 #include "disc_image.hpp"
+#include "input.hpp"
 
 #include "build.hpp"
 
@@ -32,11 +33,18 @@ std::string lower(std::string s) {
 
 bool is_file(const fs::path& p) {
     std::error_code ec;
-    return fs::is_regular_file(p, ec);
+    return fs::is_regular_file(long_path(p), ec);
 }
 bool is_folder(const fs::path& p) {
     std::error_code ec;
-    return fs::is_directory(p, ec);
+    return fs::is_directory(long_path(p), ec);
+}
+
+std::string_view path_entry(std::string_view path) {
+#if defined(_WIN32)
+    if (path.size() >= 2 && path.front() == '"' && path.back() == '"') return path.substr(1, path.size() - 2);
+#endif
+    return path;
 }
 
 // The tool's own names on this system.
@@ -51,7 +59,8 @@ std::vector<std::string> tool_names() {
 // DolphinTool in `folder`, if it is there.
 std::optional<DolphinTool> tool_in(const fs::path& folder) {
     for (const std::string& name : tool_names())
-        if (const fs::path p = folder / from_utf8(name); is_file(p)) return DolphinTool{p, {}};
+        if (const auto path = absolute_input_path(folder / from_utf8(name)); path && is_file(*path))
+            return DolphinTool{*path, {}};
     return std::nullopt;
 }
 
@@ -482,7 +491,11 @@ bool is_disc_image(const Kit& kit, const fs::path& path) {
 
 bool is_native_image(const Kit& kit, const fs::path& path) { return is_file(path) && has_extension(kit.native_images, path); }
 
-std::optional<DolphinTool> dolphin_at(const fs::path& path) {
+std::optional<DolphinTool> dolphin_at(const fs::path& selection) {
+    auto resolved = absolute_input_path(selection);
+    if (!resolved || resolved->empty()) return std::nullopt;
+    auto path = std::move(*resolved);
+    if (!path.has_filename() && path.has_relative_path()) path = path.parent_path();
     if (is_file(path)) {
         const std::string name = lower(show(path.filename()));
         for (const std::string& tool : tool_names())
@@ -492,14 +505,14 @@ std::optional<DolphinTool> dolphin_at(const fs::path& path) {
     }
     if (!is_folder(path)) return std::nullopt;
     if (lower(show(path.extension())) == ".app") return tool_in(path / "Contents" / "MacOS");
-    // Not an extracted disc's folder, which is the player's data.
-    if (is_folder(path / "sys") || is_folder(path / "DATA") || is_folder(path / "files")) return std::nullopt;
+    // Dolphin's own Sys directory can have the same name as a disc's sys on Windows.
+    if (is_file(path / "sys" / "main.dol") || is_file(path / "DATA" / "sys" / "main.dol")) return std::nullopt;
     return tool_in(path);
 }
 
 std::optional<DolphinTool> named_dolphin_tool(const Kit& kit) {
     if (const std::string set = environment("QILIN_DOLPHIN_TOOL"); !set.empty())
-        if (auto t = dolphin_at(from_utf8(set))) return t;
+        if (auto t = dolphin_at(from_utf8(path_entry(set)))) return t;
     if (const auto text = read_file(remembered_file(kit)))
         if (const std::string_view line = trim(*text); !line.empty())
             if (auto t = dolphin_at(from_utf8(line))) return t;
@@ -516,7 +529,7 @@ std::optional<DolphinTool> find_dolphin_tool(const Kit& kit) {
     const std::string path = environment("PATH");
     for (std::string_view rest = path; !rest.empty();) {
         const std::size_t end = rest.find(kSeparator);
-        const std::string_view dir = trim(rest.substr(0, end));
+        const auto dir = path_entry(trim(rest.substr(0, end)));
         rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
         if (!dir.empty())
             if (auto t = tool_in(from_utf8(dir))) return t;
@@ -527,9 +540,10 @@ std::optional<DolphinTool> find_dolphin_tool(const Kit& kit) {
 }
 
 std::expected<void, std::string> remember_dolphin_tool(const Kit& kit, const DolphinTool& tool) {
-    std::error_code ec;
-    fs::create_directories(kit.shared_user(), ec);
-    return write_file(remembered_file(kit), show(tool.exe) + "\n");
+    if (tool.exe.empty()) return std::unexpected(std::string("no Dolphin tool was specified"));
+    const auto path = absolute_input_path(tool.exe);
+    if (!path) return std::unexpected(path.error());
+    return write_user_file(remembered_file(kit), show(*path) + "\n");
 }
 
 std::expected<void, std::string> check_unpacked(const fs::path& folder) {
@@ -710,6 +724,10 @@ std::string image_words(const Kit& kit) {
 Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::optional<DolphinTool>& dolphin, bool frontend) {
     Prepared p;
     p.input = chosen;
+    if (const auto folder = input_folder_for(kit, chosen)) {
+        p.input = *folder;
+        return p;
+    }
     if (kit.extract_disc_images) {
         if (!is_disc_image(kit, chosen)) return p;
         p.input.clear();
@@ -727,7 +745,7 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::option
     if (!is_disc_image(kit, chosen)) {
         // The folder Dolphin's Extract Entire Disc was given holds the partitions
         // (DATA, and UPDATE or CHANNEL): the game is in DATA, so that is used.
-        if (std::error_code ec; !fs::is_directory(chosen / "sys", ec) && fs::is_regular_file(chosen / "DATA" / "sys" / "main.dol", ec)) {
+        if (!is_file(chosen / "sys" / "main.dol") && is_file(chosen / "DATA" / "sys" / "main.dol")) {
             p.input = chosen / "DATA";
             return p;
         }

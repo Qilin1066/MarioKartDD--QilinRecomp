@@ -143,7 +143,7 @@ endfunction()
 
 # ---- The DOL loader: runtime code too (no std::format) ----
 add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp recomp/src/sha1.cpp recomp/src/builds.cpp)
-target_include_directories(qilin_dol PUBLIC recomp/src)
+target_include_directories(qilin_dol PUBLIC recomp/src PRIVATE runtime/include)
 target_link_libraries(qilin_dol PRIVATE qilin_warnings)
 
 # ---- Recompiler core ----
@@ -172,13 +172,14 @@ qilin_tool(qilin-dsp)
 add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
+target_link_libraries(qilin PRIVATE qilin_rt)
 if(ANDROID)
     target_link_libraries(qilin_rt PUBLIC log)  # (system.cpp: the log's lines to logcat as well)
 endif()
 
 enable_testing()
     add_executable(qilin_cache_file_test host/tests/cache_file_test.cpp host/src/cache_file.cpp)
-    target_include_directories(qilin_cache_file_test PRIVATE host/include)
+    target_include_directories(qilin_cache_file_test PRIVATE host/include runtime/include)
     target_link_libraries(qilin_cache_file_test PRIVATE qilin_warnings)
     add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
 
@@ -204,7 +205,23 @@ set(WITH_SYSTEM_ZSTD OFF CACHE BOOL "" FORCE)
 set(WITH_LZMA_ASM OFF CACHE BOOL "" FORCE)  # plain C: no assembler needed on any target
 add_subdirectory(${libchdr_SOURCE_DIR} ${libchdr_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)
 set(BUILD_SHARED_LIBS ${qilin_saved_shared})
-set(QILIN_DECOMPRESSORS chdr-lzma miniz zstd)
+# bzip2 is a separate dependency for WIA and RVZ. Build the library only.
+FetchContent_Declare(bzip2
+    URL https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+    URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
+    SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(bzip2)
+add_library(qilin_bzip2 STATIC
+    ${bzip2_SOURCE_DIR}/blocksort.c ${bzip2_SOURCE_DIR}/huffman.c
+    ${bzip2_SOURCE_DIR}/crctable.c ${bzip2_SOURCE_DIR}/randtable.c
+    ${bzip2_SOURCE_DIR}/compress.c ${bzip2_SOURCE_DIR}/decompress.c
+    ${bzip2_SOURCE_DIR}/bzlib.c)
+target_include_directories(qilin_bzip2 SYSTEM PUBLIC ${bzip2_SOURCE_DIR})
+# bzlib.h uses DLL function pointers on Windows unless BZ_EXPORT is defined.
+target_compile_definitions(qilin_bzip2 PUBLIC
+    $<$<PLATFORM_ID:Windows>:BZ_EXPORT;NOMINMAX>)
+configure_file("${bzip2_SOURCE_DIR}/LICENSE" "${CMAKE_BINARY_DIR}/_deps/bzip2-LICENSE.txt" COPYONLY)
+set(QILIN_DECOMPRESSORS chdr-lzma miniz zstd qilin_bzip2)
 foreach(library IN LISTS QILIN_DECOMPRESSORS)
     set_target_properties(${library} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(MSVC)
@@ -246,7 +263,7 @@ qilin_tool(qilin_disc_tool)
 
 # Synthetic discs as image, CISO and folder: no game files needed.
 add_executable(qilin_disc_tests disc/tests/tests.cpp)
-target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_compressed qilin_warnings)
+target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_compressed qilin_bzip2 qilin_warnings)
 qilin_tool(qilin_disc_tests)
 add_test(NAME qilin_disc_tests COMMAND qilin_disc_tests)
 set_tests_properties(qilin_disc_tests PROPERTIES TIMEOUT 120)
@@ -267,7 +284,7 @@ qilin_tool(qilin_build_test)
 add_test(NAME qilin_build_test COMMAND qilin_build_test)
 
 add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
-target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_compressed qilin_warnings)
+target_link_libraries(qilin_identify_test PRIVATE qilin_identify qilin_compressed qilin_bzip2 qilin_warnings)
 target_include_directories(qilin_identify_test PRIVATE disc/tests)  # compressed_disc_test.hpp's image writers
 qilin_tool(qilin_identify_test)
 add_test(NAME qilin_identify_test COMMAND qilin_identify_test)
@@ -395,6 +412,11 @@ if(QILIN_HOST)
                 host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp host/src/image.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES} runtime/include)  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
+    add_executable(qilin_image_test host/tests/image_test.cpp)
+    target_link_libraries(qilin_image_test PRIVATE qilin_host qilin_warnings)
+    qilin_tool(qilin_image_test)
+    add_test(NAME qilin_image_test COMMAND qilin_image_test)
+    set_tests_properties(qilin_image_test PROPERTIES TIMEOUT 10)
     if(QILIN_IOS)  # iPadOS and iOS: start-up, messages, the big stack, MoltenVK linked in (ios.hpp)
         target_sources(qilin_host PRIVATE host/src/ios.cpp host/src/moltenvk.cpp)
     endif()
@@ -419,8 +441,15 @@ if(QILIN_HOST)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
+    if(WIN32)
+        add_test(NAME qilin_paths_long_files_test COMMAND qilin_paths_test --long-files)
+        set_tests_properties(qilin_paths_long_files_test PROPERTIES TIMEOUT 10)
+    endif()
     # ... and from QILIN_SAVE_DIR, as the player kit's launcher names it.
     add_test(NAME qilin_paths_launcher_test COMMAND qilin_paths_test launcher)
+    add_test(NAME qilin_paths_relative_test COMMAND qilin_paths_test --relative)
+    add_test(NAME qilin_paths_frame_dump_test COMMAND qilin_paths_test --frame-dump)
+    set_tests_properties(qilin_paths_relative_test qilin_paths_frame_dump_test PROPERTIES TIMEOUT 10)
     if(WIN32)  # without LOCALAPPDATA: USERPROFILE's AppData\Local
         add_test(NAME qilin_paths_profile_test COMMAND qilin_paths_test --profile)
     endif()
@@ -429,6 +458,10 @@ if(QILIN_HOST)
     add_executable(qilin_folder_lock_test host/tests/folder_lock_test.cpp)
     target_link_libraries(qilin_folder_lock_test PRIVATE qilin_host qilin_warnings)
     add_test(NAME qilin_folder_lock_test COMMAND qilin_folder_lock_test)
+    if(WIN32)
+        add_test(NAME qilin_folder_lock_test_long COMMAND qilin_folder_lock_test --long)
+        set_tests_properties(qilin_folder_lock_test_long PROPERTIES TIMEOUT 10)
+    endif()
 
     # A controller reaches the game (SDL's virtual gamepad). Needs a window:
     # skips where there's no display, as on CI runners.
@@ -559,6 +592,20 @@ if(NOT QILIN_SANITIZE)
     # The log file stops at 64 MiB, but for a crash report after it.
     add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
     set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
+    add_test(NAME qilin_crash_report_test_out_of_memory COMMAND qilin_crash_report_test out-of-memory)
+    add_test(NAME qilin_crash_report_test_fatal_out_of_memory COMMAND qilin_crash_report_test fatal-out-of-memory)
+    set_tests_properties(qilin_crash_report_test_fatal_out_of_memory PROPERTIES TIMEOUT 10
+                         PASS_REGULAR_EXPRESSION "mkdd: memory exhausted while preparing this game buffer")
+    if(WIN32)
+        add_test(NAME qilin_crash_report_test_execute_fault COMMAND qilin_crash_report_test execute-fault)
+        set_tests_properties(qilin_crash_report_test_execute_fault PROPERTIES TIMEOUT 10
+                             PASS_REGULAR_EXPRESSION "access violation \\(executing address")
+        add_test(NAME qilin_crash_report_test_in_page_fault COMMAND qilin_crash_report_test in-page-fault)
+        set_tests_properties(qilin_crash_report_test_in_page_fault PROPERTIES TIMEOUT 10
+                             PASS_REGULAR_EXPRESSION "reading address .*NTSTATUS C000009C")
+    endif()
+    set_tests_properties(qilin_crash_report_test_out_of_memory PROPERTIES TIMEOUT 10
+        PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught[^\n]*\n  .not on a guest thread: on the out-of-memory test")
 endif()
 add_executable(qilin_frame_times_test host/tests/frame_times_test.cpp)
 target_include_directories(qilin_frame_times_test PRIVATE host/include)
@@ -567,7 +614,7 @@ qilin_tool(qilin_frame_times_test)
 add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
 # A capture's files: the PNG and tar writers (no window, no GPU).
 add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
-target_include_directories(qilin_capture_test PRIVATE host/include)
+target_include_directories(qilin_capture_test PRIVATE host/include runtime/include)
 target_link_libraries(qilin_capture_test PRIVATE qilin_warnings)
 qilin_tool(qilin_capture_test)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
@@ -586,6 +633,10 @@ set_tests_properties(mkdd_threads_test PROPERTIES TIMEOUT 300)
 add_test(NAME mkdd_threads_test_shutdown COMMAND mkdd_threads_test)
 set_tests_properties(mkdd_threads_test_shutdown PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
                      PASS_REGULAR_EXPRESSION "the game chose the console's menu: closing" FAIL_REGULAR_EXPRESSION "FAIL")
+add_test(NAME mkdd_threads_test_poweroff COMMAND mkdd_threads_test)
+set_tests_properties(mkdd_threads_test_poweroff PROPERTIES TIMEOUT 10 ENVIRONMENT THREADS_TEST_LEAVE=poweroff
+                     PASS_REGULAR_EXPRESSION "shutdown ran each reset phase once and finalized the process"
+                     FAIL_REGULAR_EXPRESSION "FAIL")
 add_test(NAME mkdd_threads_test_restart COMMAND mkdd_threads_test)
 set_tests_properties(mkdd_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
                      PASS_REGULAR_EXPRESSION "OSResetSystem started the program again(.|\n)*all passed" FAIL_REGULAR_EXPRESSION "FAIL")
@@ -1000,6 +1051,13 @@ target_link_libraries(mkdd_pad_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_pad_test)
 add_test(NAME mkdd_pad_test COMMAND mkdd_pad_test)
 
+add_executable(mkdd_latency_test mkdd/tests/latency_test.cpp mkdd/src/latency.cpp)
+target_include_directories(mkdd_latency_test PRIVATE mkdd/src)
+target_link_libraries(mkdd_latency_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(mkdd_latency_test)
+add_test(NAME mkdd_latency_test COMMAND mkdd_latency_test)
+set_tests_properties(mkdd_latency_test PROPERTIES TIMEOUT 10 ENVIRONMENT "MKDD_LATENCY=0;MKDD_LATENCY_AHEAD=2")
+
 # (With an ARAM block of its own: the real one is the audio layer's.)
 add_executable(mkdd_ar_test mkdd/tests/ar_test.cpp mkdd/src/ar.cpp mkdd/src/exi.cpp mkdd/src/later.cpp)
 target_include_directories(mkdd_ar_test PRIVATE mkdd/src)
@@ -1021,6 +1079,9 @@ target_include_directories(mkdd_vi_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_vi_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_vi_test)
 add_test(NAME mkdd_vi_test COMMAND mkdd_vi_test)
+add_test(NAME mkdd_vi_pal_boot_test COMMAND mkdd_vi_test --pal-boot)
+add_test(NAME mkdd_vi_uncached_configure_test COMMAND mkdd_vi_test --uncached-configure)
+set_tests_properties(mkdd_vi_pal_boot_test mkdd_vi_uncached_configure_test PROPERTIES TIMEOUT 10)
 
 # The DVD replacements over a small synthetic disc image.
 add_executable(mkdd_dvd_test mkdd/tests/dvd_test.cpp mkdd/src/dvd.cpp)
@@ -1045,10 +1106,40 @@ if(QILIN_HOST)
     qilin_tool(qilin_audio_callback_test)
     add_test(NAME qilin_audio_callback_test COMMAND qilin_audio_callback_test)
     set_tests_properties(qilin_audio_callback_test PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_AUDIO_DEVICE_SAMPLE_FRAMES=128" TIMEOUT 120)
+    add_test(NAME qilin_audio_stats_test COMMAND qilin_audio_callback_test --stats-only)
+    set_tests_properties(qilin_audio_stats_test PROPERTIES ENVIRONMENT "SDL_AUDIO_DRIVER=dummy;SDL_AUDIO_DEVICE_SAMPLE_FRAMES=128" TIMEOUT 10)
 endif()
 
 if(Python3_FOUND)
+    if(NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME qilin_cli_output_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/qilin_cli_test.py $<TARGET_FILE:qilin>)
+        set_tests_properties(qilin_cli_output_test PROPERTIES TIMEOUT 10)
+    endif()
     add_test(NAME mkdd_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
+    add_test(NAME mkdd_pipeline_seed_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pipeline_seed_test.py)
+    add_test(NAME mkdd_picture_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/picture_check_test.py)
+    add_test(NAME qilin_decoder_check_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/decoder_check_test.py)
+    add_test(NAME mkdd_derive_build_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/derive_build_test.py)
+    add_test(NAME mkdd_port_symbols_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/port_symbols_test.py)
+    add_test(NAME mkdd_dspdis_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/dspdis_test.py)
+    add_test(NAME mkdd_make_plan_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/make_plan_test.py)
+    add_test(NAME mkdd_enhance_scan_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/enhance_scan_test.py)
+    add_test(NAME qilin_windows_compile_check_test COMMAND Python3::Interpreter -B
+             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/windows_compile_test.py)
+    set_tests_properties(qilin_decoder_check_test mkdd_derive_build_test mkdd_port_symbols_test mkdd_dspdis_test
+                         mkdd_make_plan_test mkdd_enhance_scan_test qilin_windows_compile_check_test PROPERTIES TIMEOUT 10)
+    add_test(NAME mkdd_profile_report_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/profile_report_test.py)
+    add_test(NAME mkdd_mtxtag_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/mtxtag_check_test.py)
+    add_test(NAME mkdd_dff_cut_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/dff_cut_test.py)
+    add_test(NAME mkdd_gcdol_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/gcdol_test.py)
+    add_test(NAME mkdd_boot_path_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/boot_path_test.py)
+    add_test(NAME mkdd_dsp_waves_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/dsp_waves_test.py)
+    add_test(NAME mkdd_hardware_access_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/hardware_access_test.py)
+    add_test(NAME mkdd_shader_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_build_test.py)
+    set_tests_properties(mkdd_timing_check_test mkdd_pipeline_seed_test mkdd_picture_check_test
+                         mkdd_profile_report_test mkdd_mtxtag_check_test mkdd_dff_cut_test
+                         mkdd_gcdol_test mkdd_boot_path_test mkdd_dsp_waves_test mkdd_hardware_access_test
+                         mkdd_shader_build_test PROPERTIES TIMEOUT 10)
     # Every place the runtime names is in each build's description (builds.cpp, builds_gm4p01.inc).
     add_test(NAME mkdd_build_places_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/build_places_test.py)
     # kit/game.txt's old_files spares what the launcher keeps (work/built-with.txt: else a rebuild at every start).
@@ -1063,15 +1154,36 @@ if(Python3_FOUND AND UNIX)
     add_test(NAME mkdd_launcher_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/launcher_test.py)
 endif()
 find_program(QILIN_POWERSHELL NAMES pwsh powershell)
+if(WIN32)
+    install(FILES "Play Mario Kart Arcade GP.bat" DESTINATION kit/arcade COMPONENT mkdd_arcade EXCLUDE_FROM_ALL)
+    install(FILES tools/play-arcade.ps1 DESTINATION kit/arcade/tools COMPONENT mkdd_arcade EXCLUDE_FROM_ALL)
+endif()
 if(QILIN_POWERSHELL)
     add_test(NAME mkdd_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
              -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+    if(WIN32)
+        add_test(NAME mkdd_arcade_launcher_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+                 -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/arcade_launcher_test.ps1)
+        add_test(NAME mkdd_windows_disc_paths_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+                 -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/build_mkdd_disc_test.ps1)
+        add_test(NAME mkdd_arcade_install_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+                 -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/arcade_install_test.ps1
+                 -CMake "${CMAKE_COMMAND}" -BuildDirectory "${CMAKE_BINARY_DIR}")
+        set_tests_properties(mkdd_arcade_launcher_test mkdd_windows_disc_paths_test mkdd_arcade_install_test PROPERTIES TIMEOUT 10)
+    endif()
 endif()
 # The shell scripts (the build script, the packaging and checks) parsed by sh and bash: bash once
 # failed to parse a quote inside ${...} that sh took (Simpsons Road Rage's build script).
 if(Python3_Interpreter_FOUND)
+    if(TARGET mkdd_runtime_check)
+        add_test(NAME mkdd_game_cli_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/game_cli_test.py
+                 $<TARGET_FILE:mkdd_runtime_check>)
+        set_tests_properties(mkdd_game_cli_test PROPERTIES TIMEOUT 10)
+    endif()
     add_test(NAME mkdd_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(mkdd_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME mkdd_source_launcher_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/source_launcher_test.py)
+    set_tests_properties(mkdd_source_launcher_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 10)
 endif()
 
 

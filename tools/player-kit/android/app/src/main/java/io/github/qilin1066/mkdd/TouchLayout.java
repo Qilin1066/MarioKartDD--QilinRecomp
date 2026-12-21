@@ -14,7 +14,7 @@ final class TouchLayout {
         Button(String label, int code, float x, float y, float radius) {
             this.label = label; this.code = code; this.x = x; this.y = y; this.radius = radius;
         }
-        boolean contains(float px, float py) { return (px-x)*(px-x)+(py-y)*(py-y) <= radius*radius; }
+        boolean contains(float px, float py) { return radius > 0 && (px-x)*(px-x)+(py-y)*(py-y) <= radius*radius; }
     }
     private static final class Pointer {
         final Button button;
@@ -29,7 +29,8 @@ final class TouchLayout {
     int held, stickX, stickY;
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
         float w = width-left-right, h = height-top-bottom, edge = height-bottom;
-        scale = Math.min(density*1.1f, Math.min(w/800, h/420));
+        float usableScale = Math.min(density*1.1f, Math.min(w/800, h/420));
+        scale = Float.isFinite(usableScale) && usableScale > 0 ? usableScale : 0;
         stick = new Button("Steer", STICK, left+96*scale, edge-104*scale, 74*scale);
         confirm = new Button("Confirm", 0x100, left+w/2+90*scale, edge-48*scale, 36*scale);
         float spacing=100*scale, secondaryRadius=30*scale, driftRadius=40*scale, margin=20*scale;

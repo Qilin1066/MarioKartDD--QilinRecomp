@@ -32,11 +32,13 @@
 #include <span>
 #include <thread>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <vector>
 
 #include "boot.hpp"
+#include "qilin/disc/disc.hpp"
 #include "audio.hpp"
 #include "hw.hpp"
 #include "gx.hpp"
@@ -124,7 +126,7 @@ bool g_display_locked = false;  // the retraces run at the display's refresh (or
 // display allows, without the slow drift between the two clocks bringing
 // spells where a frame waits most of a refresh. A PI loop on the time from
 // the present to the next vblank (the slack), against a target of 1 ms plus
-// four standard deviations of its spread, at least 3 ms.
+// four standard deviations of its spread, bounded by half a refresh.
 struct VblankSteer {
     double mean = 0, var = 0, integral = 0, delta = 0;
     uint64_t last = 0, frames = 0, late = 0, slack_count = 0;
@@ -145,7 +147,7 @@ void steer_to_vblank() {
     double since = std::fmod(double(int64_t(now - vblank)), p);
     if (since < 0) since += p;
     const double slack = p - since;  // to the next vblank
-    g_vbl.target = std::clamp(1e6 + 4.0 * std::sqrt(g_vbl.var), 3.0e6, p / 2);
+    g_vbl.target = qilin::host::vblank_target_slack(p, std::sqrt(g_vbl.var));
     double e = slack - g_vbl.target;
     if (e > p / 2) e -= p;
     if (e < -p / 2) e += p;
@@ -275,7 +277,7 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
     const uint64_t shown_now = g_pictures_shown.load(std::memory_order_relaxed);
     const unsigned shown_fps = unsigned(shown_now - shown_last);
     shown_last = shown_now;
-    const bool between = renderer && mkdd::interp::between_frames();
+    const bool between = renderer && mkdd::interp::between_frames(mkdd::vi_field_hz());
     const mkdd::interp::Blender::Counts pairs = between ? renderer->pairing() : mkdd::interp::Blender::Counts{};
     double present_wait = 0.0;
     if (display) {
@@ -352,27 +354,27 @@ static std::filesystem::path g_ios_log;  // mkdd.log, where ios::start put stder
 // (On iPadOS main is at the end: the disc from Documents, on a big stack.)
 static int run(int argc, char** argv) {
     namespace rt = qilin::rt;
-    mkdd::set_command_line(argc, argv);  // for the game's reset
-    mkdd::start_profiler();              // MKDD_PROFILE, for development
-#if defined(_WIN32)
-    // Windows' timers tick every 15.6 ms unless a program asks for finer: then a
-    // sleep to a retrace could end a whole frame late. Ended with the process.
-    timeBeginPeriod(1);
-#endif
-    mkdd::tune_process();  // Windows: above-normal priority; no throttling when the window is hidden or covered
-    // The main loop presents frames: ahead of shader compiles and cache saves.
-    mkdd::set_this_thread_priority(mkdd::Priority::high);
     // The build (rt::build: the game, its version and the platform), first in the log and named in a
     // fatal error's or a crash's report from here on (which may be sent on its own, or be all that is
     // left of a log past its 64 MiB), and above a usage error's message.
     rt::set_build("Mario Kart: Double Dash!! QilinRecomp " MKDD_VERSION);
+    const auto usage = [](int code) {
+        std::FILE* out = code ? stderr : stdout;
+        std::fprintf(out, "%s\n", rt::build());
+        std::fputs("usage: mkdd [--headless | --offscreen] [--] <disc image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or extracted folder>\n"
+                   "       mkdd --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n", out);
+        return code;
+    };
+    const std::string_view first = argc >= 2 ? argv[1] : "";
+    if (argc == 2 && (first == "--help" || first == "-h")) return usage(0);
     bool headless = false, offscreen = false;
     const auto scale_override = rt::env_integer<int>("MKDD_SCALE");
     const char* folder = nullptr;
     // --bench-record <file.dff> [times]: time the recorder on a captured frame (gpu.hpp).
     const char* bench_dff = nullptr;
     unsigned bench_times = 200;
-    if (argc >= 3 && std::strcmp(argv[1], "--bench-record") == 0) {
+    if (first == "--bench-record") {
+        if (argc < 3 || argc > 4 || !*argv[2]) return usage(2);
         bench_dff = argv[2];
         if (argc >= 4) {
             const auto times = rt::parse_integer<int>(argv[3]);
@@ -383,13 +385,13 @@ static int run(int argc, char** argv) {
             bench_times = static_cast<unsigned>(std::max(1, *times));
         }
         folder = argv[2];
-        argc = 1;  // nothing else to read
     }
     // --render-dff <file.dff> <out.ppm> [loops]: draw a captured frame with our renderer (below).
     const char* render_dff = nullptr;
     const char* render_out = nullptr;
     unsigned render_loops = 1;
-    if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0) {
+    if (first == "--render-dff") {
+        if (argc < 4 || argc > 5 || !*argv[2] || !*argv[3]) return usage(2);
         render_dff = argv[2], render_out = argv[3];
         if (argc >= 5) {
             const auto loops = rt::parse_integer<int>(argv[4]);
@@ -400,20 +402,34 @@ static int run(int argc, char** argv) {
             render_loops = static_cast<unsigned>(std::max(1, *loops));
         }
         folder = argv[2];
-        argc = 1;
     }
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--headless") == 0) headless = true;
-        else if (std::strcmp(argv[i], "--offscreen") == 0) offscreen = true;
-        else if (!folder) folder = argv[i];
-        else folder = nullptr, i = argc;  // too many: usage
+    bool options = true;
+    for (int i = (bench_dff || render_dff) ? argc : 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (options && arg == "--") options = false;
+        else if (options && arg == "--headless") headless = true;
+        else if (options && arg == "--offscreen") offscreen = true;
+        else if (options && arg.starts_with('-')) {
+            std::fprintf(stderr, "unknown option: %s\n", argv[i]);
+            return usage(2);
+        } else if (!folder && !arg.empty()) folder = argv[i];
+        else return usage(2);
     }
-    if (!folder) {
-        std::fprintf(stderr, "%s\n", rt::build());
-        std::fprintf(stderr, "usage: mkdd [--headless | --offscreen] <the disc: an image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or an extracted folder (sys/, files/)>\n"
-                             "       mkdd --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n");
-        return 2;
+    if (!folder) return usage(2);
+    if (headless && offscreen) {
+        std::fputs("--headless and --offscreen cannot be used together\n", stderr);
+        return usage(2);
     }
+    mkdd::set_command_line(argc, argv);  // for the game's reset
+    mkdd::start_profiler();              // MKDD_PROFILE, for development
+#if defined(_WIN32)
+    // Windows' timers tick every 15.6 ms unless a program asks for finer: then a
+    // sleep to a retrace could end a whole frame late. Ended with the process.
+    timeBeginPeriod(1);
+#endif
+    mkdd::tune_process();  // Windows: above-normal priority; no throttling when the window is hidden or covered
+    // The main loop presents frames: ahead of shader compiles and cache saves.
+    mkdd::set_this_thread_priority(mkdd::Priority::high);
 #if !defined(QILIN_IOS)  // (an app runs once, in a container of its own)
     // One copy of the game to a data folder (paths.hpp), taken before the log is turned over. A
     // copy started again by the game's reset (restart.cpp) waits for the old one to let go.
@@ -443,22 +459,23 @@ static int run(int argc, char** argv) {
     if (!bench_dff && !render_dff) {  // (a benchmark or a replay leaves the game's log alone)
         const std::filesystem::path dir = qilin::host::user_folder(), log = dir / "mkdd.log";
         std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        // The run before's log is kept even when that run is still ending: a reset (restart.cpp)
-        // starts this copy before the old one has closed its log, and a rename then fails while it
-        // is open (SHARING_VIOLATION), so the "w" below emptied the old run's log, the reset's
-        // reason with it. rename_file waits up to a second for it to be let go.
+        // A reset can start this copy before the previous run closes its log.
+        // Rename waits for the file to be released, and opening exclusively
+        // keeps the previous log intact if it still occupies this name.
         qilin::rt::rename_file(log, dir / "mkdd.old.log", ec);
-        static const std::string log_path = qilin::utf8_path(log);
-        errno = 0;
-        if (std::FILE* f = qilin::rt::open_file(log, "w")) {
-            rt::set_log_file(f);  // open until the process ends
-            rt::set_log_path(log_path.c_str());
+        const std::string log_path = qilin::utf8_path(log);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            std::fprintf(stderr, "mkdd: the previous log %s was preserved because it could not be moved (%s)\n",
+                         log_path.c_str(), ec.message().c_str());
         } else {
-            // With the reason (a read-only or full disk, another program holding it): the log is
-            // what a bug report asks for, and this is the only place that says why there is none.
-            const std::string why = std::generic_category().message(errno ? errno : EIO);
-            std::fprintf(stderr, "mkdd: the log %s can't be written (%s): only here\n", log_path.c_str(), why.c_str());
+            errno = 0;
+            if (std::FILE* f = qilin::rt::open_file(log, "wx")) {
+                rt::set_log_file(f);  // open until the process ends
+                rt::set_log_path(log_path.c_str());
+            } else {
+                const std::string why = std::generic_category().message(errno ? errno : EIO);
+                std::fprintf(stderr, "mkdd: the log %s can't be written (%s): only here\n", log_path.c_str(), why.c_str());
+            }
         }
     }
 #endif
@@ -517,6 +534,8 @@ static int run(int argc, char** argv) {
         std::fflush(nullptr);
         std::_Exit(0);
     }
+    // Validate the disc before applying a pending save change.
+    mkdd::load_game(folder);
     std::string restore_error;
     if (!mkdd::apply_save_restore(qilin::host::user_folder(), restore_error)) {
         // A request still waiting (the save was held by another program: a cloud sync, an antivirus)
@@ -528,7 +547,6 @@ static int run(int argc, char** argv) {
                                "start again, or delete %s to start without restoring", restore_error.c_str(), qilin::utf8_path(waiting).c_str());
         rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
     }
-    mkdd::load_game(folder);
     // The natives, at the places of the build main.dol has chosen (load_game; build.hpp).
     rt::provide(mkdd::os_replacements());
     rt::provide(mkdd::dvd_replacements());
@@ -545,6 +563,7 @@ static int run(int argc, char** argv) {
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems;
     mkdd::Settings settings = mkdd::load_settings(data, &settings_problems);
+    mkdd::enhance::set_draw_distance(settings.draw_distance);
     // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
     mkdd::set_console(settings.language, settings.sound != 0, settings.progressive, settings.eu_rgb60);
     mkdd::g_component_cable.store(settings.component_cable, std::memory_order_relaxed);
@@ -839,6 +858,7 @@ static int run(int argc, char** argv) {
         if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         if (renderer) renderer->set_true_color(settings.true_color);
         apply_texture_packs();
+        mkdd::enhance::set_draw_distance(settings.draw_distance);
         if (display && mkdd::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
             int ww = 0, wh = 0;
             if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
@@ -892,9 +912,10 @@ static int run(int argc, char** argv) {
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
                 if (block_controls) pads[p] = mkdd::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
+                const mkdd::GcPad live = pads[p];
                 mkdd::apply_input_script(scripts[p], now, pads[p]);
                 if (p == 0) mkdd::latency::sample(pads[p], now);  // MKDD_LATENCY: the probe's press
-                mkdd::set_gc_pad(int(p), pads[p]);
+                mkdd::set_gc_pad(int(p), pads[p], block_controls ? nullptr : &live);
                 if (display) display->rumble_pad(int(p), !block_controls && settings.players[p].rumble && mkdd::gc_rumble_wanted(int(p)));
             }
         };
@@ -929,7 +950,8 @@ static int run(int argc, char** argv) {
         if (mkdd::enhance::frame_rate_supported()) mkdd::enhance::set_frame_rate(settings.frame_rate, present_hz);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
-        const bool between = mkdd::interp::between_frames() && (mkdd::interp::unlimited() || present_hz > 60.5);
+        const double field_hz = mkdd::vi_field_hz();
+        const bool between = mkdd::interp::between_frames(field_hz);
         {
             // AMD FSR 3 (renderer.hpp): at the game's own frame rate and a render resolution high
             // enough for its mode (settings.hpp's fsr3_in_effect), in MSAA's place; frame generation
@@ -1081,8 +1103,8 @@ static int run(int argc, char** argv) {
                 uint64_t vblank = 0, period = 0;
                 if (mkdd::display_vblank(vblank, period)) seen = qilin::host::next_vblank(now, vblank, period);
             } else {
-                // No vsync, or no window: a clock at the display's rate (59.94 if that isn't known).
-                const uint64_t period = static_cast<uint64_t>(1e9 / (present_hz > 0 ? present_hz : 59.94));
+                // No vsync, or no window: a clock at the display's rate, or the game's if that isn't known.
+                const uint64_t period = static_cast<uint64_t>(1e9 / (present_hz > 0 ? present_hz : field_hz));
                 if (next_present_ns == 0 || now > next_present_ns + 4 * period) next_present_ns = now;  // the start, or after a stall
                 // Until the present: a frame that comes meanwhile is drawn at once (the pass again,
                 // the present still at its time), and the input is looked at before the retrace.
@@ -1097,7 +1119,7 @@ static int run(int argc, char** argv) {
                 seen = next_present_ns;
                 next_present_ns += period;
             }
-            const double phase = mkdd::interp::phase(arrived_ns, seen);
+            const double phase = mkdd::interp::phase(arrived_ns, seen, field_hz);
             float picture_aspect = newest->aspect();
             const qilin::host::Image* x = phase < 1.0 ? renderer->render_between(float(phase)) : nullptr;
             if (!x) {  // the newest frame itself (its phase has come, or it can't be blended): its own picture
@@ -1241,8 +1263,7 @@ int main(int argc, char** argv) {
 #else
 namespace {
 
-// The disc: on iPadOS there's no command line, so it's the one disc image
-// (.iso, .gcm, .ciso, .gcz, .wia or .rvz, by its name) in the app's Documents, where the Mac
+// The iPadOS build finds the disc image or extracted folder in Documents, where the Mac
 // app's "Play on iPad" copies it and the Files app shows it (On My iPad,
 // Double Dash). None, or more than one: a message saying what to do, and
 // "Check again". Empty in the self test.
@@ -1259,17 +1280,25 @@ std::string disc_in_documents() {
         for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
             const std::string name = qilin::utf8_path(it->path().filename());
             // (Not "._" files: the Mac's resource forks, made by some copies.)
-            if (!name.empty() && name[0] != '.' && it->is_regular_file(ec) && is_image(it->path())) found.push_back(it->path());
+            if (name.empty() || name[0] == '.') continue;
+            std::error_code entry_ec;
+            const bool image = it->is_regular_file(entry_ec) && is_image(it->path());
+            bool extracted = false;
+            if (it->is_directory(entry_ec)) {
+                if (const auto boot = qilin::disc::extracted_boot_path(it->path()))
+                    extracted = std::filesystem::is_regular_file(*boot, entry_ec);
+            }
+            if (image || extracted) found.push_back(it->path());
         }
         std::sort(found.begin(), found.end());
         if (found.size() == 1) return qilin::utf8_path(found[0]);
         std::string text;
         if (found.empty()) {
-            text = "No disc image here yet. Double Dash is built from your own disc: put its image in this app's folder, "
-                   "as an .iso, .gcm, .ciso, .gcz, .wia or .rvz file. The Mac app's \"Play on iPad\" copies it there; or use the Files app "
+            text = "No disc here yet. Put your Double Dash disc image or extracted folder (sys and files) in this app's folder. "
+                   "The Mac app's \"Play on iPad\" copies it there; or use the Files app "
                    "(On My iPad, Double Dash). Then press Check again.";
         } else {
-            text = "There's more than one disc image in this app's folder:";
+            text = "There's more than one disc in this app's folder:";
             for (const auto& f : found) text += " " + qilin::utf8_path(f.filename()) + ",";
             text.back() = '.';
             text += " Leave only one there (the Files app: On My iPad, Double Dash), then press Check again.";

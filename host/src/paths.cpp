@@ -1,5 +1,6 @@
 // Where this port keeps what it writes (paths.hpp).
 #include "qilin/host/paths.hpp"
+#include "storage_path.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -87,7 +88,10 @@ std::filesystem::path user_folder() {
 #endif
             p = base / "qilin" / "mkdd";
         }
-        std::filesystem::create_directories(p, ec);
+        // Keep a relative override anchored where the game first resolved it.
+        p = std::filesystem::absolute(p, ec);
+        if (ec) die("can't resolve the folder for saves: %s", ec.message().c_str());
+        std::filesystem::create_directories(detail::storage_path(p), ec);
         if (ec) die("can't create %s: %s", utf8_path(p).c_str(), ec.message().c_str());
         return p;
     }();
@@ -104,7 +108,7 @@ std::mutex g_lock_mutex;
 }  // namespace
 
 bool lock_user_folder(unsigned wait_ms) {
-    const std::filesystem::path path = user_folder() / "mkdd.lock";
+    const auto path = detail::storage_path(user_folder() / "mkdd.lock");
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
     for (;;) {
         std::unique_lock lock(g_lock_mutex);

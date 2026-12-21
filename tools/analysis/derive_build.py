@@ -21,7 +21,8 @@ the SDK's NTSC-only functions renamed (OSGet/SetProgressiveMode are
 OSGet/SetEuRgb60Mode in the PAL build).
 
   derive_build.py --us-symbols work/symbols.txt --us-data work/symbols-data.txt \\
-      --eu-symbols <decomp>/config/Release_eu/symbols.yml --commit <decomp commit>
+      --eu-symbols <decomp>/config/Release_eu/symbols.yml \\
+      --eu-dol <decomp>/config/Release_eu/dol.yml --commit <decomp commit>
 
 writes recomp/src/builds_gm4p01.inc and data/GM4P01/plan.tsv (--check: only
 compares them with what is there).
@@ -29,8 +30,12 @@ compares them with what is there).
 import argparse
 import bisect
 import os
+from pathlib import Path
 import re
 import sys
+
+from analysis_output import publish_outputs
+import gcdol
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -44,21 +49,36 @@ NTSC_ONLY = {"VIGetDTVStatus"}
 def linker_places(dol_yml):
     """The linker's values: r13 and r2 from the decomp's dol.yml; the stack and the arena from
     the end of .sbss2, assumed moved as r2 is (the small data ends the image in both builds)."""
-    text = open(dol_yml, encoding="utf-8").read()
-    r13 = int(re.search(r"^r13:\s*0x([0-9a-fA-F]+)", text, re.M).group(1), 16)
-    r2 = int(re.search(r"^r2:\s*0x([0-9a-fA-F]+)", text, re.M).group(1), 16)
-    return r13, r2
+    text = Path(dol_yml).read_text(encoding="utf-8-sig")
+    values = []
+    for name in ("r13", "r2"):
+        rows = re.findall(rf"^{name}:[ \t]*([^\n]*)", text, re.M)
+        if len(rows) != 1:
+            raise ValueError(f"{dol_yml}: expected one {name} entry")
+        value = re.fullmatch(r"0x([0-9a-fA-F]{1,8})[ \t]*(?:#.*)?", rows[0])
+        if not value:
+            raise ValueError(f"{dol_yml}: expected a 32-bit hexadecimal value for {name}")
+        values.append(int(value[1], 16))
+    return tuple(values)
 
 
 def linker_rows(places, r13, r2):
     us = {n: a for n, a, _, _ in places}
+    required = ("_SDA_BASE_", "_SDA2_BASE_", "_stack_end", "_stack_addr", "__ArenaLo")
+    missing = ", ".join(name for name in required if name not in us)
+    if missing:
+        raise ValueError(f"the source build is missing linker places: {missing}")
     shift = r2 - us["_SDA2_BASE_"]
     stack_end = us["_stack_end"] + shift
     stack_addr = (stack_end + 0x10000 + 7) & ~7  # the linker script: 64 KB above, 8-aligned
     arena_lo = (stack_addr + 0x2000 + 31) & ~31  # the debugger's 8 KB stack above, 32-aligned
     # (GM4E01's values follow the same rules: 803D22F4 -> 803E22F8 -> 803E4300.)
-    assert (us["_stack_end"] + 0x10000 + 7) & ~7 == us["_stack_addr"]
-    assert (us["_stack_addr"] + 0x2000 + 31) & ~31 == us["__ArenaLo"]
+    if ((us["_stack_end"] + 0x10000 + 7) & ~7) != us["_stack_addr"]:
+        raise ValueError("the source stack bounds do not match the linker layout")
+    if ((us["_stack_addr"] + 0x2000 + 31) & ~31) != us["__ArenaLo"]:
+        raise ValueError("the source arena does not match the linker layout")
+    if not 0 <= stack_end <= stack_addr <= arena_lo <= 0xFFFFFFFF:
+        raise ValueError("the derived stack or arena exceeds the 32-bit address space")
     return {
         "_SDA_BASE_": (r13, "dol.yml's r13"),
         "_SDA2_BASE_": (r2, "dol.yml's r2"),
@@ -71,33 +91,40 @@ def linker_rows(places, r13, r2):
 def read_us(paths):
     out = {}
     for path in paths:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("#") or not line.strip():
-                    continue
-                p = line.split()
-                out.setdefault(p[2], int(p[0], 16))
+        for address, _, name, _, _, _ in gcdol.read_symbols(path):
+            out.setdefault(name, address)
     return out
 
 
 def read_eu(path):
     out = {}
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            m = re.match(r"\s*0x([0-9a-fA-F]+):\s*(\S+)", line)
+    with open(path, encoding="utf-8-sig") as f:
+        for number, line in enumerate(f, 1):
+            m = re.match(r"\s*0x([0-9a-fA-F]{1,8}):[ \t]*([^\s#]+)", line)
             if m:
                 out.setdefault(m.group(2), int(m.group(1), 16))
+            elif line.lstrip().startswith("0x"):
+                raise ValueError(f"{path}:{number}: expected a PAL symbol and a 32-bit hexadecimal address")
     return out
 
 
 def read_places(path):
     """GM4E01's places from builds.cpp: (name, address, code, witness, line)."""
-    text = open(path, encoding="utf-8").read()
-    body = text[text.index("constexpr Place kGm4e01Places[]"):]
-    body = body[:body.index("};")]
+    text = Path(path).read_text(encoding="utf-8-sig")
+    body = re.search(r"constexpr Place kGm4e01Places\[\]\s*=\s*\{(.*?)\n\};", text, re.S)
+    if not body:
+        raise ValueError(f"{path}: could not find the GM4E01 place table")
     places = []
-    for m in re.finditer(r'\{"([^"]+)", 0x([0-9A-F]{8})u, (true|false)(?:, "([^"]*)")?\}', body):
-        places.append((m.group(1), int(m.group(2), 16), m.group(3) == "true", m.group(4)))
+    row = re.compile(r'\{"([^"]+)",\s*0x([0-9a-fA-F]{8})u,\s*(true|false)(?:,\s*"([^"]*)")?\},?(?:\s*//.*)?')
+    for number, line in enumerate(body[1].splitlines(), text.count("\n", 0, body.start(1)) + 1):
+        line = line.strip()
+        if not line or line.startswith("//"):
+            continue
+        if not (m := row.fullmatch(line)):
+            raise ValueError(f"{path}:{number}: invalid GM4E01 place row")
+        places.append((m[1], int(m[2], 16), m[3] == "true", m[4]))
+    if not places:
+        raise ValueError(f"{path}: the GM4E01 place table is empty")
     return places
 
 
@@ -160,6 +187,9 @@ def derive(places, us, eu, shifts, linker):
         else:
             problems.append(f"{name}: not in symbols.yml, and its neighbours disagree ({below} / {above})")
             continue
+        if not 0 <= pal <= 0xFFFFFFFF:
+            problems.append(f"{name}: its derived PAL address falls outside the 32-bit address space")
+            continue
         rows.append((pal_name, pal, code, witness, note))
     return rows, problems
 
@@ -194,33 +224,39 @@ def derive_plan(plan_path, us_funcs, eu, shifts):
     for n, a in us_funcs.items():
         by_addr.setdefault(a, n)
     out, problems = [], []
-    with open(plan_path, encoding="utf-8") as f:
-        for line in f:
-            if line.startswith("#") or not line.strip():
-                out.append(line.replace("GM4E01", "GM4P01") if line.startswith("#") else line)
-                continue
-            cols = line.rstrip("\n").split("\t")
-            moved = []
-            for col in cols[:2]:
-                a = int(col, 16)
-                name = by_addr.get(a)
-                below, above = shifts.around(a)
-                if name and name in eu:
-                    moved.append(eu[name])
-                    if below == above and eu[name] - a != below:
-                        problems.append(f"plan boundary {a:08X} ({name}): symbols.yml {sign(eu[name] - a)}, neighbours {sign(below)}")
-                elif below == above and below is not None:
-                    moved.append(a + below)
-                else:
-                    # A range's end at a gap (the end of a section, or of an object's padding): the shift
-                    # of the code just before it.
-                    moved.append(a + (below if below is not None else 0))
-                    problems.append(f"plan boundary {a:08X} ({name or 'unnamed'}): neighbours disagree, took {sign(below or 0)}")
-            label = cols[3:]
-            if label and label[0].startswith("game: LogoApp::calc"):
-                label = ["game: LogoApp::calc (50 or 60 Hz without the question)"]
-            out.append("\t".join([f"{moved[0]:08X}", f"{moved[1]:08X}", cols[2]] + label) + "\n")
+    source = Path(plan_path).read_text(encoding="utf-8-sig").splitlines(keepends=True)
+    rows = gcdol.Plan.parse_rows(source, plan_path)
+    if not rows:
+        raise ValueError(f"{plan_path}: the source plan has no ranges")
+    ranges = iter(rows)
+    for line in source:
+        if line.startswith("#") or line == "\n":
+            out.append(line.replace("GM4E01", "GM4P01") if line.startswith("#") else line)
+            continue
+        start, end, kind, label = next(ranges)
+        moved = []
+        for a in (start, end):
+            name = by_addr.get(a)
+            name = PAL_RENAMES.get(name, name)
+            below, above = shifts.around(a)
+            if name in eu:
+                moved.append(eu[name])
+                if below is not None and below == above and eu[name] - a != below:
+                    problems.append(f"plan boundary {a:08X} ({name}): symbols.yml {sign(eu[name] - a)}, neighbours {sign(below)}")
+            elif below == above and below is not None:
+                moved.append(a + below)
+            else:
+                # Use the nearest preceding shift at a gap, or the next known shift at the start.
+                shift = below if below is not None else above
+                if shift is None:
+                    raise ValueError(f"{plan_path}: no PAL address or neighbour for plan boundary {a:08X}")
+                moved.append(a + shift)
+                problems.append(f"plan boundary {a:08X} ({name or 'unnamed'}): neighbours disagree, took {sign(shift)}")
+        if label.startswith("game: LogoApp::calc"):
+            label = "game: LogoApp::calc (50 or 60 Hz without the question)"
+        out.append(f"{moved[0]:08X}\t{moved[1]:08X}\t{kind}\t{label}\n")
     out.insert(1, "# GM4P01 (Europe), unchecked: GM4E01's plan moved by tools/analysis/derive_build.py.\n")
+    gcdol.Plan.parse_rows(out, "derived GM4P01 plan")
     return "".join(out), problems
 
 
@@ -233,6 +269,8 @@ def main():
     ap.add_argument("--commit", required=True, help="the decomp commit symbols.yml was read at")
     ap.add_argument("--check", action="store_true", help="compare with the files there, write nothing")
     a = ap.parse_args()
+    if not re.fullmatch(r"[0-9a-fA-F]{7,64}", a.commit):
+        ap.error("--commit must be a hexadecimal revision")
 
     us_funcs = read_us([a.us_symbols])
     us = read_us([a.us_symbols, a.us_data])
@@ -245,22 +283,23 @@ def main():
     plan, plan_problems = derive_plan(os.path.join(ROOT, "data", "GM4E01", "plan.tsv"), us_funcs, eu, shifts)
     for p in problems + plan_problems:
         print("derive_build:", p, file=sys.stderr)
-    targets = [(os.path.join(ROOT, "recomp", "src", "builds_gm4p01.inc"), inc),
-               (os.path.join(ROOT, "data", "GM4P01", "plan.tsv"), plan)]
+    targets = [(Path(ROOT, "recomp", "src", "builds_gm4p01.inc"), inc),
+               (Path(ROOT, "data", "GM4P01", "plan.tsv"), plan)]
     differ = False
-    for path, text in targets:
-        if a.check:
-            old = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    if a.check:
+        for path, text in targets:
+            old = path.read_text(encoding="utf-8") if path.exists() else ""
             if old != text:
                 print(f"derive_build: {os.path.relpath(path, ROOT)} differs", file=sys.stderr)
                 differ = True
-        else:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(text)
+    elif not problems:
+        publish_outputs(targets)
     print(f"derive_build: {len(rows)} of {len(places)} places ({len(NTSC_ONLY)} NTSC-only), {len(problems)} left out")
     return 1 if differ or problems else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as error:
+        sys.exit(f"derive_build: {error}")

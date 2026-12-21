@@ -12,26 +12,71 @@
 # checks that every hand-written game and host file compiles for Windows.
 set -eu
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
+if [ "$#" -gt 2 ]; then
+    echo "Usage: windows_compile.sh [output directory] [game dependency directory]" >&2
+    exit 2
+fi
+out=${1:-}
+deps=${2:-}
+explicit_deps=$deps
+imgui=${IMGUI_DIR:-}
+cxx=${QILIN_WINDOWS_CXX:-x86_64-w64-mingw32-g++-posix}
+case $out in ''|/*) ;; *) out=$PWD/$out ;; esac
+case $deps in ''|/*) ;; *) deps=$PWD/$deps ;; esac
+case $imgui in ''|/*) ;; *) imgui=$PWD/$imgui ;; esac
+case $cxx in /*) ;; */*) cxx=$PWD/$cxx ;; esac
 cd "$(dirname "$0")/../.."
-out=${1:-build-windows-check}
+if ! command -v "$cxx" >/dev/null 2>&1; then
+    echo "Windows compile check: compiler not found: $cxx" >&2
+    exit 2
+fi
+out=${out:-build-windows-check}
+deps=${deps:-build-game/_deps}
+check_game=no
+if [ -n "$explicit_deps" ] || [ -n "$imgui" ] || [ -d "$deps/sdl3-src" ]; then
+    imgui=${imgui:-$deps/imgui-src}
+    for header in "$deps/sdl3-src/include/SDL3/SDL.h" "$deps/vulkanheaders-src/include/vulkan/vulkan.h" \
+                  "$deps/volk-src/volk.h" "$imgui/imgui.h" "$imgui/backends/imgui_impl_sdl3.h" \
+                  "$deps/qilin_post/smaa/AreaTex.h" "$deps/qilin_post/fsr1/ffx_fsr1.h"; do
+        if [ ! -f "$header" ] || [ ! -s "$header" ]; then
+            echo "Windows compile check: missing or empty game dependency $header" >&2
+            exit 2
+        fi
+    done
+    check_game=yes
+fi
 mkdir -p "$out"
-cxx="x86_64-w64-mingw32-g++-posix -std=c++23 -O2 -Wall -Wextra -Wpedantic -Wshadow -Werror -static"
-inc="-Iruntime/include -Ihost/include -Imkdd/src"
-$cxx $inc -o "$out/threads_test.exe" mkdd/tests/threads_test.cpp mkdd/src/threads.cpp mkdd/src/os.cpp mkdd/src/restart.cpp mkdd/src/priority.cpp runtime/src/*.cpp
-$cxx $inc -o "$out/settings_test.exe" mkdd/tests/settings_test.cpp mkdd/src/settings.cpp runtime/src/*.cpp
-echo "Windows build of the runtime, thread model and settings: ok ($out)"
+for name in threads_test.exe settings_test.exe; do
+    if [ -L "$out/$name" ] || { [ -e "$out/$name" ] && [ ! -f "$out/$name" ]; }; then
+        echo "Windows compile check: output must be a regular file: $out/$name" >&2
+        exit 2
+    fi
+done
+stage=$(mktemp -d "$out/.qilin-windows-check.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+set -- -std=c++23 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iruntime/include -Ihost/include -Imkdd/src -Irecomp/src
+"$cxx" "$@" -O2 -static -o "$stage/threads_test.exe" mkdd/tests/threads_test.cpp mkdd/src/threads.cpp mkdd/src/os.cpp mkdd/src/restart.cpp mkdd/src/priority.cpp runtime/src/*.cpp
+"$cxx" "$@" -O2 -static -o "$stage/settings_test.exe" mkdd/tests/settings_test.cpp mkdd/src/settings.cpp runtime/src/*.cpp
+for name in threads_test.exe settings_test.exe; do
+    if [ ! -f "$stage/$name" ] || [ ! -s "$stage/$name" ]; then
+        echo "Windows compile check: compiler did not produce $name" >&2
+        exit 1
+    fi
+done
 
-deps=${2:-build-game/_deps}
-if [ -d "$deps/sdl3-src" ]; then
-    flags="-std=c++23 -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-missing-field-initializers -DVK_NO_PROTOTYPES -DIMGUI_IMPL_VULKAN_NO_PROTOTYPES"
-    # Dear ImGui (the settings menu): CMake's download, or the folder in IMGUI_DIR.
-    imgui=${IMGUI_DIR:-$deps/imgui-src}
-    inc="$inc -isystem $imgui -isystem $imgui/backends"
-    for f in host/src/*.cpp mkdd/src/*.cpp; do
-        x86_64-w64-mingw32-g++-posix $flags $inc -Irecomp/src -I"$deps/sdl3-src/include" \
-            -I"$deps/vulkanheaders-src/include" -I"$deps/volk-src" -I"$(dirname "$deps")/generated" "$f"
+if [ "$check_game" = yes ]; then
+    set -- "$@" -fsyntax-only -Wno-missing-field-initializers -DVK_NO_PROTOTYPES -DIMGUI_IMPL_VULKAN_NO_PROTOTYPES -Idisc/include \
+           -isystem "$imgui" -isystem "$imgui/backends" -isystem "$deps/qilin_post" -I"$deps/sdl3-src/include" \
+           -I"$deps/vulkanheaders-src/include" -I"$deps/volk-src" -I"$(dirname "$deps")/generated"
+    for f in host/src/*.cpp mkdd/src/*.cpp mkdd/src/fsr3/*.cpp; do
+        "$cxx" "$@" "$f"
     done
     echo "Every game and host source compiles for Windows: ok"
 else
     echo "(no $deps: skipped the game and host sources)"
 fi
+
+for name in threads_test.exe settings_test.exe; do
+    mv -fT -- "$stage/$name" "$out/$name"
+done
+echo "Windows build of the runtime, thread model and settings: ok ($out)"

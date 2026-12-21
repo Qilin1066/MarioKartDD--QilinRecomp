@@ -3,7 +3,6 @@
 
 #include <sstream>
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -53,14 +52,21 @@ std::string pad_list() {
     return out;
 }
 
+constexpr bool settings_space(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v';
+}
+
+constexpr bool settings_digit(char ch) { return ch >= '0' && ch <= '9'; }
+
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
-    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    while (a < b && settings_space(s[a])) ++a;
+    while (b > a && settings_space(s[b - 1])) --b;
     return s.substr(a, b - a);
 }
 std::string lower(std::string s) {
-    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (char& ch : s)
+        if (ch >= 'A' && ch <= 'Z') ch = char(ch + ('a' - 'A'));
     return s;
 }
 
@@ -372,8 +378,8 @@ namespace {
 
 // A file saved as UTF-16 with its byte-order mark (Notepad's "Unicode" and "Unicode big endian",
 // PowerShell 5's Out-File) as UTF-8; anything else as it is. Read as bytes, every line of such a
-// file had a NUL in it and went back to its default. An odd byte at the end, or a half of a
-// surrogate pair alone, is a character that can't be: U+FFFD, which the line's own check names.
+// file had a NUL in it and went back to its default. Mark an incomplete UTF-16
+// unit with a NUL so it cannot turn into part of a valid setting value.
 std::string utf8_from_utf16(const std::string& text) {
     if (text.size() < 2) return text;
     const auto b0 = static_cast<unsigned char>(text[0]), b1 = static_cast<unsigned char>(text[1]);
@@ -407,9 +413,9 @@ std::string utf8_from_utf16(const std::string& text) {
                 continue;
             }
         }
-        put(u >= 0xD800 && u < 0xE000 ? 0xFFFD : u);
+        put(u >= 0xD800 && u < 0xE000 ? 0 : u);
     }
-    if (at < text.size()) put(0xFFFD);
+    if (at < text.size()) put(0);
     return out;
 }
 
@@ -434,7 +440,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             errors.push_back("line " + std::to_string(n) + ": " + why);
             return false;
         };
-        if (line.find('\0') != std::string::npos) return fail("a setting contains a NUL character");
+        if (line.find('\0') != std::string::npos) return fail("a setting contains a NUL character or malformed UTF-16");
         if (n == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
         // A # starts a comment, except inside a value written in double quotes (a display or a
         // sound device can be called "Speakers #2"); there, "" is a quote.
@@ -490,7 +496,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             if (unit && digits.ends_with(unit)) digits = trim(digits.substr(0, digits.size() - std::char_traits<char>::length(unit)));
             unsigned x = 0;
             ok = !digits.empty() && digits.size() <= 4;
-            for (char ch : digits) ok = ok && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + unsigned(ch - '0');
+            for (char ch : digits) ok = ok && settings_digit(ch), x = x * 10 + unsigned(ch - '0');
             if (!ok || x < lo || x > hi) return fail(name + " is a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
             to = x;
             return true;
@@ -525,7 +531,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     bool good = colon != std::string::npos && colon >= 1 && colon <= 4 && v.size() >= colon + 2 && v.size() <= colon + 5;
                     for (size_t i = 0; good && i < v.size(); ++i) {
                         if (i == colon) continue;
-                        good = std::isdigit(static_cast<unsigned char>(v[i])) != 0;
+                        good = settings_digit(v[i]);
                         unsigned& part = i < colon ? w : h;
                         if (good) part = part * 10 + unsigned(v[i] - '0');
                     }
@@ -587,6 +593,11 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (given == "off" || given == "1") s.msaa = 1;
                 else if (given == "2" || given == "4" || given == "8") s.msaa = unsigned(given[0] - '0');
                 else return fail("msaa is off, 2, 4 or 8");
+            } else if (name == "draw_distance") {
+                unsigned distance = 0;
+                if (!number(distance, 1, 16, "x")) return false;
+                if (distance & (distance - 1)) return fail("draw_distance is 1, 2, 4, 8 or 16");
+                s.draw_distance = distance;
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
                 int q = 0;
@@ -619,7 +630,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask "
-                            "render_resolution anisotropy msaa texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay "
+                            "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay "
                             "match_refresh variable_refresh texture_dump texture_load)");
             }
             return true;
@@ -647,7 +658,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 // SRAM's codes (OS_LANG_*). Dutch (5) is a GameCube language too, but no release of this game has it.
                 static constexpr const char* kLanguages[] = {"english", "german", "french", "spanish", "italian"};
                 unsigned code = 0;
-                while (code < 5 && lower(v) != kLanguages[code]) ++code;
+                while (code < 5 && v != kLanguages[code]) ++code;
                 if (code == 5) return fail("language is english, german, french, spanish or italian (the European disc's; the USA disc has english only)");
                 s.language = code;
             } else if (name == "sound") {
@@ -758,8 +769,7 @@ std::string settings_text(const Settings& s) {
     // break can't be kept in a line: a name with one (from a driver) is written with spaces.
     const auto q = [](std::string v) {
         std::replace_if(v.begin(), v.end(), [](char ch) { return ch == '\n' || ch == '\r'; }, ' ');
-        const auto space = [](char ch) { return std::isspace(static_cast<unsigned char>(ch)) != 0; };
-        if (v.find('#') == std::string::npos && (v.empty() || (v.front() != '"' && !space(v.front()) && !space(v.back())))) return v;
+        if (v.find('#') == std::string::npos && (v.empty() || (v.front() != '"' && !settings_space(v.front()) && !settings_space(v.back())))) return v;
         std::string out = "\"";
         for (char ch : v) out += ch == '"' ? std::string("\"\"") : std::string(1, ch);
         return out + "\"";
@@ -820,6 +830,8 @@ std::string settings_text(const Settings& s) {
         "# Texture LOD bias, added to each mipmapped texture's own: -2 to 2 in quarters (0, the game's; below 0,\n"
         "# sharper in the distance and maybe shimmering; above, blurrier).\n"
         "texture_lod_bias = " + lod_text(s.lod_bias) + "\n"
+        "# Race draw distance multiplier: 1 (original), 2, 4, 8 or 16.\n"
+        "draw_distance = " + std::to_string(s.draw_distance) + "\n"
         "# Colour depth: true, 24-bit colour (smooth gradients); false, the console's 18 bits with its dither\n"
         "# pattern where the game draws that way.\n"
         "true_color = " + b(s.true_color) + "\n"
@@ -943,6 +955,7 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s, std::
     if (text.size() > qilin::settings_io::max_settings_bytes) return fail("the settings are larger than a settings file may be");
     std::error_code ec;
     if (!qilin::rt::write_file_atomically(settings_file(folder), text, &ec)) return fail(ec ? ec.message() : "an unknown error");
+    if (why) why->clear();
     return true;
 }
 

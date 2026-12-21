@@ -13,17 +13,23 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.RelativeLayout;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 public final class GameActivity extends SDLActivity {
     // Whether the touch controls are shown, from the launcher's "Use touch controls".
     static final String TOUCH = "io.github.qilin1066.mkdd.touch";
     static native void nativeTouch(int buttons, int x, int y);
+    static native void nativeCancelTouch();
     static native void nativeConfigure(boolean touch);
     static native void nativeResumed(boolean resumed);
     static native int nativeUiState();
     static native void nativeSettings();
     private TouchControls controls;
     private Button settings;
+    private boolean resumed;
+    private final GameBackInput backPress = new GameBackInput();
+    private final OnBackInvokedCallback systemBack = this::openSettings;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
@@ -72,11 +78,22 @@ public final class GameActivity extends SDLActivity {
     }
     @Override protected void onResume() {
         super.onResume();
-        if (controls != null) { nativeResumed(true); handler.post(refresh); }
+        resumed = true;
+        if (controls != null) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, systemBack);
+            nativeResumed(true);
+            handler.post(refresh);
+        }
     }
     @Override protected void onPause() {
+        resumed = false;
+        backPress.clear();
         handler.removeCallbacks(refresh);
-        if (controls != null) { controls.release(); nativeResumed(false); }
+        if (controls != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(systemBack);
+            controls.release();
+            nativeResumed(false);
+        }
         super.onPause();
     }
     @Override protected void onDestroy() {
@@ -87,15 +104,13 @@ public final class GameActivity extends SDLActivity {
         if (isFinishing()) android.os.Process.killProcess(android.os.Process.myPid());
     }
     // Back (the edge swipe, easy to make by accident while steering) opens or closes the settings
-    // menu, which pauses the game and has Quit the game, instead of closing the game at once,
-    // unsaved progress and all. SDL's surface holds the focus and takes Back as a key of its own
-    // (SDLActivity.handleKeyEvent returns true for it), so onBackPressed never came and Back did
-    // nothing: it is taken here first. A controller's Back stays the game's button, and a mouse's
-    // (a right click on some devices) SDL's. With the game not started (SDL failed), Back closes
-    // as before.
+    // menu, which pauses the game and has Quit the game. The system callback
+    // handles gestures. Keep physical Back keys that SDL would otherwise
+    // consume, while gamepad and mouse buttons still reach SDL.
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && controls != null && !isFinishing() && navigationBack(event)) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) openSettings();
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && resumed && controls != null && !isFinishing() && navigationBack(event)) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) backPress.press(event.getDeviceId(), event.getRepeatCount() != 0);
+            else if (event.getAction() == KeyEvent.ACTION_UP && backPress.release(event.getDeviceId(), event.isCanceled())) openSettings();
             return true;
         }
         return super.dispatchKeyEvent(event);
@@ -105,6 +120,7 @@ public final class GameActivity extends SDLActivity {
         return !org.libsdl.app.SDLControllerManager.isDeviceSDLJoystick(event.getDeviceId())
             && (source & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD
             && (source & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK
+            && (source & InputDevice.SOURCE_DPAD) != InputDevice.SOURCE_DPAD
             && (source & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE;
     }
     @Override public void onBackPressed() {  // (should the key ever reach Android's own handling)
@@ -112,6 +128,7 @@ public final class GameActivity extends SDLActivity {
         openSettings();
     }
     private void openSettings() {
+        if (!resumed || controls == null || isFinishing()) return;
         controls.release();
         nativeSettings();
     }

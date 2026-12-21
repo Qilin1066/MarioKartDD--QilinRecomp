@@ -5,6 +5,7 @@
 # triangle), as one opaque 1024-pixel square, which the system rounds itself.
 # Antialiased by 3x3 supersampling.
 #   python3 tools/player-kit/ios/make_ios_icon.py <out.png>
+from bisect import bisect_left
 import os
 import struct
 import sys
@@ -19,26 +20,27 @@ N = 3
 
 
 def render():
+    samples = [(p + (sub + 0.5) / N) / SIZE for p in range(SIZE) for sub in range(N)]
+    triangle_start = bisect_left(samples, make_icon.TRIANGLE_LEFT)
+    marked = bytes(make_icon.MARK)
     rows = []
     for py in range(SIZE):
         t = py / (SIZE - 1)
         base = [round(make_icon.TOP[i] + (make_icon.BOTTOM[i] - make_icon.TOP[i]) * t) for i in range(3)]
+        plain = bytes(base)
+        marks = [0] * SIZE
+        for y in samples[py * N:(py + 1) * N]:
+            end = make_icon.triangle_sample_end(samples, triangle_start, y)
+            make_icon.add_samples(marks, triangle_start, end, N)
         row = bytearray([0])  # PNG filter: none
-        y_samples = [(py + (sy + 0.5) / N) / SIZE for sy in range(N)]
-        for px in range(SIZE):
-            x = (px + 0.5) / SIZE
-            # Well away from the triangle (its box is 0.37-0.76 by 0.26-0.74): no sampling.
-            if x < 0.36 or x > 0.77 or y_samples[0] < 0.25 or y_samples[-1] > 0.75:
-                row += bytes(base)
-                continue
-            mark = 0
-            for sx in range(N):
-                xs = (px + (sx + 0.5) / N) / SIZE
-                for ys in y_samples:
-                    if make_icon.inside_triangle(xs, ys):
-                        mark += 1
-            f = mark / (N * N)
-            row += bytes(round(base[i] + (make_icon.MARK[i] - base[i]) * f) for i in range(3))
+        for mark in marks:
+            if not mark:
+                row += plain
+            elif mark == N * N:
+                row += marked
+            else:
+                f = mark / (N * N)
+                row += bytes(round(base[i] + (make_icon.MARK[i] - base[i]) * f) for i in range(3))
         rows.append(bytes(row))
     return b"".join(rows)
 

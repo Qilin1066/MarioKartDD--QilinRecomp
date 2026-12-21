@@ -57,6 +57,26 @@ int main() {
     }
     auto backups = mkdd::save_backups(folder);
     check(backups.size() == 5, "history bounded to five per save");
+    {
+        const auto root = folder / "merged-retention";
+        const auto live = root / "card-a/shared.gci";
+        const auto history = root / "save-backups/card-a/shared.gci.history";
+        fs::create_directories(live.parent_path());
+        fs::create_directories(history);
+        const std::string stem = "00000000000000000001-000000";
+        std::ofstream(history / (stem + ".bak")) << "copy 0";
+        for (int i = 1; i <= 12; ++i)
+            std::ofstream(history / (stem + "-" + std::to_string(i) + ".bak")) << "copy " << i;
+        auto merged = mkdd::save_backups(root);
+        check(merged.size() == 13 && read(merged.front().file) == "copy 12",
+              "merged backups sort by numerical collision suffix");
+        std::ofstream(live) << "copy 12";
+        check(mkdd::backup_save(root, live, error), "unchanged save rotates merged history");
+        merged = mkdd::save_backups(root);
+        check(merged.size() == 5 && read(merged.front().file) == "copy 12" &&
+                  read(merged.back().file) == "copy 8" && merged.front().file.filename() == stem + "-12.bak",
+              "retention keeps the newest numeric suffixes without duplicating the latest save");
+    }
     const auto check_retention = [&](const char* fixture, bool restore) {
         const auto home = folder / fixture;
         const auto root = home;
@@ -334,6 +354,39 @@ int main() {
         check(mkdd::save_backups(folder).size() == before, "the backups themselves stay");
     }
     {
+        const auto home = folder / "restore-journal";
+        const auto live = home / "card-a/file.gci";
+        const auto history = home / "save-backups/card-a/file.gci.history";
+        const auto backup = history / "00000000000000000001-000000.bak";
+        const auto request = home / "restore-save.applying.txt";
+        const auto stage = live.parent_path() / ".qilin-restore-7-1";
+        fs::create_directories(history);
+        fs::create_directories(stage);
+        std::ofstream(backup, std::ios::binary) << "backup";
+        std::ofstream(live, std::ios::binary) << "before restore";
+        std::ofstream(stage / "save", std::ios::binary) << "backup";
+        std::ofstream(stage / "expected", std::ios::binary) << "backup";
+        std::ofstream(stage / "before", std::ios::binary) << "before restore";
+        constexpr std::string_view selected_path = "card-a/file.gci.history/00000000000000000001-000000.bak";
+        std::ofstream(request, std::ios::binary) << selected_path << "\r\nprepared .qilin-restore-7-1 1 image\r\n";
+        check(mkdd::apply_save_restore(home, error) && read(live) == "backup" && !fs::exists(stage),
+              "a prepared restore journal with CRLF resumes and cleans up");
+
+        std::ofstream(live, std::ios::binary) << "later save";
+        std::ofstream(request, std::ios::binary) << selected_path << "\nprepared .qilin-restore-7-1 1 committed\n";
+        check(mkdd::apply_save_restore(home, error) && read(live) == "later save" && !fs::exists(request),
+              "a committed restore with a missing stage clears its journal without restoring again");
+    }
+    {
+        const auto home = folder / "stale-cleanup";
+        const auto misc = home / "save-backups" / "notes" / "00000000000000000001-000000.bak.tmp";
+        fs::create_directories(misc.parent_path());
+        std::ofstream(misc, std::ios::binary) << "keep";
+        fs::last_write_time(misc, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        check(mkdd::apply_save_restore(home, error) && read(misc) == "keep",
+              "stale backup cleanup leaves matching filenames outside history directories alone");
+    }
+    {
         const fs::path request = folder / "restore-save.txt";
         const fs::path failed = folder / "restore-save.failed.txt";
         const std::string earlier_failure = "previous failure";
@@ -357,6 +410,36 @@ int main() {
 
         check(mkdd::apply_save_restore(folder, error) && error.empty(),
               "a start with no request clears earlier restore errors");
+    }
+    {
+        const fs::path home = folder / "destination-types";
+        const fs::path history = home / "save-backups";
+        const fs::path backup = history / "card-a/file.gci.history/00000000000000000001-000000.bak";
+        fs::create_directories(backup.parent_path());
+        std::ofstream(backup, std::ios::binary) << "backup";
+        const fs::path live = home / "card-a/file.gci";
+        fs::create_directories(live);
+        std::ofstream(live / "note") << "keep";
+        check(mkdd::request_save_restore(home, backup, error) &&
+                  !mkdd::apply_save_restore(home, error) &&
+                  error.find("restore destination is not a regular file") != error.npos &&
+                  read(live / "note") == "keep",
+              "restore refuses a non-file destination before staging its data");
+
+        const fs::path active = home / "restore-save.applying.txt";
+        const fs::path stale = home / "card-a/.qilin-restore-8-1";
+        fs::create_directory(stale);
+        std::ofstream(stale / "save") << "staged";
+        const auto old = fs::file_time_type::clock::now() - std::chrono::hours(1);
+        fs::last_write_time(stale / "save", old);
+        fs::last_write_time(stale, old);
+        std::error_code link_error;
+        fs::create_symlink(backup, active, link_error);
+        if (!link_error) {
+            check(!mkdd::apply_save_restore(home, error) &&
+                      error == "active restore request is not a regular file" && fs::exists(stale / "save"),
+                  "an active restore symlink leaves old recovery data alone");
+        }
     }
     {
         const fs::path test_folder = folder / "ordering";

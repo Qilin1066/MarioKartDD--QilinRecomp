@@ -147,8 +147,10 @@ bool in_interrupt();                   // inside an interrupt's work
 // Raise OS interrupt `n` (__OS_INTERRUPT_*, listed in os.cpp: 5 audio DMA,
 // 6 ARAM, 7 DSP, 9-16 EXI, 17 CP, 18 PE token, 19 PE finish, 20 SI ...): its
 // registered handler runs as an interrupt, if unmasked; a masked one is held
-// until the OS unmasks it.
+// until the OS unmasks it or the device clears the line.
 void raise_interrupt(uint32_t n);
+// Deassert a device interrupt, including a delivery already queued or masked.
+void clear_interrupt(uint32_t n);
 // Inside an interrupt's work: run OS interrupt `n`'s handler now. False if
 // the OS has it masked (nothing ran). For level-triggered sources (the DSP).
 bool call_interrupt_handler(qilin::rt::Cpu& c, uint32_t n);

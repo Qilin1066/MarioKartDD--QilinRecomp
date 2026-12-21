@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,6 +22,24 @@ inline bool valid_file_path(const std::filesystem::path& path) {
            path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
 
+// Use the Windows extended form when the path or a sibling staging file may
+// run into the Win32 limit. Keep the ordinary path for display.
+inline std::filesystem::path storage_path(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    if (path.native().starts_with(L"\\\\?\\") || path.native().starts_with(L"\\\\.\\")) return path;
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(path, ec);
+    if (ec) return path;
+    absolute = absolute.lexically_normal().make_preferred();
+    const auto& name = absolute.native();
+    if (name.size() < 248 && absolute.parent_path().native().size() < 196) return path;
+    if (name.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + name.substr(2);
+    return L"\\\\?\\" + name;
+#else
+    return path;
+#endif
+}
+
 // std::fopen on a path: through its UTF-16 name on Windows, where a narrow
 // name is read in the ANSI code page (a folder named in Japanese, say).
 inline FILE* open_file(const std::filesystem::path& path, const char* mode) {
@@ -30,7 +49,7 @@ inline FILE* open_file(const std::filesystem::path& path, const char* mode) {
     }
 #if defined(_WIN32)
     const std::wstring wide_mode(mode, mode + std::char_traits<char>::length(mode));
-    return _wfopen(path.c_str(), wide_mode.c_str());
+    return _wfopen(storage_path(path).c_str(), wide_mode.c_str());
 #else
     // Not kept across an exec: the reset (restart.cpp) starts the game again in this process, and
     // each file open then (the log, a save) stayed open, unseen, in the new copy, one more a reset.
@@ -68,6 +87,9 @@ bool write_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
                uint32_t source_width, uint32_t source_height, uint32_t width, uint32_t height);
 // Store a complete file through an exclusive sibling temporary, preserving an old copy on failure.
 bool write_file_atomically(const std::filesystem::path& path, std::string_view bytes, std::error_code* error = nullptr);
+// The writer can stream into the temporary in chunks and returns true when it has written all data.
+bool write_stream_atomically(const std::filesystem::path& path, const std::function<bool(std::FILE*)>& write,
+                             std::error_code* error = nullptr);
 #if !defined(_WIN32)
 // fsync, but on macOS and iOS F_FULLFSYNC first: their fsync only hands the data to the drive, whose
 // own cache can still lose it at a power cut (Apple's fsync(2)); F_FULLFSYNC has the drive write it

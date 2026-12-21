@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the macOS download (what package.sh is for Windows), as Toy
 # Commander's and Punch-Out's:
-#   tools/player-kit/package-macos.sh <version> <out.dmg>
+#   tools/player-kit/package-macos.sh <version> <out.dmg> [CMake arguments...]
 #
 # On a Mac with Xcode 16 or newer, universal (arm64 and x86_64), into a disk
 # image holding the app, a link to /Applications and README.txt:
@@ -36,18 +36,60 @@
 #   CMAKE_EXTRA       more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
+if [ "$#" -lt 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+    echo "Usage: package-macos.sh <version> <out.dmg> [CMake arguments...]" >&2
+    exit 2
+fi
 version=$1
-out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+out_dir=$(cd "$(dirname "$2")" && pwd -P) || exit 2
+out=$out_dir/$(basename "$2")
+zip_out="${out%.dmg}-universal.zip"
+shift 2
+for archive in "$out" "$zip_out"; do
+    [ ! -d "$archive" ] || { echo "Archive output path must be a file: $archive" >&2; exit 2; }
+done
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
 . "$here/licenses.sh"
+. "$here/smoke-flags.sh"
+. "$here/ios-kit-layout.sh"
 EXE=${EXE%.exe}  # no .exe on macOS
 build=${BUILD_DIR:-$root/build-player-kit-macos}
 moltenvk="${MOLTENVK:?set MOLTENVK to the unpacked MoltenVK-macos.tar}/MoltenVK"
 notices=${MOLTENVK_NOTICES:?set MOLTENVK_NOTICES to the folder of MoltenVK contents licences}
+fail() { echo "package-macos.sh: $*" >&2; exit 1; }
+moltenvk_library="$moltenvk/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib"
+for required in "$moltenvk_library" "$moltenvk/LICENSE" \
+                "$notices/SPIRV-Cross-LICENSE" "$notices/SPIRV-Tools-LICENSE" \
+                "$notices/SPIRV-Headers-LICENSE" "$notices/cereal-LICENSE"; do
+    [ -s "$required" ] || fail "Missing or empty MoltenVK release file: $required"
+done
+moltenvk_archs=$(lipo -archs "$moltenvk_library") || fail "Could not inspect the macOS MoltenVK library"
+case " $moltenvk_archs " in *" arm64 "*) ;; *) fail "The macOS MoltenVK library has no arm64 slice" ;; esac
+case " $moltenvk_archs " in *" x86_64 "*) ;; *) fail "The macOS MoltenVK library has no x86_64 slice" ;; esac
+
+check_ios_kit() (
+    ios_kit_layout "$1" iphoneos
+    ios_version=$(cat "$1/VERSION") || fail "Could not read the iOS kit's VERSION: $1"
+    [ "$ios_version" = "$version" ] || fail "The iOS kit version $ios_version does not match $version"
+)
+ios_kit=${IOS_KIT:-}
+if [ -n "$ios_kit" ]; then check_ios_kit "$ios_kit"; fi
+
 stage=$(mktemp -d)
-trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
+archive_stage=
+cleanup() {
+    rm -rf "$stage"
+    if [ -n "$archive_stage" ]; then
+        if [ -e "$archive_stage/previous.zip" ] || [ -L "$archive_stage/previous.zip" ]; then
+            echo "Previous portable ZIP preserved at $archive_stage/previous.zip" >&2
+        else
+            rm -rf "$archive_stage"
+        fi
+    fi
+}
+trap cleanup EXIT
 image="$stage/image"
 app="$image/$TITLE.app"
 contents="$app/Contents"
@@ -56,27 +98,30 @@ launcher="Play $TITLE"
 
 # shellcheck disable=SC2086
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
-      -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
+      -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-} "$@"
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher mkdd_kit mkdd_kit_link_check --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component "$game" --prefix "$contents/Resources"
+for f in qilin qilin-disc qilin-dsp "lib/lib${game}_kit.a" build-flags.txt plan.tsv \
+         plans/GM4E01/plan.tsv plans/GM4P01/plan.tsv include/dsp_core.hpp include/qilin/rt/system.hpp; do
+    [ -f "$kit/$f" ] || { echo "package-macos.sh: kit/$f is missing from the kit" >&2; exit 1; }
+done
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.
-ios_kit=${IOS_KIT:-}
 if [ -z "$ios_kit" ]; then
     ios_kit="$stage/ios-kit"
     "$here/package-ios-kit.sh" "$version" "$ios_kit" device
+    check_ios_kit "$ios_kit"
 fi
-[ -f "$ios_kit/lib/lib${game}_ios_kit.a" ] || { echo "no iOS kit in $ios_kit" >&2; exit 1; }
-[ "$(cat "$ios_kit/VERSION")" = "$version" ] || { echo "the iOS kit is $(cat "$ios_kit/VERSION")'s, not $version's" >&2; exit 1; }
 cp -R "$ios_kit" "$contents/Resources/ios-kit"
 cp "$build/qilin_launcher" "$contents/MacOS/$launcher"
-cp "$moltenvk/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" "$contents/Frameworks/"
+cp "$moltenvk_library" "$contents/Frameworks/"
 python3 "$here/launcher/make_icns.py" "$contents/Resources/AppIcon.icns"
 
 # The bundle's version: the release's X.Y.Z (an untagged build's describe
 # text starts with the last tag's).
 short=$(printf '%s\n' "$version" | sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
 [ -n "$short" ] || short=0.0.0
+plist_version=$(printf '%s\n' "$version" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -109,7 +154,7 @@ cat > "$contents/Info.plist" <<EOF
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>$TITLE QilinRecomp $version, All rights reserved. Built from your own disc; no game data included.</string>
+	<string>$TITLE QilinRecomp $plist_version, All rights reserved. Built from your own disc; no game data included.</string>
 </dict>
 </plist>
 EOF
@@ -172,12 +217,8 @@ codesign --verify --deep --strict --verbose=2 "$app"
 # The disk image: the app, a link to /Applications to drag it onto, the readme.
 cp "$root/recomplauncher.json" "$image/recomplauncher.json"
 ln -s /Applications "$image/Applications"
-if [ -d "$out" ]; then
-    echo "Archive output path must be a file: $out" >&2
-    exit 1
-fi
 # Create beside the destination so a failed build leaves its previous image intact.
-archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")
+archive_stage=$(mktemp -d "$out_dir/.qilin-package.XXXXXXXX")
 made=no
 for attempt in 1 2 3; do
     # hdiutil is known to fail now and then on a busy machine ("Resource busy").
@@ -187,9 +228,8 @@ for attempt in 1 2 3; do
 done
 [ "$made" = yes ] || { echo "can't make the disk image" >&2; exit 1; }
 # Package both files before replacing the previous downloads.
-zip_out="${out%.dmg}-universal.zip"
 rm "$image/Applications"
 ditto -c -k "$image" "$archive_stage/package.zip"
-mv -f "$archive_stage/package.zip" "$zip_out"
-mv -f "$archive_stage/package.dmg" "$out"
+python3 "$here/publish-pair.py" "$archive_stage/package.zip" "$zip_out" \
+    "$archive_stage/package.dmg" "$out" "$archive_stage/previous.zip"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

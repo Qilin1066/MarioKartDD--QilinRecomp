@@ -192,17 +192,25 @@ void self_test_display() {
     Display display(o);
     std::fprintf(stderr, "QILIN_IOS_SELFTEST: drawing with %s\n", display.device_name().c_str());
     static const uint8_t grey[4] = {48, 48, 48, 255};
-    for (int frame = 0; frame < 60; ++frame) {
+    const char* failure = nullptr;
+    int shown = 0;
+    for (int attempt = 0; attempt < 60; ++attempt) {
         if (!display.poll()) {
-            std::fprintf(stderr, "QILIN_IOS_SELFTEST: the window was closed at frame %d\n", frame);
+            failure = "the window closed during drawing";
             break;
         }
-        if (frame < 3 || frame % 20 == 0) std::fprintf(stderr, "QILIN_IOS_SELFTEST: frame %d\n", frame);
-        display.present(1, 1, grey, 4.0f / 3.0f, 0);
+        if (!display.present(1, 1, grey, 4.0f / 3.0f, 0)) {
+            SDL_Delay(16);
+            continue;
+        }
+        if (shown < 3 || shown % 20 == 0) std::fprintf(stderr, "QILIN_IOS_SELFTEST: frame %d\n", shown);
+        ++shown;
     }
-    std::fprintf(stderr, "QILIN_IOS_SELFTEST: passed\n");
+    if (!failure && !shown) failure = "no frame was displayed";
+    if (failure) std::fprintf(stderr, "QILIN_IOS_SELFTEST: ended by %s\n", failure);
+    else std::fprintf(stderr, "QILIN_IOS_SELFTEST: passed\n");
     std::fflush(nullptr);
-    std::_Exit(0);  // what a quit does: no teardown
+    std::_Exit(failure ? EXIT_FAILURE : EXIT_SUCCESS);  // what a quit does: no teardown
 }
 
 }  // namespace qilin::host::ios

@@ -74,12 +74,14 @@ import bisect
 import collections
 import math
 import os
+from pathlib import Path
 import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gcdol  # noqa: E402
 import port_data  # noqa: E402
+from analysis_output import check_output_paths, publish_outputs  # noqa: E402
 
 K = 3                 # anchor: this many consecutive equal sizes
 ANCHOR_BYTES = 0x100  # ... adding up to at least this
@@ -761,10 +763,13 @@ class Port:
 def pal_symbols(path):
     """name -> [PAL addresses] of the decomp's manual PAL list (text only)."""
     out = collections.defaultdict(list)
-    for line in open(path, encoding="utf-8"):
-        m = re.match(r"\s+0x(80[0-2][0-9a-fA-F]{5}):\s*(\S+)", line)
-        if m:
-            out[m.group(2)].append(int(m.group(1), 16))
+    with open(path, encoding="utf-8-sig") as file:
+        for line in file:
+            m = re.match(r"\s*0x(80[0-2][0-9a-fA-F]{5}):[ \t]*([^\s#]+)", line)
+            if m:
+                matches, address = out[m[2]], int(m[1], 16)
+                if address not in matches:
+                    matches.append(address)
     return out
 
 
@@ -773,18 +778,19 @@ def pal_slices(path):
     Names that occur twice are left out."""
     found = collections.defaultdict(list)
     unit = None
-    for line in open(path, encoding="utf-8"):
-        m = re.match(r"^#?([^\s#].*):\s*$", line)
-        if m:
-            unit = os.path.basename(m.group(1)).rsplit(".", 1)[0]
-            continue
-        m = re.match(r"\s+\.text:\s*\[0x([0-9a-fA-F]+),", line)
-        if m and unit:
-            found[unit].append(int(m.group(1), 16))
+    with open(path, encoding="utf-8-sig") as file:
+        for line in file:
+            m = re.match(r"^#?([^\s#].*):\s*$", line)
+            if m:
+                unit = m[1].replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                continue
+            m = re.match(r"\s+\.text:\s*\[0x([0-9a-fA-F]+),", line)
+            if m and unit:
+                found[unit].append(int(m[1], 16))
     return {k: v[0] for k, v in found.items() if len(v) == 1}
 
 
-def pal_check(port, conf, pal):
+def pal_check(port, pal):
     """For names in both lists: is (US address - PAL address) the same as the neighbours'?
     Returns {debug index: True/False}."""
     names = collections.Counter(d.name for d in port.D)
@@ -797,7 +803,9 @@ def pal_check(port, conf, pal):
     verdict = {}
     for k, (_, delta, i) in enumerate(pts):
         window = [p[1] for p in pts[max(0, k - 6):k + 7]]
-        verdict[i] = delta == collections.Counter(window).most_common(1)[0][0]
+        candidate, count = collections.Counter(window).most_common(1)[0]
+        if count - (candidate == delta) >= 2 and count * 2 > len(window):
+            verdict[i] = delta == candidate
     return verdict
 
 
@@ -813,18 +821,24 @@ def main():
     ap.add_argument("--pal-slices", help="third_party/mkdd/Release_eu/dol_slices.yml: the PAL build's object "
                     "order places objects that no anchor does")
     ap.add_argument("--pal-fix", action="store_true", help="demote names the PAL list contradicts to D")
-    ap.add_argument("--min", default="D", choices="ABCD", help="leave out names below this confidence")
+    ap.add_argument("--min", default="D", choices=tuple("ABCD"), help="leave out names below this confidence")
     args = ap.parse_args()
     if not args.cfg and not args.qilin:
         ap.error("give --qilin or --cfg")
+    if args.pal_fix and not args.pal:
+        ap.error("--pal-fix requires --pal")
+    check_output_paths((args.output, args.data_output),
+                       (args.map, args.dol, args.qilin, args.cfg, args.pal, args.pal_slices))
 
     dol = gcdol.Dol(args.dol)
     cfg = gcdol.run_qilin(args.qilin, args.dol, "cfg", args.cfg)
+    if not cfg.get("functions"):
+        raise ValueError("the CFG contains no retail functions")
     port = Port(gcdol.LinkMap(args.map), dol, cfg, hints=pal_slices(args.pal_slices) if args.pal_slices else None)
     conf = port.run()
 
     if args.pal:
-        verdict = pal_check(port, conf, pal_symbols(args.pal))
+        verdict = pal_check(port, pal_symbols(args.pal))
         tally = collections.Counter((conf[i], ok) for i, ok in verdict.items())
         print("PAL check (names in both, constant distance to the PAL address among neighbours):")
         for c in "ABCD":
@@ -845,6 +859,8 @@ def main():
         g = got[lib]
         print(f"{lib:14s} {n:6d} {sum(g.values()):6d} " + " ".join(f"{g[c]:6d}" for c in "ABCD"))
     named = len(conf)
+    outputs = []
+    reports = []
     shown = [d for d in port.data if not d[2].name.startswith("@")]
     tally = collections.Counter((d[2].section, d[3]) for d in shown)
     print("data symbols placed (compiler-made @names left out):")
@@ -854,15 +870,12 @@ def main():
               + "  ".join(f"{c} {tally[(section, c)]}" for c in "ABC"))
     if args.data_output:
         rows = sorted(f"{r:08X} {size:06X} {sym.name} {sym.lib or '-'} {sym.obj} {c}\n" for r, size, sym, c in shown)
-        tmp = args.data_output + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write("# GM4E01 rev 0 main.dol: data symbols ported from the debug build's map by tools/analysis/port_symbols.py\n")
-            f.write("# ADDRESS SIZE NAME LIBRARY OBJECT CONFIDENCE (the size is the debug build's; LIBRARY/OBJECT the debug map's)\n")
-            f.write("# Confidence: A between agreeing references from named functions; B one reference, or chosen between two\n")
-            f.write("# shifts; C by the nearest reference only (tools/analysis/port_data.py)\n")
-            f.writelines(rows)
-        os.replace(tmp, args.data_output)
-        print(f"wrote {len(rows)} data symbols to {args.data_output}")
+        header = ("# GM4E01 rev 0 main.dol: data symbols ported from the debug build's map by tools/analysis/port_symbols.py\n"
+                  "# ADDRESS SIZE NAME LIBRARY OBJECT CONFIDENCE (the size is the debug build's; LIBRARY/OBJECT the debug map's)\n"
+                  "# Confidence: A between agreeing references from named functions; B one reference, or chosen between two\n"
+                  "# shifts; C by the nearest reference only (tools/analysis/port_data.py)\n")
+        outputs.append((Path(args.data_output), header + "".join(rows)))
+        reports.append(f"wrote {len(rows)} data symbols to {args.data_output}")
     print(f"objects judged absent from the retail DOL: {len(port.absent)} "
           f"({sum(port.objects[n][3] - port.objects[n][2] for n in port.absent)} functions)")
     print(f"weak functions found in another object than the debug build's: {len(port.adopted)}")
@@ -877,17 +890,20 @@ def main():
             s, e, _ = port.R[j]
             lib, obj = port.location(i)
             rows.append(f"{s:08X} {e - s:06X} {d.name} {lib or '-'} {obj} {conf[i]}\n")
-        tmp = args.output + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write("# GM4E01 rev 0 main.dol: function names ported from the debug build's map by tools/analysis/port_symbols.py\n")
-            f.write("# ADDRESS SIZE NAME LIBRARY OBJECT CONFIDENCE (hex address and size of the retail DOL; - for no library)\n")
-            f.write("# Confidence: A equal size and neighbours or call graph agree; B equal size alone, or call graph alone;\n")
-            f.write("# C placed by order between matched neighbours; D a guess. Confirm C and D by reading the code.\n")
-            f.writelines(rows)
-        os.replace(tmp, args.output)
-        print(f"wrote {len(rows)} names to {args.output}")
+        header = ("# GM4E01 rev 0 main.dol: function names ported from the debug build's map by tools/analysis/port_symbols.py\n"
+                  "# ADDRESS SIZE NAME LIBRARY OBJECT CONFIDENCE (hex address and size of the retail DOL; - for no library)\n"
+                  "# Confidence: A equal size and neighbours or call graph agree; B equal size alone, or call graph alone;\n"
+                  "# C placed by order between matched neighbours; D a guess. Confirm C and D by reading the code.\n")
+        outputs.append((Path(args.output), header + "".join(rows)))
+        reports.append(f"wrote {len(rows)} names to {args.output}")
+    publish_outputs(outputs)
+    for report in reports:
+        print(report)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as error:
+        sys.exit(f"port_symbols: {error}")

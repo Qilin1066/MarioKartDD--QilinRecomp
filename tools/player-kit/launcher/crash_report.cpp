@@ -1,10 +1,14 @@
 // "Save crash report" (crash_report.hpp).
 #include "crash_report.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <ctime>
 #include <fstream>
+#include <iterator>
+#include <map>
+#include <utility>
 
 #include "kit_text.hpp"
 #include "platform.hpp"
@@ -30,7 +34,7 @@ std::expected<void, std::string> stage_log(const fs::path& source, const fs::pat
     const std::streamoff count = size > limit ? limit : size;
     std::string tail(static_cast<std::size_t>(count), '\0');
     if (!in.seekg(size - count) || !in.read(tail.data(), count)) return std::unexpected("Can't read " + show(source.filename()));
-    return write_file(long_path(stage / source.filename()), tail);
+    return write_file(long_path(stage / source.filename()), align_utf8_tail(tail, count != size));
 }
 
 bool capture_timestamp(std::string_view stem) {
@@ -55,8 +59,12 @@ bool capture_piece(const fs::path& name) {
 }
 
 std::expected<void, std::string> stage_capture(const fs::path& captures, const fs::path& stage) {
-    fs::path latest;
-    std::string latest_time;
+    struct Capture {
+        fs::path path;
+        fs::file_time_type modified;
+        bool archive;
+    };
+    std::map<std::string, Capture> candidates;
     std::error_code ec;
     const auto root = fs::symlink_status(long_path(captures), ec);
     if (ec == std::errc::no_such_file_or_directory || (!ec && !fs::is_directory(root))) return {};
@@ -74,7 +82,7 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
         // The host's names go on after the time (capture-<date>-<time>-<process>-<tick>-<serial>,
         // host/src/capture.cpp): only the time is checked, so those count too (none did).
         const bool timed = capture_timestamp(std::string_view(stamp).substr(0, 15)) && (stamp.size() == 15 || stamp[15] == '-');
-        if (!timed || stamp < latest_time || (stamp == latest_time && archive)) continue;
+        if (!timed) continue;
         std::error_code item_error;
         if (archive) {
             const auto size = entry.file_size(item_error);
@@ -89,12 +97,29 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
             }
             if (!has_capture) continue;
         }
-        latest = entry.path();
-        latest_time = stamp;
+        auto modified = entry.last_write_time(item_error);
+        if (item_error) modified = fs::file_time_type::min();
+        auto previous = candidates.find(stamp);
+        if (previous == candidates.end()) {
+            candidates.emplace(std::move(stamp), Capture{entry.path(), modified, archive});
+        } else {
+            previous->second.modified = std::max(previous->second.modified, modified);
+            if (previous->second.archive && !archive) {
+                previous->second.path = entry.path();
+                previous->second.archive = false;
+            }
+        }
     }
     if (ec) return std::unexpected("Can't read F9 captures: " + ec.message());
-    if (latest.empty()) return {};
-    if (latest.extension() == ".tar") {
+    if (candidates.empty()) return {};
+    // The suffix has a process ID before the clock tick. Within the same
+    // named second, use the file time instead of sorting IDs as text.
+    auto latest_entry = std::prev(candidates.end());
+    const auto second = latest_entry->first.substr(0, 15);
+    for (auto candidate = candidates.lower_bound(second); candidate != candidates.end(); ++candidate)
+        if (candidate->second.modified > latest_entry->second.modified) latest_entry = candidate;
+    const auto& latest = latest_entry->second.path;
+    if (latest_entry->second.archive) {
         fs::copy_file(latest, long_path(stage / latest.filename()), ec);
     } else {
         // A crash can stop F9 before the renderer packs its trace and frames.
@@ -124,6 +149,14 @@ struct ReportStage {
 };
 
 }  // namespace
+
+GameDiagnostics game_diagnostics(const Kit& kit) {
+    for (const auto& log : {kit.run_errors(), kit.run_log()}) {
+        auto text = tail(log, 20);
+        if (!trim(text).empty()) return {show(log.filename()), std::move(text)};
+    }
+    return {};
+}
 
 fs::path crash_captures_folder(const Kit& kit) {
     if (kit.crash_captures.empty()) return {};

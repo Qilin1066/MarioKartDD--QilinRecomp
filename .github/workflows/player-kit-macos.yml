@@ -139,8 +139,8 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
           clang++ --version
           tools/player-kit/package-macos.sh "$version" "$PWD/$PACKAGE-$version-macos.dmg"
-      - name: Check (Apple silicon)
-        run: tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
+      - name: Check the disk image and portable ZIP (Apple silicon)
+        run: tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg" "$PWD/$PACKAGE-$VERSION-macos-universal.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos

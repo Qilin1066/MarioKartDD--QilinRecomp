@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -45,10 +46,44 @@ qilin::host::AudioOut::Stats stats_after(qilin::host::AudioOut& out, unsigned le
     total.average_ms = total.pushes ? queued_ms / total.pushes : 0;
     return total;
 }
+// Multiple samples in one reporting interval must describe the same pushes.
+bool consistent_audio_stats() {
+    constexpr unsigned pushes = 8000;
+    qilin::host::AudioOut out;
+    std::vector<int16_t> samples(2048 * 2, 0);
+    std::atomic<bool> done{false};
+    std::thread producer([&] {
+        for (unsigned i = 0; i < pushes; ++i) out.push(samples.data(), 2048, 32000);
+        done.store(true, std::memory_order_release);
+    });
+    bool consistent = true;
+    unsigned total = 0;
+    const auto collect = [&] {
+        const auto stats = out.take_stats();
+        consistent &= stats.average_ms <= stats.max_ms + 1e-9 &&
+                      (stats.pushes > 0 || stats.max_ms == 0.0) &&
+                      (stats.dropped > 0 || stats.dropped_ms == 0.0);
+        total += stats.pushes;
+    };
+    while (!done.load(std::memory_order_acquire)) {
+        collect();
+        std::this_thread::yield();
+    }
+    producer.join();
+    collect();
+    if (consistent && total == pushes) return true;
+    std::printf("FAIL inconsistent audio queue snapshots (%u/%u pushes)\n", total, pushes);
+    return false;
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using qilin::host::AudioOut;
+    if (argc == 2 && std::string_view(argv[1]) == "--stats-only") {
+        if (!consistent_audio_stats()) return 1;
+        std::puts("concurrent audio queue snapshots: passed");
+        return 0;
+    }
     for (int cycle = 0; cycle < 3; ++cycle) {
         AudioOut::Options options;
         if (cycle == 2) options.output = qilin::host::SoundOutput::surround;

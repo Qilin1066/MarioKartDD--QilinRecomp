@@ -2,6 +2,7 @@
 #include "latency.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -24,6 +25,8 @@ namespace rt = qilin::rt;
 namespace {
 // Pseudo-buttons of the probe's own: the main stick held down or up (menus that go by the stick).
 constexpr uint16_t kStickDown = 0x8000, kStickUp = 0x4000, kStick = kStickDown | kStickUp;
+constexpr uint64_t kHoldNs = 200'000'000;
+constexpr uint64_t kPressTimeoutNs = 2'000'000'000;
 void apply(GcPad& pad, uint16_t held) {
     if (held & kStickDown) pad.stick_y = -100;
     if (held & kStickUp) pad.stick_y = 100;
@@ -89,7 +92,12 @@ std::atomic<uint16_t> g_held{0};
 std::atomic<uint64_t> g_handed{0}, g_pictures{0};
 std::atomic<bool> g_following{false};
 std::atomic<uint64_t> g_check_tail{0};  // (MKDD_LATENCY_CHECK: pictures looked at after a press's)
-std::vector<Press> g_done;
+struct Stage {
+    const char* name;
+    double sum = 0, minimum = 0, maximum = 0;
+};
+std::array g_stages{Stage{"sampled"}, Stage{"read"}, Stage{"handed"}, Stage{"drawn"}, Stage{"presented"}, Stage{"in all"}};
+uint64_t g_completed = 0;
 std::mt19937_64 g_random{0x1A7E9C};
 
 void finish_locked() {
@@ -98,23 +106,20 @@ void finish_locked() {
     rt::log("latency: press %u (%s): sampled +%.2f, read +%.2f, frame %llu handed +%.2f, drawn +%.2f, presented +%.2f: %.2f ms in all", g_count,
             p.bit == kGcDown ? "Down" : p.bit == kGcUp ? "Up" : "button", ms(p.at, p.sampled), ms(p.sampled, p.read),
             static_cast<unsigned long long>(p.frame), ms(p.read, p.handed), ms(p.handed, p.drawn), ms(p.drawn, p.presented), ms(p.at, p.presented));
-    g_done.push_back(p);
-    if (g_done.size() % 20 == 0) {
-        const auto stat = [&](const char* what, auto get) {
-            double sum = 0, lo = 1e30, hi = 0;
-            for (const Press& q : g_done) {
-                const double v = get(q);
-                sum += v, lo = std::min(lo, v), hi = std::max(hi, v);
-            }
-            rt::log("latency:   %-10s %6.2f ms on average (%.2f to %.2f)", what, sum / double(g_done.size()), lo, hi);
-        };
-        rt::log("latency: over %zu presses", g_done.size());
-        stat("sampled", [&](const Press& q) { return ms(q.at, q.sampled); });
-        stat("read", [&](const Press& q) { return ms(q.sampled, q.read); });
-        stat("handed", [&](const Press& q) { return ms(q.read, q.handed); });
-        stat("drawn", [&](const Press& q) { return ms(q.handed, q.drawn); });
-        stat("presented", [&](const Press& q) { return ms(q.drawn, q.presented); });
-        stat("in all", [&](const Press& q) { return ms(q.at, q.presented); });
+    const std::array values{ms(p.at, p.sampled), ms(p.sampled, p.read), ms(p.read, p.handed),
+                            ms(p.handed, p.drawn), ms(p.drawn, p.presented), ms(p.at, p.presented)};
+    for (size_t i = 0; i < g_stages.size(); ++i) {
+        Stage& stage = g_stages[i];
+        const double value = values[i];
+        stage.sum += value;
+        stage.minimum = g_completed == 0 ? value : std::min(stage.minimum, value);
+        stage.maximum = std::max(stage.maximum, value);
+    }
+    if (++g_completed % 20 == 0) {
+        rt::log("latency: over %llu presses", static_cast<unsigned long long>(g_completed));
+        for (const Stage& stage : g_stages)
+            rt::log("latency:   %-10s %6.2f ms on average (%.2f to %.2f)", stage.name,
+                    stage.sum / double(g_completed), stage.minimum, stage.maximum);
     }
     g_press = {};
     g_following.store(false, std::memory_order_relaxed);
@@ -136,6 +141,15 @@ void sample(GcPad& pad, double game_seconds) {
     std::lock_guard l(g_lock);
     if (g_next == 0) g_next = now + 1'000'000'000;
     if (g_release && now >= g_release) g_release = 0, g_held.store(0, std::memory_order_relaxed);
+    const uint64_t stage_start = g_press.read ? g_press.read : g_press.sampled;
+    const uint64_t frame_allowance = g_press.read ? uint64_t{c.ahead} * 20'000'000 : 0;  // one PAL field per frame
+    if (stage_start && now >= stage_start && now - stage_start >= kPressTimeoutNs + frame_allowance) {
+        rt::log("latency: press %u timed out %s", g_count, !g_press.read ? "before a pad read" :
+                !g_press.handed ? "before a frame was handed over" : !g_press.drawn ? "before drawing" : "before presentation");
+        g_press = {};
+        g_next = now;
+        g_following.store(false, std::memory_order_relaxed);
+    }
     if (!g_press.at && !g_following.load(std::memory_order_relaxed) && now >= g_next) {
         // A moment the input changed, anywhere in the time since the last look: as a thumb's would.
         g_press = {};
@@ -148,8 +162,10 @@ void sample(GcPad& pad, double game_seconds) {
         g_press.sampled = now;
         ++g_count;
         g_held.store(g_press.bit, std::memory_order_relaxed);
-        g_release = now + 200'000'000;
-        g_next += 1'000'000'000 + std::uniform_int_distribution<uint64_t>(0, 50'000'000)(g_random);
+        g_release = now + kHoldNs;
+        const uint64_t interval = 1'000'000'000 + std::uniform_int_distribution<uint64_t>(0, 50'000'000)(g_random);
+        // Leave a release interval after a stall, even if the old schedule is already due.
+        g_next = std::max(g_next, now) + interval;
         g_following.store(true, std::memory_order_relaxed);
     }
     apply(pad, g_held.load(std::memory_order_relaxed));
@@ -159,8 +175,9 @@ void probe_apply(GcPad& pad) { apply(pad, g_held.load(std::memory_order_relaxed)
 void pad_read(const GcPad& pad) {
     if (!g_following.load(std::memory_order_relaxed)) return;
     std::lock_guard l(g_lock);
+    if (g_press.read || !g_held.load(std::memory_order_relaxed)) return;
     const bool seen = g_press.bit == kStickDown ? pad.stick_y < -50 : g_press.bit == kStickUp ? pad.stick_y > 50 : (pad.buttons & g_press.bit) != 0;
-    if (g_press.read || !seen) return;
+    if (!seen) return;
     g_press.read = now_ns();
     g_press.frame = g_handed.load(std::memory_order_relaxed) + config().ahead;
 }

@@ -166,8 +166,8 @@ private:
 // Before SDL starts (the display does this with the program's folder): a gamecontrollerdb.txt in
 // `folder` (a UTF-8 path ending in its separator, as SDL_GetBasePath gives) is read as SDL starts.
 // Its lines (SDL_GameControllerDB's, or a mapping tool's) give controllers SDL has no layout for
-// one, so they can play. SDL_GAMECONTROLLERCONFIG_FILE in the environment, if set, wins. True if
-// there is one.
+// one, so they can play. SDL_GAMECONTROLLERCONFIG_FILE in the environment, if set, wins. True
+// when the local file exists and is accepted, or the player's environment overrides it.
 bool use_controller_db(const char* folder);
 
 // The window's pixel format, of those its surface offers: one that stores the picture's values as they

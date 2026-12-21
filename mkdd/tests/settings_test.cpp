@@ -379,6 +379,19 @@ int main() {
     check(error_has("[display]\ninternal_scale = 2\n", "[display] has no 'internal_scale'"), "a key that isn't one is named");
     check(error_has("[display]\nvsync = true\nVSYNC = false\n", "set twice"), "duplicate scalar settings rejected");
     check(error_of("\xEF\xBB\xBF[display]\nrender_resolution = AUTO\n").empty(), "BOM and case-insensitive auto");
+    {
+        const std::string previous = std::setlocale(LC_CTYPE, nullptr);
+        for (const char* locale : {"Turkish_Turkey.1254", "tr_TR.ISO8859-9", "tr_TR.UTF-8"}) {
+            if (!std::setlocale(LC_CTYPE, locale)) continue;
+            mkdd::Settings turkish;
+            std::string why;
+            check(mkdd::parse_settings("[DISPLAY]\nHUD = MIDDLE\n[CONSOLE]\nLANGUAGE = ITALIAN\n", turkish, why) &&
+                      turkish.hud == mkdd::Hud::middle && turkish.language == 4,
+                  "ASCII settings grammar is independent of the Turkish host locale");
+            break;
+        }
+        std::setlocale(LC_CTYPE, previous.c_str());
+    }
 
     // [sound]
     {
@@ -516,7 +529,7 @@ int main() {
         s.hud_placement = mkdd::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
         s.fsr3 = mkdd::Fsr3::balanced, s.fsr3_frame_generation = true;
-        s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.msaa = 8, s.true_color = false, s.vsync = false;
+        s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.draw_distance = 16, s.msaa = 8, s.true_color = false, s.vsync = false;
         s.frame_rate = mkdd::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;
@@ -640,6 +653,23 @@ int main() {
         changed.look = host::Look::crt;
         changed.players[1].controls[mkdd::kCtlA] = {{Binding::kKey, 0, "Q"}};
         const mkdd::Settings again = mkdd::save_settings(dir, changed) ? mkdd::load_settings(dir) : s;
+#if defined(_WIN32)
+        {
+            const auto deep = dir / std::string(135, 'a') / std::string(135, 'b');
+            std::filesystem::create_directories(qilin::rt::storage_path(deep));
+            check(mkdd::save_settings(deep, changed) && same(mkdd::load_settings(deep), changed),
+                  "settings can be saved and loaded at a long Windows path");
+            const std::string invalid = "[sound]\nvolume = 33\nlatency = broken\n";
+            check(qilin::rt::write_file_atomically(mkdd::settings_file(deep), invalid), "a damaged long-path settings fixture is written");
+            const mkdd::Settings repaired = mkdd::load_settings(deep);
+            std::string old;
+            check(repaired.save_allowed && repaired.volume == 33 && repaired.sound_latency_ms == d.sound_latency_ms &&
+                      qilin::rt::read_file(deep / "mkdd.ini.bad", old) && old == invalid &&
+                      same(mkdd::load_settings(deep), repaired),
+                  "repair keeps the original and good settings at a long path");
+            std::filesystem::remove_all(qilin::rt::storage_path(deep));
+        }
+#endif
         check(again.look == host::Look::crt && same(again, changed), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "mkdd.ini.tmp"), "the temporary file is gone");
         {
@@ -680,6 +710,7 @@ int main() {
             why.clear();
             check(!mkdd::save_settings(dir, off, &why) && why.find("saving is off") != std::string::npos,
                   "a run that mustn't write the file over says so, not a write error");
+            check(mkdd::save_settings(dir, changed, &why) && why.empty(), "saving successfully clears an earlier error");
         }
         // A file with mistakes: the game starts, the good lines kept, the bad ones at their defaults.
         const std::string broken = "[display]\nlook = crt\nvsync = maybe\nanisotropy = 3\n[nonsense]\nvolume = 3\n[sound]\nvolume = 40\n"
@@ -747,6 +778,21 @@ int main() {
         std::vector<std::string> errors;
         const mkdd::Settings kept = mkdd::parse_settings_keeping_going(odd, errors);
         check(!kept.vsync && kept.volume == 40 && errors.size() == 1, "a UTF-16 file cut in half a character keeps the lines before it");
+
+        std::string malformed = utf16(true);
+        const auto gpu_value = malformed.find(std::string("c\0r\0a\0n\0", 8));
+        check(gpu_value != std::string::npos, "the UTF-16 fixture contains its expected GPU name");
+        if (gpu_value != std::string::npos) {
+            malformed.replace(gpu_value, 2, "\0\xD8", 2);
+            const mkdd::Settings recovered = mkdd::parse_settings_keeping_going(malformed, errors);
+            check(recovered.gpu.empty() && !recovered.vsync && recovered.volume == 40 && errors.size() == 1 &&
+                      errors[0].starts_with("line 3:"),
+                  "malformed UTF-16 within a device name rejects only the affected line");
+            malformed.replace(gpu_value, 2, "\xFD\xFF", 2);
+            const mkdd::Settings replacement = mkdd::parse_settings_keeping_going(malformed, errors);
+            check(errors.empty() && replacement.gpu.find("\xEF\xBF\xBD") != std::string::npos,
+                  "an explicit Unicode replacement character remains a valid part of the device name");
+        }
     }
     {
         // Values written as the menu and the README show them: a percent sign, an x, ms.

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -51,9 +52,14 @@ void vemit(const char* format, va_list args) {
     std::string big;
     const char* text = small;
     if (n >= static_cast<int>(sizeof small)) {
-        big.resize(static_cast<size_t>(n) + 1);
-        std::vsnprintf(big.data(), big.size(), format, again);
-        text = big.c_str();
+        try {
+            big.resize(static_cast<size_t>(n) + 1);
+            std::vsnprintf(big.data(), big.size(), format, again);
+            text = big.c_str();
+        } catch (const std::bad_alloc&) {
+            constexpr char tail[] = " ...[truncated]\n";
+            std::memcpy(small + sizeof small - sizeof tail, tail, sizeof tail);
+        }
     }
     va_end(again);
     if (n < 0) text = format;
@@ -302,7 +308,8 @@ void set_thread_role(const char* role) {
 
 void report_crash(const char* what) {
     tl_last_words = true;
-    emit("mkdd: crashed: %s\n", what);
+    // Keep crash messages below the formatter's stack buffer, even after an allocation failure.
+    emit("mkdd: crashed: %.900s\n", what);
     if (tl_cpu && g) {
         emit("  the guest's thread here:\n");
         backtrace(*tl_cpu);
@@ -310,7 +317,7 @@ void report_crash(const char* what) {
         emit("  (not on a guest thread: on %s)\n", tl_role ? tl_role : "a host thread of its own");
     }
     if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
-    if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
+    if (!g_log_path.empty()) emit("  this is in the log: %.900s\n", g_log_path.c_str());
     flush_all();
 }
 
@@ -326,13 +333,19 @@ void fatal(Cpu* c, const char* format, ...) {
     va_start(args, format);
     const auto show = g_show_fatal.load(std::memory_order_acquire);
     char text[1024] = "";
-    if (show) {
+    {
         va_list again;
         va_copy(again, args);
-        std::vsnprintf(text, sizeof text, format, again);
+        if (std::vsnprintf(text, sizeof text, format, again) < 0)
+            std::snprintf(text, sizeof text, "%s", format);
         va_end(again);
     }
-    vreport(c, format, args);
+    try {
+        vreport(c, format, args);
+    } catch (const std::bad_alloc&) {
+        emit("mkdd: %.1000s\n", text);
+        if (c) backtrace(*c);
+    }
     va_end(args);
     if (!c && tl_role) emit("  (on %s)\n", tl_role);
     if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);

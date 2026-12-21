@@ -7,6 +7,7 @@
 #include <concepts>
 #include <cstdint>
 #include <cstdlib>
+#include <locale.h>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -35,11 +36,35 @@ std::optional<T> parse_integer(std::string_view text, int base = 10) {
     return value;
 }
 
+// Runtime option syntax uses decimal points even when SDL or a host application
+// sets a process locale with a different decimal separator.
+inline double strtod_classic(const char* text, char** end) {
+    struct NumericLocale {
+#if defined(_WIN32)
+        _locale_t value = _create_locale(LC_NUMERIC, "C");
+        ~NumericLocale() { if (value) _free_locale(value); }
+#else
+        locale_t value = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+        ~NumericLocale() { if (value) freelocale(value); }
+#endif
+    };
+    static const NumericLocale classic;
+    if (!classic.value) {
+        *end = const_cast<char*>(text);
+        return 0;
+    }
+    errno = 0;
+#if defined(_WIN32)
+    return _strtod_l(text, end, classic.value);
+#else
+    return strtod_l(text, end, classic.value);
+#endif
+}
+
 inline std::optional<double> parse_finite_real(std::string_view text) {
     const std::string number(trim_number(text));
     char* end = nullptr;
-    errno = 0;
-    const double value = std::strtod(number.c_str(), &end);
+    const double value = strtod_classic(number.c_str(), &end);
     if (errno == ERANGE || end == number.c_str() || end != number.c_str() + number.size() || !std::isfinite(value))
         return std::nullopt;
     return value;

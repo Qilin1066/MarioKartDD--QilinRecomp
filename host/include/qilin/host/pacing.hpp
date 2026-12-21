@@ -12,6 +12,7 @@
 // at the console's own rate.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -49,6 +50,12 @@ inline bool even_refresh(double hz) {
     for (int k = 1; k <= 8; ++k)
         if (hz / k >= 59.94 - 0.3 && hz / k <= 60.0 + 0.3) return true;
     return false;
+}
+
+// The feedback target is at least 3 ms where the refresh has room for it.
+// Beyond half a refresh the phase error would wrap to the opposite direction.
+inline double vblank_target_slack(double period_ns, double jitter_ns) {
+    return std::min(period_ns / 2, std::max(3.0e6, 1.0e6 + 4 * jitter_ns));
 }
 
 // When a picture drawn at `now_ns` reaches the screen with vsync: the first

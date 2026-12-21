@@ -2,6 +2,7 @@
 # lifted sources with it using android/build-apk.py and the Android NDK.
 function(qilin_player_kit_android)
     set(archive "${CMAKE_BINARY_DIR}/android-kit/lib/libmkdd_android_kit.a")
+    set(merge_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/merge.cmake")
     set(mri "CREATE \"${archive}\"\n")
     foreach(library IN LISTS kit_libraries)
         string(APPEND mri "ADDLIB \"$<TARGET_FILE:${library}>\"\n")
@@ -11,8 +12,8 @@ function(qilin_player_kit_android)
     add_custom_command(OUTPUT "${archive}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/android-kit/lib"
         COMMAND "${CMAKE_COMMAND}" "-DAR=${CMAKE_AR}" "-DMRI=${CMAKE_BINARY_DIR}/android-kit/merge.mri"
-                "-DOUT=${archive}" -P "${CMAKE_SOURCE_DIR}/tools/player-kit/merge.cmake"
-        DEPENDS ${kit_libraries} "${CMAKE_BINARY_DIR}/android-kit/merge.mri" VERBATIM)
+                "-DOUT=${archive}" -P "${merge_script}"
+        DEPENDS ${kit_libraries} "${CMAKE_BINARY_DIR}/android-kit/merge.mri" "${merge_script}" VERBATIM)
     add_custom_target(mkdd_android_kit DEPENDS "${archive}")
     # Whole-archive keeps SDL's JNI entry points as well as SDL_main. The
     # Java activity loads this single library, not a separate SDL library.

@@ -4,12 +4,25 @@
 #include <cmath>
 
 namespace qilin::host {
+// Allow five points of hysteresis, limited to half of a low press threshold
+// so a slightly drifting stick or trigger can still return to neutral.
+template <class T>
+constexpr T axis_release_threshold(T press, T full_scale) {
+    return std::max(press / 2, press - full_scale / 20);
+}
+
 // Separate press and release thresholds prevent a noisy axis repeatedly
 // pressing a button at the threshold. Percentages of full travel.
 inline bool axis_pressed(int value, unsigned threshold, bool held) {
     const int press = static_cast<int>(std::clamp(threshold, 5u, 95u)) * 32767 / 100;
-    const int release = std::max(0, press - 32767 * 5 / 100);
-    return value > (held ? release : press);
+    return value > (held ? axis_release_threshold(press, 32767) : press);
+}
+// Preserve a pull that completed between polls even if the trigger idles above zero.
+// A trigger still held uses its current pressure.
+inline int sampled_trigger(int current, int peak, unsigned threshold) {
+    if (current <= 0 || (!axis_pressed(current, threshold, true) && axis_pressed(peak, threshold, false)))
+        return peak;
+    return current;
 }
 // A stick with its dead zone removed: inside `deadzone` percent of its travel
 // from the centre it reads as the centre, and from there to the edge it runs

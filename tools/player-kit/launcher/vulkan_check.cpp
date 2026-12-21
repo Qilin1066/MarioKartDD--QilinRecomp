@@ -14,6 +14,23 @@ namespace {
 
 std::string version_text(uint32_t v) { return std::to_string(VK_API_VERSION_MAJOR(v)) + "." + std::to_string(VK_API_VERSION_MINOR(v)); }
 
+std::expected<std::vector<VkPhysicalDevice>, std::string> physical_devices(VkInstance instance) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        uint32_t count = 0;
+        const VkResult counted = vkEnumeratePhysicalDevices(instance, &count, nullptr);
+        if (counted != VK_SUCCESS) return std::unexpected("Vulkan couldn't count the graphics devices (" + std::to_string(counted) + "). ");
+        if (!count) return std::vector<VkPhysicalDevice>{};
+
+        std::vector<VkPhysicalDevice> devices(count);
+        const VkResult listed = vkEnumeratePhysicalDevices(instance, &count, devices.data());
+        if (listed == VK_INCOMPLETE) continue;
+        if (listed != VK_SUCCESS) return std::unexpected("Vulkan couldn't list the graphics devices (" + std::to_string(listed) + "). ");
+        devices.resize(count);
+        return devices;
+    }
+    return std::unexpected("Vulkan's graphics device list kept changing. ");
+}
+
 #if defined(__linux__)
 // The board's name from the device tree ("Raspberry Pi 4 Model B Rev 1.4").
 bool raspberry_pi() {
@@ -62,37 +79,36 @@ std::expected<void, std::string> check_vulkan() {
     if (vkCreateInstance(&info, nullptr, &instance) != VK_SUCCESS)
         return std::unexpected(needs + "Vulkan doesn't start on this computer. " + advice());
     volkLoadInstanceOnly(instance);
-    uint32_t count = 0;
-    vkEnumeratePhysicalDevices(instance, &count, nullptr);
-    std::vector<VkPhysicalDevice> devices(count);
-    if (count) vkEnumeratePhysicalDevices(instance, &count, devices.data());
-    devices.resize(count);
+    const auto devices = physical_devices(instance);
+    if (!devices) {
+        vkDestroyInstance(instance, nullptr);
+        return std::unexpected(needs + devices.error() + advice());
+    }
 
     // A graphics processor with 1.3; or, where there's none at all (a
     // virtual machine), a software device with 1.3.
-    bool hardware = false, hardware_ok = false, software_ok = false;
+    bool hardware = false;
     std::string best_name;
-    uint32_t best = 0;
-    for (VkPhysicalDevice d : devices) {
+    uint32_t best = 0, software_version = 0;
+    for (VkPhysicalDevice d : *devices) {
         VkPhysicalDeviceProperties p{};
         vkGetPhysicalDeviceProperties(d, &p);
-        const bool software = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
-        const bool ok = p.apiVersion >= VK_API_VERSION_1_3;
-        if (software) {
-            software_ok = software_ok || ok;
+        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+            if (p.apiVersion > software_version) software_version = p.apiVersion;
             continue;
         }
         hardware = true;
-        hardware_ok = hardware_ok || ok;
         if (p.apiVersion >= best) {
             best = p.apiVersion;
             best_name = p.deviceName;
         }
     }
     vkDestroyInstance(instance, nullptr);
-    if (hardware_ok || (!hardware && software_ok)) return {};
+    if (best >= VK_API_VERSION_1_3 || (!hardware && software_version >= VK_API_VERSION_1_3)) return {};
     if (hardware)
         return std::unexpected(needs + "This computer's graphics (" + best_name + ") has Vulkan " + version_text(best) + ". " + advice());
+    if (software_version)
+        return std::unexpected(needs + "This computer's software renderer has Vulkan " + version_text(software_version) + ". " + advice());
     return std::unexpected(needs + "Vulkan finds no graphics device on this computer. " + advice());
 #endif
 }

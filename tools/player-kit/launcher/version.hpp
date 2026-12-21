@@ -39,6 +39,7 @@ inline bool read_number(std::string_view& s, unsigned& out) {
 // else (a bare commit hash, a missing part, trailing text) is no version.
 inline std::optional<Version> parse_version(std::string_view s, bool exact = false) {
     if (!exact) {
+        if (s.starts_with("\xEF\xBB\xBF")) s.remove_prefix(3);
         while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.remove_suffix(1);
         if (s.starts_with('v')) s.remove_prefix(1);
     }

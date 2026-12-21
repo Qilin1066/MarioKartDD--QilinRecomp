@@ -21,6 +21,11 @@ std::unexpected<std::string> fail(std::string message);
 bool host_safe_name(std::string_view name);
 std::string lower(std::string_view text);  // ASCII letters only, as the console compares paths
 
+inline bool valid_path(const std::filesystem::path& path) {
+    return !path.empty() &&
+           path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
+
 inline uint32_t be32(const uint8_t* p) {
     return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | uint32_t{p[3]};
 }

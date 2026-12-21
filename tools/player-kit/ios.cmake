@@ -42,11 +42,12 @@ function(qilin_player_kit_ios)
     foreach(library IN LISTS kit_libraries)
         list(APPEND inputs "$<TARGET_FILE:${library}>")
     endforeach()
+    list(APPEND inputs "${QILIN_MOLTENVK_STATIC}")
+    set(merge_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/merge-apple.cmake")
     add_custom_command(OUTPUT "${ios_archive}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${kit_dir}/lib"
-        COMMAND "${CMAKE_COMMAND}" -E rm -f "${ios_archive}"
-        COMMAND "${QILIN_APPLE_LIBTOOL}" -static -no_warning_for_no_symbols -o "${ios_archive}" ${inputs} "${QILIN_MOLTENVK_STATIC}"
-        DEPENDS ${kit_libraries} "${QILIN_MOLTENVK_STATIC}"
+        COMMAND "${CMAKE_COMMAND}" "-DLIBTOOL=${QILIN_APPLE_LIBTOOL}" "-DOUT=${ios_archive}"
+                "-DINPUTS=${inputs}" -P "${merge_script}"
+        DEPENDS ${kit_libraries} "${QILIN_MOLTENVK_STATIC}" "${merge_script}"
         COMMENT "Merging the iOS kit (${sdk})" VERBATIM)
     add_custom_target(mkdd_ios_kit ALL DEPENDS "${ios_archive}")
     # Read by the Mac launcher: `name = value` lines, $kit the ios-kit folder.

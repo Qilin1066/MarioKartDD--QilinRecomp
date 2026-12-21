@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <string_view>
 #include <cmath>
@@ -82,11 +83,20 @@ uint32_t bit_for(const std::array<uint32_t, 4>& faces, SDL_GamepadButton button)
     return 0;
 }
 
-// Keep a completed squeeze for one update; a trigger still held uses
-// the current pressure instead of the highest pressure seen this poll.
-int sampled_trigger(SDL_Gamepad* pad, SDL_GamepadAxis axis, int peak) {
-    const int current = SDL_GetGamepadAxis(pad, axis);
-    return current > 0 ? current : peak;
+static_assert(SDL_GAMEPAD_AXIS_LEFTX == 0 && SDL_GAMEPAD_AXIS_LEFTY == 1 &&
+              SDL_GAMEPAD_AXIS_RIGHTX == 2 && SDL_GAMEPAD_AXIS_RIGHTY == 3);
+struct StickButtons {
+    uint32_t negative, positive;
+};
+constexpr std::array<StickButtons, 4> kStickButtons{{
+    {kPadLSLeft, kPadLSRight}, {kPadLSUp, kPadLSDown},
+    {kPadRSLeft, kPadRSRight}, {kPadRSUp, kPadRSDown},
+}};
+
+uint32_t stick_direction(unsigned axis, int value, unsigned threshold) {
+    if (axis >= kStickButtons.size()) return 0;
+    if (!axis_pressed(std::abs(value), threshold, false)) return 0;
+    return value < 0 ? kStickButtons[axis].negative : kStickButtons[axis].positive;
 }
 
 bool accepts_event(const SDL_Event& event, SDL_WindowID window) {
@@ -264,6 +274,7 @@ struct Display::Impl {
     PresentStats present_stats;
     uint32_t buttons = 0;
     struct Pad {
+        static constexpr size_t kNoPress = std::numeric_limits<size_t>::max();
         SDL_Gamepad* pad = nullptr;
         SDL_JoystickID id = 0;
         std::string key;
@@ -274,8 +285,9 @@ struct Display::Impl {
         PadState state;
         bool awaiting_release = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
-        uint32_t consumed_buttons = 0, menu_tapped = 0;
-        uint32_t menu_buttons = 0;  // menu_tapped | consumed_buttons, as of the last focused poll
+        size_t first_press = kNoPress;  // first qualifying event in this poll
+        uint32_t consumed_buttons = 0, consumed_axes = 0, menu_tapped = 0;
+        uint32_t menu_buttons = 0;  // current inputs owned by the menu, as of the last focused poll
         std::array<uint32_t, 4> faces{kPadA, kPadB, kPadX, kPadY};  // south, east, west, north (pad_faces)
     };
     std::vector<Pad> pads;                // every controller, as opened
@@ -868,9 +880,10 @@ VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& 
 bool use_controller_db(const char* folder) {
     if (!folder) return false;
     const std::string path = std::string(folder) + "gamecontrollerdb.txt";
-    if (!SDL_GetPathInfo(path.c_str(), nullptr)) return false;
+    SDL_PathInfo info{};
+    if (!SDL_GetPathInfo(path.c_str(), &info) || info.type != SDL_PATHTYPE_FILE) return false;
     if (SDL_getenv("SDL_GAMECONTROLLERCONFIG_FILE")) return true;  // (the environment's, which SDL reads itself)
-    SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, path.c_str());
+    if (!SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, path.c_str())) return false;
     say("controllers: layouts from %s too", path.c_str());
     return true;
 }
@@ -1096,9 +1109,17 @@ bool Display::poll() {
     SDL_Event e;
     const SDL_WindowID window_id = SDL_GetWindowID(d.window);
     bool accepts_presses = focused();
-    for (Impl::Pad& pad : d.pads) pad.tapped = pad.trigger_tap_l = pad.trigger_tap_r = 0;
+    const auto clear_taps = [](Impl::Pad& pad) {
+        pad.tapped = pad.trigger_tap_l = pad.trigger_tap_r = 0;
+        pad.first_press = Impl::Pad::kNoPress;
+    };
+    for (Impl::Pad& pad : d.pads) clear_taps(pad);
+    size_t next_press = 0;
+    const auto note_press = [&](Impl::Pad& pad) {
+        if (!pad.pressed && pad.first_press == Impl::Pad::kNoPress) pad.first_press = next_press++;
+    };
     const auto clear_focus_input = [&] {
-        for (Impl::Pad& pad : d.pads) pad.tapped = pad.trigger_tap_l = pad.trigger_tap_r = 0;
+        for (Impl::Pad& pad : d.pads) clear_taps(pad);
         d.buttons = 0;
         for (Impl::Pad& pad : d.pads) pad.analog_held = 0, pad.state = PadState{true, 0, 0, 0, 0, 0, 0, 0};
         rumble_off();
@@ -1112,9 +1133,6 @@ bool Display::poll() {
             mouse_pressed = 0;
             for (Impl::Pad& pad : d.pads) pad.menu_tapped = 0;
             accepts_keys = false;
-        } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND ||
-                   (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID == keyboard_window)) {
-            accepts_keys = focused();
         }
         if (!accepts_event(e, window_id)) continue;
         // No present may have been attempted during the visibility gap.
@@ -1128,7 +1146,7 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
             refresh_pads = true;
         // Clear input even when focus returns before this poll drains the queue.
-        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND)
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND)
             accepts_presses = false;
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) clear_focus_input();
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
@@ -1161,7 +1179,7 @@ bool Display::poll() {
 #endif
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
         if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
-            accepts_presses = focused();
+            accepts_keys = accepts_presses = focused();  // the background flag has been updated
         if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMAPPED) {
             // Free stale identities before a reconnected controller gets its key.
             d.close_disconnected_pads();
@@ -1169,8 +1187,8 @@ bool Display::poll() {
                 for (Impl::Pad& pad : d.pads) {
                     if (pad.id != e.gdevice.which) continue;
                     // Buffered presses and hysteresis belong to the old mapping.
-                    pad.consumed_buttons = pad.menu_tapped = 0;
-                    pad.tapped = pad.trigger_tap_l = pad.trigger_tap_r = 0;
+                    pad.consumed_buttons = pad.consumed_axes = pad.menu_tapped = 0;
+                    clear_taps(pad);
                     pad.analog_held = 0;
                     pad.faces = pad_faces(pad.pad);  // the letters may have changed with the mapping
                     break;
@@ -1208,12 +1226,38 @@ bool Display::poll() {
             d.menu_mouse_buttons = 0;
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && accepts_keys) d.menu_mouse_buttons |= mouse_button;
         const bool handled = d.hook && d.hook(&e);
+        const bool axis_motion = e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        const bool trigger_motion = axis_motion &&
+            (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+        const uint32_t stick_tap = axis_motion ? stick_direction(e.gaxis.axis, e.gaxis.value, d.stick_threshold) : 0;
+        const uint32_t trigger_bit = trigger_motion ? (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? kPadLT : kPadRT) : 0;
+        if (axis_motion && accepts_presses && (trigger_motion || e.gaxis.axis < kStickButtons.size())) {
+            const auto pad = std::find_if(d.pads.begin(), d.pads.end(), [&](const Impl::Pad& item) { return item.id == e.gaxis.which; });
+            if (pad != d.pads.end()) {
+                const auto sides = trigger_motion ? StickButtons{trigger_bit, trigger_bit} : kStickButtons[e.gaxis.axis];
+                const uint32_t direction = e.gaxis.value < 0 ? sides.negative : sides.positive;
+                const uint32_t axis = sides.negative | sides.positive;
+                const int amplitude = trigger_motion ? e.gaxis.value : std::abs(int(e.gaxis.value));
+                const unsigned threshold = trigger_motion ? d.trigger_threshold : d.stick_threshold;
+                // As for a menu-owned button, hold ownership until physical release.
+                if ((pad->consumed_axes & axis) != direction || !axis_pressed(amplitude, threshold, true))
+                    pad->consumed_axes &= ~axis;
+                if (axis_pressed(amplitude, threshold, false)) {
+                    note_press(*pad);
+                    if (handled) {
+                        pad->consumed_axes |= direction;
+                        pad->menu_tapped |= direction;
+                    }
+                }
+            }
+        }
         if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
             for (Impl::Pad& pad : d.pads) {
                 if (pad.id != e.gbutton.which) continue;
                 // By the same per-pad bits as the taps and the held buttons below.
                 if (const uint32_t bit = bit_for(pad.faces, static_cast<SDL_GamepadButton>(e.gbutton.button))) {
                     pad.consumed_buttons &= ~bit;
+                    if (accepts_presses && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) note_press(pad);
                     if (handled && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                         pad.consumed_buttons |= bit;
                         if (accepts_keys) pad.menu_tapped |= bit;
@@ -1233,15 +1277,15 @@ bool Display::poll() {
         if (local_key && e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && accepts_keys)
             d.tapped_keys[e.key.scancode] = true;
         const bool button_down = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
-        const bool trigger_motion = e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
-            (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
-        if (accepts_presses && (button_down || trigger_motion)) {
+        if (accepts_presses && (button_down || trigger_motion || stick_tap)) {
             const SDL_JoystickID id = button_down ? e.gbutton.which : e.gaxis.which;
             const auto pad = std::find_if(d.pads.begin(), d.pads.end(), [id](const Impl::Pad& item) { return item.id == id; });
             if (pad != d.pads.end()) {
                 if (button_down) {
                     pad->tapped |= bit_for(pad->faces, static_cast<SDL_GamepadButton>(e.gbutton.button));
-                } else {
+                } else if (stick_tap) {
+                    pad->tapped |= stick_tap & ~pad->consumed_axes;
+                } else if (!(pad->consumed_axes & trigger_bit)) {
                     int& peak = e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? pad->trigger_tap_l : pad->trigger_tap_r;
                     peak = std::max(peak, static_cast<int>(e.gaxis.value));
                 }
@@ -1258,6 +1302,7 @@ bool Display::poll() {
         return true;
     }
     uint32_t b = 0;
+    std::vector<std::pair<Impl::Pad*, uint32_t>> joining;
     for (Impl::Pad& pad : d.pads) {
         SDL_Gamepad* p = pad.pad;
         uint32_t held = pad.tapped;
@@ -1265,40 +1310,59 @@ bool Display::poll() {
         for (const auto& m : kGamepadButtons)
             if (SDL_GetGamepadButton(p, m.sdl)) physical_buttons |= bit_for(pad.faces, m.sdl);
         pad.consumed_buttons &= physical_buttons;
-        pad.menu_buttons = pad.menu_tapped | pad.consumed_buttons;
-        d.menu_pad_buttons |= pad.menu_buttons;
         held |= physical_buttons & ~pad.consumed_buttons;
         uint32_t analog = 0;
         const auto axis_button = [&](int value, unsigned threshold, uint32_t bit) {
-            if (axis_pressed(value, threshold, (pad.analog_held & bit) != 0)) analog |= bit;
+            if (axis_pressed(value, threshold, ((pad.analog_held | pad.tapped | pad.consumed_axes) & bit) != 0)) analog |= bit;
         };
-        const int trigger_l = sampled_trigger(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, pad.trigger_tap_l);
-        const int trigger_r = sampled_trigger(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, pad.trigger_tap_r);
+        const int trigger_l = sampled_trigger(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
+                                              pad.trigger_tap_l, d.trigger_threshold);
+        const int trigger_r = sampled_trigger(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER),
+                                              pad.trigger_tap_r, d.trigger_threshold);
         axis_button(trigger_l, d.trigger_threshold, kPadLT);
         axis_button(trigger_r, d.trigger_threshold, kPadRT);
         // Each stick's directions as buttons too (SDL's y runs down).
         const int lx = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTX), ly = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTY);
         const int rx = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), ry = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY);
-        axis_button(-lx, d.stick_threshold, kPadLSLeft); axis_button(lx, d.stick_threshold, kPadLSRight);
-        axis_button(-ly, d.stick_threshold, kPadLSUp); axis_button(ly, d.stick_threshold, kPadLSDown);
-        axis_button(-rx, d.stick_threshold, kPadRSLeft); axis_button(rx, d.stick_threshold, kPadRSRight);
-        axis_button(-ry, d.stick_threshold, kPadRSUp); axis_button(ry, d.stick_threshold, kPadRSDown);
+        const std::array sticks{lx, ly, rx, ry};
+        for (std::size_t axis = 0; axis < sticks.size(); ++axis) {
+            axis_button(-sticks[axis], d.stick_threshold, kStickButtons[axis].negative);
+            axis_button(sticks[axis], d.stick_threshold, kStickButtons[axis].positive);
+        }
         pad.analog_held = analog;
-        held |= analog;
+        pad.consumed_axes &= analog;
+        pad.menu_buttons = pad.menu_tapped | pad.consumed_buttons | pad.consumed_axes;
+        d.menu_pad_buttons |= pad.menu_buttons;
+        held = (held | analog) & ~pad.consumed_axes;
+        const auto gameplay_axis = [&](int value, uint32_t directions) {
+            return pad.consumed_axes & directions ? 0 : value;
+        };
         const auto unit = [](int v) { return std::clamp(float(v) / 32767.0f, -1.0f, 1.0f); };
         pad.state.connected = true;
         pad.state.buttons = held;
-        pad.state.lx = unit(lx), pad.state.ly = -unit(ly), pad.state.rx = unit(rx), pad.state.ry = -unit(ry);
-        pad.state.lt = std::max(unit(trigger_l), 0.0f);
-        pad.state.rt = std::max(unit(trigger_r), 0.0f);
+        pad.state.lx = unit(gameplay_axis(lx, kPadLSLeft | kPadLSRight));
+        pad.state.ly = -unit(gameplay_axis(ly, kPadLSUp | kPadLSDown));
+        pad.state.rx = unit(gameplay_axis(rx, kPadRSLeft | kPadRSRight));
+        pad.state.ry = -unit(gameplay_axis(ry, kPadRSUp | kPadRSDown));
+        pad.state.lt = std::max(unit(gameplay_axis(trigger_l, kPadLT)), 0.0f);
+        pad.state.rt = std::max(unit(gameplay_axis(trigger_r, kPadRT)), 0.0f);
         b |= held;
-        const bool join_pressed = held;
-        if (!join_pressed) pad.awaiting_release = false;
-        if (!pad.pressed && !pad.awaiting_release && join_pressed) {
-            pad.pressed = true;
-            d.join_pad(pad);
-            say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
+        // Taking a button for the menu suppresses gameplay, but it still joins the pad.
+        const uint32_t join_buttons = held | pad.menu_buttons;
+        if (!join_buttons) pad.awaiting_release = false;
+        if (!pad.pressed && !pad.awaiting_release && join_buttons) {
+            joining.emplace_back(&pad, join_buttons);
         }
+    }
+    // Events can arrive for several pads between frames. A held state with no event follows them.
+    std::stable_sort(joining.begin(), joining.end(), [](const auto& left, const auto& right) {
+        return left.first->first_press < right.first->first_press;
+    });
+    for (const auto& [pad, joined_buttons] : joining) {
+        pad->pressed = true;
+        d.join_pad(*pad);
+        const char* name = SDL_GetGamepadName(pad->pad);
+        say("controllers: \"%s\" works (buttons 0x%x)", name ? name : "the controller", joined_buttons);
     }
     if (SDL_GetMouseFocus() == d.window && (((SDL_GetMouseState(nullptr, nullptr) & ~d.consumed_mouse) | mouse_pressed) & SDL_BUTTON_LMASK)) b |= kPadClick;
     if (d.log_input && b != d.logged) say("input: buttons 0x%05x", b);
@@ -1358,7 +1422,7 @@ void Display::reset_player_order() {
     impl_->joined.clear();
     for (auto& pad : impl_->pads) {
         pad.pressed = false;
-        pad.awaiting_release = pad.state.buttons != 0;
+        pad.awaiting_release = (pad.state.buttons | pad.menu_buttons) != 0;
     }
 }
 bool Display::pad_connected(int place) const { return impl_->pad_at(place) != nullptr; }

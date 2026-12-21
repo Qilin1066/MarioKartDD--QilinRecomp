@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -1002,12 +1003,11 @@ struct Renderer::Impl {
     // An EFB depth image, and with a stencil its view of both aspects for drawing into (the
     // image's own view, of the depth alone, is the one copies sample).
     // `n` samples: a multisampled one's (drawn into, cleared; never sampled). Either is cleared
-    // whole with vkCmdClearDepthStencilImage (made, rescaled): a transfer destination.
+    // whole with vkCmdClearDepthStencilImage. FSR 3 and the probe also copy from the resolved image.
     Image make_depth(uint32_t w, uint32_t h, VkImageView& both, uint32_t n = 1) {
-        Image im = n > 1 ? Image::create(gpu, w, h, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1,
-                                         VkSampleCountFlagBits(n))
-                         : Image::create(gpu, w, h, depth_format,
-                                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        constexpr VkImageUsageFlags attachment = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const VkImageUsageFlags usage = n > 1 ? attachment : attachment | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        Image im = Image::create(gpu, w, h, depth_format, usage, 1, VkSampleCountFlagBits(n));
         both = VK_NULL_HANDLE;
         if (stencil) {
             VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -2392,6 +2392,14 @@ struct Renderer::Impl {
     // after packet i), with the draw's blend, depth, TEV and texture state.
     void report_probe(const gx::Frame& f, const uint8_t* data, size_t count) {
         const auto at = [&](size_t i) { return data + i * 8; };
+        const auto depth = [&](const uint8_t* sample) {
+            uint32_t bits;
+            std::memcpy(&bits, sample + 4, sizeof bits);
+            // A buffer copy of the depth aspect of D24S8 has the same layout as X8_D24.
+            if (depth_format == VK_FORMAT_X8_D24_UNORM_PACK32 || depth_format == VK_FORMAT_D24_UNORM_S8_UINT)
+                return float(bits & 0xFFFFFFu) / 16777215.0f;
+            return std::bit_cast<float>(bits);
+        };
         for (size_t i = 0; i < f.copies.size(); ++i) {
             const gx::Copy& c = f.copies[i];
             rt::log("copy %llu: %s src %d,%d %dx%d -> %ux%u format %X%s gamma %.1f filter %u/%u/%u%s%s%s%s texture %d at %08X", static_cast<unsigned long long>(i),
@@ -2401,9 +2409,8 @@ struct Renderer::Impl {
         }
         for (size_t i = 0; i + 1 <= count && i < f.packets.size(); ++i) {
             const uint8_t *a = at(i), *b = at(i + 1);
-            if (std::memcmp(a, b, 8) == 0) continue;
-            float za, zb;
-            std::memcpy(&za, a + 4, 4), std::memcpy(&zb, b + 4, 4);
+            const float za = depth(a), zb = depth(b);
+            if (std::memcmp(a, b, 4) == 0 && za == zb) continue;
             const gx::Packet& pk = f.packets[i];
             if (pk.kind == gx::Packet::kConvert) {
                 rt::log("probe #%llu the pixel format, %s: rgba %u,%u,%u,%u -> %u,%u,%u,%u", static_cast<unsigned long long>(i),

@@ -65,6 +65,16 @@ public final class TouchLayoutTest {
             l.down(1,l.stick.x,l.stick.y); l.move(1,l.stick.x+l.stick.radius,l.stick.y-l.stick.radius);
             check(l.stickX > 0 && l.stickY > 0 && Math.hypot(l.stickX,l.stickY) <= 101,"diagonal steering keeps a circular range");
         }
+        for (TouchLayout unusable : new TouchLayout[] {
+                new TouchLayout(40, 20, 1, 25, 15, 25, 15),
+                new TouchLayout(40, 20, Float.NaN, 0, 0, 0, 0),
+                new TouchLayout(0, 20, 1, 0, 0, 0, 0)}) {
+            unusable.mode(true, false);
+            check(unusable.scale == 0 && !unusable.down(1, unusable.stick.x, unusable.stick.y)
+                      && !unusable.down(2, unusable.confirm.x, unusable.confirm.y)
+                      && unusable.held == 0 && unusable.stickX == 0 && unusable.stickY == 0,
+                  "temporary zero-area or invalid layouts expose no touch controls");
+        }
         System.out.println("Touch layout: " + checks + " checks passed");
     }
 }

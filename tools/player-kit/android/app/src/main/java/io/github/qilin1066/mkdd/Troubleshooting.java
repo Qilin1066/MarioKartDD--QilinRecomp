@@ -1,7 +1,6 @@
 package io.github.qilin1066.mkdd;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.RandomAccessFile;
@@ -11,9 +10,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 // The app's troubleshooting log: what "Save troubleshooting log" writes, and the app's own
 // events (app-events.log: start-up errors, uncaught exceptions) that the game's log can't hold.
@@ -29,6 +32,58 @@ final class Troubleshooting {
         final String title;
         final Path file;
         Section(String title, Path file) { this.title = title; this.file = file; }
+    }
+
+    // Parallel compilers have separate diagnostics. Append each completed
+    // stage together so another compiler cannot change its failure message.
+    static final class BuildStageLog implements AutoCloseable {
+        private static final Object APPEND_LOCK = new Object();
+        private final Path combined;
+        private final String stage;
+        final Path output;
+
+        BuildStageLog(Path directory, Path combined, String stage) throws IOException {
+            this.combined = combined;
+            this.stage = stage;
+            output = Files.createTempFile(directory, "tool-output-", ".log");
+        }
+
+        String detail() {
+            try {
+                return failureDetail(readEnd(output, 64 * 1024));
+            } catch (IOException e) {
+                return "";
+            }
+        }
+
+        @Override public void close() throws IOException {
+            try {
+                synchronized (APPEND_LOCK) {
+                    try (OutputStream log = Files.newOutputStream(combined, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+                        log.write(("\n" + stage + "\n").getBytes(StandardCharsets.UTF_8));
+                        Files.copy(output, log);
+                    }
+                }
+            } finally {
+                Files.deleteIfExists(output);
+            }
+        }
+    }
+
+    // If Android ended the process during a build, the current tools' logs
+    // may still be in the job folders and have not reached the combined log.
+    static List<Section> unfinishedBuildLogs(List<Path> directories) {
+        List<Section> found = new ArrayList<>();
+        for (Path directory : directories) {
+            try (var entries = Files.newDirectoryStream(directory, "tool-output-*.log")) {
+                for (Path entry : entries) {
+                    if (!Files.isRegularFile(entry)) continue;
+                    found.add(new Section("Unfinished build tool (" + directory.getFileName() + ")", entry));
+                    if (found.size() == 8) return found;
+                }
+            } catch (IOException ignored) {}
+        }
+        return found;
     }
 
     private static String now() {
@@ -51,28 +106,64 @@ final class Troubleshooting {
         return text.toString().trim();
     }
 
-    // The last `keep` bytes of a file, from the start of a line.
+    // The last `keep` bytes of a file, from the start of a line when possible.
     static void keepEnd(Path file, long keep) throws IOException {
-        byte[] end = readEnd(file, keep);
-        int from = 0;
-        while (from < end.length && end[from] != '\n') ++from;
-        Files.write(file, java.util.Arrays.copyOfRange(end, Math.min(end.length, from + 1), end.length));
+        if (Files.size(file) <= keep) return;
+        byte[] end = readEnd(file, keep + 1, false);
+        if (end.length <= keep) return;
+        int from = 1;
+        if (end[0] != '\n') {
+            int newline = from;
+            while (newline < end.length && end[newline] != '\n') ++newline;
+            if (newline + 1 < end.length) {
+                from = newline + 1;
+            } else {
+                // A single long line can hold the only useful details.
+                from = utf8Boundary(end, from);
+            }
+        }
+        Files.write(file, Arrays.copyOfRange(end, from, end.length));
+    }
+
+    private static int utf8Boundary(byte[] text, int from) {
+        while (from < text.length && (text[from] & 0xc0) == 0x80) ++from;
+        return from;
     }
 
     static byte[] readEnd(Path file, long limit) throws IOException {
+        return readEnd(file, limit, true);
+    }
+
+    private static byte[] readEnd(Path file, long limit, boolean alignUtf8) throws IOException {
         try (RandomAccessFile in = new RandomAccessFile(file.toFile(), "r")) {
             long size = in.length(), from = Math.max(0, size - limit);
             byte[] data = new byte[(int) (size - from)];
             in.seek(from);
             in.readFully(data);
-            return data;
+            int first = alignUtf8 && from > 0 ? utf8Boundary(data, 0) : 0;
+            return first == 0 ? data : Arrays.copyOfRange(data, first, data.length);
         }
     }
 
-    // The saved log: the summary, then each file (its end, past SECTION_LIMIT), then what
-    // `extra` gives (the app's own logcat), each under a heading. A file that isn't there says so.
-    static void write(OutputStream out, String summary, List<Section> sections, String extraTitle, InputStream extra)
-            throws IOException {
+    // A file avoids waiting for EOF from an unresponsive logcat pipe. Keep
+    // any output it wrote before its time limit, just as for other logs.
+    static String captureLog(ProcessBuilder command, Path log, long timeoutMillis) throws IOException, InterruptedException {
+        Process process = command.redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        try {
+            if (!process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly().waitFor(250, TimeUnit.MILLISECONDS);
+                return "timed out";
+            }
+            int code = process.exitValue();
+            return code == 0 ? "" : "exit code " + code;
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
+    }
+
+    // The saved log: the summary, then each file (its end, past SECTION_LIMIT)
+    // under its heading. A file that isn't there says so.
+    static void write(OutputStream out, String summary, List<Section> sections) throws IOException {
         out.write(summary.getBytes(StandardCharsets.UTF_8));
         for (Section s : sections) {
             StringBuilder head = new StringBuilder("\n===== ").append(s.title);
@@ -89,11 +180,6 @@ final class Troubleshooting {
             out.write(head.append(" =====\n").toString().getBytes(StandardCharsets.UTF_8));
             if (body != null) out.write(body);
         }
-        if (extra != null) {
-            out.write(("\n===== " + extraTitle + " =====\n").getBytes(StandardCharsets.UTF_8));
-            byte[] buffer = new byte[65536];
-            for (int n; (n = extra.read(buffer)) != -1;) out.write(buffer, 0, n);
-        }
     }
 
     // ---- messages for the player (the launcher's dialogs and status line)
@@ -109,14 +195,18 @@ final class Troubleshooting {
         return error.getClass().getSimpleName();
     }
 
+    private static final Pattern MESSAGE_VALUE = Pattern.compile("\"message\"\\s*:\\s*\"");
+
     // What a tool said about its failure, from its output: a disc check's "message" (qilin
     // identify --json), or else its last non-empty line. At most 400 characters; "" if nothing.
     static String failureDetail(byte[] output) {
         String text = new String(output, StandardCharsets.UTF_8);
-        int key = text.lastIndexOf("\"message\": \"");
-        if (key >= 0) {
+        var fields = MESSAGE_VALUE.matcher(text);
+        int start = -1;
+        while (fields.find()) start = fields.end();
+        if (start >= 0) {
             StringBuilder message = new StringBuilder();
-            for (int i = key + 12; i < text.length(); ++i) {
+            for (int i = start; i < text.length(); ++i) {
                 char c = text.charAt(i);
                 if (c == '"') return clip(message.toString());
                 if (c == '\\' && i + 1 < text.length()) {
@@ -128,13 +218,13 @@ final class Troubleshooting {
                             continue;
                         } catch (NumberFormatException ignored) {}
                     }
-                    message.append(e == 'n' ? ' ' : e == 't' ? ' ' : e);
+                    message.append(e == 'n' || e == 'r' || e == 't' ? ' ' : e);
                 } else {
                     message.append(c);
                 }
             }
         }
-        String[] lines = text.split("\r?\n");
+        String[] lines = text.split("\\R");
         for (int i = lines.length - 1; i >= 0; --i)
             if (!lines[i].trim().isEmpty()) return clip(lines[i].trim());
         return "";
@@ -163,8 +253,9 @@ final class Troubleshooting {
     // message that says what is needed; null when it fits or the size is unknown (negative).
     static final long SPARE = 256L * 1024 * 1024;
     static String spaceShortfall(long size, long free) {
-        if (size < 0 || size + SPARE <= free) return null;
-        return "Copying this image needs about " + megabytes(size + SPARE) + " MB of free storage; this phone has "
+        if (size < 0 || (size <= free && free - size >= SPARE)) return null;
+        long required = size > Long.MAX_VALUE - SPARE ? Long.MAX_VALUE : size + SPARE;
+        return "Copying this image needs about " + megabytes(required) + " MB of free storage; this phone has "
             + megabytes(free) + " MB free. Free some space, then choose the image again.";
     }
 
@@ -215,13 +306,17 @@ final class Troubleshooting {
         return text + (done < files && workers > 1 ? ", " + workers + " at a time…" : "…");
     }
 
-    static long megabytes(long bytes) { return (bytes + 1024 * 1024 - 1) / (1024 * 1024); }
+    static long megabytes(long bytes) {
+        long mib = 1024 * 1024;
+        return bytes <= 0 ? 0 : 1 + (bytes - 1) / mib;
+    }
 
     // The copy's progress line: with the whole size when the picker said it.
     static String copyProgress(long copied, long size) {
         long mb = copied / (1024 * 1024);
         if (size <= 0) return "Copying your game image… " + mb + " MB";
-        return "Copying your game image… " + mb + " of " + megabytes(size) + " MB (" + Math.min(100, copied * 100 / size) + "%)";
+        int percent = copied >= size ? 100 : Math.min(99, (int) (copied * 100.0 / size));
+        return "Copying your game image… " + mb + " of " + megabytes(size) + " MB (" + percent + "%)";
     }
 
     // A Vulkan version as Android's FEATURE_VULKAN_HARDWARE_VERSION gives it (VK_MAKE_API_VERSION's
@@ -243,9 +338,17 @@ final class Troubleshooting {
 
     static String imageKind(byte[] head, int length) {
         if (length >= 4 && head[0] == 'C' && head[1] == 'I' && head[2] == 'S' && head[3] == 'O') {
-            // The disc's own first block follows the 0x8000-byte header (when the first block is stored).
+            // Only stored blocks occupy bytes after the CISO header.
             if (length < IMAGE_HEAD) return "CISO, cut short";
-            return "CISO holding " + imageKind(java.util.Arrays.copyOfRange(head, 0x8000, IMAGE_HEAD), 0x20);
+            long blockSize = (head[4] & 0xffL) | ((head[5] & 0xffL) << 8) |
+                             ((head[6] & 0xffL) << 16) | ((head[7] & 0xffL) << 24);
+            if (blockSize == 0 || blockSize > (1L << 30)) return "CISO with an invalid block size";
+            int bootBlocks = (int) ((0x20 + blockSize - 1) / blockSize);
+            for (int i = 0; i < bootBlocks; ++i) {
+                if (head[8 + i] == 0) return i == 0 ? "CISO with no first block" : "CISO with a missing boot header block";
+                if (head[8 + i] != 1) return "CISO with an invalid block map";
+            }
+            return "CISO holding " + imageKind(Arrays.copyOfRange(head, 0x8000, IMAGE_HEAD), 0x20);
         }
         if (length >= 4 && head[0] == 'R' && head[1] == 'V' && head[2] == 'Z' && head[3] == 1) return "RVZ";
         if (length >= 4 && head[0] == 'W' && head[1] == 'I' && head[2] == 'A' && head[3] == 1) return "WIA";

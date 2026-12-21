@@ -73,6 +73,15 @@ class BuildPlacesTest(unittest.TestCase):
         self.assertEqual(len(tables), len({(a, f) for a, _, f, _ in tables}), "no native twice in a file")
         self.assertGreater(len(tables), 150)
 
+    def test_native_tables_can_use_pal_plan_or_explicit_region(self):
+        usa = gcdol.build_places("kGm4e01Places")
+        pal = gcdol.build_places("kGm4p01Places")
+        inferred = {address for address, *_ in gcdol.native_tables(SOURCES, plan=ROOT / "data" / "GM4P01" / "plan.tsv")}
+        forced = {address for address, *_ in gcdol.native_tables(SOURCES, plan="custom.tsv", build="GM4P01")}
+        self.assertEqual(inferred, forced)
+        self.assertIn(pal["OSGetEuRgb60Mode"], inferred)
+        self.assertNotIn(usa["VIGetDTVStatus"], inferred)
+
 
 if __name__ == "__main__":
     unittest.main()

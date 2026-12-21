@@ -54,7 +54,7 @@ struct BuildOptions {
 // SHA-256 of everything the build reads from the kit (and of this launcher).
 // A different one at start-up means the build is out of date.
 std::expected<std::string, std::string> build_identity(const Kit& kit);
-// The SHA-256 of the player's files (the input, the game's program),
+// The SHA-256 of the kit and player's files (the input, the game's program),
 // remembered in a file by each file's path and file_stamp: checking whether
 // the game is up to date then reads only what changed, not gigabytes of disc
 // at every start and every Play. An edit that keeps the size and sets the
@@ -102,7 +102,7 @@ std::string show_bytes(std::uintmax_t bytes);
 // tool printed, one tool after another. Safe from several threads.
 class BuildLog {
 public:
-    explicit BuildLog(const std::filesystem::path& path) : file_(path, std::ios::binary | std::ios::trunc) {}
+    explicit BuildLog(const std::filesystem::path& path);
     // Whether the log could be made (a full or read-only drive: no).
     bool ok() const { return file_.is_open() && file_.good(); }
     void line(std::string_view text);
@@ -133,7 +133,7 @@ struct CompileJob {
     std::string target;
     std::filesystem::path include;           // the kit's headers, which every object depends on
     // The toolchain's own folder (its headers, the compiler, its libraries), in
-    // each cache key by every file's path, size and time: a new toolchain whose
+    // each cache key by every file's path and identity: a new toolchain whose
     // `--version` says the same (patched headers, a rebuilt compiler) mustn't
     // reuse objects made by the old one. Empty: only the compiler file itself
     // (one outside the kit, such as Apple's).

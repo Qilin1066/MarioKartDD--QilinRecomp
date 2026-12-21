@@ -4,6 +4,7 @@
 // an interrupt after a drive's time, with the data and the callback then and
 // not before.
 #include <cstring>
+#include <clocale>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -138,6 +139,15 @@ int main() {
     // ---- lookups
     check(entry("/a.bin") == 1 && entry("a.bin") == 1 && entry("/Course") == 2, "a path resolves to its entry number, from the root");
     check(entry("/course/LUIGI.ARC") == 3 && entry("Course/./big.bin") == 4, "names compare without case; '.' stays in place");
+    {
+        const std::string previous = std::setlocale(LC_CTYPE, nullptr);
+        for (const char* locale : {"Turkish_Turkey.1254", "tr_TR.ISO8859-9", "tr_TR.UTF-8"}) {
+            if (!std::setlocale(LC_CTYPE, locale)) continue;
+            check(entry("/course/LUIGI.ARC") == 3, "disc case folding is independent of the host's Turkish locale");
+            break;
+        }
+        std::setlocale(LC_CTYPE, previous.c_str());
+    }
     check(entry("/Course/../a.bin") == 1 && entry("/") == 0, "'..' steps up; '/' is the root");
     check(entry("/Course/none.bin") == -1 && entry("/a.bin/x") == -1, "a missing file, and a file used as a directory, aren't found");
     check(open("/Course/Luigi.arc", file1) == 1 && rt::peek32(file1 + 0x30) == kLuigi && rt::peek32(file1 + 0x34) == kLuigiSize &&
@@ -157,6 +167,15 @@ int main() {
     dvd("DVDReadAsyncPrio", file2, buffer2, 0x40000, 0, cb + 4, 3);
     dvd("DVDReadAsyncPrio", file3, buffer2 + 0x50000, 96, 0, cb + 8, 1);
     check(rt::peek32(file2 + 0x0C) == 2 && rt::peek32(file3 + 0x0C) == 2 && dvd("DVDGetCommandBlockStatus", file2) == 2, "the next reads wait their turn");
+    check(dvd("DVDReadAsyncPrio", file1, buffer2, 32, 0, cb + 12, 0) == 0 &&
+              dvd("DVDReadAsyncPrio", file2, buffer, 32, 0, cb + 12, 0) == 0 &&
+              rt::peek32(file1 + 0x38) == cb && rt::peek32(file2 + 0x38) == cb + 4,
+          "duplicate async reads leave the active and queued reads unchanged");
+    check(dvd("DVDReadPrio", file2, buffer, 32, 0, 0) == 0xFFFFFFFFu && rt::peek32(file2 + 0x14) == 0x40000,
+          "a synchronous read cannot reuse a block with a queued read");
+    check(open("/a.bin", file1) == 0 && dvd("DVDFastOpen", 1, file2) == 0 &&
+              rt::peek32(file1 + 0x30) == kLuigi && rt::peek32(file2 + 0x30) == kBig,
+          "opening another file cannot reset a block with an outstanding read");
     const uint64_t t0 = now;
     advance(cpu, ms(1));  // 0x1220 bytes take over 2 ms at the start of the disc (2 MiB a second)
     check(callbacks.empty() && rt::peek32(file1 + 0x0C) == 1, "a millisecond on, it's still reading");
@@ -194,7 +213,10 @@ int main() {
     // it (800AD6F0): a better read queued from the callback runs before one that was waiting.
     callbacks.clear();
     harness::on_callback = [&](rt::Cpu&, Callback done) {
-        if (done.fn == cb + 28) dvd("DVDReadAsyncPrio", file3, buffer2 + 0x50000, 96, 0, cb + 8, 1);
+        if (done.fn == cb + 28) {
+            check(dvd("DVDGetDriveStatus") == 1, "the drive stays busy inside the completion callback");
+            dvd("DVDReadAsyncPrio", file3, buffer2 + 0x50000, 96, 0, cb + 8, 1);
+        }
     };
     dvd("DVDReadAsyncPrio", file1, buffer, 0x1000, 0, cb + 28, 2);
     dvd("DVDReadAsyncPrio", file2, buffer2, 0x1000, 0, cb + 4, 3);
@@ -203,6 +225,25 @@ int main() {
     check(callbacks.size() == 3 && callbacks[0].fn == cb + 28 && callbacks[1].fn == cb + 8 && callbacks[2].fn == cb + 4 &&
               holds(buffer2 + 0x50000, kA, 96),
           "a read queued from a finished read's callback, with the better priority, runs before the one waiting");
+
+    // The cancelled command's callback can queue another read while the outer
+    // completion callback still has work to do.
+    callbacks.clear();
+    harness::on_callback = [&](rt::Cpu&, Callback done) {
+        if (done.fn == cb + 28) {
+            dvd("DVDCancel", file2);
+            dvd("DVDReadAsyncPrio", file3, buffer2 + 0x50000, 96, 0, cb + 8, 1);
+        } else if (done.fn == cb + 4) {
+            dvd("DVDReadAsyncPrio", file2, buffer2, 0x1000, 0, cb + 12, 3);
+        }
+    };
+    dvd("DVDReadAsyncPrio", file1, buffer, 0x1000, 0, cb + 28, 2);
+    dvd("DVDReadAsyncPrio", file2, buffer2, 0x1000, 0, cb + 4, 3);
+    advance(cpu, ms(500));
+    harness::on_callback = nullptr;
+    check(callbacks.size() == 4 && callbacks[0].fn == cb + 28 && callbacks[1].fn == cb + 4 &&
+              callbacks[1].a0 == 0xFFFFFFFDu && callbacks[2].fn == cb + 8 && callbacks[3].fn == cb + 12,
+          "a nested cancellation does not start the next transfer before the outer callback returns");
     check(dvd("DVDCheckDisk") == 1 && dvd("DVDGetCurrentDiskID") == 0x80000000u, "the disc is in; its ID is where the boot ROM read it");
 
     disc.reset();

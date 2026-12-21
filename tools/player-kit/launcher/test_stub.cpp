@@ -250,6 +250,10 @@ int library(const fs::path& folder) {
             while (!game.empty() && (game.back() == '\n' || game.back() == '\r')) game.pop_back();
             const std::u8string path = fs::absolute(entry.path()).generic_u8string();
             found.emplace_back(game, std::string(path.begin(), path.end()));
+            if (entry.path().stem() == "duplicate") {
+                const auto alias = (fs::absolute(folder) / "." / entry.path().filename()).generic_u8string();
+                found.emplace_back(game, std::string(alias.begin(), alias.end()));
+            }
         }
     std::sort(found.begin(), found.end());
     std::string out = "{\"message\": \"Found " + std::to_string(found.size()) + ".\", \"discs\": [";

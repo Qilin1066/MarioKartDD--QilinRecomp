@@ -9,6 +9,7 @@
 //   D1 FORMAT (bits 0-1 the raw port's unit: 0 nibble, 1 byte, 2 word)
 //   D3 ACDRAW a unit of ARAM at the current address, which then steps; written, it stores a word
 //   D4/D5 start, D6/D7 end, D8/D9 current address (in units; bit 31 is set for writing)
+//   EF AMDM  DMA request mask (zero permits transfers)
 //   FB DIRQ  bit 0: interrupt the CPU
 //   FC/FD    mail to the CPU (FD sets "unread")    FE/FF  mail from the CPU (reading FF takes it)
 #include "dsp_core.hpp"
@@ -135,7 +136,8 @@ void Core::hw_write(uint16_t a, uint16_t v) {
         case 0xFD: dsp_mail = (dsp_mail.load() & 0x7FFF0000u) | v | 0x80000000u; return;
         case 0xCB:
             ifx[n] = v;
-            dma();
+            if (ifx[0xEF] == 0) dma();
+            ifx[n] = 0;  // the immediately completed request leaves no pending length
             return;
         case 0xD3: accelerator_write(v); return;
         case 0xD4: acc_start = (acc_start & 0xFFFF) | (uint32_t(v) << 16); return;
@@ -198,8 +200,10 @@ uint16_t Core::accelerator_read() {
 }
 
 void Core::accelerator_write(uint16_t v) {
+    constexpr uint32_t kWriteEnable = 0x80000000u;
+    if ((acc_current & kWriteEnable) == 0) return;
+    // The format chooses how reads step. Raw writes always store a full word.
     ++aram_writes;
-    if ((ifx[0xD1] & 3) != 2) die("the accelerator's raw port is written with format %04X: only words are known", ifx[0xD1]);
     const uint32_t a = acc_current, mask = static_cast<uint32_t>(kAramSize - 1);
     aram[(a * 2) & mask] = static_cast<uint8_t>(v >> 8);
     aram[(a * 2 + 1) & mask] = static_cast<uint8_t>(v);

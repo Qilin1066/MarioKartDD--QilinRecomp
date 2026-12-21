@@ -122,12 +122,13 @@ void note_array(unsigned array, uint32_t offset, uint32_t bytes) {
     g_use_hi[array] = std::max(g_use_hi[array], offset + bytes);
 }
 
-const uint8_t* array_data(const Registers& r, unsigned array, uint32_t index, uint32_t bytes) {
+const uint8_t* array_data(const Registers& r, unsigned array, uint32_t index, uint32_t bytes, uint32_t offset = 0) {
     const uint32_t base = r.cp[0xA0 + array], stride = r.cp[0xB0 + array];
-    if (g_dff_use) [[unlikely]] note_array(array, index * stride, bytes);
-    const uint32_t a = (base + index * stride) & 0x03FFFFFFu;
+    const uint32_t element = index * stride + offset;
+    if (g_dff_use) [[unlikely]] note_array(array, element, bytes);
+    const uint32_t a = (base + element) & 0x03FFFFFFu;
     if (in_memory(a, bytes)) return rt::guest_ptr(0x80000000u | a);
-    rt::fatal(nullptr, "vertex array %u: element %u (%u bytes at %08X) is outside MEM1", array, index, bytes, base + index * stride);
+    rt::fatal(nullptr, "vertex array %u: element %u (%u bytes at %08X) is outside MEM1", array, index, bytes, base + element);
 }
 
 void read_color(const uint8_t* p, unsigned fmt, uint8_t* out) {
@@ -214,8 +215,8 @@ Format format_of(const Registers& r, unsigned vat) {
     // The indexed arrays the format reads, with the bytes an element takes.
     const auto indexed = [](unsigned how) { return how >= 2; };
     if (indexed((f.vcd_lo >> 9) & 3)) f.arrays[0] = resolve_array(r, 0, component_size(f.pos_fmt) * f.pos_n);
-    if (indexed((f.vcd_lo >> 11) & 3))
-        f.arrays[1] = resolve_array(r, 1, component_size(f.nrm_fmt) * (f.nbt && f.nbt3 ? 9 : f.nbt ? 9 : 3));
+    if (indexed((f.vcd_lo >> 11) & 3) && !(f.nbt && f.nbt3))
+        f.arrays[1] = resolve_array(r, 1, component_size(f.nrm_fmt) * (f.nbt ? 9 : 3));
     for (unsigned c = 0; c < 2; ++c)
         if (indexed((f.vcd_lo >> (13 + 2 * c)) & 3)) f.arrays[2 + c] = resolve_array(r, 2 + c, color_size(f.col_fmt[c]));
     for (unsigned t = 0; t < 8; ++t)
@@ -276,8 +277,11 @@ size_t read_vertex(const Registers& r, const Format& f, const uint8_t* p, Vertex
             const unsigned vectors = f.nbt ? 3 : 1;
             if (how != 1 && f.nbt && f.nbt3) {  // an index for each vector
                 for (unsigned k = 0; k < 3; ++k) {
-                    const uint8_t* d = source(how, 1, cs * 9);
-                    for (unsigned j = 0; j < 3; ++j) dst[k][j] = normal_component(d + (3 * k + j) * cs, f.nrm_fmt);
+                    const uint32_t index = how == 2 ? *p : be16(p);
+                    p += how == 2 ? 1 : 2;
+                    // Each index reads only its own three components. Other vectors may lie past MEM1.
+                    const uint8_t* d = array_data(r, 1, index, 3 * cs, 3 * k * cs);
+                    for (unsigned j = 0; j < 3; ++j) dst[k][j] = normal_component(d + j * cs, f.nrm_fmt);
                 }
             } else {
                 const uint8_t* d = source(how, 1, cs * 3 * vectors);

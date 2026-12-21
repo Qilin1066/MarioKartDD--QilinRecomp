@@ -1,13 +1,14 @@
 # ---- Game data: never commit (copyright Nintendo) ----
-*.wbfs
-*.wbf[0-9]*
-*.iso
-*.rvz
-*.wia
-*.gcm
-*.ciso
-*.nkit*
-*.dol
+*.[wW][bB][fF][sS]
+*.[wW][bB][fF][0-9]*
+*.[iI][sS][oO]
+*.[rR][vV][zZ]
+*.[wW][iI][aA]
+*.[gG][cC][mM]
+*.[gG][cC][zZ]
+*.[cC][iI][sS][oO]
+*.[nN][kK][iI][tT]*
+*.[dD][oO][lL]
 *.rel
 *.elf
 *.szs
@@ -46,9 +47,11 @@ compile_commands.json
 *.apk
 *.aab
 *.keystore
+*.[jJ][kK][sS]
 local.properties
 .gradle/
 .cxx/
+.externalNativeBuild/
 .cache/
 
 # ---- Editors / OS ----

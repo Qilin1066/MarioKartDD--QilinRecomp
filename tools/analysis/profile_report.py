@@ -8,67 +8,226 @@ executable's load address; "thread <n> <tid> <name>" lines name the threads
 sampled, "map <start> <end> <offset> <path>" lines the executable mappings
 (for samples in libraries), and the rest are "<n>:<hexaddress> <count>".
 
-On Linux addresses are mapped to symbols with `nm -C` (libraries: their
-dynamic symbols). On Windows they are mapped with DbgHelp (SymFromAddr), from
+On Linux `nm -CS` gives function symbols and their sizes, and `readelf`
+translates library file offsets. On Windows DbgHelp (SymFromAddr) uses
 the executable's PDB: build with -DQILIN_PROFILE_SYMBOLS=ON for one (system
 DLLs: their exports). A thread Windows has no name for is named by the
 function it started in ("start@<address>" in the file).
 
 Lifted guest functions are reported by name; a summary groups them as "lifted
 guest code", and each thread gets its own total and top functions."""
-import bisect, os, subprocess, sys
+import argparse
+import bisect
+from itertools import accumulate
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
 
-exe, samples = sys.argv[1], sys.argv[2]
-top = int(sys.argv[3]) if len(sys.argv) > 3 else 40
-per_thread_top = int(sys.argv[4]) if len(sys.argv) > 4 else 8
+
+def address_word(text):
+    address = int(text, 16)
+    if not 0 <= address <= 0xffffffffffffffff:
+        raise ValueError("address is outside the unsigned 64-bit range")
+    return address
+
+
+def load_samples(path):
+    base, threads, maps, raw = None, {}, [], []
+    mapping_lines = []
+    with path.open(encoding='utf-8-sig', errors='replace') as source:
+        for line_number, line in enumerate(source, 1):
+            parts = line.split(None, 4)
+            if not parts:
+                continue
+            try:
+                if parts[0] == 'base':
+                    if len(parts) != 2:
+                        raise ValueError("expected one base address")
+                    if base is not None:
+                        raise ValueError("duplicate base address")
+                    base = address_word(parts[1])
+                elif parts[0] == 'thread':
+                    index, tid = int(parts[1]), parts[2]
+                    if index < 0:
+                        raise ValueError("thread index is negative")
+                    if index in threads:
+                        raise ValueError("duplicate thread index")
+                    if not tid.isascii() or not tid.isdecimal():
+                        raise ValueError("thread identifier must be a decimal integer")
+                    threads[index] = (tid, ' '.join(parts[3:]).rstrip() or '?')
+                elif parts[0] == 'map':
+                    lo, hi, offset = map(address_word, parts[1:4])
+                    if hi <= lo:
+                        raise ValueError("mapping end must be above its start")
+                    if offset + hi - lo > 1 << 64:
+                        raise ValueError("mapping file range exceeds the unsigned 64-bit range")
+                    if len(parts) < 5 or not parts[4].strip():
+                        raise ValueError("mapping needs a file path")
+                    maps.append((lo, hi, offset, parts[4].rstrip('\n')))
+                    mapping_lines.append(line_number)
+                else:
+                    if len(parts) != 2:
+                        raise ValueError("expected an address and sample count")
+                    thread, address = parts[0].split(':') if ':' in parts[0] else ('0', parts[0])
+                    count = int(parts[1])
+                    if count < 0:
+                        raise ValueError("sample count is negative")
+                    index, address = int(thread), address_word(address)
+                    if index < 0:
+                        raise ValueError("thread index is negative")
+                    if count:
+                        raw.append((index, address, count))
+            except (IndexError, ValueError) as error:
+                raise ValueError(f"{path}:{line_number}: malformed profile record ({error})") from error
+    ordered = sorted(zip(maps, mapping_lines))
+    for (previous, previous_line), (current, line) in zip(ordered, ordered[1:]):
+        if current[0] < previous[1]:
+            raise ValueError(f"{path}:{line}: mapping overlaps the one on line {previous_line}")
+    return base or 0, threads, maps, raw
+
+
+def nonnegative(text):
+    try:
+        result = int(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer") from error
+    if result < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer")
+    return result
+
+
+parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+parser.add_argument("executable", type=Path)
+parser.add_argument("samples", type=Path)
+parser.add_argument("top", nargs="?", type=nonnegative, default=40)
+parser.add_argument("per_thread_top", nargs="?", type=nonnegative, default=8)
+args = parser.parse_args()
+if not args.executable.is_file():
+    parser.error(f"executable not found: {args.executable}")
+exe = str(args.executable)
+top, per_thread_top = args.top, args.per_thread_top
 windows = sys.platform == 'win32'
+try:
+    base, threads, maps, raw = load_samples(args.samples)
+except (OSError, ValueError) as error:
+    parser.error(str(error))
+if not raw:
+    parser.error("the profile contains no samples")
 
-base, threads, maps, raw = 0, {}, [], []
-for line in open(samples, encoding='utf-8', errors='replace'):
-    parts = line.split()
-    if not parts:
-        continue
-    if parts[0] == 'base':
-        base = int(parts[1], 16)
-    elif parts[0] == 'thread':
-        threads[int(parts[1])] = (parts[2], ' '.join(parts[3:]))
-    elif parts[0] == 'map':
-        maps.append((int(parts[1], 16), int(parts[2], 16), int(parts[3], 16), line.split(None, 4)[4].rstrip('\n')))
-    else:
-        t, a = parts[0].split(':') if ':' in parts[0] else ('0', parts[0])
-        raw.append((int(t), int(a, 16), int(parts[1])))
+
+def binutils_lines(cmd, path):
+    try:
+        result = subprocess.run([*cmd, '--', path], capture_output=True, encoding='utf-8', errors='replace', timeout=30)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"{cmd[0]} timed out reading {path}") from error
+    except OSError as error:
+        raise ValueError(f"cannot run {cmd[0]} for {path}: {error}") from error
+    if result.returncode:
+        detail = result.stderr.strip() or f'exit code {result.returncode}'
+        raise ValueError(f"{cmd[0]} could not read {path}: {detail}")
+    return result.stdout.splitlines()
 
 
 def symbols(path, dynamic):
     out = []
-    cmd = ['nm', '-C', '--defined-only'] + (['-D'] if dynamic else []) + [path]
-    for line in subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines():
-        parts = line.split(' ', 2)
-        if len(parts) == 3 and parts[1] in 'tTwWiI':
-            out.append((int(parts[0], 16), parts[2]))
+    cmd = ['nm', '-CS', '--defined-only'] + (['-D'] if dynamic else [])
+    for line in binutils_lines(cmd, path):
+        match = re.fullmatch(r'\s*([0-9a-fA-F]+)\s+(?:([0-9a-fA-F]+)\s+)?[tTwWiI]\s+(.+)', line)
+        if match:
+            address, size, name = match.groups()
+            out.append((int(address, 16), int(size or '0', 16), name))
     out.sort()
-    return out, [a for a, _ in out]
+    max_ends = list(accumulate((start + max(size, 1) for start, size, _ in out), max))
+    return out, [address for address, _, _ in out], max_ends
+
+
+def symbol_at(table, address):
+    syms, starts, max_ends = table
+    i = bisect.bisect_right(starts, address) - 1
+    while i >= 0 and max_ends[i] > address:
+        start, size, name = syms[i]
+        if address - start < max(size, 1):
+            return name
+        i -= 1
+
+
+def executable_segments(path):
+    segments = []
+    for line in binutils_lines(['readelf', '-W', '-l'], path):
+        parts = line.split()
+        if len(parts) >= 8 and parts[0] == 'LOAD' and 'E' in ''.join(parts[6:-1]):
+            offset, address, size = (int(parts[i], 16) for i in (1, 2, 4))
+            segments.append((offset, address, size))
+    return segments
+
+
+def same_image(path, exe):
+    try:
+        return os.path.samefile(path, exe)
+    except OSError:
+        return False
 
 
 def nm_resolver():
-    syms, starts = symbols(exe, False)
-    lib_syms = {}
+    main = symbols(exe, False)
+    if not main[0]:
+        main = symbols(exe, True)
+    mappings = []
+    is_exe = {}
+    main_segments = None
+    libraries = {}
+    for lo, hi, offset, recorded_path in sorted(maps):
+        # The kernel appends this marker when a mapped file is unlinked.
+        path = recorded_path
+        if not os.path.isfile(path):
+            path = path.removesuffix(' (deleted)')
+        if path not in is_exe:
+            is_exe[path] = same_image(path, exe)
+        main_image = is_exe[path]
+        if not main_image and not os.path.isfile(path) and os.path.basename(path) == os.path.basename(exe):
+            if main_segments is None:
+                main_segments = executable_segments(exe)
+            # The provided executable may be a copy on the reporting machine. Match
+            # its executable segment and the load address recorded by the sampler.
+            main_image = any(offset < file_at + size and file_at < offset + hi - lo
+                             and lo - (address + offset - file_at) == base
+                             for file_at, address, size in main_segments)
+        mappings.append((lo, hi, offset, path, main_image))
+    mapping_starts = [lo for lo, _, _, _, _ in mappings]
 
     def name_of(a):
-        r = a - base
-        i = bisect.bisect_right(starts, r) - 1
-        if i >= 0 and r >= 0 and r - starts[i] < 1 << 20 and (not maps or any(m[0] <= a < m[1] and os.path.samefile(m[3], exe) for m in maps if os.path.exists(m[3]))):
-            return syms[i][1]
-        for lo, hi, off, path in maps:
-            if lo <= a < hi and os.path.exists(path):
-                if path not in lib_syms:
-                    lib_syms[path] = symbols(path, True)
-                s, st = lib_syms[path]
-                # The mapping's file offset is its address in the library for the usual layout.
-                r = a - lo + off
-                i = bisect.bisect_right(st, r) - 1
-                return f'[{os.path.basename(path)}] {s[i][1]}' if i >= 0 else f'[{os.path.basename(path)}]'
-        return '[outside every mapping: the kernel, generated code]'
+        if not mappings:
+            return symbol_at(main, a - base) or '[the executable, no symbol]'
+        i = bisect.bisect_right(mapping_starts, a) - 1
+        if i < 0 or a >= mappings[i][1]:
+            return '[outside every mapping: the kernel, generated code]'
+        lo, _, offset, path, main_image = mappings[i]
+        if main_image:
+            return symbol_at(main, a - base) or '[the executable, no symbol]'
+        label = os.path.basename(path)
+        if path not in libraries:
+            if not os.path.isfile(path):
+                libraries[path] = None
+            else:
+                try:
+                    libraries[path] = executable_segments(path), symbols(path, True)
+                except ValueError as error:
+                    print(error, file=sys.stderr)
+                    libraries[path] = None
+        library = libraries[path]
+        if library is None:
+            return f'[{label}, symbols unavailable]'
+        segments, table = library
+        file_address = a - lo + offset
+        for file_at, address, size in segments:
+            if file_at <= file_address < file_at + size:
+                name = symbol_at(table, address + file_address - file_at)
+                if name:
+                    return f'[{label}] {name}'
+                break
+        return f'[{label}, no symbol]'
     return name_of
 
 
@@ -77,6 +236,9 @@ def dbghelp_resolver():
     # are looked up as they are.
     import ctypes
     from ctypes import wintypes as w
+
+    if any(hi - lo > 0xFFFFFFFF for lo, hi, _, _ in maps):
+        raise ValueError("a Windows module is larger than the DbgHelp size field")
 
     class SymbolInfo(ctypes.Structure):
         _fields_ = [('SizeOfStruct', w.ULONG), ('TypeIndex', w.ULONG), ('Reserved', ctypes.c_uint64 * 2), ('Index', w.ULONG),
@@ -92,11 +254,23 @@ def dbghelp_resolver():
     dbghelp.SymSetOptions(0x2 | 0x200 | 0x80000)  # SYMOPT_UNDNAME, FAIL_CRITICAL_ERRORS, NO_PROMPTS
     process = w.HANDLE(0x51F0)  # any value: no process is read
     if not dbghelp.SymInitializeW(process, os.path.dirname(os.path.abspath(exe)), False):
-        sys.exit('SymInitialize failed')
-    modules = list(maps)
-    if not any(os.path.normcase(os.path.abspath(m[3])) == os.path.normcase(os.path.abspath(exe)) for m in maps):
-        modules.append((base, base + (1 << 30), 0, exe))  # (no map lines: the executable only)
+        raise ValueError(f"DbgHelp initialization failed for {exe}")
+    exe_path = os.path.normcase(os.path.abspath(exe))
+    exe_name = os.path.basename(exe_path)
+    modules = []
+    has_executable = False
+    for lo, hi, offset, path in maps:
+        normalized = os.path.normcase(os.path.abspath(path))
+        if (normalized == exe_path or same_image(path, exe)
+                or (lo == base and not os.path.isfile(path) and os.path.basename(normalized) == exe_name)):
+            path = exe
+            has_executable = True
+        modules.append((lo, hi, offset, path))
+    if not has_executable:
+        end = min((lo for lo, _, _, _ in modules if lo > base), default=base + (1 << 30))
+        modules.append((base, min(end, base + (1 << 30)), 0, exe))
     starts = sorted((lo, hi, path) for lo, hi, _, path in modules)
+    addresses = [lo for lo, _, _ in starts]
     for lo, hi, _, path in modules:
         dbghelp.SymLoadModuleExW(process, None, path, None, lo, hi - lo, None, 0)
     if not os.path.exists(os.path.splitext(exe)[0] + '.pdb'):
@@ -109,17 +283,18 @@ def dbghelp_resolver():
     def name_of(a):
         if a in cache:
             return cache[a]
-        module = next((p for lo, hi, p in starts if lo <= a < hi), None)
+        i = bisect.bisect_right(addresses, a) - 1
+        module = starts[i][2] if i >= 0 and a < starts[i][1] else None
         ctypes.memset(buffer, 0, ctypes.sizeof(SymbolInfo))
         info.SizeOfStruct = ctypes.sizeof(SymbolInfo)
         info.MaxNameLen = 2048
         displacement = ctypes.c_uint64(0)
         name = None
         if module and dbghelp.SymFromAddrW(process, a, ctypes.byref(displacement), buffer):
-            name = ctypes.wstring_at(ctypes.addressof(info) + SymbolInfo.Name.offset, info.NameLen)
+            name = ctypes.wstring_at(ctypes.addressof(info) + SymbolInfo.Name.offset, min(info.NameLen, 2047))
         if module is None:
             name = '[outside every module: generated code]'
-        elif not (os.path.exists(module) and os.path.samefile(module, exe)):
+        elif not same_image(module, exe):
             name = f'[{os.path.basename(module)}] {name or "?"}'
         elif name is None:
             name = '[the executable, no symbol]'
@@ -128,14 +303,17 @@ def dbghelp_resolver():
     return name_of
 
 
-name_of = dbghelp_resolver() if windows else nm_resolver()
+try:
+    name_of = dbghelp_resolver() if windows else nm_resolver()
+except (OSError, ValueError) as error:
+    parser.error(str(error))
 
 
 def thread_name(t):
     if t not in threads:
         return '?'
     tid, name = threads[t]
-    if name.startswith('start@'):
+    if re.fullmatch(r'start@(?:0x)?[0-9a-fA-F]+', name):
         name = f'started in {name_of(int(name[6:], 16))}'
     return f'{name} (tid {tid})'
 
@@ -147,22 +325,26 @@ for t, a, n in raw:
     counts[name] = counts.get(name, 0) + n
     d = per_thread.setdefault(t, {})
     d[name] = d.get(name, 0) + n
+def hottest(entries):
+    return sorted(entries.items(), key=lambda entry: (-entry[1], entry[0]))
+
+
 print(f'{total} samples')
-for name, n in sorted(counts.items(), key=lambda x: -x[1])[:top]:
+for name, n in hottest(counts)[:top]:
     print(f'{100 * n / total:6.2f}%  {name[:150]}')
 groups = {}
 for name, n in counts.items():
     g = 'lifted guest code' if name.startswith('qilin::gen::fn_') else name
     groups[g] = groups.get(g, 0) + n
 print('--- grouped')
-for name, n in sorted(groups.items(), key=lambda x: -x[1])[:10]:
+for name, n in hottest(groups)[:10]:
     print(f'{100 * n / total:6.2f}%  {name[:150]}')
 print('--- by thread')
-for t, d in sorted(per_thread.items(), key=lambda x: -sum(x[1].values())):
+for t, d in sorted(per_thread.items(), key=lambda x: (-sum(x[1].values()), x[0])):
     n = sum(d.values())
     if n * 200 < total:
         continue
     lifted = sum(v for k, v in d.items() if k.startswith('qilin::gen::fn_'))
     print(f'{100 * n / total:6.2f}%  thread {t}: {thread_name(t)}; lifted guest code {100 * lifted / n:.0f}% of it')
-    for name, v in sorted(d.items(), key=lambda x: -x[1])[:per_thread_top]:
+    for name, v in hottest(d)[:per_thread_top]:
         print(f'          {100 * v / n:6.2f}%  {name[:130]}')

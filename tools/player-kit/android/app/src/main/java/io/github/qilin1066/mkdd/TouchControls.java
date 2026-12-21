@@ -23,7 +23,10 @@ final class TouchControls extends View {
     }
     private void rebuild() {
         release();
-        if (getWidth() <= 0 || getHeight() <= 0) return;
+        if (getWidth() <= 0 || getHeight() <= 0) {
+            layout = null;
+            return;
+        }
         layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom);
         layout.mode(enabled,menu);
         layout.driving(driving);
@@ -33,7 +36,11 @@ final class TouchControls extends View {
         rebuild(); return super.onApplyWindowInsets(insets);
     }
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { super.onSizeChanged(w,h,oldw,oldh); rebuild(); }
-    void release() { if (layout != null) layout.clear(); GameActivity.nativeTouch(0,0,0); invalidate(); }
+    void release() {
+        if (layout != null) layout.clear();
+        GameActivity.nativeCancelTouch();
+        invalidate();
+    }
     void setState(boolean open, boolean onTrack) {
         boolean changed=menu != open || driving != onTrack;
         if (menu != open) { menu=open; release(); }
@@ -51,7 +58,7 @@ final class TouchControls extends View {
         GameActivity.nativeTouch(layout.held,layout.stickX,layout.stickY);
     }
     @Override public boolean onTouchEvent(MotionEvent event) {
-        if (layout == null) return false;
+        if (layout == null || layout.scale == 0) return false;
         sync();
         int action=event.getActionMasked(), at=event.getActionIndex();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -66,7 +73,10 @@ final class TouchControls extends View {
             layout.move(event.getPointerId(at),event.getX(at),event.getY(at));
             layout.up(event.getPointerId(at));
             if (action == MotionEvent.ACTION_UP) performClick();
-        } else if (action == MotionEvent.ACTION_CANCEL) layout.clear();
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            release();
+            return true;
+        }
         GameActivity.nativeTouch(layout.held,layout.stickX,layout.stickY); invalidate(); return true;
     }
     @Override public boolean performClick() { super.performClick(); return true; }
@@ -84,7 +94,7 @@ final class TouchControls extends View {
     }
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (layout == null) return;
+        if (layout == null || layout.scale == 0) return;
         sync();
         if (enabled && !layout.menu) {
             button(canvas,layout.stick,"",false);

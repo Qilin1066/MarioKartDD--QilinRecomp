@@ -31,12 +31,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "build.hpp"
 #include "input_map.hpp"
+#include "later.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/options.hpp"
@@ -77,14 +81,8 @@ struct Step {
 };
 bool holds(const Step& s, uint32_t frames) {
     if (s.path.empty()) return frames >= s.wait * 60.0;
-    uint32_t a = s.path[0];
-    const auto in_memory = [](uint32_t x) { return x >= 0x80000000u && x <= 0x81800000u - 4; };
-    if (!in_memory(a)) return false;
-    for (size_t i = 1; i < s.path.size(); ++i) {
-        a = rt::peek32(a) + s.path[i];
-        if (!in_memory(a)) return false;
-    }
-    return (rt::peek32(a) == s.value) != s.differs;
+    const uint32_t a = guest_path_address(s.path, 4);
+    return a && ((rt::peek32(a) == s.value) != s.differs);
 }
 std::vector<Step> parse_steps(std::string text) {
     std::vector<Step> out;
@@ -128,7 +126,9 @@ std::vector<Step> parse_steps(std::string text) {
             std::string script, error;
             for (size_t from = 0, n = 0; from <= presses.size(); ++n) {
                 const size_t comma = std::min(presses.find(',', from), presses.size());
-                script += (n ? "," : "") + presses.substr(from, comma - from) + "@" + std::to_string(n * 0.6);
+                const size_t tenths = n * 6;
+                script += (n ? "," : "") + presses.substr(from, comma - from) + "@" +
+                          std::to_string(tenths / 10) + "." + std::to_string(tenths % 10);
                 from = comma + 1;
             }
             if (!parse_input_script(script, step.presses, error)) bad(error.c_str());
@@ -190,11 +190,22 @@ void pilot_frame() {
     }();
     float x, z;
     static bool racing = false;
+    static uint32_t recorded_course = 0;
     const bool now = kart_position(kart, x, z);
-    if (now && !racing) std::fprintf(out, "# race course %X\n", rt::peek32(race_course())), frame = 0;  // (line n of a race is its frame 10 n)
+    if (now) {
+        const uint32_t course = rt::peek32(race_course());
+        if (!racing || course != recorded_course) {
+            std::fprintf(out, "# race course %X\n", course);
+            recorded_course = course;
+            frame = 0;
+        }
+    }
     racing = now;
     if (!now || ++frame % 10) return;
-    std::fprintf(out, "%.1f %.1f\n", x, z);
+    std::ostringstream line;
+    line.imbue(std::locale::classic());
+    line << std::fixed << std::setprecision(1) << x << ' ' << z << '\n';
+    std::fputs(line.str().c_str(), out);
     std::fflush(out);
 }
 // The first port's stick, if the pilot has it: set in the status PADRead has just written.
@@ -238,11 +249,20 @@ void pilot_status(uint32_t status) {
                     out.course = *course;
                 } else if (!text.starts_with('#')) {
                     std::istringstream fields{std::string(text)};
-                    Point p{};
-                    std::string extra;
-                    if (!(fields >> p.x >> p.z) || (fields >> extra) || !std::isfinite(p.x) || !std::isfinite(p.z))
+                    fields.imbue(std::locale::classic());
+                    std::string x, z, extra;
+                    if (!(fields >> x >> z) || (fields >> extra))
                         rt::fatal(nullptr, "MKDD_PILOT: %s:%zu needs two finite coordinates", one.c_str(), n);
-                    out.points.push_back(p);
+                    const auto coordinate = [](std::string token) {
+                        // Older recordings written under a decimal-comma locale used commas.
+                        if (!token.contains('.')) std::ranges::replace(token, ',', '.');
+                        return rt::parse_finite_real(token);
+                    };
+                    const auto cx = coordinate(std::move(x)), cz = coordinate(std::move(z));
+                    constexpr float limit = std::numeric_limits<float>::max();
+                    if (!cx || !cz || std::abs(*cx) > limit || std::abs(*cz) > limit)
+                        rt::fatal(nullptr, "MKDD_PILOT: %s:%zu needs two finite coordinates", one.c_str(), n);
+                    out.points.push_back({static_cast<float>(*cx), static_cast<float>(*cz)});
                 }
             }
             if (!f.eof() || f.bad()) rt::fatal(nullptr, "MKDD_PILOT: can't finish reading %s", one.c_str());

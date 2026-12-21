@@ -11,6 +11,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -20,6 +21,7 @@
 #include "card.hpp"
 #include "save_history.hpp"
 #include "device_harness.hpp"
+#include "later.hpp"
 
 namespace rt = qilin::rt;
 namespace fs = std::filesystem;
@@ -52,7 +54,7 @@ int main() {
     std::memcpy(rt::guest_ptr(0x80000000u), "GM4E01", 6);
     constexpr uint32_t name = 0x80100000, name2 = 0x80100040, info = 0x80100100, info2 = 0x80100120, out = 0x80100200,
                        stat = 0x80100300, buffer = 0x80110000, buffer2 = 0x80120000, cb = 0x80200000, cb2 = 0x80200040,
-                       detach_cb = 0x80200080;
+                       detach_cb = 0x80200080, uncached = 0x40000000u;
     const auto call = [&](const char* fn, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0, uint32_t e = 0) {
         cpu.r[3] = a, cpu.r[4] = b, cpu.r[5] = c, cpu.r[6] = d, cpu.r[7] = e;
         for (const auto& r : mkdd::card_replacements())
@@ -86,11 +88,28 @@ int main() {
           "a size that isn't whole sectors is refused outright; one past the card's room for lack of space");
     set(name2, "a name of thirty-three characters");
     check(call("CARDCreate", 0, name2, 8192, info) == -12, "a name over 32 characters is too long");
+    bool visible_at_completion = false;
+    mkdd::run_after(ms(1), [&](rt::Cpu&) {
+        // Schedule behind the create interrupt, before the waiting caller runs.
+        mkdd::run_after(next_deadline() - now, [&](rt::Cpu&) { visible_at_completion = fs::is_regular_file(save); });
+    });
     t = now;
     check(call("CARDCreate", 0, name, 0x6000, info) == 0 && now - t == ms(300), "creating writes the block map and the directory");
+    check(visible_at_completion, "other interrupt work sees the synchronous write committed before its caller resumes");
     check(rt::peek32(info) == 0 && rt::peek32(info + 4) == 0 && rt::peek32(info + 12) == 0x6000, "the new file is open: slot 0, file 0");
     check(free_bytes() == 248 * 8192 && free_files() == 126, "3 blocks and a directory entry are taken");
     check(call("CARDCreate", 0, name, 0x6000, info2) == -7, "a second file of the same name: exists");
+    {
+        set(name2, "Blocked");
+        const auto blocked = folder / "card-a" / "GM4E01-Blocked.gci";
+        fs::create_directory(tmp_of(blocked));
+        auto* const info_bytes = rt::guest_ptr(info2);
+        std::memset(info_bytes, 0xA5, 20);
+        check(call("CARDCreate", 0, name2, 8192, info2) == -5 && !fs::exists(blocked) &&
+                  std::all_of(info_bytes, info_bytes + 20, [](uint8_t b) { return b == 0xA5; }),
+              "a failed create leaves the caller's file info unchanged");
+        fs::remove(tmp_of(blocked));
+    }
     // ---- a host disk nearly full: a full card to the game (free blocks, INSSPACE), not an I/O error
     // partway through a save. Each block needs room twice on the disk while it's written, and a sector more.
     static uint64_t disk_bytes = 0;
@@ -119,6 +138,39 @@ int main() {
           "reads are whole 512-byte segments inside the file");
     check(call("CARDRead", info, buffer2, 0x400, 0x2200) == 0 && std::memcmp(rt::guest_ptr(buffer2), rt::guest_ptr(buffer + 0x200), 0x400) == 0,
           "what was written is read back");
+    {
+        const std::string intact = bytes(save);
+        fs::resize_file(save, 64 + 0x2200 + 0x100);  // the host file changed after the card was mounted
+        std::memset(rt::guest_ptr(buffer2), 0xCC, 0x400);
+        const uint32_t previous_offset = rt::peek32(info + 8);
+        const auto* const start = rt::guest_ptr(buffer2);
+        check(call("CARDRead", info, buffer2, 0x400, 0x2200) == -5 && rt::peek32(info + 8) == previous_offset &&
+                  std::all_of(start, start + 0x400, [](uint8_t b) { return b == 0xCC; }),
+              "a short read fails without making the guest see a partial record");
+        std::ofstream(save, std::ios::binary | std::ios::trunc).write(intact.data(), static_cast<std::streamsize>(intact.size()));
+    }
+    {
+        const uint32_t previous_offset = rt::peek32(info + 8);
+        std::memset(rt::guest_ptr(buffer2), 0xCC, 0x200);
+        callbacks.clear();
+        check(call("CARDReadAsync", info, buffer2, 0x200, 0, cb) == 0 && callbacks.empty() &&
+                  rt::peek32(info + 8) == previous_offset && *rt::guest_ptr(buffer2) == 0xCC,
+              "an asynchronous read leaves the buffer and offset alone until completion");
+        advance(cpu, ms(2));
+        check(callbacks.size() == 1 && callbacks[0].fn == cb && callbacks[0].a1 == 0 &&
+                  rt::peek32(info + 8) == 0x200 && *rt::guest_ptr(buffer2) == 0xFF,
+              "the read's successful completion publishes both data and offset");
+    }
+    check(call("CARDWrite", info, buffer | uncached, 0x2000, 0x2000) == 0,
+          "CARDWrite reads the transfer source through the uncached mirror");
+    std::memset(rt::guest_ptr(buffer2), 0xCC, 0x400);
+    check(call("CARDRead", info, buffer2 | uncached, 0x400, 0x2200) == 0 &&
+              std::memcmp(rt::guest_ptr(buffer2), rt::guest_ptr(buffer + 0x200), 0x400) == 0,
+          "CARDRead writes the transfer destination through the uncached mirror");
+    check(call("CARDRead", info, 0x817FFF00u, 0x200, 0) == -128 &&
+              call("CARDWrite", info, 0xC17FF000u, 0x2000, 0x2000) == -128 &&
+              rt::peek32(info + 8) == 0x2600,
+          "a transfer crossing the end of either MEM1 view fails without advancing the file offset");
     check(mkdd::save_backups(folder).empty(), "a new file's first contents leave nothing to keep");
 
     // ---- status: the banner, icons and comment
@@ -160,8 +212,10 @@ int main() {
         const std::string standing = bytes(save);
         fs::create_directory(tmp_of(save));
         std::memset(rt::guest_ptr(buffer), 0x44, 0x2000);
+        const uint32_t previous_offset = rt::peek32(info + 8);
         check(call("CARDWrite", info, buffer, 0x2000, 0) == -5 && bytes(save) == standing && mkdd::save_backups(folder).size() == 1,
               "a write whose copy can't be written fails, and the save stands");
+        check(rt::peek32(info + 8) == previous_offset, "a failed write does not advance the caller's offset");
         fs::remove(tmp_of(save));
     }
 
@@ -277,6 +331,22 @@ int main() {
     check(call("CARDFreeBlocks", 1, out, out + 4) == -3 && call("CARDMount", 1, buffer, detach_cb) == 0 && call("CARDFastOpen", 1, 0, info2) == 0 &&
               call("CARDRead", info2, buffer2, 0x200, 0) == 0 && *rt::guest_ptr(buffer2) == 0xFF,
           "put back, the card must be mounted again; the file reads as before the write");
+    {
+        callbacks.clear();
+        uint8_t* const output = rt::guest_ptr(buffer2);
+        std::memset(output, 0xCC, 0x200);
+        const uint32_t previous_offset = rt::peek32(info2 + 8);
+        check(call("CARDReadAsync", info2, buffer2, 0x200, 0x200, cb) == 0,
+              "an asynchronous read of the inserted card starts");
+        fs::rename(folder / "card-b", folder / "card-b-out");
+        advance(cpu, ms(2));
+        check(callbacks.size() == 2 && callbacks[0].fn == cb && callbacks[0].a1 == 0xFFFFFFFDu &&
+                  callbacks[1].fn == detach_cb && rt::peek32(info2 + 8) == previous_offset &&
+                  std::all_of(output, output + 0x200, [](uint8_t value) { return value == 0xCC; }),
+              "pulling a card mid-read reports NOCARD without publishing data or advancing the offset");
+        fs::rename(folder / "card-b-out", folder / "card-b");
+        check(call("CARDMount", 1, buffer, detach_cb) == 0, "the card can mount again after an interrupted read");
+    }
 #if defined(_WIN32)
     _putenv_s("MKDD_CARD_PULL_AT", "1");
 #else
@@ -364,6 +434,74 @@ int main() {
                   *rt::guest_ptr(buffer2) == 0x33 && call("CARDDelete", 0, name2) == 0,
               "deleting it leaves the other region's, deleted in turn");
         set(name2, "Copied");
+    }
+
+    {
+        const auto put = [&](const fs::path& path, std::string_view label, uint8_t blocks, char fill, char padding = 0) {
+            std::string image(64 + blocks * 8192, fill);
+            std::memset(image.data(), 0, 64);
+            std::memcpy(image.data(), "GM4E01", 6);
+            std::memcpy(image.data() + 8, label.data(), label.size());
+            if (label.size() < 31) image[9 + label.size()] = padding;  // byte after the terminator
+            image[0x34] = 4;
+            image[0x39] = blocks;
+            std::ofstream output(path, std::ios::binary);
+            output.write(image.data(), static_cast<std::streamsize>(image.size()));
+            output.close();
+            return output.good();
+        };
+        const fs::path padded = folder / "card-a" / "GM4E01-Loose.gci";
+        const fs::path duplicate = folder / "card-a" / "Loose archive.gci";
+        call("CARDUnmount", 0);
+        check(put(padded, "Loose", 1, '\x36', '\x7E'), "the fixture writes a GCI with a nonzero filename padding byte");
+        call("CARDMount", 0, buffer, 0);
+        set(name, "Loose");
+        check(call("CARDOpen", 0, name, info) == 0 && call("CARDRead", info, buffer2, 0x200, 0) == 0 &&
+                  *rt::guest_ptr(buffer2) == 0x36, "CARDOpen ignores bytes after the card filename terminator");
+        const auto before_duplicate = free_bytes();
+        call("CARDUnmount", 0);
+        check(put(duplicate, "Loose", 1, '\x72'), "the fixture writes a second copy with different filename padding");
+        call("CARDMount", 0, buffer, 0);
+        check(free_bytes() == before_duplicate, "copies of the same card filename occupy one entry despite different padding");
+
+        const fs::path replaced = folder / "card-a" / "Restored.gci";
+        call("CARDUnmount", 0);
+        check(put(replaced, "Before", 1, '\x42'), "the pre-restore GCI is written");
+        call("CARDMount", 0, buffer, 0);
+        set(name, "Before");
+        check(call("CARDOpen", 0, name, info) == 0, "the card opens the original file before restore");
+        const auto file_no = rt::peek32(info + 4);
+        const auto before_restore = free_bytes();
+        call("CARDUnmount", 0);
+        check(put(replaced, "After", 2, '\x61'), "the restored GCI is written at the same host path");
+        call("CARDMount", 0, buffer, 0);
+        check(free_bytes() == before_restore - 8192, "remounting an externally restored file refreshes its block count");
+        check(call("CARDOpen", 0, name, info) == -4, "remounting forgets the old card filename at the restored path");
+        set(name, "After");
+        check(call("CARDOpen", 0, name, info) == 0 && rt::peek32(info + 4) == file_no && rt::peek32(info + 12) == 16384 &&
+                  call("CARDRead", info, buffer2, 0x200, 8192) == 0 && *rt::guest_ptr(buffer2) == 0x61,
+              "the restored header and new data are visible with the same directory number");
+
+        check(call("CARDFastOpen", 0, file_no, info) == 0 && call("CARDFastOpen", 0, 126, info) == -4 &&
+                  rt::peek32(info) == 0xFFFFFFFFu, "a failed CARDFastOpen clears a previously open handle");
+        set(name, "Missing");
+        check(call("CARDFastOpen", 0, file_no, info) == 0 && call("CARDOpen", 0, name, info) == -4 &&
+                  rt::peek32(info) == 0xFFFFFFFFu, "a failed CARDOpen clears a previously open handle");
+        call("CARDUnmount", 0);
+        std::ofstream(replaced, std::ios::binary) << "truncated header";
+        call("CARDMount", 0, buffer, 0);
+        check(call("CARDFastOpen", 0, file_no, info) == -4 && fs::exists(replaced),
+              "a damaged replacement is left on disk and no longer presented as a valid card file");
+
+        const std::string max_name(32, 'X');
+        set(name, max_name.c_str());
+        check(call("CARDCreate", 0, name, 8192, info) == 0, "a full 32-byte card filename can be created");
+        set(name, (max_name + 'Y').c_str());
+        check(call("CARDOpen", 0, name, info) == -4, "a 33-byte lookup cannot open an existing 32-byte filename");
+        check(call("CARDDelete", 0, name) == -4, "a 33-byte delete cannot remove an existing 32-byte filename");
+        set(name, max_name.c_str());
+        check(call("CARDOpen", 0, name, info) == 0 && call("CARDDelete", 0, name) == 0,
+              "the exact 32-byte filename remains accessible after a longer lookup");
     }
 
 #if !defined(_WIN32)

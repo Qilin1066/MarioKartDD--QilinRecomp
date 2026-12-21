@@ -22,7 +22,9 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdint>
+#include <unordered_map>
 
 #include "build.hpp"
 #include "enhance.hpp"
@@ -47,6 +49,7 @@ constexpr uint32_t kDrawInterval = 0x38;  // JFWDisplay: draw every n-th pass of
 constexpr uint32_t kRaceInfo = 0x38;      // RaceMgr: its RaceInfo
 constexpr uint32_t kCameraCount = 0x20;   // RaceInfo: cameras (a signed half word; 80189280)
 constexpr uint32_t kCameras = 0x200;      // KartCtrl: KartCam* for each camera (802A0278)
+constexpr uint32_t kCameraFar = 0x154;    // KartCam: copied to the clipper and used by GrafPort
 constexpr uint32_t kCameraAspect = 0x168; // KartCam: the aspect DoPort gave it (8029E194)
 
 constexpr float kOriginal = 4.0f / 3.0f;  // the shape the unwidened frame is shown at
@@ -55,6 +58,15 @@ std::atomic<float> g_wanted{1.0f};  // the settings' (main thread)
 std::atomic<float> g_shown{1.0f};   // the newest finished frame's
 float g_widening = 1.0f;            // what the getters give and the cameras hold (the game's thread)
 std::atomic<float> g_current{1.0f};  // the same value published for the renderer's thread
+
+std::atomic<unsigned> g_distance{1};
+struct CameraDistance {
+    float original, extended;
+};
+// Keep the snapshot with the camera while it belongs to this race, including
+// when it moves to another view or is temporarily outside the active views.
+std::unordered_map<uint32_t, CameraDistance> g_camera_distances;
+uint32_t g_distance_race = 0;
 
 float peekf(uint32_t a) { return std::bit_cast<float>(rt::peek32(a)); }
 void pokef(uint32_t a, float f) { rt::poke32(a, std::bit_cast<uint32_t>(f)); }
@@ -79,18 +91,39 @@ const build::Native kReplacements[] = {
 // returns (801880A0, 801880AC), and no frame ends inside it, so at a frame's
 // end a race's pointers are whole; what they hold is still checked, because a
 // wrong one would be a write into something else.
-void rescale_cameras(float change) {
+void rescale_cameras(float change, unsigned distance) {
     const uint32_t race = rt::peek32(race_mgr()), ctrl = rt::peek32(kart_ctrl());
+    if (race != g_distance_race) {
+        g_camera_distances.clear();
+        g_distance_race = race;
+    }
     if (!race) return;
-    if (!in_ram(race) || !in_ram(ctrl) || !in_ram(rt::peek32(race + kRaceInfo)))
-        rt::fatal(nullptr, "enhance: a race is on (RaceMgr %08X) but KartCtrl is %08X: the cameras can't be widened", race, ctrl);
+    if (!in_ram(race) || !in_ram(ctrl) || !in_ram(rt::peek32(race + kRaceInfo))) {
+        if (change != 1.0f)
+            rt::fatal(nullptr, "enhance: a race is on (RaceMgr %08X) but KartCtrl is %08X: the cameras can't be widened", race, ctrl);
+        return;
+    }
     const int count = static_cast<int16_t>(rt::peek16(rt::peek32(race + kRaceInfo) + kCameraCount));
     for (int i = 0; i < std::min(count, 4); ++i) {
         const uint32_t cam = rt::peek32(ctrl + kCameras + 4 * static_cast<uint32_t>(i));
         const float now = in_ram(cam) ? peekf(cam + kCameraAspect) : 0.0f;
-        if (!(now > 0.5f && now < 16.0f))  // 608/448 to 608/223, times up to 3
-            rt::fatal(nullptr, "enhance: camera %d (%08X) has aspect %g: not a KartCam", i, cam, double(now));
-        pokef(cam + kCameraAspect, now * change);
+        if (!(now > 0.5f && now < 16.0f)) {
+            if (change != 1.0f)
+                rt::fatal(nullptr, "enhance: camera %d (%08X) has aspect %g: not a KartCam", i, cam, double(now));
+            continue;
+        }
+        if (change != 1.0f) pokef(cam + kCameraAspect, now * change);
+        const float far_plane = peekf(cam + kCameraFar);
+        const auto saved = g_camera_distances.find(cam);
+        const float original = saved != g_camera_distances.end() && saved->second.extended == far_plane ? saved->second.original : far_plane;
+        const float extended = original * float(distance);
+        if (!(original > 0.0f && std::isfinite(extended))) {
+            g_camera_distances.erase(cam);
+            continue;
+        }
+        if (far_plane != extended) pokef(cam + kCameraFar, extended);
+        if (distance == 1) g_camera_distances.erase(cam);
+        else g_camera_distances.insert_or_assign(cam, CameraDistance{original, extended});
     }
 }
 
@@ -103,6 +136,10 @@ void set_aspect(float aspect, Hud hud) {
     hud::set_play_source(in_race);
 }
 
+void set_draw_distance(unsigned multiplier) {
+    g_distance.store(std::clamp(multiplier, 1u, 16u), std::memory_order_relaxed);
+}
+
 float shown_aspect() { return kOriginal * g_shown.load(std::memory_order_relaxed); }
 
 bool in_race() { return rt::peek32(race_mgr()) != 0; }
@@ -112,8 +149,11 @@ float end_frame() {
     const bool race = in_race();
     const float drawn = race ? g_widening : 1.0f;
     g_shown.store(drawn, std::memory_order_relaxed);
-    if (const float wanted = g_wanted.load(std::memory_order_relaxed); wanted != g_widening) {
-        if (race) rescale_cameras(wanted / g_widening);
+    const float wanted = g_wanted.load(std::memory_order_relaxed);
+    const unsigned distance = g_distance.load(std::memory_order_relaxed);
+    if (wanted != g_widening || distance != 1 || !g_camera_distances.empty())
+        rescale_cameras(wanted / g_widening, distance);
+    if (wanted != g_widening) {
         g_widening = wanted;
         g_current.store(wanted, std::memory_order_relaxed);
     }

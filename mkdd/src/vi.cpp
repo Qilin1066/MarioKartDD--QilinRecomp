@@ -11,8 +11,10 @@
 // EuRGB60 flag (the settings' pal60) answers here.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <vector>
 #include <atomic>
 
@@ -25,6 +27,7 @@
 #include "video.hpp"
 #include "os.hpp"
 #include "threads.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace mkdd {
 namespace rt = qilin::rt;
@@ -150,6 +153,50 @@ void report() {
     d_last = now;
 }
 
+std::vector<double> thread_report_times() {
+    std::vector<double> times;
+    if (const char* option = std::getenv("MKDD_THREADS")) {
+        std::string_view text(option);
+        while (!text.empty()) {
+            const auto comma = text.find(',');
+            const auto part = text.substr(0, comma);
+            const auto parsed = rt::parse_finite_real(part);
+            if (parsed && *parsed >= 0 && *parsed <= double(UINT32_MAX) / 60.0)
+                times.push_back(*parsed);
+            else
+                rt::log("MKDD_THREADS: ignoring invalid time [%s]", std::string(part).c_str());
+            if (comma == text.npos) break;
+            text.remove_prefix(comma + 1);
+        }
+    }
+    std::ranges::sort(times);
+    times.erase(std::unique(times.begin(), times.end()), times.end());
+    return times;
+}
+
+void log_guest_words() {
+    const char* option = std::getenv("MKDD_PEEK");
+    if (!option) return;
+    const std::string_view text(option);
+    const auto colon = text.find(':');
+    const auto address = rt::parse_integer<uint32_t>(text.substr(0, colon), 16);
+    const auto words = colon == text.npos ? std::nullopt : rt::parse_integer<uint32_t>(text.substr(colon + 1), 16);
+    constexpr uint32_t first = 0x80000000u, end = 0x81800000u;
+    if (!address || !words || *address < first || *address > end - 4) {
+        rt::log("MKDD_PEEK: expected a guest RAM address and a word count in hexadecimal");
+        return;
+    }
+    const uint32_t count = std::min(*words, (end - *address) / 4);
+    for (uint32_t i = 0; i < count;) {
+        char line[46];
+        auto size = std::snprintf(line, sizeof line, "%08X:", *address + 4 * i);
+        const uint32_t last = std::min(i + 4, count);
+        for (; i < last; ++i)
+            size += std::snprintf(line + size, sizeof line - size, " %08X", rt::peek32(*address + 4 * i));
+        rt::log("%s", line);
+    }
+}
+
 // Post the retrace once the host clock reaches it. One at a time: after a
 // stall of more than a frame the schedule starts again from now instead of
 // posting the missed ones back to back, which would run several game frames
@@ -186,15 +233,7 @@ void poll_retrace() {
             g_retrace_pending = false;
             park_if_requested();  // the settings menu's pause: here, between frames
             ++g_retraces;
-            static const std::vector<double> threads_at = [] {  // MKDD_THREADS (threads.hpp): one time, or several with commas
-                std::vector<double> times;
-                for (const char* e = std::getenv("MKDD_THREADS"); e && *e;) {
-                    char* end = nullptr;
-                    times.push_back(std::strtod(e, &end));
-                    e = *end == ',' ? end + 1 : "";
-                }
-                return times;
-            }();
+            static const std::vector<double> threads_at = thread_report_times();
             // The watchdog's report of a game that stands still (request_stuck_report): what each
             // guest thread waits on, and the drive, from here, where the guest's state can be read.
             if (g_stuck_report.exchange(false, std::memory_order_acq_rel)) {
@@ -205,20 +244,23 @@ void poll_retrace() {
             static size_t threads_said = 0;
             if (threads_said < threads_at.size() && g_frames >= threads_at[threads_said] * 60) {
                 ++threads_said;
-                rt::log("guest threads at %.0f s of game time:", double(g_frames) / 60.0);
+                rt::log("guest threads at %.3f s of game time:", double(g_frames) / 60.0);
                 log_threads();
-                // MKDD_PEEK=<address>:<words> (hex): that much guest memory with it.
-                unsigned at = 0, words = 0;
-                if (const char* e = std::getenv("MKDD_PEEK"); e && std::sscanf(e, "%x:%x", &at, &words) == 2 && at >= 0x80000000u && at < 0x81800000u)
-                    for (unsigned i = 0; i < words && at + 4 * i < 0x81800000u - 16; i += 4)
-                        rt::log("%08X: %08X %08X %08X %08X", at + 4 * i, rt::peek32(at + 4 * i), rt::peek32(at + 4 * i + 4), rt::peek32(at + 4 * i + 8),
-                                rt::peek32(at + 4 * i + 12));
+                log_guest_words();
             }
             if (g_retraces % 300 == 0) report();
             if (g_pre_cb) guest_callback(c, g_pre_cb, g_retraces, 0);
             if (g_flush_pending) {
-                if (g_flushed.tv != g_shown.tv) set_pal50(g_flushed.tv == 1);  // the field rate changes with the mode shown
+                const bool was_pal50 = vi_pal50();
                 g_shown = g_flushed, g_flush_pending = false;
+                const bool pal50 = vi_pal50();
+                if (pal50 != was_pal50) {
+                    set_pal50(pal50);
+                    // The field beginning at the flush uses the new period.
+                    g_next_retrace = time_base() + g_period.load(std::memory_order_relaxed);
+                    g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
+                    note_deadline(g_next_retrace);
+                }
             }
             show_frame(g_shown.black ? 0 : g_shown.fb, g_shown.width, g_shown.height);
             if (g_post_cb) guest_callback(c, g_post_cb, g_retraces, 0);
@@ -229,7 +271,9 @@ void poll_retrace() {
 
 void VIInit(Cpu&) {
     if (g_next_retrace) return;
+    set_pal50(vi_pal50());
     g_next_retrace = time_base() + g_period.load(std::memory_order_relaxed);
+    g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
     add_timer_source(poll_retrace, [] { return g_next_retrace; }, true);  // it paces the frames
 }
 
@@ -256,14 +300,14 @@ void VIWaitForRetrace(Cpu& c) {
 // frame buffer's width at +4 and height at +8. An NTSC console takes format 0;
 // a PAL one 1 (PAL, 50 Hz) and 5 (EuRGB60).
 void VIConfigure(Cpu& c) {
-    const uint32_t mode = c.r[3], tv = rt::peek32(mode), format = tv >> 2;
+    const uint32_t mode = c.r[3], tv = rt::read32(c, mode), format = tv >> 2;
     if (build::current().video == qilin::Video::Ntsc) {
         if (format != 0) rt::fatal(&c, "VIConfigure for TV format %u: this is an NTSC console (0)", format);
     } else if (format != 1 && format != 5) {
         rt::fatal(&c, "VIConfigure for TV format %u: this is a PAL console (1, or 5 for EuRGB60)", format);
     }
-    g_set.width = rt::peek16(mode + 4);
-    g_set.height = rt::peek16(mode + 8);
+    g_set.width = rt::read16(c, mode + 4);
+    g_set.height = rt::read16(c, mode + 8);
     g_set.progressive = (tv & 3) == 2;
     g_set.tv = format;
 }
@@ -296,7 +340,7 @@ void VIGetNextField(Cpu& c) { c.r[3] = (g_retraces & 1) ^ 1; }
 void VIGetCurrentLine(Cpu& c) {
     const uint64_t period = g_period.load(std::memory_order_relaxed), now = time_base();
     const uint64_t since = g_next_retrace > now ? period - std::min(period, g_next_retrace - now) : period - 1;
-    const uint64_t half_lines = g_shown.progressive ? 1050 : g_shown.tv == 1 ? 625 : 525;  // (PAL: 625 lines, 312.5 a field)
+    const uint64_t half_lines = g_shown.progressive ? 1050 : vi_pal50() ? 625 : 525;  // (PAL: 625 lines, 312.5 a field)
     c.r[3] = static_cast<uint32_t>(since * half_lines / period / 2);
 }
 // VI_NTSC 0, VI_PAL 1, VI_EURGB60 5: the mode last configured, else the console's own.
@@ -371,21 +415,27 @@ std::span<const rt::Provided> vi_replacements() {
 }
 
 uint32_t frame_count() { return g_frames_seen.load(std::memory_order_relaxed); }
+bool vi_pal50() { return g_shown.width ? g_shown.tv == 1 : build::current().video == qilin::Video::Pal; }
 void request_stuck_report() { g_stuck_report.store(true, std::memory_order_release); }
 
 namespace {
-std::atomic<double> g_base_period{double(kRetraceTicks)};  // the rate's period, before set_retrace_speed
-std::atomic<double> g_speed{1.0};
-std::atomic<bool> g_pal50{false};  // a PAL console showing PAL (50 Hz): its own rate, whatever the display's
-void apply_period() {
-    const double base = g_pal50.load(std::memory_order_relaxed) ? double(kTimerHz) / 50.0 : g_base_period.load(std::memory_order_relaxed);
-    g_period.store(uint64_t(base / g_speed.load(std::memory_order_relaxed) + 0.5), std::memory_order_relaxed);
+std::mutex g_period_lock;  // the UI's rate and the guest's mode change independently
+double g_base_period = double(kRetraceTicks);
+double g_speed = 1.0;
+std::atomic<bool> g_pal50{false};  // a PAL console showing PAL (50 Hz) follows its own rate
+void apply_period() {  // with g_period_lock held
+    const double base = g_pal50.load(std::memory_order_relaxed) ? double(kTimerHz) / 50.0 : g_base_period;
+    const auto rounded = static_cast<uint64_t>(base / g_speed + 0.5);
+    g_period.store(rounded ? rounded : kRetraceTicks, std::memory_order_relaxed);
 }
 }  // namespace
 
+double vi_field_hz() { return g_pal50.load(std::memory_order_relaxed) ? 50.0 : 60000.0 / 1001.0; }
+
 void set_retrace_rate(uint32_t num, uint32_t den) {
     if (num == 0 || den == 0) num = 60000, den = 1001;  // the console's own
-    g_base_period.store(double(kTimerHz) * double(den) / double(num), std::memory_order_relaxed);
+    const std::lock_guard lock(g_period_lock);
+    g_base_period = double(kTimerHz) * double(den) / double(num);
     apply_period();
 }
 uint64_t next_retrace_ns() {
@@ -393,12 +443,17 @@ uint64_t next_retrace_ns() {
     return t ? steady_ns_at(t) : 0;
 }
 void set_pal50(bool on) {
-    if (g_pal50.exchange(on, std::memory_order_relaxed) == on) return;
+    {
+        const std::lock_guard lock(g_period_lock);
+        if (g_pal50.load(std::memory_order_relaxed) == on) return;
+        g_pal50.store(on, std::memory_order_relaxed);
+        apply_period();
+    }
     rt::log("VI: %s", on ? "PAL, 50 fields a second" : "60 fields a second (59.94)");
-    apply_period();
 }
 void set_retrace_speed(double speed) {
-    g_speed.store(std::clamp(speed, 0.99, 1.01), std::memory_order_relaxed);
+    const std::lock_guard lock(g_period_lock);
+    g_speed = std::isfinite(speed) ? std::clamp(speed, 0.99, 1.01) : 1.0;
     apply_period();
 }
 

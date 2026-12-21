@@ -44,29 +44,49 @@ import collections
 SECTIONS = (".rodata", ".data", ".bss", ".sdata", ".sbss", ".sdata2", ".sbss2")
 PSEUDO = {"...rodata.0": ".rodata", "...data.0": ".data", "...bss.0": ".bss"}
 SLACK = 28  # alignment padding may push a symbol up a little
+INDEXED_GPR_LOADS = {20, 23, 55, 87, 119, 279, 311, 343, 375, 534, 790}
+INDEXED_STORES = {150, 151, 183, 215, 247, 407, 439, 662, 918}
+INDEXED_FP_ACCESS = {535, 567, 599, 631, 663, 695, 727, 759}
+INDEXED_UPDATES = {55, 119, 183, 247, 311, 375, 439, 567, 631, 695, 759}
+INDEXED_ACCESS = INDEXED_GPR_LOADS | INDEXED_STORES | INDEXED_FP_ACCESS
 
 
 def retail_sections(dol):
     """{name: (start, end)} from __init_data's tables, which follow the code of .init."""
-    lo = min(a for a, _, _, t, _ in dol.sections if t)
-    hi = lo + next(s for a, s, _, t, _ in dol.sections if a == lo)
-    table = next(a for a in range(lo, hi, 4) if dol.u32(a) == lo and dol.u32(a + 4) == lo)
     names = [".init", "extab", "extabindex", ".text", ".ctors", ".dtors", ".BINARY", ".rodata", ".data",
              ".sdata", ".sdata2"]
-    out = {}
-    a = table
-    for name in names:
-        start, size = dol.u32(a + 4), dol.u32(a + 8)
-        out[name] = (start, start + size)
-        a += 12
-    if dol.u32(a + 8) != 0:
-        raise SystemExit("unexpected _rom_copy_info: not eleven sections")
-    a += 12
-    for name in (".bss", ".sbss", ".sbss2"):
-        start, size = dol.u32(a), dol.u32(a + 4)
-        out[name] = (start, start + size)
-        a += 8
-    return out
+    first = min(((a, size) for a, size, _, is_text, _ in dol.sections if is_text), default=None)
+    if first is None:
+        raise ValueError("the DOL has no text section containing the ROM copy table")
+    lo, size = first
+    hi = lo + size
+    problem = "the ROM copy table was not found in .init"
+    for table in range(lo, hi, 4):
+        if dol.u32(table) != lo or dol.u32(table + 4) != lo:
+            continue
+        terminator = table + 12 * len(names)
+        if terminator + 12 + 8 * 3 > hi:
+            problem = "the ROM copy and BSS tables extend outside .init"
+            break
+        if dol.u32(terminator + 8) != 0:
+            problem = "the ROM copy table has no terminator after eleven sections"
+            continue
+        copies = [tuple(dol.u32(at + offset) for offset in (0, 4, 8)) for at in range(table, terminator, 12)]
+        if any(None in entry for entry in copies) or not copies[0][2] or any(
+                (start + length > 1 << 32)
+                or (length and not any(section <= source and source + length <= section + size
+                                       for section, size, _, _, _ in dol.sections))
+                for source, start, length in copies):
+            problem = "the ROM copy table does not describe mapped DOL sections"
+            continue
+        cleared = [(dol.u32(at), dol.u32(at + 4)) for at in range(terminator + 12, terminator + 36, 8)]
+        if any(start is None or length is None or start + length > 1 << 32 for start, length in cleared):
+            problem = "the BSS table extends outside the address space"
+            continue
+        ranges = [entry[1:] for entry in copies] + cleared
+        return {name: (start, start + length)
+                for name, (start, length) in zip([*names, ".bss", ".sbss", ".sbss2"], ranges)}
+    raise ValueError(problem)
 
 
 def data_references(port, r2, r13):
@@ -74,41 +94,65 @@ def data_references(port, r2, r13):
     dol = port.dol
     text = [(a, a + s) for a, s, _, t, _ in dol.sections if t]
     out = []
+    updates_base = {33, 35, 37, 39, 41, 43, 45, 49, 51, 53, 55}
     for start, end, _ in port.R:
         refs = set()
-        high = {}   # register -> lis value
-        full = {}   # register -> built address
+        values = {2: r2, 13: r13}
         for a in range(start, end, 4):
-            w = dol.u32(a) or 0
+            w = dol.u32(a)
+            if w is None:
+                raise ValueError(f"function at {start:08X} extends outside the DOL at {a:08X}")
             op, rd, ra, imm = w >> 26, (w >> 21) & 31, (w >> 16) & 31, w & 0xFFFF
+            xo = (w >> 1) & 0x3FF
             simm = imm - 0x10000 if imm & 0x8000 else imm
-            if op == 15 and ra == 0:
-                high[rd] = imm << 16
-                full.pop(rd, None)
+            if op == 15:
+                base = values.get(ra) if ra else 0
+                if base is None:
+                    values.pop(rd, None)
+                else:
+                    values[rd] = (base + (simm << 16)) & 0xFFFFFFFF
                 continue
             if op == 14 or 32 <= op <= 55:  # addi, loads and stores
-                v = None
-                if ra in (2, 13):
-                    v = ((r2 if ra == 2 else r13) + simm) & 0xFFFFFFFF
-                elif ra in full:
-                    v = (full[ra] + simm) & 0xFFFFFFFF
-                elif ra in high and ra != 0:
-                    v = (high[ra] + simm) & 0xFFFFFFFF
-                if v is not None:
-                    refs.add(v)
-                    if op == 14:  # the register now holds the address
-                        high.pop(rd, None)
-                        full[rd] = v
-                        continue
-            elif op == 24 and rd in high:  # ori rA,rS,imm
-                v = high[rd] | imm
+                base = values.get(ra) if ra else None
+                address = (base + simm) & 0xFFFFFFFF if base is not None else None
+                if address is not None:
+                    refs.add(address)
+                destination = rd if op == 14 else ra if op in updates_base else None
+                if destination is not None:
+                    if op == 14 and ra == 0:
+                        values[destination] = simm & 0xFFFFFFFF
+                    elif address is not None:
+                        values[destination] = address
+                    else:
+                        values.pop(destination, None)
+                if op == 14:
+                    continue
+            elif op in (24, 25) and rd in values:  # ori / oris rA,rS,imm
+                v = values[rd] | (imm << 16 if op == 25 else imm)
                 refs.add(v)
-                full[ra] = v
+                values[ra] = v
                 continue
-            elif op == 18 and w & 1:  # a call: the volatile registers are gone
+            elif op == 31 and xo in INDEXED_ACCESS:
+                base = values.get(ra) if ra else 0
+                index = values.get((w >> 11) & 31)
+                address = (base + index) & 0xFFFFFFFF if base is not None and index is not None else None
+                if address is not None:
+                    refs.add(address)
+                if xo in INDEXED_GPR_LOADS:
+                    values.pop(rd, None)
+                if xo in INDEXED_UPDATES:
+                    if address is None:
+                        values.pop(ra, None)
+                    else:
+                        values[ra] = address
+                continue
+            elif op == 31 and xo == 444 and rd == ((w >> 11) & 31) and rd in values:
+                values[ra] = values[rd]  # or rA,rS,rS (mr)
+                continue
+            elif w & 1 and (op in (16, 18) or op == 19 and ((w >> 1) & 1023) in (16, 528)):
+                # Calls can replace the volatile registers, including indirect calls.
                 for r in (0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
-                    high.pop(r, None)
-                    full.pop(r, None)
+                    values.pop(r, None)
                 continue
             # anything else that writes a general register ends what we knew of it
             if op in (7, 8, 12, 13, 14, 15, 32, 33, 34, 35, 40, 41, 42, 43):
@@ -120,13 +164,11 @@ def data_references(port, r2, r13):
                                                      26, 922, 954) else rd
             elif op == 46:  # lmw
                 for r in range(rd, 32):
-                    high.pop(r, None)
-                    full.pop(r, None)
+                    values.pop(r, None)
                 continue
             else:
                 continue
-            high.pop(written, None)
-            full.pop(written, None)
+            values.pop(written, None)
         out.append({v for v in refs if not any(lo <= v < hi for lo, hi in text)})
     return out
 
@@ -153,7 +195,11 @@ class Data:
         """The function a data symbol hangs under in the tree (through section pseudo-entries only)."""
         kind = self.port.map.kind
         p = self.up.get(key)
+        visited = set()
         while p is not None and kind.get(p, ("", ""))[0] in ("notype", "section"):
+            if p in visited:
+                return None
+            visited.add(p)
             p = self.up.get(p)
         if p is not None and kind.get(p, ("", ""))[0] == "func":
             return self.findex.get(p)
@@ -169,7 +215,7 @@ class Data:
             if section not in port.map.sections or section not in self.sections:
                 continue
             lo, hi = self.sections[section]
-            symbols = port.map.sections[section]
+            symbols = sorted(port.map.sections[section], key=lambda sym: sym.addr)
             starts = [s.addr for s in symbols]
             for base, size, lib, obj in port.map.objects.get(section, []):
                 a, b = bisect.bisect_left(starts, base), bisect.bisect_left(starts, base + size)
@@ -210,7 +256,7 @@ class Data:
                     else:
                         s, c = shift[before if before is not None else after], "C"
                     r = address + s
-                    if not lo <= r < hi or (sym.name.startswith("__vt__") and not self.vtable(r, sym.size)):
+                    if not lo <= r < hi or r + sym.size > hi or (sym.name.startswith("__vt__") and not self.vtable(r, sym.size)):
                         continue
                     placed.append((r, sym.size, sym, c))
                     f = cands[k][0]
@@ -243,7 +289,7 @@ class Data:
         return out
 
     def plausible(self, sym, address, lo, hi):
-        if not lo <= address < hi:
+        if not lo <= address < hi or address + sym.size > hi:
             return False
         if sym.name.startswith("__vt__"):
             return self.vtable(address, sym.size)
@@ -251,8 +297,10 @@ class Data:
 
     def vtable(self, address, size):
         """Two header words (RTTI pointer or zero, zero), then function pointers or zero."""
+        if address % 4 or size % 4:
+            return False
         port = self.port
-        words = [port.dol.u32(address + o) for o in range(0, size - size % 4, 4)]
+        words = [port.dol.u32(address + o) for o in range(0, size, 4)]
         if len(words) < 3 or None in words:
             return False
-        return any(words[2:]) and all(w == 0 or w in port.rindex for w in words[2:])
+        return words[1] == 0 and any(words[2:]) and all(w == 0 or w in port.rindex for w in words[2:])

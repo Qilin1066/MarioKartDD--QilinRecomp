@@ -41,7 +41,7 @@ jobs:
       - name: Check for tracked local data and build files
         shell: bash
         run: |
-          unexpected="$(git ls-files --cached --ignored --exclude-standard)"
+          unexpected="$(git -c core.ignorecase=true ls-files --cached --ignored --exclude-per-directory=.gitignore)"
           if [ -n "$unexpected" ]; then
             printf 'Ignored files are tracked:\n%s\n' "$unexpected"
             exit 1

@@ -9,6 +9,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <winhttp.h>
 
@@ -87,7 +88,10 @@ std::string environment(const char* name) {
 
 fs::path user_data_base() {
     const std::string base = environment("LOCALAPPDATA");
-    return base.empty() ? fs::path() : from_utf8(base);
+    if (!base.empty()) return from_utf8(base);
+    // The runtime uses the same profile fallback when started with a reduced environment.
+    const std::string profile = environment("USERPROFILE");
+    return profile.empty() ? fs::path() : from_utf8(profile) / L"AppData" / L"Local";
 }
 
 fs::path system_fonts_folder() {
@@ -164,12 +168,27 @@ std::uint64_t available_memory() {
 }
 
 std::expected<void, std::string> open_with_system(const fs::path& path) {
+    const auto native = long_path(path);
     std::error_code ec;
-    if (!fs::exists(path, ec)) return std::unexpected("there is no " + show(path) + " yet");
-    // ShellExecute's own result: above 32 is success, anything else an error code.
-    const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-    if (result > 32) return {};
-    return std::unexpected("Windows can't open " + show(path) + ": " + system_message(result == SE_ERR_NOASSOC ? ERROR_NO_ASSOCIATION : static_cast<unsigned long>(result)));
+    const auto status = fs::status(native, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory)
+        return std::unexpected("Windows can't check " + show(path) + ": " + ec.message());
+    if (!fs::exists(status)) return std::unexpected("there is no " + show(path) + " yet");
+
+    // Leave errors in the launcher and use the shell's full Win32 error code.
+    const auto target = plain_path(native);
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = L"open";
+    info.lpFile = target.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool opened = ShellExecuteExW(&info) != FALSE;
+    const DWORD error = opened ? ERROR_SUCCESS : GetLastError();
+    if (SUCCEEDED(com)) CoUninitialize();
+    if (opened) return {};
+    return std::unexpected("Windows can't open " + show(path) + ": " + system_message(error));
 }
 
 namespace {
@@ -262,7 +281,34 @@ fs::path system_tool(const wchar_t* name) {
     return fs::path(std::wstring(dir, n < MAX_PATH ? n : 0)) / name;
 }
 
+std::optional<fs::path> arcade_script(const Kit& kit) {
+    if (kit.game != "mkdd") return std::nullopt;
+    const fs::path arcade = kit.kit / "arcade";
+    const fs::path script = arcade / "tools" / "play-arcade.ps1";
+    std::error_code ec;
+    if (!fs::is_regular_file(long_path(arcade / "Play Mario Kart Arcade GP.bat"), ec) ||
+        !fs::is_regular_file(long_path(script), ec)) return std::nullopt;
+    return script;
+}
+
 }  // namespace
+
+bool has_arcade_companion(const Kit& kit) { return arcade_script(kit).has_value(); }
+
+std::expected<void, std::string> open_arcade_companion(const Kit& kit) {
+    const auto script = arcade_script(kit);
+    if (!script) return std::unexpected("the Arcade GP companion is missing files. Extract the full download and try again");
+    const fs::path powershell = system_tool(L"WindowsPowerShell\\v1.0\\powershell.exe");
+    std::error_code ec;
+    if (!fs::is_regular_file(powershell, ec)) return std::unexpected("Windows PowerShell wasn't found");
+    // A new console is needed for the menu. Start PowerShell directly so a
+    // percent sign in the package path is never expanded by cmd.exe.
+    const std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File " + quote_argument(script->wstring());
+    const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", powershell.c_str(), args.c_str(),
+                                                                kit.top.c_str(), SW_SHOWNORMAL));
+    if (result > 32) return {};
+    return std::unexpected(system_message(static_cast<unsigned long>(result)));
+}
 
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
     std::string body;

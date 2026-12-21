@@ -55,7 +55,8 @@ void cpu_copy_submitted(uint32_t dest, uint64_t ticket, const uint8_t* rgba, uin
 // The renderer: the GPU has passed `ticket`: those copies go to guest memory now.
 void cpu_copies_reached(uint64_t ticket);
 // How a waiting thread waits for the GPU to pass a ticket (the renderer's timeline
-// semaphore; true if it did within the time); null: no renderer.
+// semaphore; true if it did within the time). Passing null cancels pending reads
+// and waits for any active callback before the caller destroys its context.
 using TicketWait = bool (*)(void* context, uint64_t ticket, uint64_t timeout_ns);
 void set_ticket_wait(TicketWait wait, void* context);
 // The renderer: it took a frame to draw (a step on its way to the copies a game's thread waits for).

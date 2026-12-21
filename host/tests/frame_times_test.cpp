@@ -39,6 +39,14 @@ int main() {
               "an invalid picture aspect falls back to the source dimensions");
         check(picture_size_fits(640, 480, 4096) && !picture_size_fits(0, 480, 4096) &&
               !picture_size_fits(4097, 480, 4096), "uploads must fit the device and have pixels in both dimensions");
+        check(near(vblank_target_slack(1e9 / 60, 0), 3e6) &&
+                  near(vblank_target_slack(1e9 / 60, 1e6), 5e6),
+              "60 Hz vblank steering keeps its minimum and grows the lead with jitter");
+        check(near(vblank_target_slack(1e9 / 180, 0), 0.5e9 / 180) &&
+                  near(vblank_target_slack(1e9 / 480, 0), 0.5e9 / 480),
+              "high-refresh vblank steering never targets outside half a refresh, even with low jitter");
+        check(near(vblank_target_slack(1e9 / 240, 2e6), 0.5e9 / 240),
+              "a jittery high-refresh display still caps the target at half a refresh");
         check(next_vblank(100, 400, 100) == 200, "a future vblank reference cannot return the current boundary");
         check(next_vblank(101, 400, 100) == 200 && next_vblank(99, 400, 100) == 100,
               "a future reference preserves the refresh phase on either side of a boundary");

@@ -20,6 +20,8 @@ jobs:
   android:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      source_commit: ${{ steps.source.outputs.commit }}
     env:
       NDK_VERSION: 29.0.14206865
     steps:
@@ -27,7 +29,11 @@ jobs:
         with:
           ref: ${{ github.event.inputs.source_ref || github.sha }}
       - name: Report source revision
-        run: echo "SOURCE_COMMIT=$(git rev-parse HEAD)"
+        id: source
+        run: |
+          commit=$(git rev-parse --verify HEAD)
+          echo "SOURCE_COMMIT=$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -68,7 +74,7 @@ jobs:
           project_licenses "$PWD/android-licenses"
           cp "$ANDROID_HOME/ndk/$NDK_VERSION/NOTICE.toolchain" android-licenses/libc++-NOTICE.txt
           curl -fL https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o android-licenses/Gradle-LICENSE.txt
-          python3 tools/player-kit/package-android.py build-android --sdl build-android/_deps/sdl3-src \
+          python3 tools/player-kit/package-android.py build-android \
             --licenses android-licenses --output "$asset"
           python3 tools/tests/android_kit_test.py "$asset" \
             --readelf "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
@@ -97,7 +103,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.source_ref || github.sha }}
+          ref: ${{ needs.android.outputs.source_commit }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -129,8 +135,14 @@ jobs:
         run: |
           $version = ((Select-String '^project\(MarioKartDDQilinRecomp VERSION ([0-9.]+)' CMakeLists.txt).Matches.Groups[1].Value)
           $asset = "MarioKartDD--QilinRecomp-$version-android-setup-windows-x64.zip"
-          $kit = (Get-ChildItem android-runtime -Filter '*-android-arm64.zip').FullName
-          python tools/player-kit/package-android-windows.py "$kit" --tools build-desktop/Release --builder 'Set up Double Dash for Android.exe' --output "$asset"
+          $kits = @(Get-ChildItem -LiteralPath android-runtime -Filter '*-android-arm64.zip' -File)
+          $expectedKit = "MarioKartDD--QilinRecomp-$version-android-arm64.zip"
+          if ($kits.Count -ne 1 -or $kits[0].Name -cne $expectedKit) { throw "Expected one Android runtime archive named $expectedKit." }
+          $reported = @(& ./build-desktop/Release/qilin.exe --version)
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($reported.Count -ne 1 -or $reported[0] -cne "qilin $version") { throw "The built qilin does not report version $version." }
+          Set-Content -LiteralPath build-desktop/Release/VERSION -Value $version -Encoding ascii
+          python tools/player-kit/package-android-windows.py $kits[0].FullName --tools build-desktop/Release --builder 'Set up Double Dash for Android.exe' --output "$asset"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "WINDOWS_ASSET=$asset" >> $env:GITHUB_ENV
       - uses: actions/upload-artifact@v4

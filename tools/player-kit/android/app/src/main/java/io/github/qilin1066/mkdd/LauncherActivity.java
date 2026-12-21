@@ -29,13 +29,14 @@ public final class LauncherActivity extends Activity {
     // progress and result go to whichever screen is shown then (main thread only).
     private static boolean busy;
     private static String busyStatus = "";
-    private static String[] pendingMessage;  // {title, text}: a result that came while no screen was shown
+    private static final LauncherPresentation presentation = new LauncherPresentation();
     private static LauncherActivity current;
+    private boolean resumed;
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static void progress(String text) {
         main.post(() -> {
             busyStatus = text;
-            if (current != null && busy) current.status.setText(text);
+            if (current != null && current.foreground() && busy) current.status.setText(text);
             if (busy) WorkService.progress(text);
         });
     }
@@ -44,12 +45,8 @@ public final class LauncherActivity extends Activity {
             busy = false;
             busyStatus = "";
             WorkService.stop();
-            if (current == null) {
-                if (title != null) pendingMessage = new String[] {title, text};
-                return;
-            }
-            current.update();
-            if (title != null) current.message(title, text);
+            presentation.remember(title, text);
+            if (current != null) current.refreshPresentation();
         });
     }
     // A copy, build or self-test starting (main thread, from the screen the player is using): it
@@ -115,7 +112,9 @@ public final class LauncherActivity extends Activity {
         });
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
-            if (DeviceBuild.ready(this)) startActivity(gameIntent());
+            if (!foreground() || busy || !presentation.canLaunch()) return;
+            if (!hasVulkan13() || !discFile(this).isFile()) { update(); return; }
+            if (DeviceBuild.ready(this)) launchGame();
             else buildGame();
         });
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
@@ -147,9 +146,12 @@ public final class LauncherActivity extends Activity {
         update();
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
-        if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
+        if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) {
+            String run = getIntent().getStringExtra("qilin.selftest.run");
+            selfTest(run != null && run.matches("[0-9-]{1,64}") ? " " + run : "");
+        }
     }
-    private void selfTest() {
+    private void selfTest(String runMarker) {
         if (busy) return;
         start("Self-test…", true);
         Context app = getApplicationContext();
@@ -157,9 +159,9 @@ public final class LauncherActivity extends Activity {
             String result;
             try {
                 DeviceBuild.selfTest(app, LauncherActivity::progress);
-                result = "SELFTEST OK\n";
+                result = "SELFTEST OK" + runMarker + "\n";
             } catch (Exception e) {
-                result = "SELFTEST FAILED: " + e + "\n";
+                result = "SELFTEST FAILED" + runMarker + ": " + e + "\n";
             }
             try {
                 java.nio.file.Files.write(DeviceBuild.log(app).toPath(), result.getBytes(java.nio.charset.StandardCharsets.UTF_8),
@@ -183,7 +185,7 @@ public final class LauncherActivity extends Activity {
             : ready ? "Ready to play" : imported ? "Ready to build your game" : "Choose your game to get started");
         choose.setText(discFile(this).isFile() ? "Change game image" : "Choose game image");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
-        play.setEnabled(supported && imported);
+        play.setEnabled(supported && imported && presentation.canLaunch());
     }
     private void buildGame() {
         if (busy) return;
@@ -208,24 +210,39 @@ public final class LauncherActivity extends Activity {
         return new Intent(this, GameActivity.class)
             .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", true));
     }
+    private boolean foreground() {
+        return resumed && current == this && !isFinishing() && !isDestroyed();
+    }
+    private void launchGame() {
+        if (!presentation.beginLaunch(foreground())) return;
+        play.setEnabled(false);
+        startActivity(gameIntent());
+    }
     // The game's reset (or a save restore) ends the game's process after writing this file
     // (mkdd/src/restart.cpp): the game is opened again rather than leaving the player here.
     static File restartMarker(Context c) { return new File(c.getFilesDir(), "restart-game"); }
     @Override protected void onResume() {
         super.onResume();
         current = this;
-        File restart = restartMarker(this);
-        if (restart.isFile() && restart.delete() && !busy && hasVulkan13() && discFile(this).isFile() && DeviceBuild.ready(this)) {
+        resumed = true;
+        presentation.resume();
+        refreshPresentation();
+    }
+    private void refreshPresentation() {
+        if (!foreground()) return;
+        if (presentation.takeRestart(restartMarker(this), true, busy,
+                () -> hasVulkan13() && discFile(this).isFile() && DeviceBuild.ready(this))) {
             AppLog.event(this, "the game reset itself: opening it again");
-            startActivity(gameIntent());
+            launchGame();
             return;
         }
         update();
-        if (pendingMessage != null) {
-            String[] shown = pendingMessage;
-            pendingMessage = null;
-            message(shown[0], shown[1]);
-        }
+        LauncherPresentation.Message shown = presentation.takeMessage(true);
+        if (shown != null) message(shown.title, shown.text);
+    }
+    @Override protected void onPause() {
+        resumed = false;
+        super.onPause();
     }
     @Override protected void onDestroy() {
         if (current == this) current = null;

@@ -1,6 +1,9 @@
 // PNG files of RGBA8 pictures (image.hpp).
 #include "qilin/host/image.hpp"
 #include "qilin/host/capture.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "storage_path.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -16,18 +19,35 @@ namespace qilin::host {
 
 namespace {
 
-// SDL takes UTF-8 names (on Windows too: it widens them itself).
-std::string utf8(const std::filesystem::path& p) {
-    const std::u8string s = p.u8string();
-    return std::string(reinterpret_cast<const char*>(s.data()), s.size());
-}
-
 constexpr uint32_t kLargest = 16384;
 
+// Keep the native filename when opening the stream, including Windows names
+// that cannot be represented in UTF-8.
+Sint64 SDLCALL seek_png(void* context, Sint64 offset, SDL_IOWhence whence) {
+    auto* file = static_cast<std::FILE*>(context);
+    const int origin = whence == SDL_IO_SEEK_SET ? SEEK_SET : whence == SDL_IO_SEEK_CUR ? SEEK_CUR : SEEK_END;
+    if (!rt::seek_file(file, offset, origin)) {
+        SDL_SetError("Could not seek in PNG file");
+        return -1;
+    }
+    return rt::tell_file(file);
+}
 
-}  // namespace
+size_t SDLCALL read_png(void* context, void* data, size_t size, SDL_IOStatus* status) {
+    auto* file = static_cast<std::FILE*>(context);
+    const size_t read = std::fread(data, 1, size, file);
+    if (read != size) {
+        if (std::ferror(file)) {
+            *status = SDL_IO_STATUS_ERROR;
+            SDL_SetError("Could not read PNG data");
+        } else {
+            *status = SDL_IO_STATUS_EOF;
+        }
+    }
+    return read;
+}
 
-static size_t SDLCALL write_staged_png(void* context, const void* data, size_t size, SDL_IOStatus* status) {
+size_t SDLCALL write_staged_png(void* context, const void* data, size_t size, SDL_IOStatus* status) {
     const auto written = std::fwrite(data, 1, size, static_cast<std::FILE*>(context));
     if (written != size) {
         *status = SDL_IO_STATUS_ERROR;
@@ -36,7 +56,8 @@ static size_t SDLCALL write_staged_png(void* context, const void* data, size_t s
     return written;
 }
 
-static bool save_png_impl(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint8_t* rgba, std::string& error, bool create) {
+bool save_png_impl(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint8_t* rgba, std::string& error, bool create) {
+    if (!rt::valid_file_path(file)) return error = "Invalid PNG destination path", false;
     if (width == 0 || height == 0 || width > kLargest || height > kLargest) return error = "an empty or too large picture", false;
     if (!rgba) return error = "missing picture pixels", false;
     const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> s(SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_RGBA32,
@@ -53,38 +74,50 @@ static bool save_png_impl(const std::filesystem::path& file, uint32_t width, uin
         return encoded;
     };
     const bool ok = create ? write_new_capture(file, encode) : replace_capture(file, encode);
-    if (!ok && error.empty()) error = "Could not publish PNG: " + utf8(file);
+    if (!ok && error.empty()) error = "Could not publish PNG: " + utf8_path(file);
     return ok;
 }
+
+}  // namespace
 
 bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint8_t* rgba, std::string& error) {
     return save_png_impl(file, width, height, rgba, error, false);
 }
 
 NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint8_t* rgba, std::string& error) {
+    if (!rt::valid_file_path(file)) return error = "Invalid PNG destination path", NewPng::failed;
+    const auto path = detail::storage_path(file);
     const auto existing = [&]() -> std::optional<NewPng> {
         std::error_code ec;
-        const auto status = std::filesystem::symlink_status(file, ec);
+        const auto status = std::filesystem::symlink_status(path, ec);
         if (status.type() == std::filesystem::file_type::not_found) return std::nullopt;
         if (std::filesystem::is_regular_file(status) ||
-            (std::filesystem::is_symlink(status) && std::filesystem::is_regular_file(file, ec))) {
+            (std::filesystem::is_symlink(status) && std::filesystem::is_regular_file(path, ec))) {
             error.clear();
             return NewPng::kept;
         }
-        error = "PNG destination is not a regular file: " + utf8(file);
+        error = "PNG destination is not a regular file: " + utf8_path(file);
         return NewPng::failed;
     };
     if (const auto result = existing()) return *result;
-    if (save_png_impl(file, width, height, rgba, error, true)) return NewPng::written;
+    if (save_png_impl(path, width, height, rgba, error, true)) return NewPng::written;
     if (const auto result = existing()) return *result;
     return NewPng::failed;
 }
 
 bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba, std::string& error) {
+    if (!rt::valid_file_path(file)) return error = "Invalid PNG source path", false;
+    const auto path = detail::storage_path(file);
     std::error_code file_error;
-    if (!std::filesystem::is_regular_file(file, file_error))
-        return error = "Cannot read PNG file: " + utf8(file), false;
-    const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_IOFromFile(utf8(file).c_str(), "rb"), SDL_CloseIO);
+    if (!std::filesystem::is_regular_file(path, file_error))
+        return error = "Cannot read PNG file: " + utf8_path(file), false;
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> input(rt::open_file(path, "rb"), std::fclose);
+    if (!input) return error = "Cannot open PNG file: " + utf8_path(file), false;
+    SDL_IOStreamInterface reader;
+    SDL_INIT_INTERFACE(&reader);
+    reader.seek = seek_png;
+    reader.read = read_png;
+    const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_OpenIO(&reader, input.get()), SDL_CloseIO);
     if (!stream) return error = SDL_GetError(), false;
     const auto size = SDL_GetIOSize(stream.get());
     if (size < 24) return error = "invalid PNG file", false;

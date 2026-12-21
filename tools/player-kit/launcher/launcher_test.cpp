@@ -74,6 +74,11 @@ void test_json() {
     }
     CHECK(json::parse("[]").has_value() && json::parse("[]")->items.empty());
     CHECK(json::parse("{}").has_value() && json::parse("{}")->members.empty());
+    const auto marked = json::parse("\xEF\xBB\xBF {\"message\":\"ready\"}");
+    CHECK(marked && marked->string_or("message", "") == "ready");
+    CHECK(!json::parse(" \xEF\xBB\xBF{}"));
+    const auto marked_error = json::parse("\xEF\xBB\xBF[1, x]");
+    CHECK(!marked_error && marked_error.error().find("byte 7") != std::string::npos);
     CHECK(json::parse("  \"text\"  ").has_value());
     // Malformed: each one an error, never a guess.
     for (const char* bad : {"", "[", "[1,]", "{\"a\" 1}", "{\"a\":1,}", "[1 2]", "tru", "nul", "\"open", "\"\\x\"", "\"\\u12\"",
@@ -136,6 +141,8 @@ void test_version() {
     CHECK(v && v->major == 0 && v->minor == 13 && v->patch == 0 && v->ahead == 0);
     CHECK(parse_version("v1.2.3") && parse_version("v1.2.3")->major == 1);
     CHECK(parse_version("0.13.0\r\n").has_value());  // as kit\VERSION is written
+    CHECK(parse_version("\xEF\xBB\xBF" "0.13.0\r\n") == parse_version("0.13.0"));
+    CHECK(!parse_version("\xEF\xBB\xBF" "0.13.0", true));
     const auto ahead = parse_version("0.13.0-5-gabc1234");
     CHECK(ahead && ahead->ahead == 5);
     CHECK(!parse_version("0.13.0-5-gabc1234", true));  // a tag is exact
@@ -203,6 +210,9 @@ void test_kit() {
     CHECK(about.at("title") == "Toy Commander");
     CHECK(about.at("exe") == "ToyCommander.exe");
     CHECK(about.at("build") == "Toy Commander (USA)");
+    const auto legacy = parse_settings("title=Wrong\r# a note\rtitle=Game\rexe=Game.exe\rbuild=Fixture");
+    CHECK(legacy.size() == 3 && legacy.at("title") == "Game" && legacy.at("exe") == "Game.exe" && legacy.at("build") == "Fixture");
+    CHECK(parse_settings("title=Game\r\nexe=Game.exe\rbuild=Fixture\nversion=1").size() == 4);
     const auto ninja = parse_settings("# Written by CMake\ncxxflags = -O2 -DNDEBUG  -I$kit/include\nlibs = $kit/lib/libx_kit.a -lm\n");
     const auto flags = split_flags(ninja.at("cxxflags"), "../kit");
     CHECK(flags.size() == 3);
@@ -273,6 +283,9 @@ void test_kit() {
     // quotes or a backslash starts the launcher it names.
     CHECK(desktop_entry_value("Toy Commander") == "Toy Commander");
     CHECK(desktop_entry_value("a\\b\nc\td\re") == "a\\\\b\\nc\\td\\re");
+    CHECK(desktop_entry_value(" leading and trailing ") == "\\sleading and trailing\\s");
+    CHECK(desktop_entry_value("/path/Game Kit  ") == "/path/Game Kit\\s\\s");
+    CHECK(desktop_entry_value("  ") == "\\s\\s");
     CHECK(desktop_exec_argument("/home/p/Play X") == "\"/home/p/Play X\"");
     CHECK(desktop_exec_argument("/home/p/100% games/Play X") == "\"/home/p/100%% games/Play X\"");
     CHECK(desktop_exec_argument("/a/$HOME `x` \"q\"") == "\"/a/\\\\$HOME \\\\`x\\\\` \\\\\"q\\\\\"\"");
@@ -486,6 +499,9 @@ void test_ios() {
             if (parse_plist(bad)) std::printf("accepted: %s\n", bad);
             CHECK(!parse_plist(bad).has_value());
         }
+        const auto quoted_tags = parse_plist(R"plist(<!DOCTYPE plist SYSTEM 'file>name'>
+<plist version="1.0" note="a>b"><string>quoted attributes</string></plist>)plist");
+        CHECK(quoted_tags && quoted_tags->is_string() && quoted_tags->string == "quoted attributes");
     }
 
     // Dates.
@@ -623,6 +639,15 @@ void test_ios() {
     CHECK(already_there(remote, "game.cue", 1234) && !already_there(remote, "game.cue", 1235));
     CHECK(already_there(remote, "track01.bin", 700000000) && !already_there(remote, "track02.bin", 1));
     CHECK(parse_remote_files("not json").empty());
+    CHECK(parse_remote_files(R"({"info":{"outcome":"failed"},"result":{"name":"partial.iso","size":14}})").empty());
+    CHECK(parse_remote_files(R"({"info":{"outcome":null},"result":{"name":"partial.iso","size":14}})").empty());
+    const auto wrapped = parse_remote_files(R"({"result":{"path":"/","size":0,"entries":[
+        {"name":"empty-file","size":0,"type":"file"},
+        {"name":"folder","size":0,"type":"directory"},
+        {"name":"linked-file","size":0,"type":"symlink"}
+    ]}})");
+    CHECK(wrapped.size() == 1 && already_there(wrapped, "empty-file", 0));
+    CHECK(!already_there(wrapped, "folder", 0) && !already_there(wrapped, "linked-file", 0));
     Install transfer_record;
     transfer_record.installed = 1;
     transfer_record.transfer_fingerprint = "saved fingerprint";
@@ -717,10 +742,10 @@ void test_ios() {
         i.short_lived = true;
         i.team = "TEAM123456";
         i.device = "AAAA1111-0000-0000-0000-000000000001";
-        i.device_name = "Player's iPad";
+        i.device_name = " Player's \"iPad\" \n team=another ";
         i.bundle_id = "io.github.qilinrecomp.toycommander.r0a1b2c3d";
         i.app = "/Users/x/Library/Application Support/qilin/toycommander/work/ios/DerivedData/Build/Products/Release-iphoneos/QilinGame.app";
-        i.disc = "/Users/x/Discs/Toy Commander (USA).cue";
+        i.disc = "/Users/x/Discs\\archived\n/Toy Commander (USA).cue ";
         i.without = "Extended Virtual Addressing and Increased Memory Limit";
         const auto back = parse_install(format_install(i));
         CHECK(back.has_value());
@@ -731,6 +756,8 @@ void test_ios() {
         CHECK(parse_install("installed=1796000000\nteam=T\n").value_or(Install{}).without.empty());
         CHECK(!parse_install("").has_value());
         CHECK(!parse_install("installed=soon\n").has_value());
+        CHECK(!parse_install("format=9\ninstalled=1\n").has_value());
+        CHECK(!parse_install("format=2\ninstalled=1\napp=\"/tmp/a\\u0000b\"\n").has_value());
     }
 }
 

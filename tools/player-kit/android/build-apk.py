@@ -5,6 +5,7 @@ import json
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,28 @@ def file_path(path):
     return Path(value)
 
 
+def desktop_executables(tools):
+    suffix = ".exe" if os.name == "nt" else ""
+    return [tools / (name + suffix) for name in ("qilin", "qilin-disc", "qilin-dsp")]
+
+
+def android_version_code(version):
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[0-9]+-g[0-9a-fA-F]+)?", version)
+    if not match:
+        return 1
+    major, minor, patch = map(int, match.groups())
+    code = major * 1_000_000 + minor * 1_000 + patch
+    if minor >= 1_000 or patch >= 1_000 or code > 2_100_000_000:
+        raise ValueError(f"Kit version {version} does not fit Android's release version code.")
+    return max(1, code)
+
+
+def update_file_digest(digest, path):
+    with file_path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+
+
 def fingerprint(kit, disc, tools):
     kit = file_path(kit)
     h = hashlib.sha256()
@@ -30,20 +53,26 @@ def fingerprint(kit, disc, tools):
         for path in sorted((kit / name).rglob("*")):
             if path.is_file():
                 h.update(path.relative_to(kit).as_posix().encode("utf-8"))
-                h.update(path.read_bytes())
+                update_file_digest(h, path)
     for name in ("VERSION", "plan.tsv", "build.gradle", "settings.gradle", "gradle.properties"):
-        h.update((kit / name).read_bytes())
+        update_file_digest(h, kit / name)
+    tool_hashes = {}
+    for executable in desktop_executables(tools):
+        tool_hash = hashlib.sha256()
+        update_file_digest(tool_hash, executable)
+        tool_hashes[executable.name] = tool_hash.hexdigest()
     stat = disc.stat()
-    return dict(schema=1, kit=h.hexdigest(), disc=str(disc), size=stat.st_size,
-                modified=stat.st_mtime_ns, tools=str(tools))
+    return dict(schema=2, kit=h.hexdigest(), disc=str(disc), size=stat.st_size,
+                modified=stat.st_mtime_ns, tools=str(tools), tool_hashes=tool_hashes)
 
 
 def generated_hash(folder):
     h = hashlib.sha256()
+    folder = file_path(folder)
     for path in sorted(folder.rglob("*")):
         if path.is_file():
             h.update(path.relative_to(folder).as_posix().encode("utf-8"))
-            h.update(path.read_bytes())
+            update_file_digest(h, path)
     return h.hexdigest()
 
 
@@ -56,7 +85,19 @@ def remove_generated(folder, work):
     shutil.rmtree(folder)
 
 
+def select_build_sdk(env, ndk):
+    from android_setup import sdk_missing
+
+    candidates = [Path(value).resolve() for variable in ("ANDROID_HOME", "ANDROID_SDK_ROOT")
+                  if (value := env.get(variable)) and Path(value).is_dir()]
+    if not candidates:
+        return None
+    return next((sdk for sdk in candidates if not sdk_missing(sdk, ndk=ndk, require_adb=False)), candidates[0])
+
+
 def main():
+    from android_setup import NDK, valid_ndk
+
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("disc", type=Path, help="your USA GM4E01 revision 0 .iso/.gcm/.ciso/.gcz/.rvz/.wia (the European GM4P01 revision 0 is taken unchecked)")
     p.add_argument("--tools", required=True, type=Path, help="kit/ from the matching desktop download")
@@ -74,14 +115,15 @@ def main():
         p.error("--jobs must be at least 1")
     if work.is_relative_to(kit):
         p.error("choose a build folder outside the downloaded kit")
-    suffix = ".exe" if os.name == "nt" else ""
-    executables = [tools / (n + suffix) for n in ("qilin", "qilin-disc", "qilin-dsp")]
+    executables = desktop_executables(tools)
     if any(not x.is_file() for x in executables):
         p.error("--tools must contain qilin, qilin-disc and qilin-dsp from the desktop kit")
     if not (tools / "VERSION").is_file() or not (kit / "VERSION").is_file():
         p.error("use the complete Android and desktop kits, including their VERSION files")
-    if (tools / "VERSION").read_text().strip() != (kit / "VERSION").read_text().strip():
+    version = (kit / "VERSION").read_text(encoding="utf-8").strip()
+    if not version or (tools / "VERSION").read_text(encoding="utf-8").strip() != version:
         p.error("the desktop and Android kits must have the same version")
+    version_code = android_version_code(version)
     # Validate the supported build before lifting or compiling anything.
     identified = subprocess.run([str(executables[0]), "identify", str(disc), "--json", "--build", "Mario Kart: Double Dash!! (USA)"],
                                 capture_output=True, text=True, encoding="utf-8")
@@ -96,19 +138,25 @@ def main():
     env = os.environ.copy()
     env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(a.jobs)
     java_home = env.get("JAVA_HOME")
-    sdk = env.get("ANDROID_HOME") or env.get("ANDROID_SDK_ROOT")
+    ndk = a.ndk.resolve() if a.ndk is not None else None
+    if ndk is not None and not valid_ndk(ndk):
+        p.error(f"--ndk must point to Android NDK {NDK} for this computer: {ndk}")
+    sdk = select_build_sdk(env, ndk)
     if not java_home or not sdk:
         raise RuntimeError("Open Set up Double Dash for Android.exe to prepare this PC, or follow the manual setup in README.txt.")
-    java = Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java")
-    if not java.is_file():
-        raise RuntimeError("Java was not found. Click Install dependencies in the desktop builder.")
+    env.update(ANDROID_HOME=str(sdk), ANDROID_SDK_ROOT=str(sdk))
+    jdk = Path(java_home).resolve() / "bin"
+    suffix = ".exe" if os.name == "nt" else ""
+    java = jdk / ("java" + suffix)
+    if not java.is_file() or not (jdk / ("javac" + suffix)).is_file():
+        raise RuntimeError("The JDK was not found. Click Install dependencies in the desktop builder.")
     identity = fingerprint(kit, disc, tools)
     marker = work / ".qilin-android-build.json"
     if work.exists() and any(work.iterdir()):
         if not a.resume or not marker.is_file():
             p.error("choose a new build folder, or use --resume with a folder created by this builder")
         if json.loads(marker.read_text(encoding="utf-8")) != identity:
-            p.error("this build folder belongs to a different disc or kit; choose a new folder")
+            p.error("this build folder belongs to a different disc, kit or set of desktop tools; choose a new folder")
     else:
         work.mkdir(parents=True, exist_ok=True)
         marker.write_text(json.dumps(identity, sort_keys=True), encoding="utf-8")
@@ -142,23 +190,31 @@ def main():
             complete.write_text(digest, encoding="utf-8")
     else:
         print("Reusing the completed recompilation; resuming the Android build...", flush=True)
-    version = (work / "VERSION").read_text().strip()
     # Java directly also works with the portable Python distribution and paths
     # containing spaces, ampersands or non-ASCII characters: no shell/.bat.
     command = [java, "-Dfile.encoding=UTF-8", "-Dorg.gradle.appname=gradlew", "-classpath",
                work / "gradle/wrapper/gradle-wrapper.jar", "org.gradle.wrapper.GradleWrapperMain",
                "--no-daemon", "--max-workers", str(a.jobs), "-PqilinJobs=" + str(a.jobs),
-               "-PqilinVersion=" + version]
-    if a.ndk:
-        command.append("-PqilinNdk=" + str(a.ndk.resolve()))
-    run(command + ["assembleRelease"], cwd=work, env=env)
+               "-PqilinVersion=" + version, "-PqilinVersionCode=" + str(version_code)]
+    if ndk is not None:
+        command.append("-PqilinNdk=" + str(ndk))
     apk = work / "app/build/outputs/apk/release/app-release.apk"
-    if not apk.is_file():
-        raise RuntimeError("Gradle returned successfully but did not produce the APK")
+    if not apk.parent.resolve().is_relative_to(work):
+        raise RuntimeError("The APK output directory points outside this build. Choose a new build folder.")
+    native_apk = file_path(apk)
+    # Keep the previously published APK. Removing Gradle's intermediate output
+    # ensures a successful return actually produced an APK for this build.
+    native_apk.unlink(missing_ok=True)
+    run(command + ["assembleRelease"], cwd=work, env=env)
+    if native_apk.is_symlink() or not apk.parent.resolve().is_relative_to(work):
+        raise RuntimeError("Gradle's APK output must be a regular file inside this build.")
+    if not native_apk.is_file() or native_apk.stat().st_size == 0:
+        raise RuntimeError("Gradle returned successfully but did not produce a nonempty APK")
     destination = work / "DoubleDash-Android.apk"
-    temporary = destination.with_suffix(".apk.new")
-    shutil.copy2(apk, temporary)
-    temporary.replace(destination)
+    with tempfile.TemporaryDirectory(prefix=".qilin-apk-", dir=file_path(work)) as stage:
+        temporary = Path(stage) / destination.name
+        shutil.copy2(native_apk, temporary)
+        temporary.replace(file_path(destination))
     print(f"\nYour Android app: {destination}\nCopy this file to your phone and tap it to install.\nOpen Double Dash, choose the same game image, then tap Play.")
     print("Keep the APK and generated sources private: they contain code from your disc.")
 

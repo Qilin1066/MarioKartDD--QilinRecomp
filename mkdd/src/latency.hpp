@@ -15,7 +15,8 @@
 //   presented the first picture presented that holds it (submitted: the
 //             display's own wait to the screen comes after, a vblank at most
 //             with vsync, and can't be seen without one)
-// Every 20 presses, the averages and ranges. Without the variable, nothing.
+// Every 20 completed presses, the averages and ranges. The probe discards
+// a press after a timeout, allowing for the requested number of frames.
 #pragma once
 
 #include <cstdint>

@@ -5,11 +5,12 @@ Only dependencies are downloaded. Disc images and generated code stay local.
 The Windows window bootstraps Python; no pip packages or administrator install.
 """
 import argparse
+from collections import deque
 import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -20,6 +21,7 @@ import urllib.request
 import zipfile
 
 NDK = "29.0.14206865"
+NDK_HOST_TAGS = {"win32": "windows-x86_64", "darwin": "darwin-x86_64", "linux": "linux-x86_64"}
 CMAKE = "3.31.6"
 PACKAGES = ["platforms;android-35", "build-tools;35.0.0", "ndk;" + NDK,
             "cmake;" + CMAKE, "platform-tools"]
@@ -38,8 +40,10 @@ def default_root():
 def java17(home):
     if not home:
         return False
-    exe = Path(home) / "bin" / ("java.exe" if os.name == "nt" else "java")
-    if not exe.is_file():
+    suffix = ".exe" if os.name == "nt" else ""
+    binary = Path(home) / "bin"
+    exe = binary / ("java" + suffix)
+    if not nonempty_file(exe) or not nonempty_file(binary / ("javac" + suffix)):
         return False
     try:
         result = subprocess.run([str(exe), "-version"], capture_output=True, text=True,
@@ -53,6 +57,12 @@ def hidden():
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
+def external_sdk_paths():
+    for variable in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        if value := os.environ.get(variable):
+            yield Path(value)
+
+
 def choose_paths(root):
     java = root / "jdk"
     if not java17(java) and java17(os.environ.get("JAVA_HOME")):
@@ -60,32 +70,69 @@ def choose_paths(root):
     sdk = root / "sdk"
     # Reuse a complete SDK, but leave a partial external SDK untouched.
     if sdk_missing(sdk):
-        for variable in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-            external = os.environ.get(variable)
-            if external and not sdk_missing(Path(external)):
-                sdk = Path(external)
+        for external in external_sdk_paths():
+            if not sdk_missing(external):
+                sdk = external
                 break
     return java, sdk
 
 
-def sdk_missing(sdk):
+def valid_ndk(ndk):
+    host_tag = NDK_HOST_TAGS.get(sys.platform)
+    suffix = ".exe" if os.name == "nt" else ""
+    if not host_tag or not nonempty_file(ndk / "build/cmake/android.toolchain.cmake"):
+        return False
+    compiler = ndk / "toolchains/llvm/prebuilt" / host_tag / "bin" / ("clang++" + suffix)
+    if not nonempty_file(compiler):
+        return False
+    try:
+        properties = file_path(ndk / "source.properties").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    revision = None
+    for line in properties.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "Pkg.Revision":
+            revision = value.strip()
+    return revision == NDK
+
+
+def sdk_missing(sdk, *, ndk=None, require_adb=True):
+    suffix = ".exe" if os.name == "nt" else ""
     requirements = [("Android SDK Platform 35", "platforms/android-35/android.jar"),
-                    ("Android Build Tools 35.0.0", "build-tools/35.0.0/" + ("aapt2.exe" if os.name == "nt" else "aapt2")),
-                    ("Android NDK " + NDK, "ndk/" + NDK + "/build/cmake/android.toolchain.cmake"),
-                    ("CMake " + CMAKE, "cmake/" + CMAKE + "/bin/" + ("cmake.exe" if os.name == "nt" else "cmake")),
-                    ("Android platform tools (USB install)", "platform-tools/" + ("adb.exe" if os.name == "nt" else "adb"))]
-    missing = [name for name, relative in requirements if not (sdk / relative).is_file()]
-    compiler = "clang++.exe" if os.name == "nt" else "clang++"
-    if not list((sdk / "ndk" / NDK / "toolchains/llvm/prebuilt").glob("*/bin/" + compiler)) and "Android NDK " + NDK not in missing:
+                    ("Android Build Tools 35.0.0", "build-tools/35.0.0/aapt2" + suffix),
+                    ("CMake " + CMAKE, "cmake/" + CMAKE + "/bin/cmake" + suffix),
+                    ("Ninja (CMake " + CMAKE + ")", "cmake/" + CMAKE + "/bin/ninja" + suffix)]
+    if require_adb:
+        requirements.append(("Android platform tools (USB install)", "platform-tools/adb" + suffix))
+    missing = [name for name, relative in requirements if not nonempty_file(sdk / relative)]
+    if not valid_ndk(ndk if ndk is not None else sdk / "ndk" / NDK):
         missing.append("Android NDK " + NDK)
     return missing
+
+
+def nonempty_file(path):
+    native = file_path(path)
+    try:
+        return native.is_file() and native.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def find_adb(root):
+    binary = "adb.exe" if os.name == "nt" else "adb"
+    for sdk in (root / "sdk", *external_sdk_paths()):
+        adb = sdk / "platform-tools" / binary
+        if nonempty_file(adb):
+            return adb
+    return None
 
 
 def check(root, tools):
     java, sdk = choose_paths(root)
     missing = ([] if java17(java) else ["Java 17"]) + sdk_missing(sdk)
     suffix = ".exe" if os.name == "nt" else ""
-    if any(not (tools / (name + suffix)).is_file() for name in ("qilin", "qilin-disc", "qilin-dsp")):
+    if any(not nonempty_file(tools / (name + suffix)) for name in ("qilin", "qilin-disc", "qilin-dsp")):
         missing.append("matching desktop tools (use the complete Android Windows download)")
     try:
         version = (KIT / "VERSION").read_text(encoding="utf-8").strip()
@@ -94,9 +141,10 @@ def check(root, tools):
             missing.append("desktop tools matching this kit's version")
     except (OSError, UnicodeError):
         missing.append("kit version files")
-    if not (KIT / "lib/libmkdd_android_kit.a").is_file():
+    if not nonempty_file(KIT / "lib/libmkdd_android_kit.a"):
         missing.append("Android runtime (use a packaged kit, not the source folder)")
-    return dict(ready=not missing, missing=missing, java=str(java), sdk=str(sdk))
+    return dict(ready=not missing, can_install=find_adb(root) is not None,
+                missing=missing, java=str(java), sdk=str(sdk))
 
 
 def build_environment(root, java, sdk):
@@ -162,22 +210,50 @@ def file_path(path):
     return Path(value)
 
 
+def zip_members(archive):
+    """Describe archive paths after checking traversal, links and path conflicts."""
+    seen = {}
+
+    def remember(path, directory):
+        name = path.as_posix()
+        key = name.casefold()
+        if key in seen and (not directory or seen[key] != (name, True)):
+            raise RuntimeError(f"The tool archive has conflicting paths: {name}.")
+        seen[key] = (name, directory)
+
+    members = []
+    for entry in archive.infolist():
+        name = entry.filename.replace("\\", "/")
+        path = PurePosixPath(name)
+        if (":" in name or name.startswith("/") or ".." in path.parts or
+                stat.S_ISLNK(entry.external_attr >> 16)):
+            raise RuntimeError("The tool archive contains an unsafe path.")
+        directory = name.endswith("/")
+        if not path.parts:
+            if directory:
+                continue
+            raise RuntimeError("The tool archive contains an empty file path.")
+        for parent in path.parents:
+            if parent.parts:
+                remember(parent, True)
+        remember(path, directory)
+        members.append((entry, path, directory))
+    return members
+
+
 def extract_zip(archive, destination):
-    """Reject traversal, links, Windows drive paths and ZIP path ambiguity."""
     destination = file_path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     base = destination.resolve()
-    with zipfile.ZipFile(archive) as z:
-        for entry in z.infolist():
-            name = entry.filename.replace("\\", "/")
-            path = Path(name)
-            if (":" in name or name.startswith("/") or ".." in path.parts or
-                    stat.S_ISLNK(entry.external_attr >> 16)):
-                raise RuntimeError("The tool archive contains an unsafe path.")
-            target = (base / path).resolve()
+    with zipfile.ZipFile(file_path(archive)) as z:
+        members = []
+        for entry, path, directory in zip_members(z):
+            target = base.joinpath(*path.parts).resolve()
             if not target.is_relative_to(base):
                 raise RuntimeError("The tool archive escapes its installation folder.")
-            if entry.is_dir():
+            members.append((entry, target, directory))
+        for entry, target, directory in members:
+            if directory:
                 target.mkdir(parents=True, exist_ok=True)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -185,19 +261,58 @@ def extract_zip(archive, destination):
                     shutil.copyfileobj(source, out)
 
 
-def install_archive(spec, cache_name, target, root, subfolder):
+def install_archive(spec, cache_name, target, root, subfolder, *, validate=None):
+    destination = file_path(target)
+    if not destination.parent.resolve().is_relative_to(file_path(root).resolve()):
+        raise RuntimeError(f"The dependency destination is outside Android setup: {target}")
     archive = download(spec, root / "downloads" / cache_name)
     # Extract beside the target. A failed or cancelled extraction is never
     # mistaken for an installed dependency, and existing tools remain intact.
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".install-", dir=file_path(root)) as temporary:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".install-", dir=destination.parent) as temporary:
         stage = Path(temporary)
         extract_zip(archive, stage)
-        source = stage / subfolder if subfolder else next(p for p in stage.iterdir() if p.is_dir())
-        if target.exists():
-            raise RuntimeError("An incomplete tools folder exists: " + str(target) +
-                               ". Rename it and click Install dependencies again.")
-        source.rename(target)
+        if subfolder:
+            source = stage / subfolder
+        else:
+            folders = [entry for entry in stage.iterdir() if entry.is_dir()]
+            if len(folders) != 1:
+                raise RuntimeError("The tool archive must contain one top-level directory.")
+            source = folders[0]
+        if not source.is_dir():
+            raise RuntimeError(f"The tool archive is missing its {subfolder} directory.")
+        if validate is not None and not validate(source):
+            raise RuntimeError(f"The extracted tools for {target} did not pass their installation check.")
+        if not destination.exists() and not destination.is_symlink():
+            source.rename(destination)
+            return
+
+        attributes = getattr(destination.lstat(), "st_file_attributes", 0)
+        if (validate is None or not destination.is_dir() or destination.is_symlink() or
+                attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise RuntimeError(f"Cannot replace the folder at {target}. Choose a managed Android setup folder.")
+        if validate(destination):
+            return
+
+        backup = Path(tempfile.mkdtemp(prefix=f".{destination.name}-previous-", dir=file_path(root)))
+        previous = backup / destination.name
+        try:
+            destination.rename(previous)
+        except OSError:
+            backup.rmdir()
+            raise
+        try:
+            source.rename(destination)
+        except BaseException:
+            try:
+                if destination.exists() or destination.is_symlink():
+                    raise OSError("The installation directory is occupied.")
+                previous.rename(destination)
+            except OSError as error:
+                raise RuntimeError(f"Could not restore {target}. Previous files are at {previous}.") from error
+            backup.rmdir()
+            raise
+        emit("log", message=f"Previous incomplete tools were preserved at {previous}.")
 
 
 def license_answer(text):
@@ -206,27 +321,35 @@ def license_answer(text):
 
 
 def stream_command(command, env, *, consent=None, report=emit):
-    """Read prompts without newlines; never blanket-accept SDK licences."""
+    """Read SDK prompts without newlines and give other commands no input."""
+    stdin = subprocess.PIPE if consent is not None else subprocess.DEVNULL
     with subprocess.Popen([str(x) for x in command], env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, stdin=subprocess.PIPE, text=True,
+                          stderr=subprocess.STDOUT, stdin=stdin, text=True,
                           encoding="utf-8", errors="replace", creationflags=hidden()) as child:
-        line, terms = "", ""
         try:
-            while char := child.stdout.read(1):
-                line += char
-                terms = (terms + char)[-100000:]
-                if consent and re.search(r"\(y/N\)\s*[:?]?\s*$", line, re.I):
-                    if not consent(terms):
-                        raise RuntimeError("Installation stopped: the SDK licence was declined. Nothing was accepted automatically.")
-                    child.stdin.write("y\n")
-                    child.stdin.flush()
-                    line, terms = "", ""
-                elif char in "\n\r":
-                    if line.strip():
-                        report("log", message=line.strip())
-                    line = ""
-            if line.strip():
-                report("log", message=line.strip())
+            if consent is None:
+                for line in child.stdout:
+                    if message := line.strip():
+                        report("log", message=message)
+            else:
+                line = ""
+                terms = deque(maxlen=100000)
+                while char := child.stdout.read(1):
+                    line += char
+                    terms.append(char)
+                    if char == ")" and line[-5:].lower() == "(y/n)":
+                        if not consent("".join(terms)):
+                            raise RuntimeError("Installation stopped: the SDK licence was declined. Nothing was accepted automatically.")
+                        child.stdin.write("y\n")
+                        child.stdin.flush()
+                        line = ""
+                        terms.clear()
+                    elif char in "\n\r":
+                        if message := line.strip():
+                            report("log", message=message)
+                        line = ""
+                if message := line.strip():
+                    report("log", message=message)
             if child.wait():
                 raise RuntimeError("The build tool stopped. See the log above for its message.")
         except BaseException:
@@ -247,15 +370,16 @@ def install(root, tools):
     if not java17(java):
         emit("status", message="Downloading Java 17â€¦")
         java = root / "jdk"
-        install_archive(manifest["jdk"], "jdk17.zip", java, root, None)
-        if not java17(java):
-            raise RuntimeError("Java 17 did not pass its installation check.")
-    manager = sdk / "cmdline-tools/latest/lib/sdkmanager-classpath.jar"
+        install_archive(manifest["jdk"], "jdk17.zip", java, root, None, validate=java17)
+    commandline_tools = sdk / "cmdline-tools/latest"
+    manager_jar = Path("lib/sdkmanager-classpath.jar")
+    manager = commandline_tools / manager_jar
     if sdk_missing(sdk):
-        if not manager.is_file():
+        if not nonempty_file(manager):
             emit("status", message="Downloading Android SDK toolsâ€¦")
             install_archive(manifest["commandline"], "android-commandline.zip",
-                            sdk / "cmdline-tools/latest", root, "cmdline-tools")
+                            commandline_tools, root, "cmdline-tools",
+                            validate=lambda folder: nonempty_file(folder / manager_jar))
         emit("status", message="Installing Android build tools. Review each SDK licence when shownâ€¦")
         env = build_environment(root, java, sdk)
         env["ANDROID_USER_HOME"] = str(root / "sdk-user")
@@ -298,8 +422,9 @@ def validate_disc(disc, tools):
 
 
 def install_apk(root, apk):
-    _, sdk = choose_paths(root)
-    adb = sdk / "platform-tools" / ("adb.exe" if os.name == "nt" else "adb")
+    adb = find_adb(root)
+    if adb is None:
+        raise RuntimeError("Android platform tools were not found. Install dependencies or set ANDROID_HOME to an SDK containing adb.")
     result = subprocess.run([str(adb), "devices"], capture_output=True, text=True, creationflags=hidden(), timeout=30)
     if result.returncode:
         raise RuntimeError("ADB could not connect: " + result.stderr.strip())
@@ -307,12 +432,22 @@ def install_apk(root, apk):
     if not any(line.strip() == "List of devices attached" for line in lines):
         raise RuntimeError("ADB did not return its device list.")
     rows = [line.split() for line in lines if line.strip() and not line.lstrip().startswith("*")]
-    if any(len(r) >= 2 and r[1] == "unauthorized" for r in rows):
-        raise RuntimeError("Unlock your phone and accept its USB debugging prompt, then try again.")
-    devices = [r[0] for r in rows if len(r) >= 2 and r[1] == "device"]
-    if len(devices) != 1:
-        raise RuntimeError("Connect one phone with USB debugging enabled. Disconnect other devices and emulators.")
-    stream_command([adb, "-s", devices[0], "install", "-r", apk], os.environ.copy())
+    devices = {r[0] for r in rows if len(r) >= 2 and r[1] == "device"}
+    connect = "Connect one phone by USB with USB debugging enabled."
+    authorize = "Unlock your phone and accept its USB debugging prompt, then try again."
+    if not devices:
+        raise RuntimeError(authorize if any(len(r) >= 2 and r[1] == "unauthorized" for r in rows) else connect)
+    # Probe USB explicitly, then pin the installation to that serial number.
+    usb = subprocess.run([str(adb), "-d", "get-serialno"], capture_output=True, text=True, creationflags=hidden(), timeout=30)
+    if usb.returncode:
+        detail = (usb.stderr + usb.stdout).strip()
+        if "unauthorized" in detail.lower():
+            raise RuntimeError(authorize)
+        raise RuntimeError(connect + (" ADB: " + detail if detail else ""))
+    serial = usb.stdout.strip()
+    if serial not in devices:
+        raise RuntimeError("The USB device changed during the check. Reconnect your phone and try again.")
+    stream_command([adb, "-s", serial, "install", "-r", apk], os.environ.copy())
     emit("installed", message="Installed on your phone. Open Double Dash, choose the same game image, then tap Play.")
 
 

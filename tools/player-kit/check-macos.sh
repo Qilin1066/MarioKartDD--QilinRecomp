@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks the macOS download as a player's Mac would see it (CI's smoke test,
 # on Apple silicon and on Intel), as Toy Commander's and Punch-Out's:
-#   tools/player-kit/check-macos.sh <download.dmg>
+#   tools/player-kit/check-macos.sh <download.dmg> [portable.zip]
 # Mounts the disk image; checks the app's layout (the iOS kit's too), that
 # its programs and libraries are universal, its signature and files.txt
 # (which lists the iOS kit's files too); and builds a program
@@ -11,12 +11,18 @@
 # kit's library), then runs it.
 set -eu
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ]; then
+    echo "Usage: check-macos.sh <download.dmg> [portable.zip]" >&2
+    exit 2
+fi
 dmg=$1
+zip=${2:-}
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/games.sh"
 . "$here/smoke-flags.sh"
 EXE=${EXE%.exe}
 fail() { echo "check-macos: $*" >&2; exit 1; }
+[ "$#" -eq 1 ] || [ -f "$zip" ] || fail "Portable ZIP is missing: $zip"
 
 mnt=$(mktemp -d)
 scratch=
@@ -36,7 +42,7 @@ kit="$contents/Resources/kit"
 ios_kit="$contents/Resources/ios-kit"
 
 # The layout.
-for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" "$contents/Frameworks/libMoltenVK.dylib" \
+for f in "$mnt/README.txt" "$mnt/recomplauncher.json" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" "$contents/Frameworks/libMoltenVK.dylib" \
          "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/qilin-disc" "$kit/qilin-dsp" "$kit/lib/libmkdd_kit.a" \
          "$kit/include/qilin/rt/system.hpp" "$kit/include/dsp_core.hpp" \
          "$kit/plan.tsv" "$kit/plans/GM4E01/plan.tsv" "$kit/plans/GM4P01/plan.tsv" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
@@ -49,7 +55,7 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$ios_kit/build-flags.txt" "$ios_kit/README-ios.txt" "$ios_kit/VERSION" \
          "$ios_kit/xcode/QilinGame.xcodeproj/project.pbxproj" "$ios_kit/xcode/Info.plist" \
          "$ios_kit/xcode/Game.xcconfig" "$ios_kit/xcode/Assets.xcassets/AppIcon.appiconset/AppIcon.png"; do
-    [ -f "$f" ] || fail "missing: ${f#"$mnt/"}"
+    [ -f "$f" ] && [ -s "$f" ] || fail "missing or empty: ${f#"$mnt/"}"
 done
 # The iOS kit: arm64 devices (tools/player-kit/check-ios-kit.sh builds an app from it in CI).
 [ "$(lipo -archs "$ios_kit/lib/lib${game}_ios_kit.a")" = arm64 ] || fail "the iOS kit's archive isn't arm64 only"
@@ -61,7 +67,7 @@ plutil -lint "$contents/Info.plist" >/dev/null
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$contents/Info.plist")" = "Play $TITLE" ] || fail "CFBundleExecutable"
 grep -qx "game=$game" "$kit/game.txt" || fail "game.txt: game"
 grep -qx "exe=$EXE" "$kit/game.txt" || fail "game.txt: exe"
-grep -qx "input=file" "$kit/game.txt" || fail "game.txt: input"
+grep -qx "input=either" "$kit/game.txt" || fail "game.txt: input"
 grep -qx "compiler=/usr/bin/clang++" "$kit/game.txt" || fail "game.txt: compiler"
 if grep -q '^compiler_args' "$kit/game.txt"; then fail "game.txt has compiler_args"; fi
 
@@ -76,13 +82,29 @@ lipo -info "$kit/lib/libmkdd_kit.a"
 
 # Signed (ad hoc), every file sealed as it was packaged.
 codesign --verify --deep --strict --verbose=2 "$app"
-codesign -dv "$app" 2>&1 | grep -q 'Signature=adhoc' || fail "the app isn't signed ad hoc"
+signature=$(codesign -dv "$app" 2>&1) || { printf '%s\n' "$signature" >&2; fail "reading the app signature failed"; }
+printf '%s\n' "$signature" | grep -q 'Signature=adhoc' || fail "the app isn't signed ad hoc"
 
-# files.txt names every file the release holds, and nothing else, in the kits and the licences.
-(cd "$app" && while IFS= read -r f; do [ -f "$f" ] || fail "files.txt names $f, which isn't there"; done < "$kit/files.txt")
-(cd "$app" && find Contents/Resources/kit Contents/Resources/ios-kit Contents/Resources/LICENSES -type f | LC_ALL=C sort) > "$scratch/found.txt"
-grep -E '^Contents/Resources/(kit|ios-kit|LICENSES)/' "$kit/files.txt" > "$scratch/listed.txt"
-diff "$scratch/listed.txt" "$scratch/found.txt" || fail "files.txt and the app disagree"
+if [ -n "$zip" ]; then
+    portable="$scratch/portable"
+    ditto -x -k "$zip" "$portable"
+    portable_app="$portable/$TITLE.app"
+    [ -d "$portable_app" ] || fail "the portable ZIP has no $TITLE.app"
+    [ ! -e "$portable/Applications" ] && [ ! -L "$portable/Applications" ] ||
+        fail "the portable ZIP has an Applications entry"
+    codesign --verify --deep --strict --verbose=2 "$portable_app"
+    diff -qr "$app" "$portable_app" || fail "the portable app and the disk image disagree"
+    for file in README.txt recomplauncher.json; do
+        cmp -s "$mnt/$file" "$portable/$file" || fail "the portable ZIP and the disk image disagree on $file"
+    done
+fi
+
+# The packager lists the whole app before codesign generates CodeResources.
+(cd "$app" && find . -type f ! -path './Contents/_CodeSignature/CodeResources') > "$scratch/found.raw" ||
+    fail "scanning the app for files.txt failed"
+sed 's|^\./||' "$scratch/found.raw" > "$scratch/found.paths"
+LC_ALL=C sort "$scratch/found.paths" > "$scratch/found.txt"
+diff "$kit/files.txt" "$scratch/found.txt" || fail "files.txt and the app disagree"
 
 "$kit/qilin" --version
 # The launcher's identify contract on something that isn't a disc image:
@@ -93,7 +115,8 @@ set +e
 code=$?
 set -e
 cat "$scratch/identify.json"
-[ "$code" = 2 ] && grep -q '"ok": false' "$scratch/identify.json" || fail "qilin identify said $code"
+python3 "$here/check-identify.py" "$code" "$scratch/identify.json" ||
+    fail "qilin identify did not report an unreadable disc"
 
 # The game's build, as the launcher does it (build.cpp): from work/, the
 # flags with $kit for the kit's folder, this Mac's own `<name>.<arch>`.
@@ -119,7 +142,8 @@ echo "> /usr/bin/clang++ $compile_flags -c stand_in.cpp"
 (cd "$scratch" && smoke_build "$kit" "$game" "$compile_flags" '' /usr/bin/clang++ '' -c stand_in.cpp -o stand_in.o && smoke_build "$kit" "$game" "$compile_flags" '' /usr/bin/clang++ '' -c dsp_stand_in.cpp -o dsp_stand_in.o)
 (cd "$scratch" && smoke_build "$kit" "$game" "$link_flags" "$link_libs" /usr/bin/clang++ '' -o "$EXE" stand_in.o dsp_stand_in.o)
 file "$scratch/$EXE"
-lipo -archs "$scratch/$EXE" | grep -qx "$arch" || fail "the game isn't built for $arch only"
+game_arch=$(lipo -archs "$scratch/$EXE") || fail "reading the linked game's architectures failed"
+[ "$game_arch" = "$arch" ] || fail "the game isn't built for $arch only"
 otool -L "$scratch/$EXE"
 # Started with no disc it stops at once with its usage (exit 2,
 # mkdd/src/main.cpp), having loaded every library it links.

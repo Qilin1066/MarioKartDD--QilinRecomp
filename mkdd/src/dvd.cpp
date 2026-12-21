@@ -13,7 +13,6 @@
 // asynchronous reads at +0x38.
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <thread>
 #include <cstdio>
@@ -43,9 +42,9 @@ const std::vector<qilin::disc::Entry>& fst() { return game_disc().entries(); }
 constexpr uint32_t kCurrentDir = 0;
 
 bool same_name(const std::string& a, std::string_view b) {
-    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
-           });
+    const auto ascii_lower = [](unsigned char byte) { return byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte; };
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(), [&](unsigned char x, unsigned char y) { return ascii_lower(x) == ascii_lower(y); });
 }
 
 // The SDK's lookup: from the current directory, or the root after a leading
@@ -163,10 +162,11 @@ void finish(Cpu& c, const Command& cmd, uint32_t state, int32_t result, bool dri
         // comes here from the caller's own thread: off for the callback there
         // too, so nothing is delivered (and no thread switched to) inside it.
         const bool enabled = interrupts_enabled();
+        const bool was_finishing = g_finishing;
         set_interrupts_enabled(false);
-        g_finishing = drive;
+        g_finishing = was_finishing || drive;
         guest_callback(c, cmd.callback, static_cast<uint32_t>(result), cmd.block);
-        g_finishing = false;
+        g_finishing = was_finishing;
         set_interrupts_enabled(enabled);
     }
     if (drive) start_next();
@@ -206,6 +206,11 @@ void poll_drive() {
         g_completion_posted = true;
         post_interrupt([serial = g_serial](Cpu& c) { complete(c, serial); });
     }
+}
+
+bool has_pending_read(uint32_t block) {
+    return (g_busy && g_executing.block == block) ||
+           std::any_of(g_waiting.begin(), g_waiting.end(), [block](const Command& command) { return command.block == block; });
 }
 
 // DVDReadAbsAsyncPrio: queue a read by disc offset.
@@ -254,7 +259,7 @@ int64_t steady_ns() {
 
 bool open_entry(uint32_t n, uint32_t fi) {
     const auto& entries = fst();
-    if (n >= entries.size() || entries[n].directory) return false;
+    if (n >= entries.size() || entries[n].directory || has_pending_read(fi)) return false;
     static const bool say = std::getenv("MKDD_DVD_LOG") != nullptr;  // development: which files the game opens, and when
     static const uint64_t first = time_base();
     if (say) rt::log("DVD: %.2f s: opens %s (%u bytes)", double(time_base() - first) / double(kTimerHz), entries[n].path.c_str(), entries[n].size);
@@ -311,6 +316,10 @@ void DVDClose(Cpu& c) {  // (fileInfo) -> TRUE: cancels what the file still has 
 
 void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, prio) -> TRUE
     const uint32_t fi = c.r[3];
+    if (has_pending_read(fi)) {
+        c.r[3] = 0;
+        return;
+    }
     check_bounds(c, "DVDReadAsync", fi, c.r[5], c.r[6]);
     rt::poke32(fi + kFileCallback, c.r[7]);  // the SDK's own callback passes the result on to it: here it's called directly
     queue_read(fi, c.r[4], c.r[5], rt::peek32(fi + kFileStart) + c.r[6], c.r[7], static_cast<int32_t>(c.r[8]));
@@ -319,6 +328,10 @@ void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, p
 
 void DVDReadPrio(Cpu& c) {  // (fileInfo, addr, length, offset, prio) -> bytes read, -1 on a fatal error, -3 if cancelled
     const uint32_t fi = c.r[3];
+    if (has_pending_read(fi)) {
+        c.r[3] = 0xFFFFFFFFu;
+        return;
+    }
     check_bounds(c, "DVDRead", fi, c.r[5], c.r[6]);
     queue_read(fi, c.r[4], c.r[5], rt::peek32(fi + kFileStart) + c.r[6], 0, static_cast<int32_t>(c.r[7]));
     for (;;) {
@@ -343,7 +356,7 @@ void DVDGetCommandBlockStatus(Cpu& c) {
 
 void DVDGetDriveStatus(Cpu& c) {
     deliver_interrupts(c);
-    c.r[3] = g_busy ? kBusy : kEnd;
+    c.r[3] = (g_busy || g_finishing) ? kBusy : kEnd;
 }
 void DVDCheckDisk(Cpu& c) { c.r[3] = 1; }  // the game's disc is in the drive
 void DVDGetCurrentDiskID(Cpu& c) { c.r[3] = 0x80000000u; }  // where the boot ROM read it to

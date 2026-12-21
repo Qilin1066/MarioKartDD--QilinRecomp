@@ -451,6 +451,11 @@ void test_dol() {
     }
     {
         SyntheticDol b;
+        put_be32(b.bytes, 4 * 7, 0x180);  // data0 shares the stored bytes of text0
+        expect_error(b.bytes, "overlap in the file");
+    }
+    {
+        SyntheticDol b;
         put_be32(b.bytes, 0x48, 0x80003102);  // misaligned code
         expect_error(b.bytes, "word-aligned");
     }

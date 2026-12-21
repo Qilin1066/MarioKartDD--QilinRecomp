@@ -81,6 +81,9 @@ struct Kit {
     std::vector<std::string> input_extensions;  // a file's: cue, gdi, chd (lower case, no dot); empty: any
     std::string input_noun;    // "disc", "game folder", "ROM set": the player's word for it
     std::string input_hint;    // a sentence: how to choose it
+    // input_inside (input = folder or either): paths the game folder holds, "sys/main.dol": a file
+    // or folder chosen inside it (sys, sys/main.dol) stands for the folder (input_folder_for).
+    std::vector<std::string> input_inside;
     // build_time: how long the first build takes, as the README says it ("about 10 minutes on a fast
     // 8-core PC, half an hour or more on a slower one"), shown while it builds.
     std::string build_time;
@@ -169,6 +172,12 @@ std::expected<Kit, std::string> load_kit(const std::filesystem::path& launcher, 
 // One launcher per folder at a time: false if another already has it.
 bool claim_folder(const Kit& kit);
 
+#if defined(_WIN32)
+// The optional Arcade menu shipped beside the Double Dash kit.
+bool has_arcade_companion(const Kit& kit);
+std::expected<void, std::string> open_arcade_companion(const Kit& kit);
+#endif
+
 // The launcher's own path.
 std::filesystem::path own_path();
 
@@ -180,6 +189,8 @@ std::expected<std::string, std::string> read_file(const std::filesystem::path& p
 std::optional<std::filesystem::path> read_remembered_disc(const Kit& kit);
 // Written to a temporary file beside it, then renamed over it.
 std::expected<void, std::string> write_file(const std::filesystem::path& path, std::string_view text);
+// Saves a preference even when its per-user directory has not been created yet.
+std::expected<void, std::string> write_user_file(const std::filesystem::path& path, std::string_view text);
 std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr);
 // The last `lines` lines of a text file ("" if it's missing).
 std::string tail(const std::filesystem::path& path, int lines);
