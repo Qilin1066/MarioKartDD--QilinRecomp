@@ -11,33 +11,45 @@ import unittest
 
 SHA = "e96b8578451b9157e2b68fe5e918ebb572940c3ea54d6c8c7d45c24382bf12ae"
 
-# cmake: configuring does nothing; building the disc tool or the game writes a stand-in for it.
-# The stand-in qilin-disc calls anything with "other" in its path another game, and anything with
-# "broken" in it unreadable.
+# Configuring does nothing. Building writes stand-ins for each requested target.
+# The identify stub exercises rejection before the disc tool extracts a DOL.
 CMAKE = r'''import os, sys
 from pathlib import Path
 if os.environ.get("FAIL_CMAKE"):
     sys.exit(1)
 if "--build" in sys.argv:
     build = Path(sys.argv[2])
-    target = sys.argv[sys.argv.index("--target") + 1]
-    if target == "qilin_disc_tool":
-        tool = build / "qilin-disc"
-        tool.write_text("""#!/bin/sh
-case "$2" in *broken*) echo "qilin-disc: $2: not a disc image" >&2; exit 1 ;; esac
-id=GM4E01
-case "$2" in *other*) id=GALE01 ;; esac
-case "$1" in
-    info) printf '{\\n  "format": "iso",\\n  "id": "%s",\\n  "revision": 0,\\n  "title": "A game",\\n  "dol_sha256": "SHA",\\n  "dol_size": 4\\n}\\n' "$id" ;;
-    dol) printf 'dol of %s' "$2" > "$3" ;;
+    targets = sys.argv[sys.argv.index("--target") + 1:sys.argv.index("--parallel")]
+    if "qilin" in targets:
+        qilin = build / "qilin"
+        qilin.write_text("""#!/bin/sh
+[ "$1" = identify ] && [ "$3" = --json ] || exit 2
+case "$2" in
+    *broken*) printf '%s\\n' '{"message":"not a disc image"}'; exit 2 ;;
+    *other*) printf '%s\\n' '{"message":"Disc GALE01 is unsupported. Expected GM4E01."}'; exit 1 ;;
 esac
-""".replace("SHA", os.environ["TEST_SHA"]))
+if [ "$TEST_SHA" != "$EXPECTED_SHA" ]; then
+    printf '%s\\n' '{"message":"main.dol is not the supported version"}'
+    exit 1
+fi
+printf '%s\\n' '{"checked":true}'
+""")
+        qilin.chmod(0o755)
+    if "qilin_disc_tool" in targets:
+        tool = build / "qilin-disc"
+        tool.write_text('#!/bin/sh\n[ "$1" = dol ] || exit 2\nprintf "dol of %s" "$2" > "$3"\n')
         tool.chmod(0o755)
-    elif target == "mkdd":
+    if "mkdd" in targets:
         if not (build / "main.dol").exists():
             sys.exit(1)
         exe = build / "mkdd"
-        exe.write_text('#!/bin/sh\nprintf "played:%s\\n" "$1"\n')
+        exe.write_text("""#!/bin/sh
+if [ -d "$1" ] && [ ! -d "$1/files" ]; then
+    printf '%s\\n' 'missing extracted disc files/' >&2
+    exit 1
+fi
+printf "played:%s\\n" "$1"
+""")
         exe.chmod(0o755)
 '''
 
@@ -55,7 +67,11 @@ class LauncherTest(unittest.TestCase):
         dpkg = tools / "dpkg"
         dpkg.write_text("#!/bin/sh\nexit 0\n")
         dpkg.chmod(0o755)
-        self.env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], CC="gcc-14", CXX="g++-14", TEST_SHA=SHA)
+        compiler = tools / "g++-14"
+        compiler.write_text('#!/bin/sh\ncase "$1" in -dumpversion) echo 14 ;; --version) echo "g++ (GCC) 14" ;; esac\n')
+        compiler.chmod(0o755)
+        self.env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
+                        CC="gcc-14", CXX="g++-14", EXPECTED_SHA=SHA)
         self.record = root / "build-game" / "disc-folder.txt"
 
     def tearDown(self):
@@ -93,7 +109,7 @@ class LauncherTest(unittest.TestCase):
         shutil.rmtree(discs[1] / "files")
         result = self.run_launcher()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("no files folder", result.stderr)
+        self.assertIn("missing extracted disc files/", result.stderr)
 
     def test_an_image_is_used_as_it_is(self):
         image = self.root / "my games" / "double dash.ciso"
@@ -130,7 +146,7 @@ class LauncherTest(unittest.TestCase):
         modified.write_bytes(b"x")
         result = self.run_launcher("build", "--disc", modified, sha="0" * 64)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("isn't the supported build's", result.stderr)
+        self.assertIn("main.dol is not the supported version", result.stderr)
         # None of them replaced the disc that works, or its main.dol.
         self.assertEqual(self.record.read_text(), str(good))
         self.assertEqual((self.root / "build-game" / "main.dol").read_text(), f"dol of {good}")
