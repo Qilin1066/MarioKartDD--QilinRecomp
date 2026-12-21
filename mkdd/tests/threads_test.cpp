@@ -429,7 +429,7 @@ void test_thread_queue_aliases(Cpu& c) {
     expect("an uncached thread queue can initialize and sleep, then wake via its cached view",
            {"initialized", "alarm-wakes", "resumed"});
 
-    mkdd::post_interrupt([alias](Cpu& cc) {
+    mkdd::post_interrupt([](Cpu& cc) {
         os(cc, kWakeupThread, alias);
         note("uncached wake");
     });

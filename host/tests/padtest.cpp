@@ -238,7 +238,7 @@ int main() {
         SDL_Event event{};
         event.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         event.gbutton.which = id;
-        event.gbutton.button = button;
+        event.gbutton.button = static_cast<Uint8>(button);
         SDL_PushEvent(&event);
     };
     d.reset_player_order();

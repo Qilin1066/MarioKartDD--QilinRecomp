@@ -111,7 +111,8 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
     std::error_code file_error;
     if (!std::filesystem::is_regular_file(path, file_error))
         return error = "Cannot read PNG file: " + utf8_path(file), false;
-    const std::unique_ptr<std::FILE, decltype(&std::fclose)> input(rt::open_file(path, "rb"), std::fclose);
+    const auto close_file = [](std::FILE* stream) { std::fclose(stream); };
+    const std::unique_ptr<std::FILE, decltype(close_file)> input(rt::open_file(path, "rb"), close_file);
     if (!input) return error = "Cannot open PNG file: " + utf8_path(file), false;
     SDL_IOStreamInterface reader;
     SDL_INIT_INTERFACE(&reader);
