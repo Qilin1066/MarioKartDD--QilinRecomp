@@ -377,7 +377,7 @@ void TarWriter::add_text(const std::string& name, std::string text) {
 bool TarWriter::add_text_file(const std::string& name, const std::filesystem::path& file) {
     const qilin::ProfileRedaction privacy;
     if (!privacy.active()) return add_file(name, file);
-    if (!out_ || !ok_ || !valid_path(file)) return false;
+    if (!out_ || !ok_ || !rt::valid_file_path(file)) return false;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) return false;
     std::ifstream in(file, std::ios::binary | std::ios::ate);
