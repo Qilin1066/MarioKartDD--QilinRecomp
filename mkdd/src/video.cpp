@@ -112,7 +112,9 @@ bool take_xfb(uint64_t* sequence, unsigned timeout_ms, uint32_t& xfb, uint32_t& 
 bool take_frame(uint64_t* sequence, unsigned timeout_ms, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
     uint32_t xfb;
     if (!take_xfb(sequence, timeout_ms, xfb, width, height)) return false;
-    if (xfb == 0 || width == 0 || height == 0 || width % 2) {  // black
+    if (width > UINT16_MAX || height > UINT16_MAX)
+        rt::fatal(nullptr, "VI shows an invalid %ux%u frame buffer", width, height);
+    if (xfb == 0 || width == 0 || height == 0) {  // black
         width = width ? width : 640;
         height = height ? height : 480;
         constexpr uint8_t opaque_black[] = {0, 0, 0, 255};
@@ -122,11 +124,29 @@ bool take_frame(uint64_t* sequence, unsigned timeout_ms, std::vector<uint8_t>& r
         return true;
     }
     const uint32_t va = (xfb & 0x3FFFFFFFu) | 0x80000000u;  // physical or uncached: the cached view
-    // (The size is the game's render mode's, up to 65535 each way: read only inside MEM1.)
-    if (uint64_t{va} + uint64_t{width} * height * 2 > 0x81800000u)
+    // VI stores scanlines in 32-byte words. The last visible pixel can share its
+    // chroma with a padding pixel, so read a complete pair at the edge.
+    const uint32_t pitch = ((width + 15) / 16) * 32;
+    const uint32_t visible_bytes = ((width + 1) / 2) * 4;
+    if (uint64_t{va} + uint64_t{pitch} * (height - 1) + visible_bytes > 0x81800000u)
         rt::fatal(nullptr, "VI shows a %ux%u frame buffer at %08X: it runs past the end of MEM1", width, height, xfb);
     rgba.resize(size_t{width} * height * 4);
-    decode_xfb(rt::guest_ptr(va), rgba.data(), size_t{width} * height);
+    const uint8_t* const base = rt::guest_ptr(va);
+    if (pitch == width * 2) {
+        decode_xfb(base, rgba.data(), size_t{width} * height);
+    } else {
+        const uint32_t paired = width & ~1u;
+        for (uint32_t row = 0; row < height; ++row) {
+            const uint8_t* src = base + size_t{row} * pitch;
+            uint8_t* out = rgba.data() + size_t{row} * width * 4;
+            decode_xfb(src, out, paired);
+            if (paired != width) {
+                uint8_t last_pair[8];
+                decode_xfb(src + paired * 2, last_pair, 2);
+                std::memcpy(out + paired * 4, last_pair, 4);
+            }
+        }
+    }
     return true;
 }
 

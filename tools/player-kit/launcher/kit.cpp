@@ -13,6 +13,10 @@
 #include <mutex>
 #include <set>
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <process.h>
 #else
 #include <unistd.h>
@@ -277,6 +281,13 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     };
     k.old_files = list("old_files");
     k.old_input_files = list("old_input_file");
+    // input_inside (input = folder or either): what the game folder holds, so a choice of something
+    // inside it (the disc's sys folder, its sys/main.dol) is taken for the folder (input_folder_for).
+    k.input_inside = list("input_inside");
+    if (!trim(get("input_inside")).empty()) {
+        if (k.input == InputKind::File) return bad("has input_inside, which needs input = folder or either");
+        if (k.input_inside.empty()) return bad("says input_inside = " + get("input_inside") + " (paths inside the game folder, such as sys/main.dol)");
+    }
     const auto number = [&](std::string_view key, std::uint64_t& into) -> bool {
         if (!has(key)) return true;
         const std::string text = get(key);
@@ -339,11 +350,18 @@ std::expected<std::vector<Kit>, std::string> prepare_data_folders(std::vector<Ki
     return kits;
 }
 
-std::string game_key(std::string name) {
-    for (char& c : name)
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    return name;
-}
+struct GameNameLess {
+    bool operator()(std::string_view a, std::string_view b) const {
+#if defined(_WIN32)
+        const auto left = widen(a), right = widen(b);
+        const auto order = CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE);
+        return order ? order == CSTR_LESS_THAN : a < b;
+#else
+        const auto fold = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+        return std::ranges::lexicographical_compare(a, b, {}, fold, fold);
+#endif
+    }
+};
 
 }  // namespace
 
@@ -357,7 +375,9 @@ std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher,
     Settings about = parse_settings(*about_text);
     const auto version = read_file(layout.kit / "VERSION", 1024);
     if (!version) return std::unexpected(std::string("This download has no kit/VERSION. Unpack the download again."));
-    const std::string version_text(trim(*version));
+    std::string_view version_line(*version);
+    if (version_line.starts_with("\xEF\xBB\xBF")) version_line.remove_prefix(3);
+    const std::string version_text(trim(version_line));
     if (version_text.empty() || version_text.find_first_of("\r\n") != std::string::npos || version_text.find('\0') != std::string::npos)
         return std::unexpected(std::string("This download's kit/VERSION must contain one nonempty line."));
 
@@ -381,10 +401,10 @@ std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher,
     if (ids.empty()) return bad_kit("has an empty games list");
     Settings shared = about;
     for (const char* key : {"games", "game", "title"}) shared.erase(key);
-    std::set<std::string> definition_ids, data_ids;
+    std::set<std::string, GameNameLess> definition_ids, data_ids;
     for (const std::string& id : ids) {
         if (!plain_name(id)) return bad_kit("has games = " + games->second + " (plain names, ; between them)");
-        if (!definition_ids.insert(game_key(id)).second) return bad_kit("lists " + id + " more than once");
+        if (!definition_ids.insert(id).second) return bad_kit("lists " + id + " more than once");
         const std::string source = "kit/games/" + id + ".txt";
         const fs::path definition = layout.kit / "games" / from_utf8(id + ".txt");
         const auto text = read_file(definition, 1024 * 1024);
@@ -398,7 +418,7 @@ std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher,
         }
         auto k = make_kit(launcher, layout, std::move(mine), source, definition, download, download_title, version_text, user);
         if (!k) return std::unexpected(k.error());
-        if (!data_ids.insert(game_key(k->game)).second)
+        if (!data_ids.insert(k->game).second)
             return std::unexpected(source + " has the same game data folder as another title (" + k->game + "). Unpack the download again.");
         out.push_back(std::move(*k));
     }
@@ -497,6 +517,16 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     return {};
 }
 
+std::expected<void, std::string> write_user_file(const fs::path& path, std::string_view text) {
+    const auto parent = path.parent_path();
+    if (!parent.empty()) {
+        std::error_code ec;
+        fs::create_directories(long_path(parent), ec);
+        if (ec) return std::unexpected("can't make " + show(parent) + ": " + ec.message());
+    }
+    return write_file(path, text);
+}
+
 std::expected<std::string, std::string> sha256_file(const fs::path& path, const std::atomic<bool>* cancel) {
     // In pieces: the compiler and the kit's library are hundreds of MB.
     const auto native = long_path(path);
@@ -528,8 +558,17 @@ std::string tail(const fs::path& path, int lines) {
     const auto first = length - bytes;
     std::string text(static_cast<size_t>(bytes), '\0');
     if (!f.seekg(first) || !f.read(text.data(), static_cast<std::streamsize>(text.size()))) return {};
-    std::string_view s = text;
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.remove_suffix(1);
+    const auto raw = align_utf8_tail(text, first != 0);
+    // Native tools also use carriage returns to update progress on one line.
+    // Keep those lines separate, while counting CRLF as one line break.
+    std::size_t used = 0;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        if (c == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') continue;
+        text[used++] = c == '\r' ? '\n' : c;
+    }
+    std::string_view s(text.data(), used);
+    while (!s.empty() && s.back() == '\n') s.remove_suffix(1);
     std::size_t at = s.size();
     for (int n = 0; n < lines && at > 0; ++n) {
         const std::size_t nl = s.rfind('\n', at - 1);
@@ -540,9 +579,7 @@ std::string tail(const fs::path& path, int lines) {
         at = nl;
     }
     if (at < s.size() && s[at] == '\n') ++at;
-    std::string out(s.substr(at));
-    std::erase(out, '\r');
-    return out;
+    return std::string(s.substr(at));
 }
 
 }  // namespace qilin::launcher

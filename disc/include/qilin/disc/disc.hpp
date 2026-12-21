@@ -80,6 +80,9 @@ Result<std::vector<Entry>> parse_fst(std::span<const uint8_t> fst);
 enum class Format { iso, ciso, folder, gcz, wia, rvz };
 std::string_view name(Format format);  // "iso", "ciso", "folder", "gcz", "wia", "rvz"
 
+// Locate the boot header of a disc folder, including extracts with different ASCII filename casing.
+Result<std::filesystem::path> extracted_boot_path(const std::filesystem::path& folder);
+
 class Disc {
 public:
     // A file (the format is recognised from its contents, not its name) or
@@ -128,15 +131,17 @@ public:
 private:
     struct Impl;
     explicit Disc(std::unique_ptr<Impl> impl);
+    bool has_input_path(const std::filesystem::path& file) const;
     std::unique_ptr<Impl> impl_;
     friend struct Opener;
+    friend Result<void> write_dol(const Disc& disc, const std::filesystem::path& file);
 };
 
 // Writes the disc out in Dolphin's layout (sys/boot.bin, bi2.bin,
 // apploader.img, main.dol, fst.bin; files/...), as its "Extract Entire Disc"
 // does. `folder` must not exist yet, or be empty.
 Result<void> extract(const Disc& disc, const std::filesystem::path& folder);
-// Just main.dol.
+// Publish main.dol without replacing an earlier copy if extraction fails.
 Result<void> write_dol(const Disc& disc, const std::filesystem::path& file);
 
 // Structure checks beyond what open() insists on: every area and file within

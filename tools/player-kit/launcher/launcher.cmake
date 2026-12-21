@@ -119,6 +119,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME qilin_launcher_build_test
              COMMAND qilin_launcher_build_test "$<TARGET_FILE:qilin_launcher_stub>" "$<TARGET_FILE:${QILIN_LAUNCHER_QILIN}>"
                      "${CMAKE_CURRENT_BINARY_DIR}/launcher-check/$<CONFIG>")
+    add_test(NAME qilin_launcher_identify_cache_test
+             COMMAND qilin_launcher_build_test "$<TARGET_FILE:qilin_launcher_stub>" "$<TARGET_FILE:${QILIN_LAUNCHER_QILIN}>"
+                     "${CMAKE_CURRENT_BINARY_DIR}/launcher-identify-check/$<CONFIG>" --identify-only)
+    set_tests_properties(qilin_launcher_identify_cache_test PROPERTIES TIMEOUT 10)
     # It starts several hundred child processes: a minute or two on CI, eight
     # minutes or more on a loaded Windows machine (half a second a process
     # start there). The limit only catches a hang.

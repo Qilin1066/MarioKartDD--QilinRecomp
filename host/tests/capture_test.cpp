@@ -155,10 +155,38 @@ int main() {
         tar.add(std::string("x\0y", 3), "x", 1);
         check(!tar.ok() && !tar.close(), "an embedded NUL is refused");
     }
-    for (const char* name : {"/absolute", "capture//empty", "capture/../above", "capture/./dot", "C:/drive", "a\\b", "control\n"}) {
+    for (const char* name : {"/absolute", "capture//empty", "capture/../above", "capture/./dot", "C:/drive", "a\\b", "control\n",
+                            "capture/bad?.png", "capture/trailing./image.png", "capture/image.png ",
+                            "capture/Nul.png", "capture/cOm2.txt", "capture/lPt9 .png"}) {
         TarWriter tar(invalid);
         tar.add(name, "x", 1);
         check(!tar.ok() && !tar.close(), "ambiguous member paths are refused");
+    }
+    {
+        TarWriter tar(invalid);
+        tar.add("capture/info.txt", "x", 1);
+        check(!tar.add_file("capture/info.txt", file) && !tar.close(),
+              "a copied file cannot duplicate an existing member");
+    }
+    {
+        TarWriter tar(invalid);
+        tar.add("capture/info.txt", "x", 1);
+        tar.add("capture/INFO.txt", "y", 1);
+        check(!tar.close(), "case aliases for a member cannot be extracted ambiguously");
+    }
+    {
+        TarWriter tar(invalid);
+        tar.add("Capture/info.txt", "x", 1);
+        tar.add("capture/detail.txt", "y", 1);
+        check(!tar.close(), "case aliases for an implicit directory cannot be extracted ambiguously");
+    }
+    for (bool parent_first : {false, true}) {
+        const char* first = parent_first ? "capture" : "capture/info.txt";
+        const char* second = parent_first ? "capture/info.txt" : "capture";
+        TarWriter tar(invalid);
+        tar.add(first, "x", 1);
+        tar.add(second, "y", 1);
+        check(!tar.close(), "a path cannot be both a file and an implicit directory");
     }
     {
         TarWriter tar(invalid);
@@ -217,10 +245,18 @@ int main() {
         auto name = file.stem().string();
         name.resize(250, 'z');
         const auto long_output = parent / (name + ".tar");
-        TarWriter arch(long_output);
+        const auto ordinary_output = file.parent_path() / (name + ".tar");
+        const auto ordinary_note = file.parent_path() / (name + ".txt");
+        const auto native_note = parent / (name + ".txt");
+        const auto emit = [](const char* text) { return [text](std::FILE* out) { return std::fputs(text, out) >= 0; }; };
+        check(write_new_capture(ordinary_note, emit("before")) && replace_capture(ordinary_note, emit("after")),
+              "long ordinary paths work for independent capture files");
+        TarWriter arch(ordinary_output);
         arch.add("frame", "x", 1);
+        check(arch.add_file("note.txt", ordinary_note), "an ordinary long source path can be added to a capture");
         check(arch.close() && std::filesystem::is_regular_file(long_output), "a valid long basename leaves space for staging");
         std::filesystem::remove(long_output);
+        std::filesystem::remove(native_note);
     }
     {
         const auto original = std::filesystem::current_path();

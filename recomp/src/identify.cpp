@@ -118,7 +118,9 @@ Identity answer(int code, std::string message) {
 std::string reason(std::string text, const fs::path& input) {
     const std::string path = shown(input);
     if (!path.empty() && text.starts_with(path + ": ")) text.erase(0, path.size() + 2);
-    for (size_t at; !path.empty() && (at = text.find(path)) != std::string::npos;) text.replace(at, path.size(), shown(input.filename()));
+    const std::string leaf = shown(input.filename());
+    if (!path.empty() && path != leaf)
+        for (size_t at = 0; (at = text.find(path, at)) != std::string::npos; at += leaf.size()) text.replace(at, path.size(), leaf);
     while (!text.empty() && (text.back() == '.' || text.back() == ' ')) text.pop_back();
     return text + ".";
 }
@@ -157,7 +159,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         wanted = &builds.front();
     }
     const std::string for_text = wanted ? " This download is for " + describe(*wanted) + "." : std::string();
-    const std::string choose = " Choose your disc's .iso, .gcm, .ciso, .gcz, .wia or .rvz file.";
+    const std::string choose = " Choose your disc image (.iso, .gcm, .ciso, .gcz, .wia or .rvz), or its extracted folder with sys/ and files/.";
 
     std::error_code ec;
     const bool there = fs::exists(input, ec);
@@ -168,10 +170,13 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         return answer(2, "Can't look at " + shown(input.filename()) + " (" + ec.message() +
                              "): it may be in a folder you aren't allowed to open, or on a drive that isn't answering.");
     if (!there) return answer(2, "Can't find " + shown(input.filename()) + ": it may have been moved or deleted.");
-    if (fs::is_directory(input, ec)) {
-        if (fs::is_regular_file(input / "sys" / "main.dol", ec) || fs::is_regular_file(input / "main.dol", ec))
-            return answer(2, "This is a disc extracted into a folder. This download is built from the disc image itself." + choose);
-        return answer(2, "This is a folder, not a disc image." + choose);
+    const bool extracted = fs::is_directory(input, ec);
+    fs::path boot_path = input;
+    if (extracted) {
+        auto boot = disc::extracted_boot_path(input);
+        if (!boot) return answer(2, "This extracted disc can't be read: " + reason(boot.error(), input));
+        if (!fs::is_regular_file(*boot, ec)) return answer(2, "This folder has no readable sys/boot.bin." + choose);
+        boot_path = std::move(*boot);
     }
     // A named pipe, socket or device (a script's FIFO in the disc's place): reading it waited for a
     // writer, forever. Not a disc image file, said so.
@@ -181,14 +186,16 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
 
     // The container, from its first bytes (not its name): what the disc
     // reader refuses gets a sentence of its own.
-    const auto start = read_bytes(input, 0, disc::kBootSize);
+    const auto start = read_bytes(boot_path, 0, disc::kBootSize);
     if (!start) return answer(2, "Can't read " + shown(input.filename()) + ": it may be in use, or not yours to read.");
     if (starts(*start, 0, "WBFS")) return answer(3, "This is a WBFS image, which holds a Wii game." + for_text);
     // The disc header: a GCZ, WIA or RVZ image's from the image (a GCZ's
     // decompressed), a CISO's after its block map, a plain image's at its start.
     std::optional<std::vector<uint8_t>> header;
-    std::string as;  // ", as an RVZ image" and the like
-    if (const auto format = compressed::detect(*start)) {
+    std::string as = extracted ? ", in an extracted folder" : "";  // ", as an RVZ image" and the like
+    if (extracted) {
+        header = start;
+    } else if (const auto format = compressed::detect(*start)) {
         const std::string kind(compressed::name(*format));
         as = std::string(", as ") + (kind == "RVZ" ? "an " : "a ") + kind + " image";
         std::error_code size_ec;
@@ -219,12 +226,13 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         i.version = std::to_string(says->revision);
         return i;
     }
-    if (!says || be32(*header, 0x1C) != disc::kMagic) return answer(2, "This isn't a GameCube disc image." + choose);
+    if (!says || be32(*header, 0x1C) != disc::kMagic)
+        return answer(2, (extracted ? "This folder's sys/boot.bin isn't a GameCube disc header." : "This isn't a GameCube disc image.") + choose);
 
     // A GameCube disc: opened as the game will open it.
     auto disc = disc::Disc::open(input);
     if (!disc)
-        return answer(2, "This disc image can't be read: " + reason(disc.error(), input) +
+        return answer(2, std::string(extracted ? "This extracted disc can't be read: " : "This disc image can't be read: ") + reason(disc.error(), input) +
                              " It may be cut short or damaged: make the image from your disc again.");
     const auto dol = disc->dol();
     if (!dol)
@@ -239,9 +247,9 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     for (const KnownBuild& b : builds) {
         if (b.sha256 != sha) continue;
         known_dol = &b;
-        if (id == b.disc_id && h.revision == b.revision) {
+        if (id == b.disc_id && (!build || h.revision == b.revision)) {
             build = &b;
-            if (build == wanted) break;
+            if (h.revision == b.revision && build == wanted) break;
         }
     }
     if (!build && known_dol) {
@@ -265,7 +273,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         for (const Build& d : described)
             if (!d.checked() && !d.sha1.empty() && d.sha1 == sha1) unchecked = &d;
         if (unchecked && same_game) {
-            if (id != unchecked->disc_id || h.revision != unchecked->revision) {
+            if (id != unchecked->disc_id) {
                 i.message = std::format("The disc header says {} revision {}, but main.dol belongs to {}, disc {} revision {} (SHA-1 {}). "
                                         "Make the image from your disc again.",
                                         id, h.revision, unchecked->title, unchecked->disc_id, unchecked->revision, sha1);
@@ -274,10 +282,10 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
             i = answer(0, std::format("This is {}, disc {} revision {}: unchecked. Its main.dol matches the decompilation's (SHA-1 {}), "
                                       "but this port has never played it: anything its description gets wrong stops with a message. "
                                       "Please report how it goes, with its main.dol's SHA-256, {}.",
-                                      unchecked->title, unchecked->disc_id, unchecked->revision, sha1, sha));
+                                      unchecked->title, unchecked->disc_id, h.revision, sha1, sha));
             i.title = std::string(unchecked->title);
             i.id = std::string(unchecked->disc_id);
-            i.version = std::to_string(unchecked->revision);
+            i.version = std::to_string(h.revision);
             return i;
         }
         if (wanted && id == wanted->disc_id) {
@@ -315,6 +323,11 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         i.code = 3;
         i.ok = false;
         i.message = "This is " + describe(*build) + "." + for_text;
+    } else if (h.revision != build->revision) {
+        i.checked = false;
+        i.version = std::to_string(h.revision);
+        i.message = std::format("This is {}, disc {} revision {}. Its main.dol matches revision {} exactly. The port can build it; "
+                                "the rest of this revision's disc data is untested.", build->title, build->disc_id, h.revision, build->revision);
     }
     return i;
 }

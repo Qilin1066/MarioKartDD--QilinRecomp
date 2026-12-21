@@ -88,7 +88,7 @@ void GXLoadPosMtxImm(Cpu& c) {
     uint32_t id = 0;
     for (size_t i = 0; i < kSiteCount; ++i)
         if (g_site_lr[i].load(std::memory_order_relaxed) == c.lr)
-            id = kSites[i].pointer ? rt::peek32(c.r[kSites[i].reg]) : c.r[kSites[i].reg];
+            id = kSites[i].pointer ? rt::read32(c, c.r[kSites[i].reg]) : c.r[kSites[i].reg];
     load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, g_j3d_sys.load(std::memory_order_relaxed) + kViewMatrix, id);
 }
 
@@ -97,12 +97,15 @@ void GXLoadPosMtxImm(Cpu& c) {
 // tag holds is J2D's own, the same for every picture on the screen).
 // (Index: the place in kWrappers below, in the same order.)
 constexpr const char* kFollowsWorld[] = {"drawPlayerMark__6Race2DFv", "drawAlarm__6Race2DFv", "drawBomb__6Race2DFv"};
+struct RestoreMatrixContext {
+    uint8_t previous;
+    ~RestoreMatrixContext() { set_matrix_context(previous); }
+};
 template <size_t Index>
 void follows_world_wrapper(Cpu& c) {
     static const rt::GuestFn original = rt::wrapped(build::at(kFollowsWorld[Index]));
-    const uint8_t before = set_matrix_context(gx::kContextFollowsWorld);
+    const RestoreMatrixContext restore{set_matrix_context(gx::kContextFollowsWorld)};
     original(c);
-    set_matrix_context(before);
 }
 // ZCaptureNode::getZValue (8029582C, a leaf: the first pixel's Z from the node's 2x2 Z24X8
 // copy, its buffer at this+8; doldecomp's names). Race2D::calcPlayerMark and TFlareLine::calc
@@ -111,7 +114,7 @@ void follows_world_wrapper(Cpu& c) {
 // renderer has drawn up to it: the decoder is caught up with what the game has sent, and the
 // read waits for the copy to reach memory (texture.hpp).
 void z_value_wrapper(Cpu& c) {
-    const uint32_t buffer = rt::peek32(c.r[3] + 8);
+    const uint32_t buffer = rt::read32(c, c.r[3] + 8);
     sync_decoder();
     gx::await_cpu_copy(buffer & 0x03FFFFFFu);
     static const rt::GuestFn original = rt::wrapped(build::at("getZValue__Q214ZCaptureScreen12ZCaptureNodeFv"));

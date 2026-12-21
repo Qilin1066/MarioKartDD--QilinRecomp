@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <string>
+#include <initializer_list>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,13 +30,13 @@ namespace qilin::rt {
 namespace {
 [[noreturn]] void on_terminate() {
     const char* what = "an error nothing caught (std::terminate)";
-    std::string text;
+    char text[896];
     if (const std::exception_ptr e = std::current_exception()) {
         try {
             std::rethrow_exception(e);
         } catch (const std::exception& x) {
-            text = std::string("an exception nothing caught: ") + x.what();
-            what = text.c_str();
+            std::snprintf(text, sizeof text, "an exception nothing caught: %s", x.what());
+            what = text;
         } catch (...) {
             what = "an exception nothing caught";
         }
@@ -55,11 +55,18 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
                        : r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR         ? "a page that couldn't be read in"
                                                                             : "an exception";
     char what[160];
-    if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2)
-        std::snprintf(what, sizeof what, "%s (%s address %p) at %p", kind, r.ExceptionInformation[0] == 1 ? "writing" : "reading",
-                      reinterpret_cast<void*>(r.ExceptionInformation[1]), r.ExceptionAddress);
-    else
+    if ((r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && r.NumberParameters >= 2) {
+        const ULONG_PTR operation = r.ExceptionInformation[0];
+        const char* access = operation == 0 ? "reading" : operation == 1 ? "writing" : operation == 8 ? "executing" : "accessing";
+        const auto address = reinterpret_cast<const void*>(r.ExceptionInformation[1]);
+        if (r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR && r.NumberParameters >= 3)
+            std::snprintf(what, sizeof what, "%s (%s address %p, NTSTATUS %08lX) at %p", kind, access, address,
+                          static_cast<unsigned long>(r.ExceptionInformation[2]), r.ExceptionAddress);
+        else
+            std::snprintf(what, sizeof what, "%s (%s address %p) at %p", kind, access, address, r.ExceptionAddress);
+    } else {
         std::snprintf(what, sizeof what, "%s (code %08lX) at %p", kind, static_cast<unsigned long>(r.ExceptionCode), r.ExceptionAddress);
+    }
     report_crash(what);
     std::_Exit(70);
 }

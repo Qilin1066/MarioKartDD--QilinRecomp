@@ -40,9 +40,9 @@ void EXIGetID(Cpu& c) {
             c.r[3] = 0;
             return;
         }
-        rt::poke32(id, kCardMegabits);
+        rt::write32(c, id, kCardMegabits);
     } else {
-        rt::poke32(id, 0);
+        rt::write32(c, id, 0);
     }
     c.r[3] = 1;
 }

@@ -55,13 +55,13 @@ fill() (
 #   write_game_txt <file> <exe> <compiler> [<compiler_args>]
 # with Windows line ends where GAME_TXT_CRLF=1. Every key is written, the
 # launcher's defaults too, so the file says the whole story: the game's
-# names, the data it builds from (a disc image file, which the game reads at
+# names, the data it builds from (a disc image or folder, which the game reads at
 # run time too; `build` is recomp/src/dol.cpp's known build's title, which
 # `qilin identify --build` checks), how it is recompiled (three steps, as
-# CMakeLists.txt's mkdd target: qilin-disc takes main.dol from the image,
+# CMakeLists.txt's mkdd target: qilin-disc takes main.dol from the disc,
 # qilin lifts it with its build's library plan into 32 files, and qilin-dsp lifts
 # the sound processor's microcode in it), what a compile needs, how the game
-# starts (mkdd <image>), and where releases are published (tags vX.Y.Z).
+# starts (mkdd <disc>), and where releases are published (tags vX.Y.Z).
 #
 # compile_memory_mb: measured, not guessed. The four largest of the 32
 # files qilin lift writes from the supported main.dol (lifted_014, 015, 030
@@ -76,8 +76,8 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\ndisc_version=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$DISC_VERSION" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=file\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia\ninput_noun=disc image\n'
-        printf 'input_hint=Choose your disc image: its .iso, .gcm, .ciso, .gcz, .rvz or .wia file. Nothing needs installing, and nothing is uploaded.\n'
+        printf 'input=either\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia\ninput_inside=sys/main.dol\ninput_noun=disc\n'
+        printf 'input_hint=Choose your GameCube disc image, its extracted folder, or sys/main.dol inside that folder.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={tool:qilin-disc} dol {input} main.dol\n'
         printf 'step.2={qilin} lift main.dol -o {gen} --plans {kit}/plans --files 32\n'

@@ -9,6 +9,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace qilin::host {
@@ -46,10 +47,17 @@ public:
     bool ok() const { return ok_; }
 
 private:
+    struct Member {
+        std::string path;
+        bool file;
+    };
+    bool member_paths(const std::string& name, std::vector<Member>& paths) const;
+    void remember_paths(const std::vector<Member>& paths);
     bool header(const std::string& name, uint64_t size);
     bool pad(uint64_t size);
     std::filesystem::path file_;
     std::filesystem::path temporary_;
+    std::unordered_map<std::string, Member> members_;
     std::FILE* out_ = nullptr;
     bool ok_ = false;
 };

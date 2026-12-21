@@ -1,0 +1,33 @@
+# cmake -DLIBTOOL=<libtool> -DOUT=<archive> "-DINPUTS=<archives>" -P merge-apple.cmake
+foreach(required IN ITEMS LIBTOOL OUT INPUTS)
+    if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
+        message(FATAL_ERROR "The Apple player-kit archive merge needs -D${required}")
+    endif()
+endforeach()
+
+get_filename_component(output "${OUT}" ABSOLUTE)
+get_filename_component(parent "${output}" DIRECTORY)
+file(MAKE_DIRECTORY "${parent}")
+string(RANDOM LENGTH 20 ALPHABET 0123456789abcdef token)
+set(staged "${parent}/.qilin-merge-${token}.a")
+
+execute_process(COMMAND "${LIBTOOL}" -static -no_warning_for_no_symbols -o "${staged}" ${INPUTS}
+    RESULT_VARIABLE result)
+if(NOT result STREQUAL "0")
+    file(REMOVE "${staged}")
+    message(FATAL_ERROR "Merging the Apple player-kit libraries failed (${result})")
+endif()
+if(NOT EXISTS "${staged}")
+    message(FATAL_ERROR "Apple libtool succeeded without writing the player-kit archive")
+endif()
+file(SIZE "${staged}" size)
+if(size EQUAL 0)
+    file(REMOVE "${staged}")
+    message(FATAL_ERROR "Apple libtool wrote an empty player-kit archive")
+endif()
+
+file(RENAME "${staged}" "${output}" RESULT result)
+if(NOT result STREQUAL "0")
+    file(REMOVE "${staged}")
+    message(FATAL_ERROR "Publishing the Apple player-kit archive failed (${result})")
+endif()

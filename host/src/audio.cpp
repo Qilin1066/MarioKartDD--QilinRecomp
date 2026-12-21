@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace qilin::host {
 
@@ -212,7 +213,7 @@ void AudioOut::set_target() {
     target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
     smoothed_ms_ = target_ms_;
     ratio_ = 1.0;
-    ratio_ppm_.store(1000000, std::memory_order_relaxed);
+    ratio_ppm_ = 1000000;
     queue_.clear();
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
 }
@@ -347,8 +348,8 @@ void AudioOut::set_device_period(double period_ms) {
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
     if (const size_t dropped = before - queue_.size()) {
         discontinuity_ = true;
-        dropped_.fetch_add(1, std::memory_order_relaxed);
-        dropped_us_.fetch_add(static_cast<uint64_t>(double(dropped) * 1e6 / double(rate_)), std::memory_order_relaxed);
+        ++dropped_;
+        dropped_us_ += static_cast<uint64_t>(double(dropped) * 1e6 / double(rate_));
         smoothed_ms_ = target_ms_;
     }
 }
@@ -419,7 +420,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             if (!SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) return lose(lost_, "the sound rate can't change");
             if (!SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) return lose(lost_, "the sound speed can't reset");
             ratio_ = 1.0;
-            ratio_ppm_.store(1000000, std::memory_order_relaxed);
+            ratio_ppm_ = 1000000;
             rate_ = rate;
             surround_.set_rate(rate_);
             transitions_.set_rate(rate_);
@@ -433,8 +434,8 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     }
     if (dropped) {
         discontinuity_ = true;
-        dropped_.fetch_add(1, std::memory_order_relaxed);
-        dropped_us_.fetch_add(static_cast<uint64_t>(double(dropped) * 1e6 / double(rate)), std::memory_order_relaxed);
+        ++dropped_;
+        dropped_us_ += static_cast<uint64_t>(double(dropped) * 1e6 / double(rate));
         smoothed_ms_ = target_ms_;
     }
     const double ms = double(before) * 1000.0 / double(rate);
@@ -444,13 +445,12 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     if (std::fabs(ratio - ratio_) >= 0.0001) {  // SDL rebuilds its resampler: not for every push
         if (!SDL_SetAudioStreamFrequencyRatio(stream_, static_cast<float>(ratio))) return lose(lost_, "the sound speed can't change");
         ratio_ = ratio;
-        ratio_ppm_.store(static_cast<uint32_t>(std::lround(ratio * 1e6)), std::memory_order_relaxed);
+        ratio_ppm_ = static_cast<uint32_t>(std::lround(ratio * 1e6));
     }
     const auto us = static_cast<uint32_t>(ms * 1000.0);
-    sum_us_.fetch_add(us, std::memory_order_relaxed);
-    pushes_.fetch_add(1, std::memory_order_relaxed);
-    uint32_t m = max_us_.load(std::memory_order_relaxed);
-    while (us > m && !max_us_.compare_exchange_weak(m, us, std::memory_order_relaxed)) {}
+    sum_us_ += us;
+    ++pushes_;
+    max_us_ = std::max(max_us_, us);
 }
 
 void AudioOut::set_volume(unsigned percent, bool muted) {
@@ -496,7 +496,7 @@ void AudioOut::set_paused(bool paused) {
     queue_.clear();
     smoothed_ms_ = target_ms_;
     ratio_ = 1.0;
-    ratio_ppm_.store(1000000, std::memory_order_relaxed);
+    ratio_ppm_ = 1000000;
     transitions_.set_rate(rate_);
     gain_ramp_.jump(gain_);
     discontinuity_ = false;
@@ -506,16 +506,17 @@ void AudioOut::set_paused(bool paused) {
 }
 
 AudioOut::Stats AudioOut::take_stats() {
+    const std::lock_guard device_lock(device_lock_);
     Stats s;
-    s.pushes = pushes_.exchange(0, std::memory_order_relaxed);
-    const uint64_t sum = sum_us_.exchange(0, std::memory_order_relaxed);
+    s.pushes = std::exchange(pushes_, 0);
+    const uint64_t sum = std::exchange(sum_us_, 0);
     s.average_ms = s.pushes ? double(sum) / double(s.pushes) / 1000.0 : 0;
-    s.max_ms = max_us_.exchange(0, std::memory_order_relaxed) / 1000.0;
+    s.max_ms = std::exchange(max_us_, 0) / 1000.0;
     s.empty = empty_.exchange(0, std::memory_order_relaxed);
-    s.dropped = dropped_.exchange(0, std::memory_order_relaxed);
+    s.dropped = std::exchange(dropped_, 0);
     s.callbacks = callbacks_.exchange(0, std::memory_order_relaxed);
-    s.dropped_ms = double(dropped_us_.exchange(0, std::memory_order_relaxed)) / 1000.0;
-    s.ratio = ratio_ppm_.load(std::memory_order_relaxed) / 1e6;
+    s.dropped_ms = double(std::exchange(dropped_us_, 0)) / 1000.0;
+    s.ratio = ratio_ppm_ / 1e6;
     return s;
 }
 

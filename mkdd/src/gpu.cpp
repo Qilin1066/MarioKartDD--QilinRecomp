@@ -62,6 +62,7 @@ uint16_t g_token = 0;
 bool g_finish_pending = false, g_token_pending = false;
 // An interrupt raised for each and not yet acknowledged (poll_pe).
 bool g_finish_raised = false, g_token_raised = false;
+constexpr uint32_t kPeTokenIrq = 18, kPeFinishIrq = 19;
 
 constexpr unsigned kPeCtrl = 0x0A / 2, kPeToken = 0x0E / 2;
 constexpr unsigned kPiFifoBase = 0x0C / 4, kPiFifoEnd = 0x10 / 4, kPiFifoWrite = 0x14 / 4, kPiFifoReset = 0x18 / 4;
@@ -73,6 +74,7 @@ constexpr uint32_t kFifoAddress = 0x03FFFFE0u;
 // ---- the decoder's state
 std::array<uint32_t, 256> g_cpmem{};  // CP registers set by LOAD_CP_REG (VCD at 0x50/0x60, VAT at 0x70/0x80/0x90 + n)
 std::array<uint32_t, 256> g_bp{};     // BP registers (24-bit)
+bool g_bp_mask_pending = false;     // an explicitly written zero also masks the next command
 std::vector<uint32_t> g_xf(0x1058);   // XF memory and registers
 Stats g_stats;
 
@@ -111,9 +113,8 @@ std::atomic<uint64_t> g_tags_written{0}, g_tags_read{0};
 uint64_t g_forwarded = 0;  // bytes sent on to the decoder (the guest's side; whole bursts)
 uint64_t g_stream_base = 0;           // the stream offset of g_fifo's first byte (the decoder's side)
 
-// What the guest is drawing under (gx.hpp's kContext...): set and cleared by mtxtag.cpp's wrappers
-// on the game's drawing thread, the only one that loads matrices.
-uint8_t g_matrix_context = 0;
+// The drawing context follows the guest thread across scheduler switches.
+thread_local uint8_t g_matrix_context = 0;
 void push_tag(uint64_t at, uint32_t tag, const float* view, uint32_t id = 0, uint8_t context = 0) {
     const uint64_t w = g_tags_written.load(std::memory_order_relaxed);
     if (w - g_tags_read.load(std::memory_order_acquire) >= kTagRing) return;
@@ -172,6 +173,9 @@ unsigned vertex_size(unsigned vat) {
     if (!(g_vertex_size_known & (1u << vat))) g_vertex_size[vat] = uint16_t(vertex_size_of(vat)), g_vertex_size_known |= uint8_t(1u << vat);
     return g_vertex_size[vat];
 }
+constexpr uint32_t cp_register_value(unsigned reg, uint32_t value) {
+    return (reg & 0xF0u) == 0xB0u ? value & 0xFFu : value;  // array strides are eight-bit registers
+}
 void cp_written() {
     g_vertex_size_known = 0;
     gx::cp_changed();
@@ -217,6 +221,13 @@ std::mutex g_pe_lock;
 std::atomic<uint64_t> g_pe_deadline{UINT64_MAX};  // updated under g_pe_lock
 
 void hand_over();
+void raise_pending_pe_interrupts() {
+    if (g_token_pending && (g_pe[kPeCtrl] & 1) && !g_token_raised)
+        g_token_raised = true, raise_interrupt(kPeTokenIrq);
+    if (g_finish_pending && (g_pe[kPeCtrl] & 2) && !g_finish_raised)
+        g_finish_raised = true, raise_interrupt(kPeFinishIrq);
+}
+
 void poll_pe() {
     hand_over();  // what the guest has written reaches the GPU before the guest can wait on it
     const uint64_t deadline = g_pe_deadline.load(std::memory_order_acquire);
@@ -237,14 +248,11 @@ void poll_pe() {
         // last token, not one each that all read it and call the game's callback again.
         if (e.finish) {
             g_finish_pending = true;
-            if ((g_pe[kPeCtrl] & 2) && !g_finish_raised) g_finish_raised = true, raise_interrupt(19);  // __OS_INTERRUPT_PI_PE_FINISH
         } else {
             g_token = e.token;
-            if (e.interrupt) {
-                g_token_pending = true;
-                if ((g_pe[kPeCtrl] & 1) && !g_token_raised) g_token_raised = true, raise_interrupt(18);  // __OS_INTERRUPT_PI_PE_TOKEN
-            }
+            if (e.interrupt) g_token_pending = true;
         }
+        raise_pending_pe_interrupts();
     }
     g_pe_events.resize(pending);
     g_pe_deadline.store(next, std::memory_order_release);
@@ -282,21 +290,25 @@ Cpu* reported(Cpu& c) { return tl_gpu_thread ? nullptr : &c; }
 
 void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
     // A BP write is masked by the mask register (0xFE), which then resets.
-    const uint32_t before = g_bp[reg];
-    if (reg != 0xFE) {
-        const uint32_t mask = g_bp[0xFE] ? g_bp[0xFE] : 0xFFFFFFu;
-        g_bp[reg] = (g_bp[reg] & ~mask) | (value & mask);
-        g_bp[0xFE] = 0;
-    } else {
+    if (reg == 0xFE) {
         g_bp[0xFE] = value;
+        g_bp_mask_pending = true;
         return;
     }
-    gx::bp_written(reg, g_bp[reg], g_bp[reg] != before);
+    const uint32_t before = g_bp[reg];
+    const uint32_t mask = g_bp_mask_pending ? g_bp[0xFE] : 0xFFFFFFu;
+    value = (before & ~mask) | (value & mask);
+    g_bp[0xFE] = 0;
+    g_bp_mask_pending = false;
+    g_bp[reg] = value;
+    gx::bp_written(reg, value, value != before);
     switch (reg) {
     case 0x43:                                                      // the EFB's pixel format
         if ((before & 7) != (g_bp[reg] & 7)) gx::record_pixel_format(before & 7, g_bp[reg] & 7);
         break;
-    case 0x45: pe_finish(); break;                                  // draw done
+    case 0x45:                                                      // draw done
+        if ((value & 0xFFu) == 2) pe_finish();
+        break;
     case 0x47: pe_token(static_cast<uint16_t>(value), false); break;  // token
     case 0x48: pe_token(static_cast<uint16_t>(value), true); break;   // token with interrupt
     case 0x52:                                                      // EFB copy
@@ -440,7 +452,9 @@ DffCapture* g_dff = [] () -> DffCapture* {
         const auto value = rt::parse_integer<uint32_t>(value_and_delay.substr(0, plus), 16);
         const auto delay = plus == value_and_delay.npos ? std::optional<double>(0.0)
                                                        : rt::parse_finite_real(value_and_delay.substr(plus + 1));
-        if (!address || !*address || !value || !delay || *delay < 0.0) return invalid();
+        if (!address || !value || !delay || *delay < 0.0) return invalid();
+        const uint32_t base = *address & 0xE0000000u;
+        if ((base != 0x80000000u && base != 0xC0000000u) || !gx::in_memory(*address - base, 4)) return invalid();
         d->when_address = *address;
         d->when_value = *value;
         d->at = *delay;
@@ -458,12 +472,51 @@ namespace {
 // A FIFO log's frame, loaded: its memory and registers put in place, its commands returned
 // with where the BP and CP registers are (they're set again before each replay).
 struct LoadedDff {
+    struct Registers {
+        uint64_t at;
+        uint32_t words;
+    };
+    struct Update {
+        uint32_t at, address, size;
+        uint64_t data;
+    };
     std::vector<uint8_t> file, commands;
-    uint64_t bp_at = 0, cp_at = 0;
+    std::vector<Update> updates;
+    Registers bp{}, cp{}, xfm{}, xfr{};
     uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at <= file.size() && file.size() - at >= 4) std::memcpy(&v, file.data() + at, 4); return v; }
+    uint32_t word(Registers bank, unsigned index) const { return index < bank.words ? u32(bank.at + 4ull * index) : 0; }
     void registers() const {
-        for (int b = 0; b < 256; ++b) g_bp[size_t(b)] = u32(bp_at + 4ull * b), g_cpmem[size_t(b)] = u32(cp_at + 4ull * b);
+        for (unsigned reg = 0; reg < 256; ++reg) {
+            g_bp[reg] = word(bp, reg);
+            g_cpmem[reg] = cp_register_value(reg, word(cp, reg));
+        }
+        for (unsigned i = 0; i < 4096; ++i) g_xf[i] = word(xfm, i);
+        for (unsigned i = 0; i < 88; ++i) g_xf[0x1000 + i] = word(xfr, i);
+        // FIFO captures begin after a copy, with zero in the mask slot when no mask is pending.
+        g_bp_mask_pending = g_bp[0xFE] != 0;
         cp_written();
+    }
+    void restore(const Update& update) const {
+        if (update.size && gx::in_memory(update.address, update.size))
+            std::memcpy(rt::guest_ptr(0x80000000u | update.address), file.data() + update.data, update.size);
+    }
+    size_t begin_frame() const {
+        registers();
+        size_t i = 0;
+        while (i < updates.size() && updates[i].at == 0) restore(updates[i++]);
+        return i;
+    }
+    void draw_commands(Cpu& c, size_t next) const {
+        size_t used = 0;
+        for (; next < updates.size(); ++next) {
+            const auto& update = updates[next];
+            decode(c, commands.data(), update.at, used, Commands::replay);
+            if (used != update.at)
+                rt::fatal(nullptr, "FIFO memory update at byte %u splits the command at byte %zu", update.at, used);
+            restore(update);
+        }
+        decode(c, commands.data(), commands.size(), used, Commands::replay);
+        if (used != commands.size()) rt::fatal(nullptr, "FIFO command at byte %zu is incomplete", used);
     }
 };
 LoadedDff load_dff(const char* dff_path) {
@@ -481,23 +534,35 @@ LoadedDff load_dff(const char* dff_path) {
     const auto u32 = [&](uint64_t at) { uint32_t v = 0; if (inside(at, 4)) std::memcpy(&v, file.data() + at, 4); return v; };
     const auto u64 = [&](uint64_t at) { uint64_t v = 0; if (inside(at, 8)) std::memcpy(&v, file.data() + at, 8); return v; };
     if (file.size() < 128 || u32(0) != 0x0d01f1f0u) rt::fatal(nullptr, "%s isn't a FIFO log", dff_path);
-    const uint64_t bp_at = u64(12), cp_at = u64(24), xfm_at = u64(36), xfr_at = u64(48), frame_at = u64(60);
-    out.bp_at = bp_at, out.cp_at = cp_at;
+    const uint64_t frame_at = u64(60);
+    if (!u32(68) || frame_at < 128 || !inside(frame_at, 64))
+        rt::fatal(nullptr, "%s has no complete FIFO frame header", dff_path);
+    const auto bank = [&](uint64_t header_at, uint32_t maximum) -> LoadedDff::Registers {
+        const uint64_t at = u64(header_at);
+        const uint32_t words = u32(header_at + 8);
+        if (words > maximum || (words && (at < 128 || !inside(at, 4ull * words))))
+            rt::fatal(nullptr, "%s has an invalid FIFO register bank at header offset %llu", dff_path,
+                      static_cast<unsigned long long>(header_at));
+        return {at, words};
+    };
+    out.bp = bank(12, 256), out.cp = bank(24, 256);
+    out.xfm = bank(36, 4096), out.xfr = bank(48, 88);
     const uint64_t fifo_at = u64(frame_at), upd_at = u64(frame_at + 20);
     const uint32_t fifo_size = u32(frame_at + 8), updates = u32(frame_at + 28);
-    if (!inside(fifo_at, fifo_size) || !inside(upd_at, 24ull * updates)) rt::fatal(nullptr, "%s is cut short", dff_path);
-    // The memory as the frame starts, then the later updates (their order in
-    // the frame doesn't matter for timing).
+    if (fifo_at < 128 || (updates && upd_at < 128) || !inside(fifo_at, fifo_size) || !inside(upd_at, 24ull * updates))
+        rt::fatal(nullptr, "%s has an invalid FIFO command or update table", dff_path);
+    // Keep the initial memory and later updates at their recorded command offsets.
     for (uint32_t i = 0; i < updates; ++i) {
         const uint64_t e = upd_at + 24ull * i;
-        const uint32_t address = u32(e + 4), size = u32(e + 16);
+        const uint32_t at = u32(e), address = u32(e + 4), size = u32(e + 16);
         const uint64_t data = u64(e + 8);
-        if (!inside(data, size)) rt::fatal(nullptr, "%s is cut short", dff_path);
-        if (gx::in_memory(address, size)) std::memcpy(rt::guest_ptr(0x80000000u | address), file.data() + data, size);
+        if (at > fifo_size || (size && data < 128) || !inside(data, size))
+            rt::fatal(nullptr, "%s has an invalid FIFO memory update %u", dff_path, i + 1);
+        out.updates.push_back({at, address, size, data});
     }
-    out.registers();
-    for (int i = 0; i < 4096; ++i) g_xf[size_t(i)] = u32(xfm_at + 4ull * i);
-    for (int i = 0; i < 88; ++i) g_xf[0x1000 + size_t(i)] = u32(xfr_at + 4ull * i);
+    const auto earlier_update = [](const LoadedDff::Update& a, const LoadedDff::Update& b) { return a.at < b.at; };
+    if (!std::is_sorted(out.updates.begin(), out.updates.end(), earlier_update))
+        std::stable_sort(out.updates.begin(), out.updates.end(), earlier_update);
     out.commands.assign(file.begin() + std::ptrdiff_t(fifo_at), file.begin() + std::ptrdiff_t(fifo_at + fifo_size));  // (not long: 32 bits on Windows)
     return out;
 }
@@ -539,10 +604,9 @@ void replay_dff(const char* dff_path, unsigned loops, const std::function<void(g
         decode(c, start.data(), start.size(), used, Commands::replay);
     }
     for (unsigned i = 0; i < loops; ++i) {
-        dff.registers();
+        const auto first_update = dff.begin_frame();
         gx::state_changed();
-        size_t used = 0;
-        decode(c, dff.commands.data(), dff.commands.size(), used, Commands::replay);
+        dff.draw_commands(c, first_update);
         while (auto f = gx::next_frame(0)) {
             draw(*f);
             gx::recycle_frame(std::move(f));
@@ -552,18 +616,16 @@ void replay_dff(const char* dff_path, unsigned loops, const std::function<void(g
 
 int bench_recording(const char* dff_path, unsigned times) {
     const LoadedDff dff = load_dff(dff_path);
-    const std::vector<uint8_t>& commands = dff.commands;
     Cpu c = rt::new_cpu();
     gx::set_rendering(true);  // frames are queued (and taken back below), as when drawing
     std::vector<double> ms;
     uint64_t draws = 0, vertices = 0, states = 0, state_bytes = 0, hashed_before = 0;
     for (unsigned i = 0; i < times + 5; ++i) {
         if (i == 5) hashed_before = gx::recorder_stats().hashed_bytes.load();  // five to warm the caches up, not counted
-        dff.registers();
+        const auto first_update = dff.begin_frame();
         gx::state_changed();
         const uint64_t t0 = gx::now_ns();
-        size_t used = 0;
-        decode(c, commands.data(), commands.size(), used, Commands::replay);
+        dff.draw_commands(c, first_update);
         const uint64_t t1 = gx::now_ns();
         while (auto f = gx::next_frame(0)) {
             if (i >= 5) draws += f->draws.size(), vertices += f->vertices.size() + f->small.size() + f->tiny.size(), states += f->states.size(), state_bytes += f->states.blocks() * gx::States::kBlock;
@@ -585,9 +647,7 @@ int bench_recording(const char* dff_path, unsigned times) {
 
 namespace {
 
-void dff_write(const DffCapture& d) {
-    FILE* f = rt::open_file(qilin::native_path(d.path), "wb");
-    if (!f) rt::fatal(nullptr, "MKDD_DFF: can't write %s", d.path.c_str());
+bool dff_write_fifo(const DffCapture& d, FILE* f) {
     auto u32le = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
     auto u64le = [&](uint64_t v) { std::fwrite(&v, 8, 1, f); };
     auto u8s = [&](uint8_t v, int n) { for (int i = 0; i < n; ++i) std::fputc(v, f); };
@@ -620,7 +680,10 @@ void dff_write(const DffCapture& d) {
     for (uint32_t v : d.cp) u32le(v);
     for (int i = 0; i < 4096; ++i) u32le(d.xf[size_t(i)]);
     for (int i = 0; i < 88; ++i) u32le(d.xf[0x1000 + size_t(i)]);
-    u8s(0, int(kTex));
+    static constexpr std::array<uint8_t, 4096> zeroes{};
+    for (size_t written = 0; written < kTex; written += zeroes.size()) {
+        if (std::fwrite(zeroes.data(), 1, zeroes.size(), f) != zeroes.size()) return false;
+    }
     std::fwrite(d.bytes.data(), 1, d.bytes.size(), f);
     u32le(0), u32le(0x00000000u), u64le(mem1_at), u32le(kMem1), std::fputc(4, f), u8s(0, 3);  // MEM1, at the first command
     uint64_t data_at = mem1_at + kMem1;
@@ -630,21 +693,28 @@ void dff_write(const DffCapture& d) {
     }
     std::fwrite(d.mem1.data(), 1, kMem1, f);
     for (const auto& u : d.updates) std::fwrite(u.bytes.data(), 1, u.bytes.size(), f);
-    const bool complete = !std::ferror(f);
-    if (std::fclose(f) != 0 || !complete) rt::fatal(nullptr, "MKDD_DFF: can't finish writing %s", d.path.c_str());
+    return !std::ferror(f);
+}
+
+void dff_write(const DffCapture& d) {
+    std::error_code error;
+    if (!rt::write_stream_atomically(qilin::native_path(d.path), [&](FILE* f) { return dff_write_fifo(d, f); }, &error))
+        rt::fatal(nullptr, "MKDD_DFF: can't publish %s: %s", d.path.c_str(), error.message().c_str());
     size_t updated = 0;
     for (const auto& u : d.updates) updated += u.bytes.size();
     rt::log("MKDD_DFF: wrote %s (%llu bytes of commands; %llu memory updates, %llu bytes)", d.path.c_str(),
             static_cast<unsigned long long>(d.bytes.size()), static_cast<unsigned long long>(d.updates.size()),
             static_cast<unsigned long long>(updated));
-    // The primitives' places, and the frame's last XFB copy (the registers a cut log ends with).
-    // (By its UTF-16 name on Windows, as the log itself: d.path is UTF-8, which a narrow fopen reads in
-    // the ANSI code page, and dff_cut.py found no .prims beside a log in a folder named outside it.)
-    if (FILE* pf = rt::open_file(qilin::native_path(d.path + ".prims"), "w")) {
-        std::fprintf(pf, "# serial kind(fifo: offset in the commands; dl: physical address) location size\n%s", d.prims.c_str());
-        std::fprintf(pf, "xfb %06X %06X %06X %06X %06X %06X\n", g_bp[0x49], g_bp[0x4A], g_bp[0x4B], g_bp[0x4D], g_bp[0x4E], g_bp[0x52]);
-        std::fclose(pf);
-    }
+    // Expose the primitive index only when both it and the FIFO have been
+    // written, so capture tools can use the index as a completion marker.
+    char trailer[96];
+    std::snprintf(trailer, sizeof trailer, "xfb %06X %06X %06X %06X %06X %06X\n",
+                  g_bp[0x49], g_bp[0x4A], g_bp[0x4B], g_bp[0x4D], g_bp[0x4E], g_bp[0x52]);
+    const std::string index = "# serial kind(fifo: offset in the commands; dl: physical address) location size\n" + d.prims + trailer;
+    const auto index_path = qilin::native_path(d.path + ".prims");
+    std::error_code index_error;
+    if (!rt::write_file_atomically(index_path, index, &index_error))
+        rt::log("MKDD_DFF: can't publish %s.prims: %s", d.path.c_str(), index_error.message().c_str());
 }
 
 // After each top-level command: record it while the frame is being captured;
@@ -701,7 +771,8 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
             const uint32_t v = be32(p + 2);
             // Vertex formats and arrays: read by each primitive, not part of a draw's state. (The game writes
             // the same values again nine times in ten.)
-            if (g_cpmem[p[1]] != v) g_cpmem[p[1]] = v, cp_register_written(p[1]);
+            const uint32_t effective = cp_register_value(p[1], v);
+            if (g_cpmem[p[1]] != effective) g_cpmem[p[1]] = effective, cp_register_written(p[1]);
             g_cp_writes[g_cp_write_count++ % 8] = {p[1], v, in_display_list};
             n = 6;
             break;
@@ -1049,9 +1120,18 @@ void write_reg(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
     if (a >= 0xCC001000u && a < 0xCC001080u && size == 2) {
         const unsigned i = (off & 0x7F) / 2;
         if (i == kPeCtrl) {  // bits 2 and 3 acknowledge the token and finish interrupts
-            if (v & 4) g_token_pending = g_token_raised = false;
-            if (v & 8) g_finish_pending = g_finish_raised = false;
+            if (v & 4) g_token_pending = false;
+            if (v & 8) g_finish_pending = false;
+            if (g_token_raised && (!g_token_pending || !(v & 1))) {
+                g_token_raised = false;
+                clear_interrupt(kPeTokenIrq);
+            }
+            if (g_finish_raised && (!g_finish_pending || !(v & 2))) {
+                g_finish_raised = false;
+                clear_interrupt(kPeFinishIrq);
+            }
             g_pe[i] = static_cast<uint16_t>(v & 3);
+            raise_pending_pe_interrupts();
             return;
         }
         g_pe[i] = static_cast<uint16_t>(v);
@@ -1115,17 +1195,17 @@ void sync_decoder() {
 }
 
 void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t tag, uint32_t view, uint32_t id) {
-    const uint8_t* const ram = rt::guest_base();
+    const rt::Mem mem{c.mem, c};
     // Where the command will start in the decoder's stream: the bursts sent on so far and the
     // bytes gathered since. (Unlinked, nothing reaches the decoder and there is nothing to tag.)
     if (linked()) {
         float v[12];
-        for (unsigned i = 0; i < 12; ++i) v[i] = std::bit_cast<float>(be32(ram + uint32_t(view + 4 * i)));
+        for (unsigned i = 0; i < 12; ++i) v[i] = std::bit_cast<float>(rt::read32(mem, view + 4 * i));
         push_tag(g_forwarded + g_gathered, tag, v, id, g_matrix_context);
     }
     pipe_write(c, 0x10, 1);
     pipe_write(c, (11u << 16) | (xf_address & 0xFFFFu), 4);
-    for (unsigned i = 0; i < 12; ++i) pipe_write(c, be32(ram + uint32_t(matrix + 4 * i)), 4);
+    for (unsigned i = 0; i < 12; ++i) pipe_write(c, rt::read32(mem, matrix + 4 * i), 4);
 }
 
 void tag_matrix_at(uint64_t stream_offset, uint32_t tag, const float view[12], uint32_t id, uint8_t context) {

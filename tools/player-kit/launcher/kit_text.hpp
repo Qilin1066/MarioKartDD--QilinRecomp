@@ -57,13 +57,20 @@ inline std::string_view trim(std::string_view s) {
     return s;
 }
 
+// A capped byte tail may start inside a UTF-8 character.
+inline std::string_view align_utf8_tail(std::string_view text, bool truncated) {
+    if (truncated)
+        while (!text.empty() && (static_cast<unsigned char>(text.front()) & 0xC0) == 0x80) text.remove_prefix(1);
+    return text;
+}
+
 // `name=value` (or `name = value`) lines; lines starting with '#' and lines
 // without '=' are skipped. A later line with the same name wins.
 inline std::map<std::string, std::string, std::less<>> parse_settings(std::string_view text) {
     std::map<std::string, std::string, std::less<>> out;
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);  // a UTF-8 byte-order mark
     while (!text.empty()) {
-        const std::size_t nl = text.find('\n');
+        const std::size_t nl = text.find_first_of("\r\n");
         std::string_view line = text.substr(0, nl);
         text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
         line = trim(line);
@@ -229,14 +236,17 @@ inline std::string list_extensions(const std::vector<std::string>& extensions) {
 }
 
 // A freedesktop.org desktop entry's string value (Name=, Path=, Icon=): its
-// escapes for a backslash and the characters that would end the line.
+// escapes for line separators, backslashes and spaces at either end.
 inline std::string desktop_entry_value(std::string_view text) {
     std::string out;
-    for (const char c : text) {
+    const auto first = text.find_first_not_of(' '), last = text.find_last_not_of(' ');
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
         if (c == '\\') out += "\\\\";
         else if (c == '\n') out += "\\n";
         else if (c == '\r') out += "\\r";
         else if (c == '\t') out += "\\t";
+        else if (c == ' ' && (i < first || i > last)) out += "\\s";
         else out += c;
     }
     return out;

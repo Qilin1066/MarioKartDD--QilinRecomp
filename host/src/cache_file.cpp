@@ -1,4 +1,5 @@
 #include "qilin/host/cache_file.hpp"
+#include "storage_path.hpp"
 
 #include <array>
 #include <atomic>
@@ -6,6 +7,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #ifdef _WIN32
@@ -43,6 +45,7 @@ bool valid_path(const std::filesystem::path& path) {
 // Road Rage's checked replacement: a unique sibling temporary, synced and
 // closed before replacing the last complete cache. No game data belongs here.
 std::atomic<unsigned> serial{0};
+std::mutex cache_updates;
 template <typename Write>
 bool replace(const std::filesystem::path& path, Write write_contents) {
     if (!valid_path(path)) return false;
@@ -110,22 +113,26 @@ bool put(std::FILE* file, std::string_view bytes) {
 }  // namespace
 
 bool write(const std::filesystem::path& path, std::string_view bytes) {
-    return replace(path, [&](std::FILE* file) { return put(file, bytes); });
+    if (!valid_path(path)) return false;
+    const std::lock_guard lock(cache_updates);
+    return replace(detail::storage_path(path), [&](std::FILE* file) { return put(file, bytes); });
 }
 
 // Keep a key journal whole on failure, so the producer can retry every byte
 // without appending a duplicate prefix or a second header after a short write.
-// The renderer's saver serializes journal updates.
 bool append(const std::filesystem::path& path, std::string_view bytes) {
     if (!valid_path(path)) return false;
     if (bytes.empty()) return true;
+    // Serialize the read and publication with other updates in this process.
+    const std::lock_guard lock(cache_updates);
+    const auto destination = detail::storage_path(path);
     std::error_code ec;
-    const bool exists = std::filesystem::exists(path, ec);
+    const bool exists = std::filesystem::exists(destination, ec);
     if (ec) return false;
-    if (!exists) return write(path, bytes);
-    if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
-    return replace(path, [&](std::FILE* file) {
-        std::ifstream input(path, std::ios::binary);
+    if (exists && (!std::filesystem::is_regular_file(destination, ec) || ec)) return false;
+    return replace(destination, [&](std::FILE* file) {
+        if (!exists) return put(file, bytes);
+        std::ifstream input(destination, std::ios::binary);
         if (!input) return false;
         std::array<char, 65536> block;
         for (;;) {

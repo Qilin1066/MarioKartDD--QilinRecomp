@@ -1,6 +1,7 @@
 // The controller ports (mkdd/src/input.cpp): a player's bindings applied to
 // a controller and the keyboard give the GameCube controller expected, the
 // ports hold what is put in them, and scripts read and play back.
+#include <clocale>
 #include <cstdio>
 #include <limits>
 #include <set>
@@ -10,6 +11,7 @@
 #include "input.hpp"
 #include "input_map.hpp"
 #include "settings.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace {
 
@@ -122,6 +124,18 @@ int main() {
               "both all the way: full, with their clicks");
     }
     {
+        host::PadState p = rest;
+        uint8_t clicks = 0;
+        p.rt = 0.07f;
+        const bool pressed = (mkdd::map_gc_pad(one, p, keys, d.stick_deadzone, 5, clicks).buttons & mkdd::kGcR) != 0;
+        p.rt = 0.03f;
+        const bool held = (mkdd::map_gc_pad(one, p, keys, d.stick_deadzone, 5, clicks).buttons & mkdd::kGcR) != 0;
+        p.rt = 0.01f;
+        const GcPad released = mkdd::map_gc_pad(one, p, keys, d.stick_deadzone, 5, clicks);
+        check(pressed && held && !(released.buttons & mkdd::kGcR) && released.r == 0 && clicks == 0,
+              "a GameCube trigger set to five percent releases at a drifting neutral position");
+    }
+    {
         // The keyboard: all or nothing.
         down = {"Left", "Up", "X", "Space"};
         const GcPad g = map(one, host::PadState{});
@@ -174,6 +188,41 @@ int main() {
         check(!mkdd::gc_rumble_wanted(2), "and stops");
     }
     {
+        constexpr int port = 3;
+        GcPad rest_pad{};
+        rest_pad.connected = true;
+        GcPad press = rest_pad;
+        press.buttons = mkdd::kGcA | mkdd::kGcR;
+        press.r = 127;
+        mkdd::set_gc_pad(port, rest_pad, &rest_pad);
+        mkdd::set_gc_pad(port, press, &press);
+        rest_pad.stick_x = -42;
+        mkdd::set_gc_pad(port, rest_pad, &rest_pad);
+        check(mkdd::gc_pad(port).buttons == 0, "the non-consuming snapshot keeps the current button levels");
+        const GcPad tap = mkdd::consume_gc_pad(port);
+        check(tap.buttons == press.buttons && tap.r == 127 && tap.stick_x == -42,
+              "the guest sees an earlier physical tap with its trigger pressure and the latest steering");
+        const GcPad quiet = mkdd::consume_gc_pad(port);
+        check(quiet.buttons == 0 && quiet.r == 0 && quiet.stick_x == -42, "a buffered tap is consumed exactly once");
+
+        mkdd::set_gc_pad(port, press, &press);
+        check(mkdd::consume_gc_pad(port).buttons == press.buttons, "a physical button held at the guest read is visible");
+        mkdd::set_gc_pad(port, press, &press);
+        mkdd::set_gc_pad(port, rest_pad, &rest_pad);
+        check(mkdd::consume_gc_pad(port).buttons == 0, "a held button does not create another buffered press at each poll");
+
+        mkdd::set_gc_pad(port, press, &press);
+        mkdd::set_gc_pad(port, rest_pad);
+        check(mkdd::consume_gc_pad(port).buttons == 0, "blocking gameplay input discards a pending tap");
+        mkdd::set_gc_pad(port, press, &rest_pad);
+        mkdd::set_gc_pad(port, rest_pad, &rest_pad);
+        check(mkdd::consume_gc_pad(port).buttons == 0, "a simulated input pulse follows its own schedule");
+        mkdd::set_gc_pad(port, press, &press);
+        mkdd::set_gc_pad(port, GcPad{});
+        const GcPad missing = mkdd::consume_gc_pad(port);
+        check(!missing.connected && !missing.buttons, "an unplugged controller leaves no pending press");
+    }
+    {
         // Scripts.
         std::vector<mkdd::ScriptStep> script;
         std::string e;
@@ -184,6 +233,18 @@ int main() {
             mkdd::apply_input_script(script, now, g);
             return g;
         };
+        const std::string saved_locale = std::setlocale(LC_NUMERIC, nullptr);
+        for (const char* locale : {"German_Germany.1252", "de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8"}) {
+            if (!std::setlocale(LC_NUMERIC, locale) || std::string(std::localeconv()->decimal_point) != ",") continue;
+            std::vector<mkdd::ScriptStep> localized;
+            check(mkdd::parse_input_script("A@1.25+0.5,B@2.5", localized, e) && localized.size() == 2 &&
+                  localized.front().at == 1.25 && localized.front().duration == 0.5 && localized.back().at == 2.5,
+                  "input scripts keep decimal points and comma separators in a decimal-comma locale");
+            check(qilin::rt::parse_finite_real(" +2.5 ") == 2.5 && !qilin::rt::parse_finite_real("2,5"),
+                  "numeric runtime options use decimal points regardless of locale");
+            break;
+        }
+        std::setlocale(LC_NUMERIC, saved_locale.c_str());
         check(at(11.9).buttons == 0 && at(12.0).buttons == mkdd::kGcStart && at(12.19).buttons == mkdd::kGcStart && at(12.2).buttons == 0,
               "a press lasts a fifth of a second from its time");
         const GcPad drift = at(21.0);

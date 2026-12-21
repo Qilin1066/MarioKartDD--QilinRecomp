@@ -13,6 +13,8 @@
 #include <string_view>
 #include <utility>
 
+#include "qilin/rt/file.hpp"
+
 namespace qilin::host {
 
 using ControllerPaths = std::map<std::string, std::string>;
@@ -51,9 +53,10 @@ inline bool valid_fingerprint(std::string_view token) {
 
 inline std::optional<std::pair<std::string, std::string>> read_entry(const std::filesystem::path& file) {
     namespace fs = std::filesystem;
+    const fs::path on_disk = rt::storage_path(file);
     std::error_code ec;
-    if (!fs::is_regular_file(fs::symlink_status(file, ec)) || ec) return std::nullopt;
-    std::ifstream input(file, std::ios::binary);
+    if (!fs::is_regular_file(fs::symlink_status(on_disk, ec)) || ec) return std::nullopt;
+    std::ifstream input(on_disk, std::ios::binary);
     char bytes[max_key_size + 19];
     input.read(bytes, sizeof bytes);
     if (input.bad() || !input.eof()) return std::nullopt;
@@ -72,13 +75,10 @@ inline bool write_entry(const std::filesystem::path& file, std::string_view text
     fs::path temporary;
     std::FILE* out = nullptr;
     for (unsigned attempt = 0; attempt < 16 && !out; ++attempt) {
-        temporary = file.parent_path() / (".pending-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
-                    "-" + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
-#if defined(_WIN32)
-        out = _wfopen(temporary.c_str(), L"wbx");
-#else
-        out = std::fopen(temporary.c_str(), "wbx");
-#endif
+        const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+        const std::string name = ".pending-" + std::to_string(tick) + "-" + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+        temporary = rt::storage_path(file.parent_path() / name);
+        out = rt::open_file(temporary, "wbx");
         if (!out && errno != EEXIST) return false;
     }
     if (!out) return false;
@@ -98,10 +98,10 @@ inline bool write_entry(const std::filesystem::path& file, std::string_view text
 // two windows remember different controllers without replacing each other's entries.
 inline ControllerPaths load_controller_paths(const std::filesystem::path& directory) {
     ControllerPaths paths;
-    if (directory.empty()) return paths;
+    if (!rt::valid_file_path(directory)) return paths;
     std::error_code ec;
     // Leftover staging files and invalid records do not occupy history slots.
-    for (std::filesystem::directory_iterator it(directory, ec), end;
+    for (std::filesystem::directory_iterator it(rt::storage_path(directory), ec), end;
          !ec && it != end && paths.size() < 1024; it.increment(ec)) {
         if (it->path().extension() != ".txt") continue;
         if (auto entry = controller_history_detail::read_entry(it->path()))
@@ -112,11 +112,11 @@ inline ControllerPaths load_controller_paths(const std::filesystem::path& direct
 
 inline bool remember_controller_path(const std::filesystem::path& directory, const std::string& key, const std::string& token) {
     using namespace controller_history_detail;
-    if (directory.empty() || !valid_key(key) || !valid_fingerprint(token)) return false;
+    if (!rt::valid_file_path(directory) || !valid_key(key) || !valid_fingerprint(token)) return false;
     std::error_code ec;
-    std::filesystem::create_directories(directory, ec);
+    std::filesystem::create_directories(rt::storage_path(directory), ec);
     if (ec) return false;
-    const auto file = directory / (controller_fingerprint(key) + ".txt");
+    const auto file = rt::storage_path(directory / (controller_fingerprint(key) + ".txt"));
     if (auto old = read_entry(file)) {
         if (old->first != key) return false;
         if (old->second == token) return true;

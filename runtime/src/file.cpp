@@ -27,15 +27,16 @@ void rename_file(const std::filesystem::path& from, const std::filesystem::path&
     }
 #if defined(_WIN32)
     ec.clear();
+    const auto source = storage_path(from), destination = storage_path(to);
     // A replacement fails for a moment with ACCESS_DENIED or SHARING_VIOLATION while the file it
     // replaces is held: by a virus scanner or the search indexer reading the save just written, a
     // sync client, or another program's rename to the same name. Tried again for up to a second, as
     // cache_file's, not for a folder or a read-only file in its place, which no wait undoes. (One such
     // moment failed the save.)
     for (int tries = 0;; ++tries) {
-        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+        if (MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
         const DWORD error = GetLastError();
-        const DWORD attributes = GetFileAttributesW(to.c_str());
+        const DWORD attributes = GetFileAttributesW(destination.c_str());
         if (tries == 100 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
             (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)))) {
             ec.assign(static_cast<int>(error), std::system_category());
@@ -56,9 +57,17 @@ void rename_file(const std::filesystem::path& from, const std::filesystem::path&
 #endif
 }
 
-std::filesystem::path open_frame_dump(const std::filesystem::path& root, std::error_code& ec) {
+std::filesystem::path open_frame_dump(const std::filesystem::path& path, std::error_code& ec) {
     namespace fs = std::filesystem;
-    fs::create_directories(root, ec);
+    if (!valid_file_path(path)) {
+        ec = std::make_error_code(std::errc::invalid_argument);
+        return {};
+    }
+    // The caller stores this directory and writes frames over successive polls.
+    const auto root = fs::absolute(path, ec);
+    if (ec) return {};
+    const auto on_disk = storage_path(root);
+    fs::create_directories(on_disk, ec);
     if (ec) return {};
     const auto open_index = [&](const fs::path& folder) {
         std::FILE* index = open_file(folder / "frames.csv", "wbx");
@@ -73,7 +82,7 @@ std::filesystem::path open_frame_dump(const std::filesystem::path& root, std::er
     };
     // An empty root keeps the traditional layout. Reserve its index exclusively, since
     // two runs can observe the directory before either has produced its first file.
-    if (fs::is_empty(root, ec)) {
+    if (fs::is_empty(on_disk, ec)) {
         if (open_index(root)) return root;
         if (ec != std::errc::file_exists) return {};
     } else if (ec) {
@@ -81,7 +90,7 @@ std::filesystem::path open_frame_dump(const std::filesystem::path& root, std::er
     }
     for (uint64_t run = 2; run != 0; ++run) {
         const auto folder = root / ("run-" + std::to_string(run));
-        if (fs::create_directory(folder, ec)) return open_index(folder) ? folder : fs::path{};
+        if (fs::create_directory(storage_path(folder), ec)) return open_index(folder) ? folder : fs::path{};
         if (ec && ec != std::errc::file_exists) return {};
     }
     ec = std::make_error_code(std::errc::file_exists);
@@ -138,17 +147,25 @@ bool read_file(const std::filesystem::path& path, std::string& bytes) {
 
 bool write_file_atomically(const std::filesystem::path& path, std::string_view bytes,
                            std::error_code* error) {
+    return write_stream_atomically(path, [bytes](std::FILE* out) {
+        return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+    }, error);
+}
+
+bool write_stream_atomically(const std::filesystem::path& path, const std::function<bool(std::FILE*)>& write,
+                             std::error_code* error) {
     const auto finish = [error](std::error_code ec) {
         if (error) *error = ec;
         return !ec;
     };
-    if (!valid_file_path(path)) return finish(std::make_error_code(std::errc::invalid_argument));
+    if (!valid_file_path(path) || !write) return finish(std::make_error_code(std::errc::invalid_argument));
     std::error_code ec;
-    const auto destination = std::filesystem::absolute(path, ec);
+    auto destination = std::filesystem::absolute(path, ec);
     if (ec) return finish(ec);
     static std::atomic<unsigned> serial{0};
 #if defined(_WIN32)
     const auto pid = _getpid();
+    destination = storage_path(destination);
 #else
     const auto pid = getpid();
 #endif
@@ -162,16 +179,23 @@ bool write_file_atomically(const std::filesystem::path& path, std::string_view b
         if (!out && errno != EEXIST) break;
     }
     if (!out) return finish(std::error_code(errno ? errno : EIO, std::generic_category()));
+    const auto remove_temporary = [&] {
+        std::error_code ignored;
+        std::filesystem::remove(storage_path(tmp), ignored);
+    };
     errno = 0;
-    if ((!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), out) != bytes.size()) || !sync_file(out))
-        ec = std::error_code(errno ? errno : EIO, std::generic_category());
+    try {
+        if (!write(out) || !sync_file(out))
+            ec = std::error_code(errno ? errno : EIO, std::generic_category());
+    } catch (...) {
+        std::fclose(out);
+        remove_temporary();
+        throw;
+    }
     errno = 0;
     if (std::fclose(out) != 0 && !ec) ec = std::error_code(errno ? errno : EIO, std::generic_category());
     if (!ec) rename_file(tmp, destination, ec);
-    if (ec) {
-        std::error_code ignored;
-        std::filesystem::remove(tmp, ignored);
-    }
+    if (ec) remove_temporary();
     return finish(ec);
 }
 

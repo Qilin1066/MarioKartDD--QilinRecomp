@@ -21,11 +21,11 @@ function(qilin_player_kit_macos)
     foreach(library IN LISTS kit_libraries)
         list(APPEND inputs "$<TARGET_FILE:${library}>")
     endforeach()
+    set(merge_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/merge-apple.cmake")
     add_custom_command(OUTPUT "${kit_archive}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/kit"
-        COMMAND "${CMAKE_COMMAND}" -E rm -f "${kit_archive}"
-        COMMAND "${QILIN_APPLE_LIBTOOL}" -static -no_warning_for_no_symbols -o "${kit_archive}" ${inputs}
-        DEPENDS ${kit_libraries}
+        COMMAND "${CMAKE_COMMAND}" "-DLIBTOOL=${QILIN_APPLE_LIBTOOL}" "-DOUT=${kit_archive}"
+                "-DINPUTS=${inputs}" -P "${merge_script}"
+        DEPENDS ${kit_libraries} "${merge_script}"
         COMMENT "Merging the player kit's libraries" VERBATIM)
     add_custom_target(mkdd_kit ALL DEPENDS "${kit_archive}")
     # What SDL3 links on macOS (its CMakeLists.txt, sdl_link_dependency), and

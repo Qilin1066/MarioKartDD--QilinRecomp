@@ -68,6 +68,50 @@ void race(int cameras, std::initializer_list<float> aspects) {
     for (float a : aspects) rt::poke32(kKartCtrl + 0x200 + 4 * i, cam(i)), pokef(cam(i) + 0x168, a), ++i;
 }
 
+void test_draw_distance() {
+    constexpr uint32_t far = 0x154u;
+    race(2, {kWhole, kHalf});
+    pokef(cam(0) + far, 10000.0f);
+    pokef(cam(1) + far, 5000.0f);
+    enhance::set_draw_distance(16);
+    enhance::end_frame();
+    enhance::end_frame();
+    check(peekf(cam(0) + far) == 160000.0f && peekf(cam(1) + far) == 80000.0f,
+          "draw distance scales both race cameras once");
+    pokef(cam(1) + far, 4000.0f);
+    enhance::end_frame();
+    check(peekf(cam(1) + far) == 64000.0f, "game camera changes are scaled from their new original");
+    enhance::set_draw_distance(1);
+    enhance::end_frame();
+    check(peekf(cam(0) + far) == 10000.0f && peekf(cam(1) + far) == 4000.0f,
+          "original draw distance restores each camera's value");
+
+    enhance::set_draw_distance(4);
+    enhance::end_frame();
+    rt::poke32(kKartCtrl + 0x200, cam(1));
+    rt::poke32(kKartCtrl + 0x204, cam(0));
+    enhance::end_frame();
+    check(peekf(cam(0) + far) == 40000.0f && peekf(cam(1) + far) == 16000.0f,
+          "changing viewport slots keeps each camera's original draw distance");
+    rt::poke32(kRaceMgrPtr, 0);
+    enhance::end_frame();
+
+    race(2, {kWhole, kHalf});
+    pokef(cam(0) + far, 10000.0f);
+    pokef(cam(1) + far, 5000.0f);
+    enhance::end_frame();
+    rt::poke16(kRaceInfo + 0x20, 1);
+    enhance::end_frame();
+    enhance::set_draw_distance(1);
+    enhance::end_frame();
+    check(peekf(cam(0) + far) == 10000.0f && peekf(cam(1) + far) == 20000.0f,
+          "restoring draw distance only writes to the active cameras");
+    rt::poke16(kRaceInfo + 0x20, 2);
+    enhance::end_frame();
+    check(peekf(cam(1) + far) == 5000.0f, "a camera returning to the active views restores its original draw distance");
+    rt::poke32(kRaceMgrPtr, 0);
+}
+
 void test_game_side() {
     pokef(kAspect, kWhole), pokef(kAspectDiv2, kHalf);  // as __sinit_systemData_cpp leaves them
     rt::poke32(kRaceMgrPtr, 0);
@@ -793,6 +837,7 @@ int main() {
     rt::init({kNoFunctions, {}});  // guest memory
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
     test_game_side();
+    test_draw_distance();
     test_hud();
     test_insets();
     test_confirming_shape();

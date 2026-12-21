@@ -7,14 +7,23 @@ checks file defines a video colour probe or an audio RMS onset detector.
 See docs/timing-validation.md. No game events or timing claims are invented.
 """
 import argparse
+from bisect import bisect_left
 import csv
 from fractions import Fraction
 import json
 import math
 from pathlib import Path
+import re
 import struct
 import sys
+import tempfile
 import wave
+
+
+def object_value(value, label):
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return value
 
 
 def number(value, label, minimum=0):
@@ -30,10 +39,11 @@ def number(value, label, minimum=0):
 
 
 def load_capture(path):
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data = object_value(json.loads(Path(path).read_text(encoding="utf-8-sig")), "capture")
     fps = number(data.get("fps", 60), "fps")
     if fps <= 0:
         raise ValueError("fps must be positive")
+    data.pop("_video", None)
     data["_fps"], data["_base"] = fps, Path(path).resolve().parent
     if "frame_index" in data:
         video_frames(data)
@@ -41,7 +51,7 @@ def load_capture(path):
 
 
 def annotated(capture, name):
-    event = capture.get("events", {}).get(name)
+    event = object_value(capture.get("events", {}), "capture events").get(name)
     if event is None:
         return None
     if not isinstance(event, dict) or ("frame" in event) == ("seconds" in event):
@@ -57,31 +67,66 @@ def occurrence(spec):
 
 
 def search_window(spec):
-    start, end = spec.get("search_seconds", [0, 3600])
+    bounds = spec.get("search_seconds", [0, 3600])
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+        raise ValueError("search_seconds must be a pair of times")
+    start, end = bounds
     start, end = number(start, "search start"), number(end, "search end")
     if end <= start:
         raise ValueError("search end must follow its start")
     return start, end
 
 
+def image_files(folder):
+    return [path for path in folder.iterdir() if path.suffix.lower() in (".png", ".ppm", ".bmp") and path.is_file()]
+
+
+def order_unindexed_frames(frames):
+    numbered = [re.fullmatch(r"(.*?)([0-9]+)", frame.stem) for frame in frames]
+    if all(numbered) and len({match[1] for match in numbered}) == 1:
+        numbers = [int(match[2]) for match in numbered]
+        if len(set(numbers)) != len(numbers):
+            raise ValueError("unindexed capture contains duplicate frame numbers")
+        return [frame for _, frame in sorted(zip(numbers, frames))]
+    return sorted(frames)
+
+
 def video_frames(capture):
     if "_video" in capture:
         return capture["_video"]
     folder = capture["_base"] / capture["frames"]
-    # Names must sort in presentation order (Dolphin framedump names are padded).
-    frames = sorted(p for p in folder.iterdir() if p.suffix.lower() in (".png", ".ppm", ".bmp"))
+    frames = image_files(folder)
     if not frames:
         raise ValueError(f"no frames in {folder}")
     frame_numbers = list(range(len(frames)))
     if "frame_index" in capture:
-        with (capture["_base"] / capture["frame_index"]).open(newline="", encoding="utf-8") as index:
-            rows = list(csv.DictReader(index))
-        by_file = {row["file"]: int(row["vi_retrace"]) for row in rows}
-        if len(by_file) != len(rows) or len(by_file) != len(frames):
+        with (capture["_base"] / capture["frame_index"]).open(newline="", encoding="utf-8-sig") as index:
+            reader = csv.DictReader(index, strict=True)
+            try:
+                if not reader.fieldnames or any(reader.fieldnames.count(field) != 1 for field in ("file", "vi_retrace")):
+                    raise ValueError("capture index requires one file column and one vi_retrace column")
+                by_file = {}
+                for row in reader:
+                    if None in row or row["file"] is None or row["vi_retrace"] is None:
+                        raise ValueError(f"incomplete capture index row {reader.line_num}")
+                    if row["file"] in by_file:
+                        raise ValueError(f"capture index lists the same frame twice on row {reader.line_num}")
+                    try:
+                        by_file[row["file"]] = int(row["vi_retrace"])
+                    except ValueError as error:
+                        raise ValueError(f"invalid retrace on capture index row {reader.line_num}") from error
+            except csv.Error as error:
+                raise ValueError(f"malformed capture index CSV: {error}") from error
+        if by_file.keys() != {frame.name for frame in frames}:
             raise ValueError("capture index does not match its frames")
+        frames.sort(key=lambda frame: by_file[frame.name])
         frame_numbers = [by_file[frame.name] for frame in frames]
+        if len(set(frame_numbers)) != len(frame_numbers):
+            raise ValueError("capture index assigns multiple frames to the same retrace")
         if any(b != a + 1 for a, b in zip(frame_numbers, frame_numbers[1:])):
             raise ValueError("capture has missing retraces; frame-accurate timing cannot be established")
+    else:
+        frames = order_unindexed_frames(frames)
     if any(value < 0 for value in frame_numbers):
         raise ValueError("negative capture frame index")
     capture["_video"] = frames, frame_numbers
@@ -90,15 +135,17 @@ def video_frames(capture):
 
 def video_event(capture, spec):
     from PIL import Image
+    desired_occurrence = occurrence(spec)
     frames, frame_numbers = video_frames(capture)
     roi = spec["roi"]
-    if len(roi) != 4 or any(isinstance(v, bool) or not isinstance(v, int) for v in roi):
+    if not isinstance(roi, (list, tuple)) or len(roi) != 4 or any(isinstance(v, bool) or not isinstance(v, int) for v in roi):
         raise ValueError("roi must be four integers: x, y, width, height")
     x, y, width, height = roi
     if min(x, y) < 0 or min(width, height) <= 0:
         raise ValueError("invalid roi bounds")
     rgb = spec["rgb"]
-    if len(rgb) != 3 or any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 255 for v in rgb):
+    if (not isinstance(rgb, (list, tuple)) or len(rgb) != 3
+            or any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 255 for v in rgb)):
         raise ValueError("rgb must have three values from 0 to 255")
     distance = number(spec.get("max_channel_error", 16), "colour tolerance")
     fraction = number(spec.get("min_fraction", .5), "pixel fraction")
@@ -106,34 +153,44 @@ def video_event(capture, spec):
         raise ValueError("pixel fraction or colour tolerance out of range")
     start, end = search_window(spec)
     found, was = 0, False
-    from bisect import bisect_left
+    tolerance = math.floor(distance)
+    required = math.ceil(fraction * width * height)
     first = max(0, bisect_left(frame_numbers, start * capture["_fps"]) - 1)
     last = min(len(frames), bisect_left(frame_numbers, end * capture["_fps"]))
     for index in range(first, last):
-        with Image.open(frames[index]) as image:
-            if x + width > image.width or y + height > image.height:
-                raise ValueError(f"roi outside frame {frames[index]}")
-            crop = image.convert("RGB").crop((x, y, x + width, y + height))
-            pixels = crop.load()
-            tolerance = float(distance)
-            matching = sum(max(abs(pixels[px, py][c] - rgb[c]) for c in range(3)) <= tolerance
-                           for py in range(height) for px in range(width))
-            on = matching >= fraction * width * height
+        try:
+            with Image.open(frames[index]) as image:
+                if x + width > image.width or y + height > image.height:
+                    raise ValueError(f"roi outside frame {frames[index]}")
+                crop = image.crop((x, y, x + width, y + height)).convert("RGB")
+                channels = iter(crop.tobytes())
+                matching = sum(max(abs(channel - wanted) for channel, wanted in zip(pixel, rgb)) <= tolerance
+                               for pixel in zip(channels, channels, channels, strict=True))
+                on = matching >= required
+        except Image.DecompressionBombError as error:
+            raise ValueError(f"frame {frames[index]} exceeds the image size limit") from error
         at = Fraction(frame_numbers[index], 1) / capture["_fps"]
         if at >= start and on and not was:
             found += 1
-            if found == occurrence(spec):
+            if found == desired_occurrence:
                 return at
         was = on
     raise ValueError(f"video event {spec['name']} not found")
 
 
 def audio_event(capture, spec):
+    desired_occurrence = occurrence(spec)
     threshold = number(spec.get("rms", .05), "audio threshold")
     if threshold <= 0 or threshold > 1:
-        raise ValueError("audio threshold exceeds full scale")
+        raise ValueError("audio threshold must be greater than zero and at most full scale")
+    scaled_energy = (threshold * 32768) ** 2
     start, end = search_window(spec)
-    with wave.open(str(capture["_base"] / capture["audio"]), "rb") as source:
+    path = capture["_base"] / capture["audio"]
+    try:
+        source = wave.open(str(path), "rb")
+    except EOFError as error:
+        raise ValueError(f"truncated WAV header in {path}") from error
+    with source:
         if source.getsampwidth() != 2 or source.getcomptype() != "NONE":
             raise ValueError("audio must be uncompressed 16-bit PCM WAV")
         rate, channels = source.getframerate(), source.getnchannels()
@@ -141,22 +198,25 @@ def audio_event(capture, spec):
         if window_ms <= 0 or window_ms > 1000:
             raise ValueError("audio window must be greater than zero and at most 1000 ms")
         window = max(1, round(window_ms * rate / 1000))
-        begin = max(0, math.floor(start * rate) - window)
-        stop = min(source.getnframes(), math.ceil(end * rate))
-        source.setpos(min(begin, source.getnframes()))
+        # Keep the RMS grid tied to sample zero. The search bounds select window
+        # timestamps without discarding samples from a qualifying window.
+        begin = max(0, (start * rate // window - 1) * window)
+        total = source.getnframes()
+        stop = min(total, math.ceil(end * rate))
+        source.setpos(min(begin, total))
         found, was = 0, False
         for sample in range(begin, stop, window):
-            raw = source.readframes(min(window, stop - sample))
-            if not raw:
-                break
+            count = min(window, total - sample)
+            raw = source.readframes(count)
+            if len(raw) != count * channels * 2:
+                raise ValueError(f"truncated PCM audio at frame {sample}")
             values = struct.unpack("<" + "h" * (len(raw) // 2), raw)
             # All channels contribute; detectors must be calibrated on the actual mix.
-            rms = math.sqrt(sum(value * value for value in values) / len(values)) / 32768
-            on = rms >= float(threshold)
+            on = sum(value * value for value in values) >= scaled_energy * len(values)
             at = Fraction(sample, rate)
             if at >= start and on and not was:
                 found += 1
-                if found == occurrence(spec):
+                if found == desired_occurrence:
                     return at
             was = on
     raise ValueError(f"audio event {spec['name']} not found")
@@ -177,30 +237,85 @@ def event_time(capture, name, detectors):
 
 
 def compare(reference, candidate, config):
+    config = object_value(config, "timing checks")
     hz = number(config.get("logic_hz", 60), "logic_hz")
     if hz <= 0:
         raise ValueError("logic_hz must be positive")
     specs = config.get("events", [])
-    detectors = {spec["name"]: spec for spec in specs}
-    if len(detectors) != len(specs):
-        raise ValueError("duplicate event detectors")
+    if not isinstance(specs, list):
+        raise ValueError("event detectors must be a list")
+    detectors = {}
+    for position, spec in enumerate(specs, 1):
+        spec = object_value(spec, f"event detector {position}")
+        name = spec.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"event detector {position} needs a name")
+        if name in detectors:
+            raise ValueError("duplicate event detectors")
+        detectors[name] = spec
     intervals = config.get("intervals", [])
+    if not isinstance(intervals, list):
+        raise ValueError("intervals must be a list")
     if not intervals:
         raise ValueError("at least one interval is required")
-    names = {interval[key] for interval in intervals for key in ("from", "to")}
+    prepared = []
+    names = {}
+    for position, interval in enumerate(intervals, 1):
+        interval = object_value(interval, f"interval {position}")
+        start, end = interval.get("from"), interval.get("to")
+        if any(not isinstance(name, str) or not name.strip() for name in (start, end)):
+            raise ValueError(f"interval {position} needs named from and to events")
+        name = interval.get("name", f"{start} -> {end}")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"interval {position} needs a nonempty display name")
+        tolerance = number(interval.get("tolerance_frames", 0), "frame tolerance")
+        prepared.append((name, start, end, tolerance))
+        names.update(dict.fromkeys((start, end)))
     times = [{name: event_time(capture, name, detectors) for name in names} for capture in (reference, candidate)]
     results = []
-    for interval in intervals:
-        durations = [timing[interval["to"]] - timing[interval["from"]] for timing in times]
+    for name, start, end, tolerance in prepared:
+        durations = [timing[end] - timing[start] for timing in times]
         if min(durations) < 0:
-            raise ValueError(f"reversed interval {interval['from']} -> {interval['to']}")
-        tolerance = number(interval.get("tolerance_frames", 0), "frame tolerance")
+            raise ValueError(f"reversed interval {start} -> {end}")
         delta = (durations[1] - durations[0]) * hz
-        results.append({"name": interval.get("name", interval["from"] + " -> " + interval["to"]),
+        results.append({"name": name,
                         "reference_frames": float(durations[0] * hz), "candidate_frames": float(durations[1] * hz),
                         "delta_frames": float(delta), "delta_ms": float(delta * 1000 / hz),
                         "tolerance_frames": float(tolerance), "passed": abs(delta) <= tolerance})
     return {"passed": all(item["passed"] for item in results), "logic_hz": float(hz), "intervals": results}
+
+
+def write_report(path, report):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp",
+                                         encoding="utf-8", delete=False) as output:
+            temporary = Path(output.name)
+            json.dump(report, output, indent=2)
+            output.write("\n")
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def capture_assets(metadata):
+    try:
+        data = json.loads(metadata.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    base = metadata.resolve().parent
+    for key in ("audio", "frame_index"):
+        if isinstance(data.get(key), str) and data[key]:
+            yield base / data[key]
+    folder = data.get("frames")
+    if isinstance(folder, str) and folder:
+        folder = base / folder
+        if folder.is_dir():
+            yield from image_files(folder)
 
 
 def main():
@@ -210,21 +325,30 @@ def main():
     parser.add_argument("--checks", type=Path, required=True)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
+    if args.out:
+        try:
+            target = args.out.resolve()
+            inputs = (args.reference, args.candidate, args.checks)
+            if any(item.resolve() == target or (target.exists() and item.exists() and target.samefile(item)) for item in inputs):
+                raise ValueError("the timing report must have a separate path from the input metadata")
+            if target.exists():
+                assets = (asset for metadata in (args.reference, args.candidate) for asset in capture_assets(metadata))
+                if any(asset.resolve() == target or (asset.exists() and target.samefile(asset)) for asset in assets):
+                    raise ValueError("the timing report must have a separate path from capture media")
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"timing check: {error}", file=sys.stderr)
+            return 2
     try:
-        report = compare(load_capture(args.reference), load_capture(args.candidate), json.loads(args.checks.read_text(encoding="utf-8")))
+        report = compare(load_capture(args.reference), load_capture(args.candidate), json.loads(args.checks.read_text(encoding="utf-8-sig")))
         if args.out:
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            temporary = args.out.with_name(args.out.name + ".tmp")
-            temporary.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-            temporary.replace(args.out)
+            write_report(args.out, report)
         for item in report["intervals"]:
             print(f"{'PASS' if item['passed'] else 'FAIL'} {item['name']}: {item['delta_frames']:+.3f} frames ({item['delta_ms']:+.3f} ms)")
         return 0 if report["passed"] else 1
-    except (ValueError, KeyError, TypeError, OSError, ImportError, wave.Error) as error:
+    except (OverflowError, ValueError, KeyError, TypeError, OSError, ImportError, wave.Error) as error:
         if args.out:
             try:
-                args.out.parent.mkdir(parents=True, exist_ok=True)
-                args.out.write_text(json.dumps({"passed": False, "error": str(error), "intervals": []}, indent=2) + "\n", encoding="utf-8")
+                write_report(args.out, {"passed": False, "error": str(error), "intervals": []})
             except OSError as write_error:
                 print(f"timing report could not be written: {write_error}", file=sys.stderr)
         print(f"timing check: {error}", file=sys.stderr)

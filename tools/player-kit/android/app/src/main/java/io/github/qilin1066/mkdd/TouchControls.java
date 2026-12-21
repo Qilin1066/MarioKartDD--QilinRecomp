@@ -37,7 +37,10 @@ final class TouchControls extends View {
     private void rebuild() {
         if (!enabled) return;
         release();
-        if (getWidth() <= 0 || getHeight() <= 0) return;
+        if (getWidth() <= 0 || getHeight() <= 0) {
+            layout = null;
+            return;
+        }
         layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom);
         layout.mode(enabled,menu);
         layout.driving(driving);
@@ -61,24 +64,36 @@ final class TouchControls extends View {
         return super.onApplyWindowInsets(insets);
     }
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { super.onSizeChanged(w,h,oldw,oldh); rebuild(); }
-    void release() { if (layout != null) layout.clear(); GameActivity.nativeTouch(0,0,0); invalidate(); }
+    void release() {
+        if (layout != null) layout.clear();
+        GameActivity.nativeCancelTouch();
+        invalidate();
+    }
     void setState(boolean open, boolean onTrack) {
         if (!enabled || (menu == open && driving == onTrack)) return;
+        boolean menuChanged = menu != open;
         menu = open;
         driving = onTrack;
+        if (menuChanged) release();
         // A separate Android Settings button stays visible. Making this
         // layer invisible also lets new fingers reach SDL's menu surface
         // even if another finger was holding the steering stick.
         setVisibility(enabled && !open ? VISIBLE : INVISIBLE);
         if (layout != null) {
+            int held = layout.held, stickX = layout.stickX, stickY = layout.stickY;
             layout.mode(enabled, open);
             layout.driving(onTrack);
-            GameActivity.nativeTouch(layout.held, layout.stickX, layout.stickY);
+            sendTouchIfChanged(held, stickX, stickY);
         }
         invalidate();
     }
+    private boolean sendTouchIfChanged(int held, int stickX, int stickY) {
+        if (held == layout.held && stickX == layout.stickX && stickY == layout.stickY) return false;
+        GameActivity.nativeTouch(layout.held, layout.stickX, layout.stickY);
+        return true;
+    }
     @Override public boolean onTouchEvent(MotionEvent event) {
-        if (layout == null) return false;
+        if (layout == null || layout.scale == 0) return false;
         int held = layout.held, stickX = layout.stickX, stickY = layout.stickY;
         int action=event.getActionMasked(), at=event.getActionIndex();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -95,11 +110,11 @@ final class TouchControls extends View {
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
             layout.up(event.getPointerId(at));
             if (action == MotionEvent.ACTION_UP) performClick();
-        } else if (action == MotionEvent.ACTION_CANCEL) layout.clear();
-        if (held != layout.held || stickX != layout.stickX || stickY != layout.stickY) {
-            GameActivity.nativeTouch(layout.held, layout.stickX, layout.stickY);
-            invalidate();
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            release();
+            return true;
         }
+        if (sendTouchIfChanged(held, stickX, stickY)) invalidate();
         return true;
     }
     @Override public boolean performClick() { super.performClick(); return true; }
@@ -118,7 +133,7 @@ final class TouchControls extends View {
     }
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (layout == null) return;
+        if (layout == null || layout.scale == 0) return;
         if (enabled && !layout.menu) {
             button(canvas, layout.stick, null, false);
             paint.setColor(Color.argb(200,220,225,235));

@@ -1,7 +1,11 @@
 // The video interface's replacements (vi.cpp): which frame buffer they answer
 // for, with the rest of the runtime stood in for below.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <string>
+#include <utility>
 
 #include "builds.hpp"
 #include "audio.hpp"
@@ -12,10 +16,22 @@
 #include "texture.hpp"
 #include "threads.hpp"
 #include "video.hpp"
+#include "qilin/rt/report.hpp"
 
 namespace rt = qilin::rt;
 
+namespace {
+uint64_t now = 1000;
+std::function<void()> poll;
+std::function<uint64_t()> deadline;
+std::function<void(rt::Cpu&)> interrupt;
+unsigned thread_reports = 0;
+uint32_t shown_width = 0, shown_height = 0;
+uint64_t noted_deadline = 0;
+}
+
 namespace mkdd {
+void set_pal50(bool on);
 namespace gx {
 RecorderStats& recorder_stats() {
     static RecorderStats s{};
@@ -30,20 +46,27 @@ const AudioStats& audio_stats() {
 }
 Stats gpu_stats() { return {}; }
 uint64_t fifo_wait_ns() { return 0; }
-void show_frame(uint32_t, uint32_t, uint32_t) {}
-void post_interrupt(std::function<void(rt::Cpu&)>) {}
-void add_timer_source(std::function<void()>, std::function<uint64_t()>, bool) {}
+void show_frame(uint32_t, uint32_t width, uint32_t height) {
+    shown_width = width;
+    shown_height = height;
+}
+void note_deadline(uint64_t ticks) { noted_deadline = ticks; }
+void post_interrupt(std::function<void(rt::Cpu&)> work) { interrupt = std::move(work); }
+void add_timer_source(std::function<void()> device_poll, std::function<uint64_t()> device_deadline, bool) {
+    poll = std::move(device_poll);
+    deadline = std::move(device_deadline);
+}
 uint64_t idle_time_ns() { return 0; }
 uint64_t idle_spin_ns() { return 0; }
-uint64_t time_base() { return 0; }
-uint64_t steady_ns_at(uint64_t) { return 0; }
+uint64_t time_base() { return now; }
+uint64_t steady_ns_at(uint64_t ticks) { return ticks * 2000 / 81; }
 void park_if_requested() {}
 uint64_t poll_point_count() { return 0; }
 uint64_t poll_clock_count() { return 0; }
 void guest_callback(rt::Cpu&, uint32_t, uint32_t, uint32_t) {}
 void wait_on(rt::Cpu&, uint32_t) {}
 void wake_all(rt::Cpu&, uint32_t) {}
-void log_threads() {}
+void log_threads() { ++thread_reports; }
 void log_dvd_state() {}
 bool sram_eurgb60() { return false; }  // (os.cpp's: a console saved at 50 Hz)
 }  // namespace mkdd
@@ -54,10 +77,19 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok" : "FAIL", what);
     if (!ok) ++failures;
 }
+bool set_option(const char* name, const char* value) {
+#if defined(_WIN32)
+    return _putenv_s(name, value) == 0;
+#else
+    return setenv(name, value, 1) == 0;
+#endif
+}
 }  // namespace
 
-int main() {
-    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
+int main(int argc, char** argv) {
+    const bool pal_boot = argc == 2 && std::strcmp(argv[1], "--pal-boot") == 0;
+    const bool uncached_mode = argc == 2 && std::strcmp(argv[1], "--uncached-configure") == 0;
+    qilin::set_running_build(*qilin::build_named(pal_boot ? "GM4P01" : "GM4E01"));
     rt::init({{}, {}});
     auto cpu = rt::new_cpu();
     const auto vi = [&](const char* name, uint32_t a = 0) {
@@ -84,5 +116,109 @@ int main() {
     vi("VIFlush");
     check(vi("VIGetNextFrameBuffer") == b, "and is the next one after it");
     check(vi("VIGetCurrentFrameBuffer") == 0, "nothing is shown before a retrace");
+
+    check(mkdd::next_retrace_ns() == 0, "no retrace was scheduled before VIInit");
+    vi("VIInit");
+    check(deadline && mkdd::next_retrace_ns() == mkdd::steady_ns_at(deadline()),
+          "the first deadline is visible from VIInit");
+    if (!deadline || !poll) return 1;
+    const auto tick = [&] {
+        now = deadline();
+        poll();
+        if (auto work = std::exchange(interrupt, {})) work(cpu);
+    };
+    constexpr uint32_t render_mode = 0x80101000u;
+    if (pal_boot) {
+        constexpr uint64_t pal_period = mkdd::kTimerHz / 50;
+        check(mkdd::vi_pal50() && mkdd::vi_field_hz() == 50.0 && deadline() - now == pal_period,
+              "PAL boots with a 50 Hz first retrace before its first configured field");
+        now += pal_period / 2;
+        check(vi("VIGetCurrentLine") == 156, "the PAL boot field has the PAL scanline count");
+        rt::poke32(render_mode, 4);  // PAL interlaced
+        rt::poke16(render_mode + 4, 640);
+        rt::poke16(render_mode + 8, 480);
+        vi("VIConfigure", render_mode);
+        vi("VIFlush");
+        tick();
+        check(mkdd::vi_pal50() && deadline() - now == pal_period, "the first configured PAL field stays at 50 Hz");
+
+        mkdd::set_retrace_rate(60, 1);
+        rt::poke32(render_mode, 20);  // EuRGB60 interlaced
+        vi("VIConfigure", render_mode);
+        check(mkdd::vi_pal50() && mkdd::vi_field_hz() == 50.0, "the active mode stays PAL until the requested mode takes effect");
+        vi("VIFlush");
+        tick();
+        check(!mkdd::vi_pal50() && mkdd::vi_field_hz() == 60000.0 / 1001.0 &&
+                  deadline() - now == mkdd::kTimerHz / 60 && noted_deadline == deadline(),
+              "the first EuRGB60 field immediately starts with the host's 60 Hz timing");
+        return failures ? 1 : 0;
+    }
+    if (uncached_mode) {
+        rt::poke32(render_mode, 2);  // NTSC progressive
+        rt::poke16(render_mode + 4, 608);
+        rt::poke16(render_mode + 8, 448);
+        vi("VIConfigure", render_mode | 0x40000000u);
+        vi("VIFlush");
+        tick();
+        check(shown_width == 608 && shown_height == 448, "VIConfigure accepts a descriptor in the uncached MEM1 mirror");
+        now = (now + deadline()) / 2;
+        check(vi("VIGetCurrentLine") == 262, "the uncached descriptor selects progressive scan");
+        return failures ? 1 : 0;
+    }
+    const auto show_frames = [&](uint32_t frames) {
+        while (mkdd::frame_count() < frames) vi("VISetNextFrameBuffer", a);
+        tick();
+    };
+
+    if (!set_option("MKDD_THREADS", "2,bad,0.5,0.5,1,-1,nan") ||
+        !set_option("MKDD_PEEK", "817FFFF8:3")) return 2;
+    rt::poke32(0x817FFFF8u, 0x11223344u);
+    rt::poke32(0x817FFFFCu, 0x55667788u);
+    rt::poke32(0x80100000u, 0xAABBCCDDu);
+    rt::poke32(0x80100004u, 0xEEFF0011u);
+
+    std::FILE* log = std::tmpfile();
+    if (!log) return 2;
+    rt::set_log_file(log);
+    show_frames(30);
+    check(thread_reports == 1, "an out-of-order diagnostic fires at its requested fractional time");
+    show_frames(31);
+    check(thread_reports == 1, "duplicate times do not report again on the next frame");
+    if (!set_option("MKDD_PEEK", "80100000:1")) return 2;
+    show_frames(60);
+    check(thread_reports == 2, "a malformed time did not discard the rest of the schedule");
+    if (!set_option("MKDD_PEEK", "80100000:1junk")) return 2;
+    show_frames(120);
+    check(thread_reports == 3, "each distinct valid time fires once");
+    rt::set_log_file(nullptr);
+    std::rewind(log);
+    std::string recorded;
+    char bytes[512];
+    for (std::size_t count; (count = std::fread(bytes, 1, sizeof bytes, log)) != 0;)
+        recorded.append(bytes, count);
+    std::fclose(log);
+    check(recorded.contains("guest threads at 0.500 s"), "the diagnostic preserves fractional times in the log");
+    check(recorded.contains("817FFFF8: 11223344 55667788\n"), "the dump includes the last complete words of guest RAM");
+    check(recorded.contains("80100000: AABBCCDD\n") && !recorded.contains("EEFF0011"),
+          "a one-word request does not dump three additional words");
+    check(recorded.contains("MKDD_PEEK: expected a guest RAM address"), "a malformed memory range is reported");
+
+    mkdd::set_retrace_rate(std::numeric_limits<uint32_t>::max(), 1);
+    tick();
+    check(deadline() > now && deadline() - now == mkdd::kTimerHz * 1001 / 60000,
+          "a rate too high for one tick falls back to the nominal period");
+    mkdd::set_retrace_rate(60000, 1001);
+    mkdd::set_retrace_speed(std::numeric_limits<double>::quiet_NaN());
+    tick();
+    check(deadline() > now && deadline() - now == mkdd::kTimerHz * 1001 / 60000,
+          "an invalid speed falls back to the nominal rate");
+    mkdd::set_pal50(true);
+    mkdd::set_retrace_rate(60, 1);
+    tick();
+    check(deadline() - now == mkdd::kTimerHz / 50, "the PAL mode keeps its own rate through a host refresh change");
+    mkdd::set_pal50(false);
+    tick();
+    check(deadline() - now == mkdd::kTimerHz / 60, "leaving PAL mode restores the latest host refresh rate");
+
     return failures ? 1 : 0;
 }

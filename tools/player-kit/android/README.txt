@@ -11,8 +11,8 @@ image plus the build's files.
    your browser or file manager if Android asks). Uninstall the older
    on-device preview APK first, if you have it.
 2. Open Double Dash, tap Choose game image and pick your image: .iso, .gcm,
-   .ciso, .gcz, .rvz or .wia (a .wia compressed with bzip2 must first be
-   converted to .rvz in Dolphin on a PC). The app copies it and checks it.
+   .ciso, .gcz, .rvz or .wia, including bzip2-compressed RVZ and WIA.
+   The app copies the image and checks it.
 3. Tap Build game. It needs about 600 MB of free storage (the app says
    so first if there isn't), and compiles several files at a time on a
    phone with the cores and memory for it. The build goes on if you switch

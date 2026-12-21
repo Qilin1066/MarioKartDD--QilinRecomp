@@ -81,6 +81,7 @@ struct Flat {
     uint32_t draw;
     float left, right, top, bottom;  // the clipped view, EFB pixels
     float x0, x1, y0, y1;  // the draw's extent (inside its clip, if its scissor is one), EFB pixels
+    float original_center;
     float sign;            // the vertex shader's flip of x (the viewport's width negative)
     float flip;            // and of y (as the extent's y is found)
     bool follows;
@@ -192,8 +193,12 @@ void place(gx::Frame& f) {
         const gx::Packet& pk = f.packets[pi];
         if (pk.kind == gx::Packet::kCopy) {
             const gx::Copy& c = f.copies[pk.index];
-            if (!c.to_xfb && !c.from_depth)
-                copies.push_back({pi, {float(c.src[0]), float(c.src[1]), float(c.src[0] + c.src[2]), float(c.src[1] + c.src[3])}});
+            if (!c.to_xfb && !c.from_depth) {
+                // Unclamped filter taps can read one EFB row on either side.
+                const float y0 = float(c.src[1]) - (!c.clamp_top && c.filter[0] != 0 ? 1.0f : 0.0f);
+                const float y1 = float(c.src[1] + c.src[3]) + (!c.clamp_bottom && c.filter[2] != 0 ? 1.0f : 0.0f);
+                copies.push_back({pi, {float(c.src[0]), y0, float(c.src[0] + c.src[2]), y1}});
+            }
         }
         if (pk.kind != gx::Packet::kDraw) continue;
         const gx::Draw& d = f.draws[pk.index];
@@ -236,6 +241,7 @@ void place(gx::Frame& f) {
         const float vx = d.viewport[0], vw = d.viewport[2];
         const float a = vx + (fl.sign * lo[0] + 1) * 0.5f * vw, b = vx + (fl.sign * hi[0] + 1) * 0.5f * vw;
         fl.x0 = std::min(a, b), fl.x1 = std::max(a, b);
+        fl.original_center = std::midpoint(a, b);
         const float flip = s.pixel_center[1] < 0 ? 1.0f : -1.0f;  // (the shader's, then Vulkan's y down)
         fl.flip = flip;
         const float ya = d.viewport[1] + (1 - flip * lo[1]) * 0.5f * d.viewport[3], yb = d.viewport[1] + (1 - flip * hi[1]) * 0.5f * d.viewport[3];
@@ -261,10 +267,12 @@ void place(gx::Frame& f) {
         if (fl.x1 <= fl.left || fl.x0 >= fl.right || fl.y1 <= fl.top || fl.y0 >= fl.bottom) continue;
         if (std::min(fl.x1, fl.right) - std::max(fl.x0, fl.left) >= kFills * (fl.right - fl.left)) continue;
         // Read back by a texture copy later in the frame: something's work area.
+        const Box visible{std::max(fl.x0, view.x0), std::max(fl.y0, view.y0),
+                          std::min(fl.x1, view.x1), std::min(fl.y1, view.y1)};
         while (next_copy != copies.cend() && next_copy->packet <= pi) ++next_copy;
         if (std::any_of(next_copy, copies.cend(), [&](const ColourCopy& copy) {
                 const Box& b = copy.box;
-                return b.x0 < fl.x1 && b.x1 > fl.x0 && b.y0 < fl.y1 && b.y1 > fl.y0;
+                return b.x0 < visible.x1 && b.x1 > visible.x0 && b.y0 < visible.y1 && b.y1 > visible.y0;
             })) continue;
         fl.follows = follows && follows(f, d);
         float anchor;
@@ -318,7 +326,10 @@ void place(gx::Frame& f) {
         float at = 0.5f * (fl.left + fl.right);
         // Each individual draw already passed the full-width-effect check.
         // A group of small sprites spanning the view is still HUD, not a fade.
-        if (squeezing && !anchor_of(p, fl.left, fl.right, x0[r], x1[r], fl.follows, at)) at = 0.5f * (fl.left + fl.right);
+        if (squeezing) {
+            if (fl.follows) at = fl.original_center;  // a clipped mark still points at the same place in the scene
+            else anchor_of(p, fl.left, fl.right, x0[r], x1[r], false, at);
+        }
         float dx = 0, dy = 0;  // the insets' move, EFB pixels (a mark over the scene stays on what it marks)
         const bool moved = insets && !fl.follows && inset_of(fl.left, fl.right, fl.top, fl.bottom, x0[r], x1[r], y0[r], y1[r], across, down, dx, dy);
         if (!squeezing && !moved) continue;

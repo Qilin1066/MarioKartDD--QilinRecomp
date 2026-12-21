@@ -5,6 +5,8 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.Arrays;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -38,7 +40,10 @@ final class SaveExport {
 
     private static int add(File folder, String prefix, ZipOutputStream out, byte[] buffer) throws IOException {
         File[] entries = folder.listFiles();
-        if (entries == null) return 0;
+        if (entries == null) {
+            if (Files.notExists(folder.toPath(), LinkOption.NOFOLLOW_LINKS)) return 0;
+            throw new IOException("Cannot list save folder: " + folder);
+        }
         Arrays.sort(entries, java.util.Comparator.comparing(File::getName));  // (the same order on every system)
         int files = 0;
         for (File entry : entries) {

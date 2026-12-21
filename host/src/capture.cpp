@@ -1,5 +1,6 @@
 // PNG and tar, the little of each a capture needs (capture.hpp).
 #include "qilin/host/capture.hpp"
+#include "storage_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,9 +40,25 @@ bool capture_destination_vacant(const std::filesystem::path& path) {
     return std::filesystem::symlink_status(path, ec).type() == std::filesystem::file_type::not_found;
 }
 
-bool valid_path(const std::filesystem::path& path) {
-    return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+bool portable_member_component(std::string_view component) {
+    if (component.empty() || component.back() == '.' || component.back() == ' ') return false;
+    auto base = component.substr(0, component.find('.'));
+    while (!base.empty() && base.back() == ' ') base.remove_suffix(1);
+    if (base.size() != 3 && base.size() != 4) return true;
+    const auto upper = [](char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - ('a' - 'A')) : c; };
+    const std::array<char, 3> first{upper(base[0]), upper(base[1]), upper(base[2])};
+    const std::string_view prefix(first.data(), first.size());
+    if (base.size() == 3) return prefix != "CON" && prefix != "PRN" && prefix != "AUX" && prefix != "NUL";
+    return base[3] < '1' || base[3] > '9' || (prefix != "COM" && prefix != "LPT");
 }
+
+std::string folded_member_path(std::string path) {
+    for (char& c : path)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return path;
+}
+
+constexpr std::size_t kTarNameBytes = 100, kTarPrefixBytes = 155;
 uint32_t crc32(const uint8_t* p, size_t n) {
     static const std::array<uint32_t, 256> table = [] {
         std::array<uint32_t, 256> t{};
@@ -73,11 +90,7 @@ std::FILE* open_staged_tar(const std::filesystem::path& file, std::filesystem::p
     for (int attempt = 0; attempt < 64; ++attempt) {
         stage = file.parent_path() /
                 (".qilin-capture-" + std::to_string(tick) + "-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed)) + ".part");
-#if defined(_WIN32)
-        auto* out = _wfopen(stage.c_str(), L"wbx");
-#else
-        auto* out = std::fopen(stage.c_str(), "wbx");
-#endif
+        auto* out = rt::open_file(stage, "wbx");
         if (out || errno != EEXIST) return out;
     }
     return nullptr;
@@ -99,16 +112,6 @@ bool publish_capture_windows(const std::filesystem::path& stage, const std::file
         if (!can_retry) return false;
         Sleep(10);
     }
-}
-#endif
-
-#if !defined(_WIN32)
-bool sync_descriptor(int fd) {
-    int result;
-    do {
-        result = fsync(fd);
-    } while (result == -1 && errno == EINTR);
-    return result == 0;
 }
 #endif
 
@@ -151,28 +154,12 @@ void sync_capture_parent(const std::filesystem::path& published) {
     // Some filesystems cannot sync directories. Publication still succeeded.
     const int dir = open(published.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir >= 0) {
-        (void)sync_descriptor(dir);
+        (void)rt::sync_descriptor(dir);
         ::close(dir);
     }
 }
 #endif
 
-bool sync_capture(std::FILE* file) {
-    if (std::fflush(file) != 0) return false;
-#if defined(_WIN32)
-    return _commit(_fileno(file)) == 0;
-#else
-    const int fd = fileno(file);
-#if defined(__APPLE__) && defined(F_FULLFSYNC)
-    int result;
-    do {
-        result = fcntl(fd, F_FULLFSYNC);
-    } while (result == -1 && errno == EINTR);
-    if (result == 0) return true;
-#endif
-    return sync_descriptor(fd);
-#endif
-}
 }  // namespace
 
 std::string capture_archive_name() {
@@ -240,15 +227,17 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
 }
 
 static bool write_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit, bool replace) {
-    if (!valid_path(file) || !emit) return false;
+    if (!rt::valid_file_path(file) || !emit) return false;
     std::error_code ec;
     auto destination = std::filesystem::absolute(file, ec);
     if (ec) return false;
+    destination = detail::storage_path(destination);
     if (replace) {
         std::error_code status_error;
         if (std::filesystem::is_symlink(std::filesystem::symlink_status(destination, status_error))) {
             destination = std::filesystem::canonical(destination, ec);
             if (ec) return false;
+            destination = detail::storage_path(destination);
         }
     } else if (!capture_destination_vacant(destination)) {
         return false;
@@ -258,7 +247,7 @@ static bool write_capture(const std::filesystem::path& file, const std::function
     if (!out) return false;
     bool ok;
     try {
-        ok = emit(out) && !std::ferror(out) && sync_capture(out);
+        ok = emit(out) && !std::ferror(out) && rt::sync_file(out);
     } catch (...) {
         std::fclose(out);
         remove_staging_file(stage);
@@ -291,10 +280,12 @@ bool replace_capture(const std::filesystem::path& file, const std::function<bool
 }
 
 TarWriter::TarWriter(const std::filesystem::path& file) {
-    if (!valid_path(file)) return;
+    if (!rt::valid_file_path(file)) return;
     std::error_code ec;
     file_ = std::filesystem::absolute(file, ec);
-    if (ec || !capture_destination_vacant(file_)) return;
+    if (ec) return;
+    file_ = detail::storage_path(file_);
+    if (!capture_destination_vacant(file_)) return;
     out_ = open_staged_tar(file_, temporary_);
     ok_ = out_ != nullptr;
 }
@@ -305,24 +296,40 @@ TarWriter::~TarWriter() {
     remove_staging_file(temporary_);
 }
 
-bool TarWriter::header(const std::string& name, uint64_t size) {
-    constexpr std::size_t name_bytes = 100, prefix_bytes = 155;
-    if (name.empty() || name.size() > prefix_bytes + 1 + name_bytes || size > kMaxTarMemberSize) return false;
+bool TarWriter::member_paths(const std::string& name, std::vector<Member>& paths) const {
+    if (name.empty() || name.size() > kTarPrefixBytes + 1 + kTarNameBytes) return false;
     for (const unsigned char c : name)
-        if (c < 0x20 || c == 0x7f || c == '\\' || c == ':') return false;
-    std::string_view components(name);
-    for (;;) {
-        const auto slash = components.find('/');
-        const auto component = components.substr(0, slash);
-        if (component.empty() || component == "." || component == "..") return false;
-        if (slash == components.npos) break;
-        components.remove_prefix(slash + 1);
+        if (c < 0x20 || c == 0x7f || std::string_view("\\:\"<>|?*").find(static_cast<char>(c)) != std::string_view::npos)
+            return false;
+    std::string_view path(name);
+    for (size_t start = 0;;) {
+        const auto slash = path.find('/', start);
+        const bool file = slash == path.npos;
+        const size_t end = file ? path.size() : slash;
+        if (!portable_member_component(path.substr(start, end - start))) return false;
+        const std::string prefix(path.substr(0, end));
+        const auto existing = members_.find(folded_member_path(prefix));
+        if (existing != members_.end()) {
+            if (file || existing->second.file || existing->second.path != prefix) return false;
+        } else {
+            paths.push_back({prefix, file});
+        }
+        if (file) return true;
+        start = slash + 1;
     }
+}
+
+void TarWriter::remember_paths(const std::vector<Member>& paths) {
+    for (const auto& path : paths) members_.emplace(folded_member_path(path.path), path);
+}
+
+bool TarWriter::header(const std::string& name, uint64_t size) {
+    if (size > kMaxTarMemberSize) return false;
     char h[512] = {};
     std::string_view member(name);
-    if (member.size() > name_bytes) {
-        const auto split = member.rfind('/', prefix_bytes);
-        if (split == member.npos || member.size() - split - 1 > name_bytes) return false;
+    if (member.size() > kTarNameBytes) {
+        const auto split = member.rfind('/', kTarPrefixBytes);
+        if (split == member.npos || member.size() - split - 1 > kTarNameBytes) return false;
         std::memcpy(h + 345, member.data(), split);
         member.remove_prefix(split + 1);
     }
@@ -353,15 +360,19 @@ bool TarWriter::pad(uint64_t size) {
 
 void TarWriter::add(const std::string& name, const void* data, size_t size) {
     if (!out_) return;
-    ok_ = ok_ && (!size || data) && header(name, size) && (!size || std::fwrite(data, 1, size, out_) == size) && pad(size);
+    std::vector<Member> paths;
+    ok_ = ok_ && (!size || data) && member_paths(name, paths) && header(name, size) &&
+          (!size || std::fwrite(data, 1, size, out_) == size) && pad(size);
+    if (ok_) remember_paths(paths);
 }
 
 bool TarWriter::add_file(const std::string& name, const std::filesystem::path& file) {
-    if (!valid_path(file)) return false;
+    if (!rt::valid_file_path(file)) return false;
     if (!out_ || !ok_) return false;
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(file, ec)) return false;
-    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    const auto source = detail::storage_path(file);
+    if (!std::filesystem::is_regular_file(source, ec)) return false;
+    std::ifstream in(source, std::ios::binary | std::ios::ate);
     const auto length = in.tellg();
     if (length < 0) return false;
     const auto size = static_cast<uint64_t>(length);
@@ -372,7 +383,8 @@ bool TarWriter::add_file(const std::string& name, const std::filesystem::path& f
 #else
     const auto member_start = ftello(out_);
 #endif
-    if (member_start < 0 || !header(name, size)) return ok_ = false;
+    std::vector<Member> paths;
+    if (member_start < 0 || !member_paths(name, paths) || !header(name, size)) return ok_ = false;
     char block[65536];
     for (uint64_t remaining = size; remaining;) {
         const size_t bytes = static_cast<size_t>(std::min<uint64_t>(remaining, sizeof block));
@@ -393,14 +405,16 @@ bool TarWriter::add_file(const std::string& name, const std::filesystem::path& f
         if (std::fwrite(block, 1, bytes, out_) != bytes) return ok_ = false;
         remaining -= bytes;
     }
-    return ok_ = pad(size);
+    ok_ = pad(size);
+    if (ok_) remember_paths(paths);
+    return ok_;
 }
 
 bool TarWriter::close() {
     if (!out_) return ok_;
     static const char zeros[1024] = {};
     ok_ = ok_ && std::fwrite(zeros, 1, sizeof zeros, out_) == sizeof zeros;
-    ok_ = ok_ && sync_capture(out_);
+    ok_ = ok_ && rt::sync_file(out_);
     ok_ = std::fclose(out_) == 0 && ok_;
     out_ = nullptr;
     ok_ = ok_ && publish_tar(temporary_, file_);

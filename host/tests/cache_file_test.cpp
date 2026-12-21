@@ -1,11 +1,14 @@
 #include "qilin/host/cache_file.hpp"
 
+#include <array>
+#include <barrier>
 #include <cstdio>
 #include <fstream>
 #include <string>
 #include <chrono>
 #include <iterator>
 #include <thread>
+#include <vector>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -67,6 +70,59 @@ int main() {
     a.join(); b.join();
     const auto result = read(path);
     check(first_ok && second_ok && (result == first || result == second), "concurrent replacements use separate temporaries");
+    {
+        const auto parallel = root / "parallel-journal.bin";
+        constexpr size_t writers = 6, batches = 4, bytes_per_batch = 4096;
+        std::array<bool, writers> ok{};
+        std::barrier start(static_cast<std::ptrdiff_t>(writers));
+        std::vector<std::thread> threads;
+        for (size_t i = 0; i < writers; ++i) {
+            threads.emplace_back([&, i] {
+                const std::string batch(bytes_per_batch, static_cast<char>('a' + i));
+                ok[i] = true;
+                for (size_t j = 0; j < batches; ++j) {
+                    start.arrive_and_wait();
+                    ok[i] = cache::append(parallel, batch) && ok[i];
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        const auto combined = read(parallel);
+        std::array<size_t, writers> seen{};
+        bool complete = combined.size() == writers * batches * bytes_per_batch;
+        for (size_t offset = 0; complete && offset < combined.size(); offset += bytes_per_batch) {
+            const auto id = static_cast<size_t>(combined[offset] - 'a');
+            if (id >= writers || combined.compare(offset, bytes_per_batch,
+                                                    std::string(bytes_per_batch, combined[offset])) != 0) {
+                complete = false;
+                break;
+            }
+            ++seen[id];
+        }
+        for (size_t i = 0; i < writers; ++i) complete = complete && ok[i] && seen[i] == batches;
+        check(complete, "simultaneous appenders each publish all of their complete batches");
+        fs::remove(parallel, ec);
+    }
+#ifdef _WIN32
+    {
+        const auto long_root = fs::path(L"\\\\?\\" + root.native());
+        std::vector<fs::path> folders;
+        fs::path current = long_root;
+        for (int i = 0; i < 5; ++i) {
+            current /= std::string(48, 'd');
+            if (!fs::create_directory(current, ec)) break;
+            folders.push_back(current);
+        }
+        const auto cache_path = current / "journal.bin";
+        const fs::path ordinary(cache_path.native().substr(4));
+        check(folders.size() == 5 && ordinary.native().size() > 260, "create a cache fixture beyond the Windows path limit");
+        check(folders.size() == 5 && cache::write(ordinary, "long") &&
+                  cache::append(ordinary, " path") && read(cache_path) == "long path",
+              "cache replacement and append accept a long Windows path without a verbatim prefix");
+        fs::remove(cache_path, ec);
+        for (auto it = folders.rbegin(); it != folders.rend(); ++it) fs::remove(*it, ec);
+    }
+#endif
     for (const auto& entry : fs::directory_iterator(root))
         check(entry.path().filename().native().find(fs::path(".tmp.").native()) == fs::path::string_type::npos, "no temporary files remain");
     fs::remove(path, ec);

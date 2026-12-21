@@ -31,11 +31,13 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
 #include <print>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -51,6 +53,10 @@
 #include "sha256.hpp"
 #include "lift.hpp"
 #include "path.hpp"
+#include "qilin/rt/file.hpp"
+#if defined(_WIN32)
+#include <fcntl.h>
+#endif
 
 #ifndef QILIN_VERSION
 #define QILIN_VERSION "unknown"
@@ -90,6 +96,7 @@ struct Args {
 };
 
 uint32_t parse_u32(std::string_view s) {
+    const auto original = s;
     int radix = 10;
     if (s.starts_with("0x") || s.starts_with("0X")) {
         s.remove_prefix(2);
@@ -97,16 +104,20 @@ uint32_t parse_u32(std::string_view s) {
     }
     uint32_t v = 0;
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v, radix);
-    if (ec != std::errc{} || end != s.data() + s.size()) throw Failure{std::format("not a number: {}", s)};
+    if (ec != std::errc{} || end != s.data() + s.size()) throw Failure{std::format("not a number: {}", original)};
     return v;
+}
+
+bool same_file(const std::filesystem::path& lhs, const std::filesystem::path& rhs) {
+    std::error_code error;
+    return std::filesystem::equivalent(rt::storage_path(lhs), rt::storage_path(rhs), error);
 }
 
 // A listing or JSON written over the main.dol it was made from would destroy the input: refused.
 void refuse_overwriting_input(const Args& a) {
     if (a.command == "lift") return;  // (-o is a folder)
     for (const auto* out : {&a.out, &a.json}) {
-        std::error_code ec;
-        if (*out && std::filesystem::equivalent(native_path(a.input), native_path(**out), ec))
+        if (*out && same_file(native_path(a.input), native_path(**out)))
             throw Failure{std::format("{} would be written over its own input, {}: name another file", **out, a.input)};
     }
 }
@@ -114,27 +125,57 @@ void refuse_overwriting_input(const Args& a) {
 Args parse_args(std::span<char*> argv) {
     Args a;
     a.command = argv[1];
+    std::set<std::string_view> seen;
+    bool options = true;
     for (size_t i = 2; i < argv.size(); ++i) {
         const std::string_view arg = argv[i];
+        if (options && arg == "--") {
+            options = false;
+            continue;
+        }
+        if (!options || !arg.starts_with("-")) {
+            if (!a.input.empty()) throw Failure{std::format("unexpected argument {}", arg)};
+            a.input = arg;
+            continue;
+        }
+        const auto valid = [&](std::initializer_list<std::string_view> commands) {
+            if (std::ranges::find(commands, a.command) == commands.end())
+                throw Failure{std::format("{} does not take {}", a.command, arg)};
+            const auto key = arg == "--out" ? "-o" : arg;
+            if (!seen.insert(key).second) throw Failure{std::format("{} was given more than once", arg)};
+        };
         auto value = [&]() -> std::string {
-            if (i + 1 >= argv.size()) throw Failure{std::format("{} needs a value", arg)};
+            if (i + 1 >= argv.size() || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]) == "--")
+                throw Failure{std::format("{} needs a value", arg)};
             return argv[++i];
         };
-        if (arg == "-o" || arg == "--out") a.out = value();
-        else if (arg == "--json") a.json = value();
-        else if (arg == "--base") a.base = parse_u32(value());
-        else if (arg == "--plan") a.plan = value();
-        else if (arg == "--plans") a.plans = value();
-        else if (arg == "--files") a.files = parse_u32(value());
-        else if (arg == "--list") a.list = true;
-        else if (arg == "--leaf-single") a.leaf_single = true;
-        else if (arg == "--no-ps-vectors") a.no_ps_vectors = true;
-        else if (arg == "--full-sync") a.full_sync = true;
-        else if (arg.starts_with("-")) throw Failure{std::format("unknown option {}", arg)};
-        else if (a.input.empty()) a.input = arg;
-        else throw Failure{std::format("unexpected argument {}", arg)};
+        if (arg == "-o" || arg == "--out") {
+            valid({"insns", "disasm", "lift"});
+            a.out = value();
+        } else if (arg == "--json") {
+            valid({"info", "cfg"});
+            a.json = value();
+        } else if (arg == "--base") {
+            valid({"disasm"});
+            a.base = parse_u32(value());
+        } else if (arg == "--list") {
+            valid({"coverage"});
+            a.list = true;
+        } else if (arg == "--plan" || arg == "--plans" || arg == "--files" || arg == "--leaf-single" ||
+                   arg == "--no-ps-vectors" || arg == "--full-sync") {
+            valid({"lift"});
+            if (arg == "--plan") a.plan = value();
+            else if (arg == "--plans") a.plans = value();
+            else if (arg == "--files") a.files = parse_u32(value());
+            else if (arg == "--leaf-single") a.leaf_single = true;
+            else if (arg == "--no-ps-vectors") a.no_ps_vectors = true;
+            else a.full_sync = true;
+        } else {
+            throw Failure{std::format("unknown option {}", arg)};
+        }
     }
     if (a.input.empty()) throw Failure{"missing input file"};
+    if (a.plan && a.plans) throw Failure{"lift takes --plan or --plans, not both"};
     refuse_overwriting_input(a);
     return a;
 }
@@ -145,42 +186,29 @@ Dol load_dol(const std::string& path) {
     return std::move(*dol);
 }
 
-// stdout, or the -o file.
-class Output {
-public:
-    explicit Output(const std::optional<std::string>& path) {
-        if (!path) return;
+template<class Emit>
+void write_listing(const std::optional<std::string>& path, const Emit& emit) {
+    if (!path) {
+        emit(stdout);
+        if (std::fflush(stdout) != 0 || std::ferror(stdout)) throw Failure{"cannot finish writing the listing"};
+        return;
+    }
+    std::error_code error;
+    const auto write = [&](std::FILE* file) {
 #if defined(_WIN32)
-        file_ = _wfopen(native_path(*path).c_str(), L"w");
-#else
-        file_ = std::fopen(path->c_str(), "w");
+        if (_setmode(_fileno(file), _O_TEXT) == -1) return false;
 #endif
-        if (!file_) throw Failure{std::format("cannot write {}", *path)};
-    }
-    ~Output() {
-        if (file_) std::fclose(file_);
-    }
-    Output(const Output&) = delete;
-    Output& operator=(const Output&) = delete;
-    std::FILE* get() const { return file_ ? file_ : stdout; }
-
-    void finish() {
-        std::FILE* out = get();
-        const bool ok = std::ferror(out) == 0;
-        const int result = file_ ? std::fclose(out) : std::fflush(out);
-        file_ = nullptr;
-        if (result != 0 || !ok) throw Failure{"cannot finish writing the listing"};
-    }
-
-private:
-    std::FILE* file_ = nullptr;
-};
+        emit(file);
+        return std::ferror(file) == 0;
+    };
+    if (!rt::write_stream_atomically(native_path(*path), write, &error))
+        throw Failure{std::format("cannot write {}: {}", *path, error.message())};
+}
 
 void write_text_file(const std::filesystem::path& path, std::string_view text) {
-    std::ofstream f(path, std::ios::binary);
-    f << text;
-    f.close();
-    if (!f) throw Failure{std::format("cannot write {}", utf8_path(path))};
+    std::error_code error;
+    if (!rt::write_file_atomically(path, text, &error))
+        throw Failure{std::format("cannot write {}: {}", utf8_path(path), error.message())};
 }
 
 void list_words(std::FILE* out, std::span<const uint8_t> bytes, uint32_t base) {
@@ -204,44 +232,48 @@ int cmd_info(const Args& a) {
 
 int cmd_insns(const Args& a) {
     const Dol dol = load_dol(a.input);
-    Output out(a.out);
-    for (const DolSection& s : dol.sections)
-        if (s.text) list_words(out.get(), dol.image().subspan(s.address - dol.base(), s.size), s.address);
-    out.finish();
+    write_listing(a.out, [&](std::FILE* out) {
+        for (const DolSection& s : dol.sections)
+            if (s.text) list_words(out, dol.image().subspan(s.address - dol.base(), s.size), s.address);
+    });
     return 0;
 }
 
 int cmd_disasm(const Args& a) {
     if (a.base % 4 != 0) throw Failure{"the disassembly base must be a multiple of 4"};
-    const auto input = native_path(a.input);
+    const auto input = rt::storage_path(native_path(a.input));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(input, ec)) {
+        if (ec) throw Failure{std::format("cannot inspect {}: {}", a.input, ec.message())};
+        throw Failure{std::format("{} is not a regular disassembly input file", a.input)};
+    }
     std::ifstream f(input, std::ios::binary);
     if (!f) throw Failure{std::format("cannot open {}", a.input)};
-    std::error_code ec;
     const auto measured = std::filesystem::file_size(input, ec);
     const bool known_size = !ec;
     constexpr uint64_t address_space = uint64_t{1} << 32;
     if (known_size && measured % 4) throw Failure{std::format("{}: size is not a multiple of 4", a.input)};
     if (known_size && measured > address_space - a.base)
         throw Failure{std::format("{}: input extends beyond the 32-bit address space", a.input)};
-    if (a.out && std::filesystem::equivalent(input, native_path(*a.out), ec))
+    if (a.out && same_file(input, native_path(*a.out)))
         throw Failure{"the disassembly input and listing must be different files"};
 
-    Output out(a.out);
-    std::array<uint8_t, 16 * 1024> bytes;
-    uint64_t address = a.base;
-    do {
-        f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        if (f.bad() || (f.fail() && !f.eof())) throw Failure{std::format("cannot read {}", a.input)};
-        const auto count = static_cast<size_t>(f.gcount());
-        if (count % 4) throw Failure{std::format("{}: size is not a multiple of 4", a.input)};
-        if (count > address_space - address)
-            throw Failure{std::format("{}: input extends beyond the 32-bit address space", a.input)};
-        if (count) list_words(out.get(), std::span(bytes).first(count), static_cast<uint32_t>(address));
-        address += count;
-    } while (!f.eof());
-    if (known_size && address - a.base != measured)
-        throw Failure{std::format("{} changed during disassembly", a.input)};
-    out.finish();
+    write_listing(a.out, [&](std::FILE* out) {
+        std::array<uint8_t, 16 * 1024> bytes;
+        uint64_t address = a.base;
+        do {
+            f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            if (f.bad() || (f.fail() && !f.eof())) throw Failure{std::format("cannot read {}", a.input)};
+            const auto count = static_cast<size_t>(f.gcount());
+            if (count % 4) throw Failure{std::format("{}: size is not a multiple of 4", a.input)};
+            if (count > address_space - address)
+                throw Failure{std::format("{}: input extends beyond the 32-bit address space", a.input)};
+            if (count) list_words(out, std::span(bytes).first(count), static_cast<uint32_t>(address));
+            address += count;
+        } while (!f.eof());
+        if (known_size && address - a.base != measured)
+            throw Failure{std::format("{} changed during disassembly", a.input)};
+    });
     return 0;
 }
 
@@ -354,11 +386,12 @@ struct PlanRange {
     std::string plan, library;
 };
 std::vector<PlanRange> load_plan(const std::string& path) {
-    std::ifstream f(native_path(path), std::ios::binary);
+    std::ifstream f(rt::storage_path(native_path(path)), std::ios::binary);
     if (!f) throw Failure{std::format("cannot read {}", path)};
     std::vector<PlanRange> out;
     std::string line;
     for (unsigned n = 1; std::getline(f, line); ++n) {
+        if (n == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.find('\0') != std::string::npos)
             throw Failure{std::format("{}:{}: embedded NUL in plan", path, n)};
@@ -373,11 +406,11 @@ std::vector<PlanRange> load_plan(const std::string& path) {
         if (col.size() != 4 || (col[2] != "lift" && col[2] != "replace" && col[2] != "drop" && col[2] != "wrap"))
             throw Failure{std::format("{}:{}: expected start, end, lift|replace|drop|wrap, library", path, n)};
         const auto address = [&](const std::string& text) {
-            try {
-                return parse_u32("0x" + text);
-            } catch (const Failure&) {
-                throw Failure{std::format("{}:{}: {} isn't an address (8 hex digits, no 0x)", path, n, text)};
-            }
+            uint32_t result = 0;
+            const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), result, 16);
+            if (text.size() > 8 || ec != std::errc{} || end != text.data() + text.size())
+                throw Failure{std::format("{}:{}: {} isn't an address (up to 8 hex digits, no 0x)", path, n, text)};
+            return result;
         };
         PlanRange r{address(col[0]), address(col[1]), col[2], col[3]};
         if (r.end <= r.start) throw Failure{std::format("{}:{}: empty range", path, n)};
@@ -418,9 +451,13 @@ const char* native_memory_helper(const Dol& dol, const Build* build, const Funct
 
 constexpr std::string_view kLiftedBanner = "// Generated by qilin lift: do not edit, do not commit.\n";
 
-void remove_old_chunks(const std::filesystem::path& dir, size_t files) {
+bool aliases_source(const std::filesystem::path& file, std::span<const std::filesystem::path> sources) {
+    return std::ranges::any_of(sources, [&](const auto& path) { return same_file(file, path); });
+}
+
+void remove_old_chunks(const std::filesystem::path& dir, size_t files, std::span<const std::filesystem::path> sources) {
     std::vector<std::filesystem::path> obsolete;
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+    for (const auto& entry : std::filesystem::directory_iterator(rt::storage_path(dir))) {
         const std::string name = utf8_path(entry.path().filename());
         if (!name.starts_with("lifted_") || !name.ends_with(".cpp")) continue;
         const auto number = std::string_view(name).substr(7, name.size() - 11);
@@ -428,7 +465,7 @@ void remove_old_chunks(const std::filesystem::path& dir, size_t files) {
         const auto [end, ec] = std::from_chars(number.data(), number.data() + number.size(), index);
         if (ec != std::errc{} || end != number.data() + number.size() ||
             index < files || name != std::format("lifted_{:03}.cpp", index)) continue;
-        if (entry.symlink_status().type() != std::filesystem::file_type::regular) continue;
+        if (entry.symlink_status().type() != std::filesystem::file_type::regular || aliases_source(entry.path(), sources)) continue;
         std::ifstream old(entry.path(), std::ios::binary);
         std::array<char, kLiftedBanner.size()> header;
         old.read(header.data(), static_cast<std::streamsize>(header.size()));
@@ -444,16 +481,17 @@ int cmd_lift(const Args& a) {
     const Dol dol = load_dol(a.input);
     Cfg cfg(dol);
     cfg.run();
+    const size_t total = cfg.functions().size();
+    if (!total) throw Failure{"no functions found to lift"};
     // The build's description (builds.hpp): its fast paths, and with --plans its plan. An
     // unchecked one is checked against its own code first, before anything is written.
     const Build* build = build_for(dol);
-    if (a.plan && a.plans) throw Failure{"lift takes --plan or --plans, not both"};
     std::optional<std::string> plan_path = a.plan;
     if (a.plans) {
         if (!build)
             throw Failure{std::format("{} is no build this port describes (SHA-256 {}, SHA-1 {}): {}", a.input, dol.sha256, dol.sha1,
                                       "the supported one is Mario Kart: Double Dash!! (USA), GM4E01 revision 0")};
-        plan_path = (std::filesystem::path(native_path(*a.plans)) / std::string(build->disc_id) / "plan.tsv").string();
+        plan_path = utf8_path(std::filesystem::path(native_path(*a.plans)) / std::string(build->disc_id) / "plan.tsv");
     }
     if (build && !build->checked()) {
         const std::string problems = verify_build(*build, dol, [&](uint32_t at) { return cfg.functions().contains(at); });
@@ -472,26 +510,38 @@ int cmd_lift(const Args& a) {
         return best;
     };
     const std::filesystem::path dir = native_path(*a.out);
-    if (std::error_code ec; !std::filesystem::create_directories(dir, ec) && ec)
+    std::vector<std::filesystem::path> sources{native_path(a.input)};
+    if (plan_path) sources.push_back(native_path(*plan_path));
+    const auto check_destination = [&](const std::string& name) {
+        const auto file = dir / name;
+        if (aliases_source(file, sources))
+            throw Failure{std::format("generated output {} would replace a source file", utf8_path(file))};
+    };
+    for (const char* name : {"functions.hpp", "table.cpp", "replaced.cpp", "unlifted.txt"}) check_destination(name);
+    constexpr size_t kDefaultChunk = 400;
+    const size_t chunks = a.files ? a.files : (total + kDefaultChunk - 1) / kDefaultChunk;
+    for (size_t i = 0; i < chunks; ++i) check_destination(std::format("lifted_{:03}.cpp", i));
+    if (std::error_code ec; !std::filesystem::create_directories(rt::storage_path(dir), ec) && ec)
         throw Failure{std::format("cannot make the folder {}: {}", *a.out, ec.message())};
     // A file whose text is unchanged is left alone, so a build after an update
     // recompiles only what the update changed.
     auto write = [&](const std::string& name, const std::string& text) {
         {
-            std::ifstream old(dir / name, std::ios::binary);
+            std::ifstream old(rt::storage_path(dir / name), std::ios::binary);
             if (old && std::string(std::istreambuf_iterator<char>(old), {}) == text) return;
         }
         write_text_file(dir / name, text);
     };
 
-    const size_t total = cfg.functions().size();
-    const size_t kChunk = a.files ? (total + a.files - 1) / a.files : 400;
+    const size_t kChunk = a.files ? (total + a.files - 1) / a.files : kDefaultChunk;
     std::string header =
         "// Generated by qilin lift from the game's main.dol: do not edit, do not commit.\n"
         "#pragma once\n#include \"qilin/rt/system.hpp\"\n\nnamespace qilin::gen {\n";
     std::string table =
         "// Generated by qilin lift: every function, by address.\n#include \"functions.hpp\"\n\n"
-        "namespace qilin::gen {\nextern const FunctionEntry kFunctions[] = {\n";
+        "namespace qilin::gen {\n";
+    table += std::format("extern const char kDolSha256[] = \"{}\";\n", dol.sha256);
+    table += "extern const FunctionEntry kFunctions[] = {\n";
     header += "using ::qilin::rt::FunctionEntry;\nusing ::qilin::rt::ReplacedEntry;\n"
               "extern const FunctionEntry kFunctions[];\nextern const unsigned kFunctionCount;\n"
               "// Functions the plan replaces or drops: each is a thunk into the runtime's registry.\n"
@@ -599,7 +649,7 @@ int cmd_lift(const Args& a) {
     write("functions.hpp", header);
     write("table.cpp", table);
     write("unlifted.txt", unlifted);
-    remove_old_chunks(dir, files);
+    remove_old_chunks(dir, files, sources);
 
     size_t insns = 0;
     for (const auto& [start, f] : cfg.functions()) insns += f.insns.size();
@@ -623,18 +673,33 @@ int cmd_lift(const Args& a) {
 // exit codes 0, 3 and 2.
 int cmd_identify(int argc, char** argv) {
     std::optional<std::string> path, build;
-    bool json = false;
+    bool json = false, options = true;
     std::string problem;
     for (int i = 2; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if (a == "--json") json = true;
-        else if (a == "--build" && i + 1 < argc) build = argv[++i];
-        else if (a == "--build") problem = "identify: --build needs the title of a build.";
-        else if (!a.starts_with("-") && !path) path = std::string(a);
-        else problem = std::format("identify: unexpected argument {}.", a);
+        if (options && a == "--") {
+            options = false;
+        } else if (options && a == "--json") {
+            if (json) problem = "identify: --json was given more than once.";
+            json = true;
+        } else if (options && a == "--build") {
+            if (i + 1 == argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).starts_with("--")) {
+                problem = "identify: --build needs the title of a build.";
+                break;
+            }
+            if (build) problem = "identify: --build was given more than once.";
+            build = argv[++i];
+        } else if ((!options || !a.starts_with("-")) && !path && !a.empty()) {
+            path = std::string(a);
+        } else {
+            problem = std::format("identify: unexpected argument {}.", a);
+        }
+        if (!problem.empty()) break;
     }
-    if (!path) problem = "identify takes one disc image.";
-    if (!json) problem = "identify needs --json.";
+    if (problem.empty()) {
+        if (!json) problem = "identify needs --json.";
+        else if (!path) problem = "identify takes one disc image.";
+    }
     Identity id;
     if (!problem.empty()) {
         id.message = problem;
@@ -647,8 +712,7 @@ int cmd_identify(int argc, char** argv) {
         }
     }
     std::print("{}", to_json(id));
-    std::fflush(stdout);
-    return id.code;
+    return std::fflush(stdout) == 0 && std::ferror(stdout) == 0 ? id.code : 2;
 }
 
 }  // namespace

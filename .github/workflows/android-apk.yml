@@ -31,6 +31,16 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0   # the tags, for the version of an untagged build
+      - name: Version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            cmake_version="$(sed -nE 's/^project\(MarioKartDDQilinRecomp VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)"
+            [[ -n "$cmake_version" && "$version" == "$cmake_version" ]] || { echo "Tag $GITHUB_REF_NAME and CMakeLists.txt's version ($cmake_version) disagree" >&2; exit 1; }
+          else
+            version="$(git describe --tags --always --match 'v*')"; version="${version#v}"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -61,11 +71,6 @@ jobs:
           # The two Android builds need more room than the system disk has.
           sudo mkdir -p /mnt/build-android && sudo chown "$USER" /mnt/build-android
           echo "QILIN_ANDROID_BUILD=/mnt/build-android" >> "$GITHUB_ENV"
-      - name: Version
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
-          else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Release key
         env:
           KEYSTORE_BASE64: ${{ secrets.QILIN_ANDROID_KEYSTORE }}
@@ -93,7 +98,7 @@ jobs:
 
   # The toolchain the APK carries, run as the phone runs it, on a program that
   # isn't the game (DeviceBuild.selfTest): no game data goes to GitHub. The
-  # emulator is x86_64 and runs the ARM64 app and its tools translated.
+  # emulator runs the x86_64 self-test APK and tools natively.
   emulator:
     needs: apk
     timeout-minutes: 120
@@ -133,6 +138,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The Windows download's workflow makes the release: wait for it.
-          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && break; sleep 30; done
-          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber apk/*-android.apk
+          apk="apk/MarioKartDD--QilinRecomp-${GITHUB_REF_NAME#v}-android.apk"
+          [[ -s "$apk" ]] || { echo "Missing or empty release APK: $apk" >&2; exit 1; }
+          # Another platform's workflow creates the release.
+          for attempt in $(seq 1 60); do
+            if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              exec gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber "$apk"
+            fi
+            if [ "$attempt" -lt 60 ]; then sleep 30; fi
+          done
+          echo "GitHub release $GITHUB_REF_NAME did not become available" >&2
+          exit 1

@@ -88,6 +88,7 @@ std::atomic<double> g_capture_from{0.0};
 static_assert(std::atomic<double>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free);
 constexpr unsigned kThreads = 128;
 std::atomic<int> g_tids[kThreads];
+std::atomic_flag g_other_threads{};
 
 // The calling thread's slot: found or claimed without locks (a signal handler runs this).
 uintptr_t thread_slot() {
@@ -98,7 +99,8 @@ uintptr_t thread_slot() {
         if (have == 0 && g_tids[i].compare_exchange_strong(have, tid, std::memory_order_relaxed)) return i;
         if (have == tid) return i;
     }
-    return kThreads - 1;  // more threads than slots: the last one takes the rest
+    g_other_threads.test_and_set(std::memory_order_relaxed);
+    return kThreads;
 }
 
 void on_sample(int, siginfo_t*, void* context) {
@@ -163,6 +165,8 @@ void start_profiler() {
                     }
                     snapshot << "thread " << i << ' ' << tid << ' ' << name << '\n';
                 }
+            if (g_other_threads.test(std::memory_order_relaxed))
+                snapshot << "thread " << kThreads << " 0 other threads\n";
             std::ifstream mappings("/proc/self/maps");
             for (std::string line; std::getline(mappings, line);) {
                 unsigned long long first, last, offset;
@@ -296,6 +300,7 @@ void sampler(std::filesystem::path out, double from, bool wall) {
     std::unordered_map<DWORD, unsigned> slots;       // live thread id and its slot
     std::vector<std::pair<DWORD, std::string>> names;  // a slot's thread id and last name
     std::unordered_map<uintptr_t, uint64_t> counts;  // the slot in the top 8 bits, the address below
+    std::vector<HMODULE> modules(1024);
     auto look_for_threads = [&] {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap == INVALID_HANDLE_VALUE) return;
@@ -303,10 +308,17 @@ void sampler(std::filesystem::path out, double from, bool wall) {
         te.dwSize = sizeof te;
         for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
             if (te.th32OwnerProcessID != pid || te.th32ThreadID == self || slots.count(te.th32ThreadID)) continue;
-            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | SYNCHRONIZE,
+                                  FALSE, te.th32ThreadID);
             if (!h) continue;
-            const unsigned slot = names.size() < kThreads ? static_cast<unsigned>(names.size()) : kThreads - 1;
+            // The snapshot can outlive a thread and its ID can be reused before OpenThread.
+            if (GetProcessIdOfThread(h) != pid) {
+                CloseHandle(h);
+                continue;
+            }
+            const unsigned slot = static_cast<unsigned>(std::min<size_t>(names.size(), kThreads));
             if (names.size() < kThreads) names.emplace_back(te.th32ThreadID, thread_name(h));
+            else if (names.size() == kThreads) names.emplace_back(0, "other threads");
             slots[te.th32ThreadID] = slot;
             ULONG64 c = 0;
             QueryThreadCycleTime(h, &c);
@@ -322,17 +334,26 @@ void sampler(std::filesystem::path out, double from, bool wall) {
         snapshot << "base " << std::hex << reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) << std::dec << '\n';
         for (unsigned i = 0; i < names.size(); ++i)
             snapshot << "thread " << i << ' ' << names[i].first << ' ' << names[i].second << '\n';
-        HMODULE modules[1024];
-        DWORD bytes = 0;
-        if (K32EnumProcessModules(GetCurrentProcess(), modules, sizeof modules, &bytes)) {
-            for (DWORD i = 0; i < bytes / sizeof(HMODULE) && i < 1024; ++i) {
-                MODULEINFO mi{};
-                wchar_t path[MAX_PATH * 2];
-                if (K32GetModuleInformation(GetCurrentProcess(), modules[i], &mi, sizeof mi) &&
-                    GetModuleFileNameW(modules[i], path, static_cast<DWORD>(std::size(path))))
-                    snapshot << "map " << std::hex << reinterpret_cast<uintptr_t>(mi.lpBaseOfDll) << ' '
-                             << reinterpret_cast<uintptr_t>(mi.lpBaseOfDll) + mi.SizeOfImage << std::dec << " 0 " << utf8(path) << '\n';
+        const HANDLE process = GetCurrentProcess();
+        for (;;) {
+            const auto capacity = static_cast<DWORD>(modules.size() * sizeof(HMODULE));
+            DWORD bytes = 0;
+            if (!K32EnumProcessModules(process, modules.data(), capacity, &bytes)) break;
+            if (bytes > capacity) {
+                modules.resize(bytes / sizeof(HMODULE));
+                continue;
             }
+            std::wstring path(32768, L'\0');  // Windows extended-length paths, including the terminator
+            for (size_t i = 0; i < bytes / sizeof(HMODULE); ++i) {
+                MODULEINFO mi{};
+                const DWORD length = GetModuleFileNameW(modules[i], path.data(), static_cast<DWORD>(path.size()));
+                if (length && length < path.size() &&
+                    K32GetModuleInformation(process, modules[i], &mi, sizeof mi))
+                    snapshot << "map " << std::hex << reinterpret_cast<uintptr_t>(mi.lpBaseOfDll) << ' '
+                             << reinterpret_cast<uintptr_t>(mi.lpBaseOfDll) + mi.SizeOfImage << std::dec << " 0 "
+                             << utf8(path.c_str()) << '\n';
+            }
+            break;
         }
         for (const auto& [pc, n] : counts)
             snapshot << (pc >> 56) << ':' << std::hex << (pc & 0x00FFFFFFFFFFFFFFull) << std::dec << ' ' << n << '\n';

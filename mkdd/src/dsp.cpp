@@ -11,8 +11,7 @@
 //   any flag is set with its enable.
 //   12 ARAM size, 16 mode (bit 0 reads set: ready), 1A refresh,
 //   20/22 ARAM DMA main-memory address, 24/26 its ARAM address, 28/2A its
-//   length in bytes (bit 15 of 28: from ARAM); writing 2A does the copy at once
-//   and raises the ARAM flag,
+//   length in bytes (bit 15 of 28: from ARAM); writing 2A starts a timed DMA,
 //   30/32 audio DMA source, 36 bit 15 enable and bits 0-14 its length in
 //   32-byte blocks, 3A blocks left.
 //
@@ -54,6 +53,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <numeric>
 #include <thread>
@@ -74,6 +74,7 @@ using rt::Cpu;
 namespace {
 
 constexpr uint16_t kReset = 1u << 0, kHalt = 1u << 2, kAid = 1u << 3, kAram = 1u << 5, kDspFlag = 1u << 7;
+constexpr uint16_t kAramBusy = 1u << 9;
 constexpr uint16_t kInitCode = 1u << 10, kInit = 1u << 11;
 constexpr uint16_t kFlags = kAid | kAram | kDspFlag;
 constexpr uint16_t kMicrocodeBits = 0x0C07;  // reset, assert, halt, init code, init: the DSP's side
@@ -99,22 +100,30 @@ uint32_t g_rom_param = 0, g_rom_iram = 0, g_rom_length = 0;
 // The CPU's side.
 uint16_t g_control = 0;
 bool g_line_posted = false;
-uint16_t g_ar[16] = {};  // ARAM registers 0x5012..0x502A as written
+uint16_t g_ar[13] = {0, 0, 1, 0, 156};  // info, mode ready, refresh at 156 MHz, DMA registers
+uint64_t g_aram_end = 0;
 
 // Audio DMA.
 uint32_t g_dma_source = 0;
 uint16_t g_dma_control = 0;  // bit 15 enable, bits 0-14 blocks
 uint32_t g_dma_current = 0, g_dma_blocks = 0;
-uint64_t g_dma_t0 = 0;       // time base at the start of the playing buffer
+uint64_t g_dma_t0 = 0;       // time base when this buffer last started or changed rate
+uint64_t g_dma_position = 0;  // frames already played, scaled by kTimerHz to retain partial frames
 uint32_t g_dma_rate = 32000;
-uint64_t g_dma_ticks = 0;     // current buffer's duration, recomputed when the size or rate changes
+constexpr uint64_t kDmaLateLimit = kTimerHz / 10;
+uint64_t g_dma_ticks = 0;     // ticks remaining when this buffer last started or changed rate
 
 // AI.
+constexpr uint32_t kAiPlay = 1, kAiIrqEnable = 4, kAiIrqFlag = 8, kAiIrqHold = 16;
+constexpr uint32_t kAiIrq = 8;
+constexpr uint32_t kAiOsMask = 0x80000000u >> kAiIrq;
 uint32_t g_ai_control = 0, g_ai_volume = 0, g_ai_counter = 0, g_ai_timing = 0;
 uint64_t g_ai_counter_t0 = 0;
-// When the game last read the running sample counter (time base; 0: not lately). While it reads it
+uint64_t g_ai_compare_at = UINT64_MAX;
+bool g_ai_line_posted = false;
+// When the game last read the running sample counter. While it reads it
 // (a loop waiting for its next step), that step is a timer deadline (deadline below).
-uint64_t g_ai_counter_read = 0;
+std::optional<uint64_t> g_ai_counter_read;
 constexpr uint64_t kAiCounterWatch = kTimerHz / 10000;  // 100 us: longer than a step, at 32 kHz 31 us
 
 // Lateness, to tell a busy host from a fault of ours (time-base ticks; the worst since last asked):
@@ -123,8 +132,14 @@ constexpr uint64_t kAiCounterWatch = kTimerHz / 10000;  // 100 us: longer than a
 // took from the AI DMA interrupt to asking the DSP for the next frame.
 uint64_t g_last_poll = 0, g_poll_gap_worst = 0, g_dma_late_worst = 0, g_aid_raised = 0, g_request_worst = 0;
 
-void update_dma_duration() { g_dma_ticks = uint64_t(g_dma_blocks) * 8 * kTimerHz / g_dma_rate; }
+uint64_t dma_buffer_end() { return uint64_t(g_dma_blocks) * 8 * kTimerHz; }
+void update_dma_duration() { g_dma_ticks = (dma_buffer_end() - g_dma_position + g_dma_rate - 1) / g_dma_rate; }
 uint64_t dma_end() { return g_dma_t0 + g_dma_ticks; }
+uint64_t dma_position_at(uint64_t now) {
+    const uint64_t elapsed = now <= g_dma_t0 ? 0 : now - g_dma_t0;
+    if (elapsed >= g_dma_ticks) return dma_buffer_end();
+    return g_dma_position + elapsed * g_dma_rate;
+}
 
 // --- interrupts ---
 
@@ -427,36 +442,37 @@ uint16_t microcode_control_read() {
 
 // --- ARAM DMA ---
 
-void aram_dma(Cpu& c) {
-    const uint32_t main_address = (uint32_t(g_ar[7]) << 16) | g_ar[8], aram_address = (uint32_t(g_ar[9]) << 16) | g_ar[10];
-    const uint32_t count = ((uint32_t(g_ar[11]) << 16) | g_ar[12]) & 0x7FFFFFFFu;
-    const bool from_aram = (g_ar[11] & 0x8000) != 0;
-    if (count) {
-        uint8_t* m = dsp::physical(&c, main_address, count);
-        uint8_t* a = aram_base();
-        for (uint32_t done = 0; done < count;) {  // (the address wraps at ARAM's size)
-            const uint32_t at = (aram_address + done) & static_cast<uint32_t>(kAramSize - 1);
-            const uint32_t n = std::min<uint32_t>(count - done, static_cast<uint32_t>(kAramSize) - at);
-            if (from_aram) std::memcpy(m + done, a + at, n);
-            else std::memcpy(a + at, m + done, n);
-            done += n;
-        }
+void poll_aram_dma() {
+    if ((g_control & kAramBusy) && time_base() >= g_aram_end) {
+        g_control &= ~kAramBusy;
+        raise_flag(kAram);
     }
+}
+
+void aram_dma(Cpu& c) {
+    poll_aram_dma();
+    const uint32_t main_address = (uint32_t(g_ar[7]) << 16) | g_ar[8], aram_address = (uint32_t(g_ar[9]) << 16) | g_ar[10];
+    const uint32_t count = ((uint32_t(g_ar[11]) << 16) | g_ar[12]) & kAramDmaMask;
+    const bool from_aram = (g_ar[11] & 0x8000) != 0;
+    if (count) copy_aram_dma({dsp::physical(&c, main_address, count), count}, aram_address, from_aram);
     const uint32_t m2 = main_address + count, a2 = aram_address + count;
     g_ar[7] = static_cast<uint16_t>(m2 >> 16), g_ar[8] = static_cast<uint16_t>(m2);
     g_ar[9] = static_cast<uint16_t>(a2 >> 16), g_ar[10] = static_cast<uint16_t>(a2);
     g_ar[11] &= 0x8000, g_ar[12] = 0;
-    raise_flag(kAram);
+    g_control |= kAramBusy;
+    g_aram_end = time_base() + aram_dma_ticks(count, kTimerHz);
+    note_deadline(g_aram_end);
 }
 
 // --- audio DMA ---
 
-void play(Cpu* c, uint32_t source, uint32_t blocks) {
-    ++g_stats.dma_periods;
-    const uint32_t frames = blocks * 8;
+void play_dma_until(uint64_t position) {
+    const auto first = static_cast<uint32_t>(g_dma_position / kTimerHz);
+    const auto frames = static_cast<uint32_t>(position / kTimerHz) - first;
+    if (!frames) return;
     g_stats.frames += frames;
     if (!g_sink && !g_trace) return;
-    const uint8_t* p = dsp::physical(c, source, blocks * 32);
+    const uint8_t* p = dsp::physical(nullptr, g_dma_current + first * 4, frames * 4);
     static thread_local std::vector<int16_t> out;
     if (out.size() < size_t(frames) * 2) out.resize(size_t(frames) * 2);
     if constexpr (std::endian::native == std::endian::little) {
@@ -478,9 +494,70 @@ void play(Cpu* c, uint32_t source, uint32_t blocks) {
     if (g_sink) g_sink(out.data(), frames, g_dma_rate, g_sink_user);
 }
 
-bool dma_on() { return (g_dma_control & 0x8000) != 0; }
+constexpr uint16_t kDmaEnable = 0x8000;
+bool dma_on() { return (g_dma_control & kDmaEnable) != 0; }
+
+void finish_dma_output() {
+    if (!dma_on()) return;
+    // Samples already played up to a stop still belong in the output.
+    // Skip stale buffers after a host stall, as for normal completions.
+    const uint64_t now = time_base(), end = dma_end();
+    if (now < end || now - end < kDmaLateLimit) play_dma_until(dma_position_at(now));
+}
+
+void poll_aid(uint64_t now) {
+    const uint64_t gap = g_last_poll ? now - g_last_poll : 0;
+    g_last_poll = now;
+    g_poll_gap_worst = std::max(g_poll_gap_worst, gap);
+    const uint64_t end = dma_end();
+    if (now < end) return;
+    const bool stalled = now - end >= kDmaLateLimit;
+    if (stalled) {  // discard old sound, but still reload and ask JAudio for a fresh buffer
+        rt::log("audio: %llu ms behind, skipping ahead (the timers were last polled %llu ms before this: %s)",
+                static_cast<unsigned long long>((now - end) * 1000 / kTimerHz), static_cast<unsigned long long>(gap * 1000 / kTimerHz),
+                gap >= kTimerHz / 20 ? "the game's thread did not run, or ran without a safe point" : "the DMA fell behind while the timers were polled");
+    }
+    g_dma_late_worst = std::max(g_dma_late_worst, now - end);
+    g_aid_raised = now;
+    if (!stalled) {
+        ++g_stats.dma_periods;
+        play_dma_until(dma_buffer_end());
+    }
+    g_dma_t0 = stalled ? now : end;
+    const uint32_t next_blocks = g_dma_control & 0x7FFF;
+    const bool duration_changed = g_dma_position || next_blocks != g_dma_blocks;
+    g_dma_position = 0;
+    g_dma_current = g_dma_source;
+    g_dma_blocks = next_blocks;
+    if (!g_dma_blocks) rt::fatal(nullptr, "the audio DMA reloaded a buffer of 0 blocks");
+    if (duration_changed) update_dma_duration();
+    raise_flag(kAid);
+}
+
+bool ai_line_active() {
+    constexpr uint32_t active_bits = kAiIrqFlag | kAiIrqEnable;
+    return (g_ai_control & active_bits) == active_bits && !(interrupt_mask() & kAiOsMask);
+}
+
+void update_ai_line() {
+    if (g_ai_line_posted || !ai_line_active()) return;
+    g_ai_line_posted = true;
+    post_interrupt([](Cpu& c) {
+        if (ai_line_active()) call_interrupt_handler(c, kAiIrq);
+        g_ai_line_posted = false;
+    });
+}
+
+void latch_ai_compare(uint64_t now) {
+    if (g_ai_compare_at == UINT64_MAX || now < g_ai_compare_at) return;
+    g_ai_control |= kAiIrqFlag;
+    g_ai_compare_at = UINT64_MAX;
+}
 
 void poll() {
+    poll_aram_dma();
+    if (g_ai_compare_at != UINT64_MAX) latch_ai_compare(time_base());
+    update_ai_line();
     if (g_dsp_irq.load(std::memory_order_relaxed) && g_dsp_irq.exchange(false)) raise_flag(kDspFlag);
     if (active() && !g_line_posted) {  // raised while the OS had it masked
         const uint32_t mask = interrupt_mask();
@@ -490,36 +567,16 @@ void poll() {
                 break;
             }
     }
-    if (!dma_on()) return;
-    const uint64_t now = time_base();
-    const uint64_t gap = g_last_poll ? now - g_last_poll : 0;
-    g_last_poll = now;
-    g_poll_gap_worst = std::max(g_poll_gap_worst, gap);
-    const uint64_t end = dma_end();
-    if (now < end) return;
-    const bool stalled = now - end >= kTimerHz / 10;
-    if (stalled) {  // discard old sound, but still reload and ask JAudio for a fresh buffer
-        rt::log("audio: %llu ms behind, skipping ahead (the timers were last polled %llu ms before this: %s)",
-                static_cast<unsigned long long>((now - end) * 1000 / kTimerHz), static_cast<unsigned long long>(gap * 1000 / kTimerHz),
-                gap >= kTimerHz / 20 ? "the game's thread did not run, or ran without a safe point" : "the DMA fell behind while the timers were polled");
-    }
-    g_dma_late_worst = std::max(g_dma_late_worst, now - end);
-    g_aid_raised = now;
-    if (!stalled) play(nullptr, g_dma_current, g_dma_blocks);
-    g_dma_t0 = stalled ? now : end;
-    g_dma_current = g_dma_source;
-    const uint32_t next_blocks = g_dma_control & 0x7FFF;
-    if (next_blocks != g_dma_blocks) {
-        g_dma_blocks = next_blocks;
-        update_dma_duration();
-    }
-    if (!g_dma_blocks) rt::fatal(nullptr, "the audio DMA reloaded a buffer of 0 blocks");
-    raise_flag(kAid);
+    if (dma_on()) poll_aid(time_base());
 }
 uint64_t ai_counter_next_step(uint64_t now);
+bool ai_counter_watched(uint64_t now) {
+    return (g_ai_control & kAiPlay) && g_ai_counter_read && now - *g_ai_counter_read <= kAiCounterWatch;
+}
 uint64_t deadline() {
-    uint64_t t = UINT64_MAX;
-    if (dma_on()) t = dma_end();
+    uint64_t t = g_ai_compare_at;
+    if (g_control & kAramBusy) t = std::min(t, g_aram_end);
+    if (dma_on()) t = std::min(t, dma_end());
     // The sample counter's next step, while the game polls the running counter. The SDK's AI
     // initialisation (__AI_SRC_INIT, in AIInit and AISetDSPSampleRate, interrupts off) times one
     // step after a rate change with OSGetTime and tries again until it took 20.8 us at 48 kHz (or
@@ -528,10 +585,10 @@ uint64_t deadline() {
     // measurement came out right only when another timer happened to fall due within it, and on
     // a busy PC the game stood still after the Nintendo logo for half a minute (on a phone,
     // with coarser wake-ups, longer). As a deadline, the loop wakes at the step itself.
-    if (g_ai_counter_read && (g_ai_control & 1)) {
+    if (g_ai_counter_read) {
         const uint64_t now = time_base();
-        if (now - g_ai_counter_read <= kAiCounterWatch) t = std::min(t, ai_counter_next_step(now));
-        else g_ai_counter_read = 0;
+        if (ai_counter_watched(now)) t = std::min(t, ai_counter_next_step(now));
+        else g_ai_counter_read.reset();
     }
     return t;
 }
@@ -549,21 +606,19 @@ uint16_t dsp_read16(Cpu& c, uint32_t off) {
             settle_until([] { return (g_core.dsp_mail.load(std::memory_order_relaxed) & 0x80000000u) != 0; });
             return static_cast<uint16_t>(g_core.dsp_mail.load() >> 16);
         case 0x06: return read_mail_low();
-        case 0x0A: return (g_control & ~kMicrocodeBits) | (microcode_control_read() & kMicrocodeBits);
+        case 0x0A:
+            poll_aram_dma();
+            return (g_control & ~kMicrocodeBits) | (microcode_control_read() & kMicrocodeBits);
         case 0x30: return static_cast<uint16_t>(g_dma_source >> 16);
         case 0x32: return static_cast<uint16_t>(g_dma_source);
         case 0x36: return g_dma_control;
         case 0x3A: {
             if (!dma_on()) return 0;
-            const uint64_t now = time_base();
-            const uint64_t elapsed = now <= g_dma_t0 ? 0 : now - g_dma_t0;
-            if (elapsed >= g_dma_ticks) return 0;
-            const uint64_t played = elapsed * g_dma_rate / (8 * kTimerHz);
-            const uint64_t left = played >= g_dma_blocks ? 0 : g_dma_blocks - played;
+            const uint64_t played = dma_position_at(time_base()) / (8 * kTimerHz);
+            const uint64_t left = g_dma_blocks - played;
             return static_cast<uint16_t>(left > 0 ? left - 1 : 0);
         }
         default:
-            if (off == 0x16) return g_ar[2] | 1;  // ARAM is ready
             if (off >= 0x12 && off < 0x2C) return g_ar[(off - 0x12) / 2];
             rt::fatal(&c, "load from DSP register %04X: not handled", off);
     }
@@ -575,26 +630,32 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
         case 0x04: case 0x06: rt::fatal(&c, "the CPU wrote %04X to the DSP's outgoing mailbox", v);
         case 0x0A: {
             if (v & 0xF000) rt::fatal(&c, "DSP control written with %04X: the top bits must be 0", v);
+            poll_aram_dma();
             // Flags first (a 1 clears one; ARAM busy kept; the enables from the write): the DSP may run
             // on this write and raise its interrupt anew.
-            g_control = static_cast<uint16_t>((g_control & 0x0200) | (v & 0x0150) | (g_control & kFlags & ~v));
+            g_control = static_cast<uint16_t>((g_control & kAramBusy) | (v & 0x0150) | (g_control & kFlags & ~v));
+            if (v & kReset) {
+                finish_dma_output();
+                g_dma_control = 0;
+            }
             const uint16_t ucode = microcode_control_write(v) & kMicrocodeBits;
-            if (v & kReset) g_dma_control = 0;
             g_control = static_cast<uint16_t>((g_control & ~kMicrocodeBits) | ucode);
             update_line();
             return;
         }
-        case 0x30: g_dma_source = (g_dma_source & 0xFFFF) | (uint32_t(v & 0x1FFF) << 16); return;
+        case 0x30: g_dma_source = (g_dma_source & 0xFFFF) | (uint32_t(v & 0x03FF) << 16); return;
         case 0x32: g_dma_source = (g_dma_source & 0xFFFF0000u) | (v & 0xFFE0); return;
         case 0x36: {
             const bool was = dma_on();
+            if (!(v & kDmaEnable)) finish_dma_output();
             g_dma_control = v;
             if (!was && dma_on()) {  // starts with the source as it is now; asks for the next at once
                 g_dma_current = g_dma_source;
                 g_dma_blocks = v & 0x7FFF;
-                update_dma_duration();
                 if (!g_dma_blocks) rt::fatal(&c, "the audio DMA was started with 0 blocks");
                 g_dma_t0 = time_base();
+                g_dma_position = 0;
+                update_dma_duration();
                 g_last_poll = g_dma_t0;
                 note_deadline(dma_end());  // the poll clock: set by the game's code, not an interrupt
                 if (g_trace) dsp::trace::event("audio DMA started: source", g_dma_source), dsp::trace::event("audio DMA started: blocks", g_dma_blocks);
@@ -606,6 +667,14 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
         }
         default:
             if (off >= 0x12 && off < 0x2C) {
+                if (off == 0x12) v &= 0x007F;
+                if (off == 0x16) return;  // read-only mode
+                if (off == 0x1A) v &= 0x07FF;
+                if (off >= 0x20) {
+                    constexpr uint16_t hi = kAramDmaMask >> 16, lo = kAramDmaMask & 0xFFFF;
+                    constexpr uint16_t masks[] = {hi, lo, hi, lo, static_cast<uint16_t>(hi | 0x8000), lo};
+                    v &= masks[(off - 0x20) / 2];
+                }
                 g_ar[(off - 0x12) / 2] = v;
                 if (off == 0x2A) aram_dma(c);
                 return;
@@ -632,8 +701,8 @@ void dsp_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
     rt::fatal(&c, "store of %u bytes to DSP register %04X", size, off);
 }
 
-// Reduce the sample-clock ratio once per rate. Splitting whole periods from
-// their remainder keeps long runs exact without overflowing a tick product.
+// Reduce each sample-clock ratio at compile time. Breaking out whole periods
+// keeps long runs exact without multiplying the full elapsed tick count.
 template<unsigned Rate>
 struct CounterClock {
     static constexpr uint64_t divisor = std::gcd(kTimerHz, uint64_t{Rate});
@@ -645,37 +714,53 @@ struct CounterClock {
         const uint64_t phase = ticks % ticks_per_period;
         return periods * samples_per_period + phase * samples_per_period / ticks_per_period;
     }
-    static uint64_t next_sample(uint64_t ticks) {
-        const uint64_t phase = ticks % ticks_per_period;
-        const uint64_t next = phase * samples_per_period / ticks_per_period + 1;
-        return ticks - phase + (next * ticks_per_period + samples_per_period - 1) / samples_per_period;
+    static uint64_t ticks_until(uint64_t ticks, uint64_t frames) {
+        const uint64_t fraction = (ticks % ticks_per_period * samples_per_period) % ticks_per_period;
+        return (frames * ticks_per_period - fraction + samples_per_period - 1) / samples_per_period;
     }
 };
 
 uint32_t ai_counter(uint64_t now) {
-    if (!(g_ai_control & 1)) return g_ai_counter;
-    const uint64_t ticks = now - g_ai_counter_t0;
-    const uint64_t frames = g_ai_control & 2 ? CounterClock<48000>::samples(ticks) : CounterClock<32000>::samples(ticks);
+    if (!(g_ai_control & kAiPlay)) return g_ai_counter;
+    const uint64_t elapsed = now - g_ai_counter_t0;
+    const uint64_t frames = g_ai_control & 2 ? CounterClock<48000>::samples(elapsed) : CounterClock<32000>::samples(elapsed);
     return g_ai_counter + static_cast<uint32_t>(frames);
 }
-uint64_t ai_counter_next_step(uint64_t now) {
-    const uint64_t ticks = now - g_ai_counter_t0;
-    const uint64_t next = g_ai_control & 2 ? CounterClock<48000>::next_sample(ticks) : CounterClock<32000>::next_sample(ticks);
-    return g_ai_counter_t0 + next;
+// The time base when the counter has advanced `frames` more whole samples.
+uint64_t ai_counter_deadline(uint64_t now, uint64_t frames) {
+    const uint64_t elapsed = now - g_ai_counter_t0;
+    const uint64_t ticks = g_ai_control & 2 ? CounterClock<48000>::ticks_until(elapsed, frames) : CounterClock<32000>::ticks_until(elapsed, frames);
+    return ticks < UINT64_MAX - now ? now + ticks : UINT64_MAX;
 }
-void ai_counter_restart(uint32_t value) {
+uint64_t ai_counter_next_step(uint64_t now) { return ai_counter_deadline(now, 1); }
+
+void schedule_ai_compare(uint64_t now) {
+    g_ai_compare_at = UINT64_MAX;
+    if (!(g_ai_control & kAiPlay) || (g_ai_control & (kAiIrqHold | kAiIrqFlag))) return;
+    // Comparison happens as samples arrive, so equality now next recurs after one wrap.
+    const uint32_t distance = g_ai_timing - ai_counter(now);
+    g_ai_compare_at = ai_counter_deadline(now, distance ? distance : uint64_t{1} << 32);
+    if (g_ai_compare_at != UINT64_MAX) note_deadline(g_ai_compare_at);
+}
+void ai_counter_restart(uint32_t value, uint64_t now) {
     g_ai_counter = value;
-    g_ai_counter_t0 = time_base();
+    g_ai_counter_t0 = now;
 }
 uint32_t ai_read(Cpu& c, uint32_t a, unsigned size) {
     if (size != 4) rt::fatal(&c, "load of %u bytes from AI register %08X", size, a);
     switch (a & 0x1F) {
-        case 0x00: return g_ai_control;
+        case 0x00:
+            if (g_ai_compare_at != UINT64_MAX) latch_ai_compare(time_base());
+            update_ai_line();
+            return g_ai_control;
         case 0x04: return g_ai_volume;
         case 0x08: {
-            if (!(g_ai_control & 1)) return g_ai_counter;
             const uint64_t now = time_base();
-            g_ai_counter_read = std::max<uint64_t>(1, now);
+            if (g_ai_control & kAiPlay) {
+                const bool already_watched = ai_counter_watched(now);
+                g_ai_counter_read = now;
+                if (!already_watched) note_deadline(ai_counter_next_step(now));
+            }
             return ai_counter(now);
         }
         case 0x0C: return g_ai_timing;
@@ -686,26 +771,58 @@ void ai_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
     if (size != 4) rt::fatal(&c, "store of %u bytes to AI register %08X", size, a);
     switch (a & 0x1F) {
         case 0x00: {
-            if (v & 4) rt::fatal(&c, "the AI's sample-counter interrupt was enabled (%08X): not handled", v);
             if (g_trace && ((v ^ g_ai_control) & 0x42)) dsp::trace::event("AI control written (rates changed)", v);
-            const uint32_t counter = g_ai_control & 1 ? ai_counter(time_base()) : g_ai_counter;
-            if ((v ^ g_ai_control) & 3) ai_counter_restart(counter);  // run, stop or stream-rate change, keeping the count
-            g_ai_control = (v & 0x57) & ~0x08u;
-            if (v & 0x20) ai_counter_restart(0);
+            const uint64_t now = time_base();
+            latch_ai_compare(now);
+            const bool counter_changed = ((v ^ g_ai_control) & 3) || (v & 0x20);
+            const bool compare_changed = counter_changed || ((v ^ g_ai_control) & kAiIrqHold) || (v & kAiIrqFlag);
+            if (counter_changed) ai_counter_restart((v & 0x20) ? 0 : ai_counter(now), now);
+            g_ai_control = (v & 0x57) | (g_ai_control & kAiIrqFlag & ~v);
+            if (compare_changed) schedule_ai_compare(now);
+            update_ai_line();
+            if (!(g_ai_control & kAiPlay)) g_ai_counter_read.reset();
+            else if (counter_changed && ai_counter_watched(now)) note_deadline(ai_counter_next_step(now));
             const unsigned rate = (v & 0x40) ? 32000 : 48000;
             if (rate != g_dma_rate) {
+                if (dma_on()) {
+                    if (now >= dma_end()) poll_aid(now);
+                    // Deliver the prefix at the old rate, then preserve its phase while
+                    // the rest of the buffer and later buffers use the new rate.
+                    const uint64_t position = dma_position_at(now);
+                    play_dma_until(position);
+                    g_dma_position = position;
+                    g_dma_t0 = now;
+                }
                 g_dma_rate = rate;
-                update_dma_duration();
+                if (dma_on()) {
+                    update_dma_duration();
+                    note_deadline(dma_end());
+                }
                 rt::log("audio: DMA rate %u Hz", rate);
             }
             return;
         }
         case 0x04:
             if (g_trace) dsp::trace::event("AI volume written", v);
-            g_ai_volume = v;
+            g_ai_volume = v & 0xFFFF;
             return;
-        case 0x08: ai_counter_restart(v); return;
-        case 0x0C: g_ai_timing = v; return;
+        case 0x08: {
+            const uint64_t now = time_base();
+            latch_ai_compare(now);
+            ai_counter_restart(v, now);
+            schedule_ai_compare(now);
+            update_ai_line();
+            if (ai_counter_watched(now)) note_deadline(ai_counter_next_step(now));
+            return;
+        }
+        case 0x0C: {
+            const uint64_t now = time_base();
+            latch_ai_compare(now);
+            g_ai_timing = v;
+            schedule_ai_compare(now);
+            update_ai_line();
+            return;
+        }
         default: rt::fatal(&c, "store of %08X to AI register %08X: not handled", v, a);
     }
 }
@@ -772,6 +889,11 @@ void dsp_interrupt_enables(uint32_t os_mask) {
     if (!(os_mask & (0x80000000u >> 7))) enables |= kDspFlag << 1;
     g_control = static_cast<uint16_t>((g_control & ~0x0150u) | enables);
     update_line();
+}
+void ai_interrupt_enable(bool enabled) {
+    if (enabled) g_ai_control |= kAiIrqEnable;
+    else g_ai_control &= ~kAiIrqEnable;
+    update_ai_line();
 }
 void set_audio_sink(AudioSink sink, void* user) {
     g_sink = sink;

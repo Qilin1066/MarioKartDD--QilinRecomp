@@ -25,6 +25,7 @@ struct Callback {
     bool operator==(const Callback&) const = default;
 };
 inline uint64_t now = 1000;
+inline uint64_t last_noted_deadline = UINT64_MAX;
 inline std::vector<std::function<void(rt::Cpu&)>> pending;
 inline std::vector<std::pair<std::function<void()>, std::function<uint64_t()>>> sources;
 inline std::vector<Callback> callbacks;
@@ -73,7 +74,7 @@ void add_timer_source(std::function<void()> poll, std::function<uint64_t()> dead
     harness::sources.emplace_back(std::move(poll), std::move(deadline));
 }
 uint64_t time_base() { return harness::now; }
-void note_deadline(uint64_t) {}  // (no poll clock: the test moves time itself)
+void note_deadline(uint64_t at) { harness::last_noted_deadline = at; }  // observe publication without a poll thread
 bool in_interrupt() { return harness::in_interrupt; }
 void guest_callback(qilin::rt::Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1) {
     harness::callbacks.push_back({fn, a0, a1, harness::now});

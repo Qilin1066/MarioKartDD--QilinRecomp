@@ -103,6 +103,7 @@ FileDigests::FileDigests(fs::path file) : file_(std::move(file)) {
 }
 
 std::expected<std::string, std::string> FileDigests::digest(const fs::path& path, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return std::unexpected("The build was stopped.");
     std::error_code ec;
     const auto absolute = fs::absolute(path, ec);
     const auto before = ec ? std::nullopt : file_stamp(path);
@@ -142,6 +143,7 @@ void FileDigests::save() const {
 }
 
 std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests) {
+    if (cancel && cancel->load()) return std::unexpected("The build was stopped.");
     if (input.empty()) return std::unexpected("No build input was specified.");
     std::error_code ec;
     const auto root = fs::weakly_canonical(long_path(input), ec);
@@ -327,6 +329,8 @@ std::string unique_suffix() {
 
 }  // namespace
 
+BuildLog::BuildLog(const fs::path& path) : file_(path.empty() ? path : long_path(path), std::ios::binary | std::ios::trunc) {}
+
 void BuildLog::line(std::string_view text) {
     const std::lock_guard lock(mutex_);
     file_ << text << "\r\n";
@@ -335,24 +339,25 @@ void BuildLog::line(std::string_view text) {
 
 void BuildLog::tool(const Command& command, const fs::path& output, std::string_view result) {
     const std::string text = "> " + describe_command(command);
+    const auto native = output.empty() ? output : long_path(output);
     // At most its first 4 MiB (a compiler's first errors are what matter): a
     // tool that prints gigabytes would otherwise be read into memory whole.
     constexpr std::size_t kMost = std::size_t{4} << 20;
     std::string printed;
     std::uintmax_t more = 0;
     {
-        std::ifstream in(output, std::ios::binary);
+        std::ifstream in(native, std::ios::binary);
         if (in) {
             printed.resize(kMost);
             in.read(printed.data(), static_cast<std::streamsize>(kMost));
             printed.resize(static_cast<std::size_t>(in.gcount()));
             std::error_code size_ec;
-            const std::uintmax_t size = fs::file_size(output, size_ec);
+            const std::uintmax_t size = fs::file_size(native, size_ec);
             if (!size_ec && size > printed.size()) more = size - printed.size();
         }
     }
     std::error_code ec;
-    fs::remove(output, ec);
+    fs::remove(native, ec);
     const std::lock_guard lock(mutex_);
     file_ << text << "\r\n";
     if (!printed.empty()) {
@@ -466,9 +471,15 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
     for (std::size_t i = 0; i < kit.steps.size(); ++i) {
         const std::string& text = kit.steps[i];
         std::vector<fs::path> programs;
-        for (std::size_t at = text.find("{tool:"); at != std::string::npos; at = text.find("{tool:", at + 1))
-            if (const std::size_t close = text.find('}', at); close != std::string::npos) programs.push_back(kit.kit_tool(text.substr(at + 6, close - at - 6)));
         if (const auto words = expand_command(kit, text, "input")) {
+            const auto tokens = split_command(text);
+            if (tokens) {
+                for (const auto& token : *tokens)
+                    (void)expand_placeholders(token, [&](std::string_view placeholder) -> std::optional<std::string> {
+                        if (placeholder.starts_with("tool:")) programs.push_back(kit.kit_tool(placeholder.substr(5)));
+                        return std::string{};
+                    });
+            }
             fs::path exe = from_utf8(words->front());
             if (exe.is_relative()) exe = kit.kit / exe;
             const std::string rel = show(exe.lexically_relative(kit.kit));
@@ -480,47 +491,16 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
                 parts.emplace_back("step." + std::to_string(i + 1) + ":" + show(p.filename()), p);
     }
 
-    // The files' hashes, remembered by path, size and time: hashing the
-    // compiler and the library (a few hundred MB) at every start takes
-    // seconds on a Raspberry Pi. A file whose size or time changed is read again.
-    const fs::path remembered = kit.user / "file-hashes.txt";
-    std::map<std::string, std::string, std::less<>> known;  // "path|size|time" -> hash
-    if (const auto text = read_file(remembered, 4 * 1024 * 1024)) {
-        for (std::string_view rest = *text; !rest.empty();) {
-            const size_t end = std::min(rest.find('\n'), rest.size());
-            const std::string_view line = rest.substr(0, end);
-            rest.remove_prefix(std::min(end + 1, rest.size()));
-            const size_t tab = line.find('\t');
-            if (tab == 64 && std::ranges::all_of(line.substr(0, tab), [](char c) {
-                    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-                })) known.emplace(line.substr(tab + 1), line.substr(0, tab));
-        }
-    }
-    std::string fresh;
-    bool changed = false;
+    // Compiler and library reads are expensive on small machines. Use the
+    // same identity and change-time checks as the input fingerprint cache.
+    FileDigests digests(kit.user / "file-hashes.txt");
     std::string lines;
     for (const auto& [name, path] : parts) {
-        std::error_code ec;
-        const auto native = long_path(path);
-        const auto size = fs::file_size(native, ec);
-        const auto time = ec ? fs::file_time_type{} : fs::last_write_time(native, ec);
-        if (ec) return std::unexpected("Can't inspect " + show(path) + ": " + ec.message());
-        const auto absolute = fs::absolute(path, ec);
-        if (ec) return std::unexpected("Can't resolve " + show(path) + ": " + ec.message());
-        const std::string key = show(absolute) + "|" + std::to_string(size) + "|" + std::to_string(static_cast<long long>(time.time_since_epoch().count()));
-        std::string hash;
-        if (const auto it = known.find(key); it != known.end()) {
-            hash = it->second;
-        } else {
-            const auto h = sha256_file(path);
-            if (!h) return std::unexpected("This download is incomplete: " + h.error() + ". Unpack it again.");
-            hash = *h;
-            changed = true;
-        }
-        fresh += hash + "\t" + key + "\n";
-        lines += name + ":" + hash + "\n";
+        const auto digest = digests.digest(path);
+        if (!digest) return std::unexpected("This download is incomplete: " + digest.error() + ". Unpack it again.");
+        lines += name + ":" + *digest + "\n";
     }
-    if (changed) (void)write_file(remembered, fresh);  // only what's here now: old folders' entries go
+    digests.save();
     return kit.version + " | " + cpu_identity() + " | " + hash_text(lines);
 }
 
@@ -562,7 +542,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         c.environment = job.environment;
         return c;
     };
-    fs::create_directories(job.logs, ec);
+    fs::create_directories(long_path(job.logs), ec);
     if (ec) return std::unexpected("Can't create " + show(job.logs) + ": " + ec.message() + "." + job.see_log);
 
     // Every .cpp under gen, subfolders too (gen/dsp/x.cpp): by its path
@@ -645,28 +625,27 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         key_part(*h);
     }
     {
-        // The toolchain by each file's path, size and modification time (stat only: the
-        // toolchain is tens of thousands of files, too many to read for every build on a
-        // Raspberry Pi). The compiler executable itself was hashed above.
-        std::string listing;
-        const auto add = [&](std::string_view rel, const fs::path& path) {
-            std::error_code stat_error;  // (not `ec`: GCC's -Wshadow, an outer one)
-            const auto size = fs::file_size(path, stat_error);
-            const auto time = stat_error ? fs::file_time_type{} : fs::last_write_time(path, stat_error);
-            listing += std::string(rel) + "|" + (stat_error ? std::string("?") : std::to_string(size) + "|" +
-                                                     std::to_string(static_cast<long long>(time.time_since_epoch().count()))) + "\n";
-        };
-        add("compiler", job.compiler);
+        // Use change time and file identity when the filesystem provides them.
+        // A filesystem without reliable stamps needs the contents instead.
+        key_part("toolchain");
         if (!job.toolchain.empty()) {
             const auto tools = files_under(job.toolchain);
             if (!tools) return std::unexpected(tools.error() + job.see_log);
             for (const auto& [rel, path] : *tools) {
                 if (cancel) return stopped();
-                add(rel, path);
+                key_part(rel);
+                if (const auto stamp = file_stamp(path)) {
+                    key_part("stamp");
+                    key_part(stamp->key);
+                } else {
+                    const auto digest = sha256_file(path, &cancel);
+                    if (cancel) return stopped();
+                    if (!digest) return std::unexpected("Can't fingerprint the toolchain: " + digest.error() + "." + job.see_log);
+                    key_part("contents");
+                    key_part(*digest);
+                }
             }
         }
-        key_part("toolchain");
-        key_part(hash_text(listing));
     }
     const std::string common_key = hash_text(common);
 
@@ -675,7 +654,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     // The cache is in the data folder, whose path the player doesn't choose:
     // past Windows' 260-character limit it still works (platform.hpp).
     const fs::path cache = long_path(job.cache);
-    fs::create_directories(obj, ec);
+    fs::create_directories(long_path(obj), ec);
     if (ec) return std::unexpected("Can't make the folder " + show(obj) + ": " + ec.message() + "." + job.see_log);
     // Without a cache folder the build still works (every file is compiled), but says why it is slow.
     fs::create_directories(cache, ec);
@@ -807,8 +786,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     return objects;
 }
 
-std::expected<Command, std::string> game_command(const Kit& kit, const fs::path& input) {
-    auto words = expand_command(kit, "game " + kit.run_args, input);
+std::expected<Command, std::string> game_command(const Kit& kit, const fs::path& selected) {
+    const auto input = absolute_input_path(selected);
+    if (!input) return std::unexpected(input.error());
+    auto words = expand_command(kit, "game " + kit.run_args, *input);
     if (!words) return std::unexpected(definition_name(kit) + "'s run_args can't be used (" + words.error() + "). Unpack the download again.");
     Command c;
     c.exe = kit.game_exe();
@@ -900,7 +881,7 @@ ShaderPreparation prepare_shaders(const Kit& kit, const fs::path& input, const B
 
 }  // namespace
 
-std::expected<void, std::string> build_game(const Kit& kit, const fs::path& input, BuildProgress& progress,
+std::expected<void, std::string> build_game(const Kit& kit, const fs::path& selected, BuildProgress& progress,
                                             const std::atomic<bool>& cancel, const BuildOptions& options) {
     progress.stage = Stage::Checking;
     progress.done = 0;
@@ -908,6 +889,9 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     progress.cached = 0;
     progress.shaders = ShaderPreparation::NotRequested;
     if (cancel) return std::unexpected(std::string("The build was stopped."));
+    const auto resolved = absolute_input_path(selected);
+    if (!resolved) return std::unexpected(resolved.error());
+    const auto& input = *resolved;
     std::error_code ec;
     const fs::path& work = kit.work;
     fs::create_directories(work / "logs", ec);

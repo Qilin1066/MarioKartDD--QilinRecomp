@@ -36,6 +36,14 @@ if(NOT header STREQUAL "213c617263683e0a")
     file(REMOVE "${staged}")
     message(FATAL_ERROR "The archiver did not write a regular archive")
 endif()
+
+execute_process(COMMAND "${AR}" t "${staged}"
+    RESULT_VARIABLE result OUTPUT_VARIABLE members OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT result STREQUAL "0" OR members STREQUAL "")
+    file(REMOVE "${staged}")
+    message(FATAL_ERROR "The player-kit archive has no readable members (archiver result: ${result})")
+endif()
+
 file(RENAME "${staged}" "${output}" RESULT result)
 if(NOT "${result}" STREQUAL "0")
     file(REMOVE "${staged}")

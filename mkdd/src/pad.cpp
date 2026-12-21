@@ -19,6 +19,7 @@
 // holds a wheel, and they say so.
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 #include "boot.hpp"
 #include "build.hpp"
@@ -27,6 +28,7 @@
 #include "latency.hpp"
 #include "os.hpp"
 #include "pilot.hpp"
+#include "video.hpp"
 #if defined(QILIN_ANDROID)
 #include "android_touch.hpp"
 #endif
@@ -44,13 +46,16 @@ constexpr int8_t kErrNone = 0, kErrNoController = -1, kErrNotReady = -2;
 constexpr uint32_t kTypeController = 0x09000000u, kTypeNoResponse = 0x00000008u;
 // The buttons a standard controller has: the D-pad, Z, R, L, A, B, X, Y, START.
 constexpr uint16_t kButtons = 0x1F7F;
-constexpr uint32_t kStatusSize = 12;  // PADStatus: buttons, four stick bytes, two triggers, analogue A and B, err
+constexpr uint32_t kStatusSize = 12;  // PADStatus has one trailing byte of padding
+constexpr uint32_t kStatusError = 10;  // after buttons, four stick bytes, two triggers, and analogue A and B
 
 constexpr uint32_t bit(uint32_t port) { return 0x80000000u >> port; }  // PAD_CHANn_BIT
 
 uint32_t g_enabled = 0, g_resetting = 0;
-uint32_t g_analog_mode = 0;
+uint32_t g_analog_mode = 3;
 uint64_t g_reset_free = 0;  // when the reset in flight ends: the next one starts then
+bool g_sampling_pending = false;
+void update_sampling_period(bool restart);
 
 // A reset asks the port what is there and, of a controller, its origin: two
 // short transfers, about a millisecond together (an estimate, not measured).
@@ -59,6 +64,7 @@ uint64_t reset_ticks() { return ticks_from_us(1000); }
 void disable(uint32_t port) {
     if (devices_log() && (g_enabled & bit(port))) rt::log("pad: port %u disabled", port);
     g_enabled &= ~bit(port);
+    if (!g_enabled) g_sampling_pending = false;
     gc_rumble(static_cast<int>(port), false);
 }
 
@@ -74,7 +80,9 @@ void reset(uint32_t mask) {
             g_resetting &= ~bit(port);
             if (gc_pad(static_cast<int>(port)).connected) {
                 if (devices_log()) rt::log("pad: port %u has a controller", port);
+                const bool first_port = g_enabled == 0;
                 g_enabled |= bit(port);
+                if (first_port) update_sampling_period(true);
             }
         });
     }
@@ -106,11 +114,11 @@ void write_status(uint32_t s, const GcPad& p) {
     rt::poke8(s + 7, r);
     rt::poke8(s + 8, 0);
     rt::poke8(s + 9, 0);
-    rt::poke8(s + 10, static_cast<uint8_t>(kErrNone));
+    rt::poke8(s + kStatusError, static_cast<uint8_t>(kErrNone));
 }
 void write_error(uint32_t s, int8_t err) {
-    std::memset(rt::guest_ptr(s), 0, kStatusSize);
-    rt::poke8(s + 10, static_cast<uint8_t>(err));
+    std::memset(rt::guest_ptr(s), 0, kStatusError);
+    rt::poke8(s + kStatusError, static_cast<uint8_t>(err));
 }
 
 uint32_t port_of(Cpu& c, const char* who) {
@@ -136,15 +144,17 @@ void PADRecalibrate(Cpu& c) {  // (mask) -> TRUE: a reset that also takes the st
 void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rumble
     watch_guest_values();
     pilot_frame();
-    const uint32_t status = c.r[3];
+    const uint32_t cached = rt::plain_memory(c.r[3], kPorts * kStatusSize);
+    const uint32_t status = cached ? cached : c.r[3];
     uint32_t motor = 0;
     for (uint32_t port = 0; port < kPorts; ++port) {
         const uint32_t s = status + port * kStatusSize;
+        GcPad p = consume_gc_pad(static_cast<int>(port));
         if (g_resetting & bit(port)) {
             write_error(s, kErrNotReady);
         } else if (!(g_enabled & bit(port))) {
             write_error(s, kErrNoController);
-        } else if (GcPad p = gc_pad(static_cast<int>(port)); !p.connected) {
+        } else if (!p.connected) {
             disable(port);
             write_error(s, kErrNoController);
         } else {
@@ -184,27 +194,48 @@ void SIProbe(Cpu& c) {  // (port) -> its device's type
     const uint32_t port = port_of(c, "SIProbe");
     c.r[3] = gc_pad(static_cast<int>(port)).connected ? kTypeController : kTypeNoResponse;
 }
-// How often the hardware samples the controllers, in milliseconds (0: once a
-// field). The host's input is sampled when PADRead asks, so it changes nothing.
-void SISetSamplingRate(Cpu&) {}
-void SIRefreshSamplingRate(Cpu&) {}
-
-// ---- the steering wheel. Its sampling callback runs on the serial
-// interface's polling interrupt, which comes twice a field while any port is
-// being polled.
+// ---- the steering wheel. Its sampling callback runs on the serial interface's
+// polling interrupt, while any port is being polled.
 uint32_t g_steering_sampling = 0, g_steering_reset[kPorts] = {};
-uint64_t g_next_sampling = 0;
-bool g_sampling_source = false;
-uint64_t sampling_ticks() { return kTimerHz * 1001 / 120000; }
+uint32_t g_sample_rate = 0;
+uint64_t g_next_sampling = 0, g_sampling_period = 0;
+bool g_sampling_source = false, g_sampling_posted = false;
+
+// The SDK translates its millisecond setting into a number of polls per field.
+// Use uniform spacing across the nominal field.
+void update_sampling_period(bool restart) {
+    if (!g_steering_sampling) return;
+    constexpr uint8_t ntsc_polls[] = {2, 19, 9, 6, 5, 4, 3, 3, 3, 2, 2, 2};
+    constexpr uint8_t pal_polls[] = {2, 21, 11, 7, 6, 5, 4, 3, 3, 3, 3, 2};
+    const uint64_t period = vi_pal50() ? kTimerHz / (50 * pal_polls[g_sample_rate]) : kTimerHz * 1001 / (60000 * ntsc_polls[g_sample_rate]);
+    if (!restart && period == g_sampling_period) return;
+    g_sampling_period = period;
+    g_next_sampling = time_base() + period;
+    if (g_enabled) note_deadline(g_next_sampling);
+}
+
+void SISetSamplingRate(Cpu& c) {
+    g_sample_rate = std::min(c.r[3], 11u);
+    update_sampling_period(false);
+}
+void SIRefreshSamplingRate(Cpu&) { update_sampling_period(false); }
 
 void poll_sampling() {
     if (!g_steering_sampling || !g_enabled) return;
+    update_sampling_period(false);
     const uint64_t now = time_base();
     if (now < g_next_sampling) return;
-    g_next_sampling += sampling_ticks();
-    if (g_next_sampling <= now) g_next_sampling = now + sampling_ticks();  // late: the samples missed aren't made up
+    g_next_sampling += g_sampling_period;
+    if (g_next_sampling <= now) g_next_sampling = now + g_sampling_period;  // skip polls missed while the host was stalled
+    // SI's read-status interrupt stays asserted until delivered. Further polls while
+    // interrupts are masked update the timing without queuing duplicate callbacks.
+    g_sampling_pending = true;
+    if (g_sampling_posted) return;
+    g_sampling_posted = true;
     post_interrupt([](Cpu& c) {
-        if (g_steering_sampling) guest_callback(c, g_steering_sampling, 0, 0);
+        g_sampling_posted = false;
+        if (std::exchange(g_sampling_pending, false))
+            guest_callback(c, g_steering_sampling, 0, 0);
     });
 }
 uint64_t sampling_deadline() { return g_steering_sampling && g_enabled ? g_next_sampling : UINT64_MAX; }
@@ -228,17 +259,18 @@ void SIResetSteeringAsync(Cpu& c) {  // (port, callback(port, err)) -> 0, or -2 
 }
 void SIReadSteering(Cpu& c) {  // (port, status*) -> err; the status's err is its ninth byte
     port_of(c, "SIReadSteering");
-    if (c.r[4]) rt::poke8(c.r[4] + 8, static_cast<uint8_t>(kErrNoController));
+    if (c.r[4]) rt::write8(c, c.r[4] + 8, static_cast<uint8_t>(kErrNoController));
     c.r[3] = static_cast<uint32_t>(kErrNoController);
 }
 void SISetSteeringSamplingCallback(Cpu& c) {  // (callback) -> the one before
     const uint32_t was = g_steering_sampling;
     g_steering_sampling = c.r[3];
-    g_next_sampling = time_base() + sampling_ticks();
-    if (!g_sampling_source) {
+    if (g_steering_sampling && !g_sampling_source) {
         g_sampling_source = true;
         add_timer_source(poll_sampling, sampling_deadline);
     }
+    if (g_steering_sampling) update_sampling_period(was == 0);
+    else g_sampling_pending = false;
     c.r[3] = was;
 }
 void SIControlSteering(Cpu& c) { port_of(c, "SIControlSteering"); }  // (port, command, force): nothing to command

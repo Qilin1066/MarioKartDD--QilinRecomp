@@ -5,11 +5,13 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <mutex>
 #include <utility>
 
 #include "input_map.hpp"
 #include "qilin/host/analog.hpp"
 #include "qilin/host/script_timing.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace mkdd {
 namespace host = qilin::host;
@@ -18,7 +20,13 @@ namespace {
 
 // A port's pad in one word, so a reader never sees half of one: buttons (bit
 // 15, which the SDK doesn't use, is "connected"), then the six analogue bytes.
-std::atomic<uint64_t> g_pads[kGcPorts];
+struct PadPort {
+    std::atomic<uint64_t> state{0};
+    std::mutex lock;  // synchronize physical button edges with publication of the latest pad
+    uint16_t live_buttons = 0, pressed = 0;
+    uint8_t pressed_l = 0, pressed_r = 0;
+};
+PadPort g_ports[kGcPorts];
 std::atomic<bool> g_motor[kGcPorts];
 
 uint64_t pack(const GcPad& p) {
@@ -81,13 +89,40 @@ void gc_stick(float right, float up, int8_t& x, int8_t& y) {
 
 GcPad gc_pad(int port) {
     if (port < 0 || port >= kGcPorts) return GcPad{};
-    return unpack(g_pads[port].load(std::memory_order_relaxed));
+    return unpack(g_ports[port].state.load(std::memory_order_relaxed));
+}
+GcPad consume_gc_pad(int port) {
+    if (port < 0 || port >= kGcPorts) return GcPad{};
+    PadPort& input = g_ports[port];
+    const std::lock_guard lock(input.lock);
+    GcPad pad = gc_pad(port);
+    const uint16_t pressed = std::exchange(input.pressed, uint16_t{0});
+    const uint8_t left = std::exchange(input.pressed_l, uint8_t{0});
+    const uint8_t right = std::exchange(input.pressed_r, uint8_t{0});
+    if ((pressed & kGcL) && !(pad.buttons & kGcL)) pad.l = std::max(pad.l, left);
+    if ((pressed & kGcR) && !(pad.buttons & kGcR)) pad.r = std::max(pad.r, right);
+    pad.buttons |= pressed;
+    return pad;
 }
 void gc_rumble(int port, bool on) {
     if (port >= 0 && port < kGcPorts) g_motor[port].store(on, std::memory_order_relaxed);
 }
-void set_gc_pad(int port, const GcPad& pad) {
-    if (port >= 0 && port < kGcPorts) g_pads[port].store(pack(pad), std::memory_order_relaxed);
+void set_gc_pad(int port, const GcPad& pad, const GcPad* live) {
+    if (port < 0 || port >= kGcPorts) return;
+    PadPort& input = g_ports[port];
+    const std::lock_guard lock(input.lock);
+    if (pad.connected && live && live->connected) {
+        const uint16_t buttons = static_cast<uint16_t>(live->buttons & 0x7FFFu);
+        const uint16_t fresh = static_cast<uint16_t>(buttons & ~input.live_buttons);
+        input.live_buttons = buttons;
+        input.pressed |= fresh;
+        if (fresh & kGcL) input.pressed_l = std::max(input.pressed_l, live->l);
+        if (fresh & kGcR) input.pressed_r = std::max(input.pressed_r, live->r);
+    } else {
+        input.live_buttons = input.pressed = 0;
+        input.pressed_l = input.pressed_r = 0;
+    }
+    input.state.store(pack(pad), std::memory_order_relaxed);
 }
 bool gc_rumble_wanted(int port) { return port >= 0 && port < kGcPorts && g_motor[port].load(std::memory_order_relaxed); }
 
@@ -129,7 +164,8 @@ GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const Ke
     const auto trigger = [&](Control c, uint8_t held, uint16_t bit, uint8_t& value) {
         const float t = amount(c);
         value = t < 0.02f ? uint8_t(0) : uint8_t(std::lround(float(kGcTriggerDead) + t * float(kGcTriggerFull - kGcTriggerDead)));
-        if (t > ((clicks & held) ? press - 0.05f : press) || t >= 1.0f) clicks |= held, out.buttons |= bit;
+        const float click_at = (clicks & held) ? host::axis_release_threshold(press, 1.0f) : press;
+        if (t > click_at || t >= 1.0f) clicks |= held, out.buttons |= bit;
         else clicks &= uint8_t(~held);
     };
     trigger(kCtlL, 1, kGcL, out.l);
@@ -162,11 +198,11 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         if (sep == std::string::npos || sep == 0) return fail("expected what@seconds");
         ScriptStep step;
         char* rest = nullptr;
-        step.at = std::strtod(item.c_str() + sep + 1, &rest);
+        step.at = qilin::rt::strtod_classic(item.c_str() + sep + 1, &rest);
         if (rest == item.c_str() + sep + 1 || !std::isfinite(step.at) || step.at < 0) return fail("expected a time in seconds after @");
         if (*rest == '+') {
             const char* from = rest + 1;
-            step.duration = std::strtod(from, &rest);
+            step.duration = qilin::rt::strtod_classic(from, &rest);
             if (rest == from || !std::isfinite(step.duration) || step.duration <= 0) return fail("expected a duration in seconds after +");
         }
         if (*rest) return fail("unexpected text after the time");

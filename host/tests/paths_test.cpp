@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <stdexcept>
 #include <string>
 
 #include "qilin/path.hpp"
@@ -22,7 +23,82 @@
 // it; without, MKDD_SAVE_DIR's, which wins over QILIN_SAVE_DIR when both are set.
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
+    if (argc > 1 && std::string(argv[1]) == "--frame-dump") {
+        const auto original = fs::current_path();
+        const auto root = fs::temp_directory_path() / ("qilin-frame-dir-" + std::to_string(std::random_device{}()));
+        const auto initial = root / "initial";
+        const auto later = root / "later";
+        fs::create_directories(initial);
+        fs::create_directories(later);
+        fs::current_path(initial);
+        std::error_code ec, bad_ec;
+        const auto first = qilin::rt::open_frame_dump("frames", ec);
+        const auto second = qilin::rt::open_frame_dump("frames", ec);
+        auto invalid = fs::path("invalid").native();
+        invalid.push_back(fs::path::value_type{});
+        invalid += fs::path("suffix").native();
+        const auto rejected = qilin::rt::open_frame_dump(fs::path(invalid), bad_ec);
+        fs::current_path(later);
+        const bool anchored = first == initial / "frames" && second == first / "run-2" && !ec &&
+                              fs::is_regular_file(first / "frames.csv") && fs::is_regular_file(second / "frames.csv");
+        const bool checked = rejected.empty() && bad_ec == std::errc::invalid_argument &&
+                             !fs::exists(initial / "invalid");
+        fs::current_path(original);
+        fs::remove_all(root);
+        std::printf("%s frame dump paths stay anchored to their reservation\n", anchored ? "ok" : "FAIL");
+        std::printf("%s invalid dump paths create no directory\n", checked ? "ok" : "FAIL");
+        return anchored && checked ? 0 : 1;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--relative") {
+        const auto original = fs::current_path();
+        const auto root = fs::temp_directory_path() / ("qilin-relative-save-" + std::to_string(std::random_device{}()));
+        const auto initial = root / "initial";
+        const auto later = root / "later";
+        fs::create_directories(initial);
+        fs::create_directories(later);
 #if defined(_WIN32)
+        if (_wputenv_s(L"MKDD_SAVE_DIR", L"relative-saves") != 0) return 2;
+#else
+        if (setenv("MKDD_SAVE_DIR", "relative-saves", 1) != 0) return 2;
+#endif
+        fs::current_path(initial);
+        const auto first = qilin::host::user_folder();
+        fs::current_path(later);
+        const auto second = qilin::host::user_folder();
+        const bool ok = first == initial / "relative-saves" && second == first &&
+                        fs::is_directory(second) && !fs::exists(later / "relative-saves");
+        fs::current_path(original);
+        fs::remove_all(root);
+        std::printf("%s relative save overrides stay anchored after a working-directory change\n", ok ? "ok" : "FAIL");
+        return ok ? 0 : 1;
+    }
+#if defined(_WIN32)
+    if (argc > 1 && std::string(argv[1]) == "--long-files") {
+        const auto base = fs::temp_directory_path() / ("qilin-long-files-" + std::to_string(std::random_device{}()));
+        const auto folder = base / std::string(130, 'a') / std::string(130, 'b');
+        const auto native_base = fs::path(L"\\\\?\\" + base.native());
+        fs::create_directory(base);
+        std::error_code ec;
+        const auto first = qilin::rt::open_frame_dump(folder, ec);
+        const bool created = first == folder && !ec && !first.empty();
+        const auto second = qilin::rt::open_frame_dump(folder, ec);
+        std::string bytes;
+        const bool indexed = created && second == folder / "run-2" && !ec &&
+                             qilin::rt::read_file(second / "frames.csv", bytes) && bytes == "file,vi_retrace\n";
+        const auto file = folder / u8"検査.txt";
+        const bool wrote = created && qilin::rt::write_file_atomically(file, "original", &ec) &&
+                           qilin::rt::write_file_atomically(file, "updated", &ec) &&
+                           qilin::rt::read_file(file, bytes) && bytes == "updated";
+        const auto moved = folder / "renamed.txt";
+        qilin::rt::rename_file(file, moved, ec);
+        const bool renamed = !ec && qilin::rt::read_file(moved, bytes) && bytes == "updated" &&
+                             !qilin::rt::read_file(file, bytes);
+        fs::remove_all(native_base);
+        std::printf("%s long frame dump directories and their index\n", indexed ? "ok" : "FAIL");
+        std::printf("%s long files are replaced atomically and read\n", wrote ? "ok" : "FAIL");
+        std::printf("%s long files can be directly renamed\n", renamed ? "ok" : "FAIL");
+        return indexed && wrote && renamed ? 0 : 1;
+    }
     // --profile: an environment without LOCALAPPDATA (a program that starts the game with one of its
     // own): the profile's AppData\Local, from USERPROFILE, rather than stopping at once.
     if (argc > 1 && std::string(argv[1]) == "--profile") {
@@ -75,6 +151,25 @@ int main(int argc, char** argv) {
     std::ifstream in(want / u8"セーブ.gci", std::ios::binary);
     check(std::string(std::istreambuf_iterator<char>(in), {}) == "saved", "and read back");
     in.close();
+    std::string contents;
+    const bool rejected = !qilin::rt::write_stream_atomically(file, [](std::FILE* out) {
+        std::fputs("partial write", out);
+        return false;
+    }, &ec);
+    check(rejected && ec == std::errc::io_error && qilin::rt::read_file(file, contents) && contents == "saved",
+          "a failed streaming write preserves the previous file");
+    bool caught = false;
+    try {
+        qilin::rt::write_stream_atomically(file, [](std::FILE* out) -> bool {
+            std::fputs("incomplete write", out);
+            throw std::runtime_error("fixture writer failed");
+        });
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    check(caught && std::distance(fs::directory_iterator(want), fs::directory_iterator{}) == 1 &&
+              qilin::rt::read_file(file, contents) && contents == "saved",
+          "a throwing streaming writer leaves no temporary and preserves the previous file");
     std::printf("data folder: %s\n", qilin::utf8_path(got).c_str());
     fs::remove_all(want, ec);
     return failures ? 1 : 0;

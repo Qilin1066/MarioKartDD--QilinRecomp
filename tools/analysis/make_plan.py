@@ -18,10 +18,12 @@ Without -o it prints the plan and checks it against data/GM4E01/plan.tsv.
 """
 import argparse
 import os
+from pathlib import Path
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gcdol  # noqa: E402
+from analysis_output import check_output_paths, publish_outputs  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -160,51 +162,90 @@ def decide(address, name, lib, obj, init_end):
         return FUNCTIONS[name]
     if lib == "Dolphin.a":
         if address < init_end:
+            if obj not in INIT:
+                raise ValueError(f"no .init decision for Dolphin.a object {obj} ({name} at {address:08X})")
             return INIT[obj]
         for plan, label, objects in SDK_GROUPS:
             if obj in objects:
                 return plan, label
-        raise SystemExit(f"no decision for Dolphin.a object {obj} ({name} at {address:08X})")
+        raise ValueError(f"no decision for Dolphin.a object {obj} ({name} at {address:08X})")
     if lib == "JSystemV.a":
         for prefix, label in JSYSTEM:
             if obj.startswith(prefix):
                 return "lift", label
-        raise SystemExit(f"no JSystem sub-library for object {obj}")
+        raise ValueError(f"no JSystem sub-library for object {obj} ({name} at {address:08X})")
+    if lib not in GAME:
+        raise ValueError(f"no decision for library {lib} ({name} at {address:08X})")
     return "lift", GAME[lib]
 
 
 def build(symbols, dol):
     text = sorted((a, a + s) for a, s, _, t, _ in dol.sections if t)
+    if not text:
+        raise ValueError("the DOL has no executable sections")
+    if not symbols:
+        raise ValueError("the symbol list has no functions")
+    if any(lo % 4 or hi % 4 for lo, hi in text):
+        raise ValueError("the DOL has an unaligned executable section")
     init_end = text[0][1]
+    ends = [code_end(dol, section) for section in text]
     rows = []
-    alone_end = None
-    after_wrap = None  # (end, lib, obj) of the wrapped function just placed
+    locale_seen = False
+    locale_end = None
+    after_wrap = None
+    previous_end = 0
+
+    def finish_wrap(next_address, next_section):
+        if after_wrap is None:
+            return
+        end, lib, obj, section = after_wrap
+        limit = next_address if section == next_section else ends[section]
+        if end < limit:
+            plan, label = decide(end, "", lib, obj, init_end)
+            rows.append([end, None, plan, label, section])
+
     for address, size, name, lib, obj, _ in sorted(symbols):
-        # Code the symbols don't name between a wrapped function's end and the next symbol (a
-        # thunk after Race2D::drawBomb) is its object's, not part of the wrap.
-        if after_wrap and address > after_wrap[0]:
-            plan, label = decide(after_wrap[0], "", after_wrap[1], after_wrap[2], init_end)
-            rows.append([after_wrap[0], None, plan, label, rows[-1][4]])
+        if not size or address % 4 or size % 4:
+            raise ValueError(f"{name} at {address:08X}: expected a nonempty, word-aligned function")
+        if address < previous_end:
+            raise ValueError(f"{name} at {address:08X}: function symbols overlap")
+        end = address + size
+        previous_end = end
+        section = next((i for i, ((lo, _), hi) in enumerate(zip(text, ends)) if lo <= address and end <= hi), None)
+        if section is None:
+            raise ValueError(f"{name} at {address:08X}: function is outside the DOL's executable code")
+        finish_wrap(address, section)
         after_wrap = None
-        if lib == "-" and alone_end is None:
+        start = address
+        if lib == "-" and not locale_seen:
             # kartLocale.o is linked alone before JSystem and has one function: what follows
             # it, named or not, is JSystem's (J3DU's weak template functions, mostly unnamed)
-            alone_end = address + size
-        elif alone_end:
-            address, alone_end = alone_end, 0
-        if lib == "-" and alone_end == 0:
+            locale_seen = True
+            locale_end = end, section
+        elif locale_end:
+            boundary, locale_section = locale_end
+            if section == locale_section:
+                start = boundary
+            locale_end = None
+        if lib == "-" and locale_end is None:
             lib, obj = "JSystemV.a", "J3DUMotion.cpp"
         plan, label = decide(address, name, lib, obj, init_end)
-        section = next(i for i, (lo, hi) in enumerate(text) if lo <= address < hi)
+        if plan == "wrap" and start < address:
+            preceding_plan, preceding_label = decide(start, "", lib, obj, init_end)
+            rows.append([start, address, preceding_plan, preceding_label, section])
+            start = address
         if rows and rows[-1][2:] == [plan, label, section] and plan != "wrap":  # (a wrap range is one function)
             continue
-        rows.append([address, None, plan, label, section])
+        rows.append([start, end if plan == "wrap" else None, plan, label, section])
         if plan == "wrap":
-            after_wrap = (address + size, lib, obj)
+            after_wrap = (end, lib, obj, section)
+    finish_wrap(None, None)
     # a range ends where the next begins; the last of a section at the end of its code
     for i, row in enumerate(rows):
+        if row[1] is not None:
+            continue
         nxt = rows[i + 1] if i + 1 < len(rows) else None
-        row[1] = nxt[0] if nxt and nxt[4] == row[4] else code_end(dol, text[row[4]])
+        row[1] = nxt[0] if nxt and nxt[4] == row[4] else ends[row[4]]
     return [(a, b, plan, label) for a, b, plan, label, _ in rows]
 
 
@@ -213,7 +254,7 @@ def code_end(dol, section):
     lo, hi = section
     if lo == min(a for a, _, _, t, _ in dol.sections if t):
         # _rom_copy_info follows the last function: its first entry is the section itself
-        for a in range(lo, hi, 4):
+        for a in range(lo, hi - 4, 4):
             if dol.u32(a) == lo and dol.u32(a + 4) == lo:
                 return a
     while hi > lo and dol.u32(hi - 4) == 0:
@@ -235,22 +276,25 @@ def main():
     ap.add_argument("--dol", required=True)
     ap.add_argument("-o", "--output")
     args = ap.parse_args()
+    check_output_paths((args.output,), (args.symbols, args.dol))
     rows = build(gcdol.read_symbols(args.symbols), gcdol.Dol(args.dol))
     text = text_of(rows)
+    gcdol.Plan.parse_rows(text.splitlines(), "generated library plan")
     if args.output:
-        os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-        with open(args.output, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        publish_outputs([(Path(args.output), text)])
         print(f"wrote {len(rows)} ranges to {args.output}")
         return 0
     sys.stdout.write(text)
-    committed = os.path.join(ROOT, "data", "GM4E01", "plan.tsv")
-    if os.path.exists(committed):
-        same = open(committed, encoding="utf-8").read() == text
+    committed = Path(ROOT, "data", "GM4E01", "plan.tsv")
+    if committed.exists():
+        same = committed.read_text(encoding="utf-8") == text
         print(f"# {'same as' if same else 'DIFFERS from'} {committed}", file=sys.stderr)
         return 0 if same else 1
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as error:
+        sys.exit(f"make_plan: {error}")

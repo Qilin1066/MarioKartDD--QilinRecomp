@@ -42,8 +42,9 @@ public:
         const int64_t guest_ns = host_ns - offset;
         const int64_t seen = seen_.load(std::memory_order_relaxed);
         if (guest_ns - seen < kNote) {
-            if (const int64_t f = frozen_.load(std::memory_order_acquire); f >= 0) return f;
-            if (offset == offset_.load(std::memory_order_acquire)) return std::max(guest_ns, seen);
+            const int64_t pause = frozen_.load(std::memory_order_acquire);
+            if (pause >= 0) return pause;
+            if (pause == kRunning && offset == offset_.load(std::memory_order_acquire)) return std::max(guest_ns, seen);
         }
         return refresh(host_ns);
     }
@@ -51,22 +52,28 @@ public:
 
     // The menu's pause: the clock stands at its reading until thaw. Only the
     // caller that froze it thaws it (freeze returns whether it did).
-    bool freeze(int64_t host_ns) {
+    template <class Now>
+    bool freeze(Now now) {
+        static_assert(noexcept(now()));
         int64_t gap = 0;
         {
             const std::lock_guard l(lock_);
             if (frozen_.load(std::memory_order_relaxed) >= 0) return false;
-            frozen_.store(advance_locked(host_ns, gap), std::memory_order_release);
+            // Readers wait for the frozen sample once the transition starts.
+            // Otherwise a read could see a later host time before we publish it.
+            frozen_.exchange(kFreezing, std::memory_order_acq_rel);
+            frozen_.store(advance_locked(now(), gap), std::memory_order_release);
         }
         if (gap && on_gap) on_gap(gap);
         return true;
     }
+    bool freeze_at(int64_t host_ns) { return freeze([host_ns]() noexcept { return host_ns; }); }  // (tests)
     void thaw(int64_t host_ns) {
         const std::lock_guard l(lock_);
         const int64_t f = frozen_.load(std::memory_order_relaxed);
         if (f < 0) return;
         offset_.store(host_ns - f, std::memory_order_release);  // on from where it stood
-        frozen_.store(-1, std::memory_order_release);           // (after the offset: a reader that sees -1 sees it)
+        frozen_.store(kRunning, std::memory_order_release);     // (publish after the new offset)
     }
 
     // A guest reading as the host's clock (for waits on the host's side).
@@ -100,7 +107,8 @@ private:
     }
 
     std::atomic<int64_t> offset_{0};    // the host's reading less the guest's
-    std::atomic<int64_t> frozen_{-1};   // the guest's reading while paused, else -1
+    static constexpr int64_t kRunning = -1, kFreezing = -2;
+    std::atomic<int64_t> frozen_{kRunning};  // the guest's reading while paused, or a state above
     std::atomic<int64_t> seen_{0};      // the newest reading handed out, to within kNote
     std::atomic<int64_t> left_out_{0};  // the gaps left out so far
     std::mutex lock_;                   // publishing samples and clock transitions

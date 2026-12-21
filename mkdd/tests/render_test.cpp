@@ -11,14 +11,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <clocale>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -35,6 +38,7 @@
 #endif
 
 #include "builds.hpp"
+#include "qilin/rt/options.hpp"
 #include "gpu.hpp"
 #include "gx.hpp"
 #include "hud.hpp"
@@ -62,11 +66,12 @@ namespace gx = mkdd::gx;
 // only have to exist; the draw-done and token events it queues go nowhere.
 namespace mkdd {
 uint64_t g_time = 0;                 // (--pe moves the clock on)
-std::vector<uint32_t> g_raised;      // the interrupts raised, in order (--pe)
+std::vector<uint32_t> g_raised, g_cleared;  // the interrupt line changes, in order (--pe)
 std::function<void()> g_poll_pe;     // gpu.cpp's timer source (--pe)
 uint64_t time_base() { return g_time; }
 void wake_idle() {}
 void raise_interrupt(uint32_t n) { g_raised.push_back(n); }
+void clear_interrupt(uint32_t n) { g_cleared.push_back(n); }
 void add_timer_source(std::function<void()> poll, std::function<uint64_t()>, bool) { g_poll_pe = std::move(poll); }
 void on_wpar_write(void (*)()) {}
 std::vector<MmioRange> g_mapped;  // (--mtxtag writes the FIFO's registers through these)
@@ -475,13 +480,13 @@ void sanity(Target& t, Gx& g) {
 void presented_phases() {
     using mkdd::FrameRate;
     namespace interp = mkdd::interp;
-    const double tick = 1e9 * 1.001 / 60.0;
+    constexpr double ntsc = 60000.0 / 1001.0, tick = 1e9 / ntsc;
     const uint64_t came = 5'000'000'000ull;
     // The phases of the pictures seen during one tick on a display at `hz`, the first `first_ms` after the frame came.
     const auto shown = [&](FrameRate rate, double hz, double first_ms) {
         interp::set_frame_rate(rate, hz);
         std::vector<double> out;
-        for (double at = first_ms * 1e6; at < tick; at += 1e9 / hz) out.push_back(interp::phase(came, came + uint64_t(at)));
+        for (double at = first_ms * 1e6; at < tick; at += 1e9 / hz) out.push_back(interp::phase(came, came + uint64_t(at), ntsc));
         return out;
     };
     const auto is = [](const std::vector<double>& got, std::initializer_list<double> want) {
@@ -511,13 +516,13 @@ void presented_phases() {
         check(rising && free_run.back() < 1.0, "unlimited: every picture further on than the last");
     }
     interp::set_frame_rate(FrameRate::display, 120.0);
-    check(interp::phase(came, came + uint64_t(tick) + 3'000'000) == 1.0 && interp::phase(came, came + 10 * uint64_t(tick)) == 1.0,
+    check(interp::phase(came, came + uint64_t(tick) + 3'000'000, ntsc) == 1.0 && interp::phase(came, came + 10 * uint64_t(tick), ntsc) == 1.0,
           "a tick after it came, and for as long as nothing newer comes (a load, a stall), the frame itself");
-    check(interp::phase(came, came - 1'000'000) == least, "a picture timed before the frame came is the frame before");
+    check(interp::phase(came, came - 1'000'000, ntsc) == least, "a picture timed before the frame came is the frame before");
     interp::set_frame_rate(FrameRate::display, 0.0);
-    check(std::fabs(interp::phase(came, came + uint64_t(tick / 4)) - 0.25) < 1e-3, "a display whose rate isn't known: the share of the tick");
+    check(std::fabs(interp::phase(came, came + uint64_t(tick / 4), ntsc) - 0.25) < 1e-3, "a display whose rate isn't known: the share of the tick");
     interp::set_frame_rate(FrameRate::original, 120.0);
-    check(!interp::between_frames(), "original: no pictures between");
+    check(!interp::between_frames(ntsc), "original: no pictures between");
 }
 
 void scale_change(Target& t, Gx& g) {
@@ -2189,6 +2194,12 @@ int pack_test() {
     check(gx::parse_pack_name(name_a, parsed) && parsed == a && gx::parse_pack_name(upper, parsed) && parsed == a &&
               gx::parse_pack_name(fixed, parsed) && parsed == i8,
           "packs: names read back (any case)");
+    const std::string previous_locale = std::setlocale(LC_CTYPE, nullptr);
+    if (std::setlocale(LC_CTYPE, "Turkish_Turkey.1254") || std::setlocale(LC_CTYPE, "tr_TR.ISO8859-9") ||
+        std::setlocale(LC_CTYPE, "tr_TR.UTF-8")) {
+        check(gx::parse_pack_name(fixed, parsed) && parsed == i8, "packs: ASCII filename case is independent of the Turkish host locale");
+        std::setlocale(LC_CTYPE, previous_locale.c_str());
+    }
     check(!gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16.jpg", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d3_I8_32x16.png", parsed) &&
               !gx::parse_pack_name("c4b1ffd06c9b3d39_I9_32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32y16.png", parsed) &&
               !gx::parse_pack_name("c4b1ffd06c9b3d39_C8_32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16_0000000000000000.png", parsed) &&
@@ -2198,10 +2209,11 @@ int pack_test() {
           "packs: other names aren't a texture's");
 
     // PNG files.
-    const fs::path root = fs::current_path() / "pack_test";
+    const fs::path root = fs::temp_directory_path() / ("mkdd-pack-test-" + std::to_string(std::random_device{}()));
     std::error_code ec;
-    fs::remove_all(root, ec);
+    if (!fs::create_directory(root, ec)) return 1;
     fs::create_directories(root / "load" / "folder", ec);
+    fs::create_directory(root / "moved", ec);
     std::vector<uint8_t> px(3 * 2 * 4);
     for (size_t i = 0; i < px.size(); ++i) px[i] = uint8_t(i * 37 + 1);
     std::string error;
@@ -2251,8 +2263,11 @@ int pack_test() {
         frame.clear();
         gx::textures_end_frame(frame);
     };
-    gx::set_texture_packs({}, root / "dump");
+    const auto prior_cwd = fs::current_path();
+    fs::current_path(root);
+    gx::set_texture_packs({}, "dump");
     end_frame();
+    fs::current_path(root / "moved");
     map_i8();
     const int32_t id_i8 = gx::texture_for(bp, 0, frame, w, h);
     const gx::Texture* t = texture(id_i8);
@@ -2264,6 +2279,7 @@ int pack_test() {
     const int32_t id_b = gx::texture_for(bp, 0, frame, w, h);
     check(id_a != id_b, "packs: the C4 texture under two palettes is two textures");
     end_frame();
+    fs::current_path(prior_cwd);
     map_i8();
     gx::texture_for(bp, 0, frame, w, h);  // (not decoded again: not dumped again)
     end_frame();
@@ -2464,19 +2480,114 @@ int pe_interrupts() {
         v.insert(v.end(), {0x61, uint8_t(r), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)});
     };
     std::vector<uint8_t> cmds;
+    const auto submit = [&] {
+        mkdd::decode_commands(cmds.data(), cmds.size());
+        mkdd::g_time += 1'000'000;  // past the GPU's latency
+        mkdd::g_poll_pe();
+        cmds.clear();
+    };
     bp(cmds, 0x48, 0x1111), bp(cmds, 0x48, 0x2222), bp(cmds, 0x45, 2), bp(cmds, 0x45, 2);
-    mkdd::decode_commands(cmds.data(), cmds.size());
-    mkdd::g_time += 1'000'000;  // (past the GPU's latency)
-    mkdd::g_poll_pe();
+    submit();
     check(mkdd::g_raised == std::vector<uint32_t>{18, 19}, "pe: two tokens and two draw-dones in one poll raise one token and one finish interrupt");
     check(read(kPeToken) == 0x2222 && (read(kPeCtrl) & 0xC) == 0xC, "pe: the token register holds the later token; both are pending");
     reg(kPeCtrl, 0x3 | 4);  // the token handler's acknowledgement
-    cmds.clear(), bp(cmds, 0x48, 0x3333), bp(cmds, 0x45, 2);
-    mkdd::decode_commands(cmds.data(), cmds.size());
-    mkdd::g_time += 1'000'000;
-    mkdd::g_poll_pe();
+    bp(cmds, 0x48, 0x3333), bp(cmds, 0x45, 2);
+    submit();
     check(mkdd::g_raised == std::vector<uint32_t>{18, 19, 18} && read(kPeToken) == 0x3333,
           "pe: after its acknowledgement a token raises again; the unacknowledged finish none");
+
+    reg(kPeCtrl, 0xF);
+    bp(cmds, 0x47, 0x1234), bp(cmds, 0xFE, 0), bp(cmds, 0x47, 0xDEAD);
+    submit();
+    check(read(kPeToken) == 0x1234, "pe: an explicit zero mask preserves the entire BP token value");
+    bp(cmds, 0x47, 0xABCD);
+    submit();
+    check(read(kPeToken) == 0xABCD, "pe: a zero BP mask is consumed by the next command");
+    bp(cmds, 0xFE, 0xFF), bp(cmds, 0x47, 0x55);
+    submit();
+    check(read(kPeToken) == 0xAB55, "pe: a token command uses the merged BP value");
+
+    mkdd::g_raised.clear();
+    bp(cmds, 0x45, 7);
+    submit();
+    check(mkdd::g_raised.empty() && (read(kPeCtrl) & 8) == 0, "pe: only draw-done code 2 posts a finish event");
+
+    reg(kPeCtrl, 0xC);  // acknowledge both and leave both sources disabled
+    mkdd::g_raised.clear();
+    bp(cmds, 0x48, 0x8765), bp(cmds, 0x45, 2);
+    submit();
+    check(mkdd::g_raised.empty() && (read(kPeCtrl) & 0xC) == 0xC, "pe: disabled sources still latch pending events");
+    reg(kPeCtrl, 3);
+    check(mkdd::g_raised == std::vector<uint32_t>{18, 19}, "pe: enabling pending sources raises both latched interrupts");
+    reg(kPeCtrl, 3);
+    check(mkdd::g_raised == std::vector<uint32_t>{18, 19}, "pe: enabling an already asserted interrupt does not post it twice");
+
+    mkdd::g_cleared.clear();
+    reg(kPeCtrl, 2);
+    check(mkdd::g_cleared == std::vector<uint32_t>{18} && (read(kPeCtrl) & 0xC) == 0xC,
+          "pe: disabling the token lowers its line but retains both pending status bits");
+    reg(kPeCtrl, 3);
+    check(mkdd::g_raised == std::vector<uint32_t>{18, 19, 18}, "pe: re-enabling a pending token raises its line again");
+    reg(kPeCtrl, 3 | 8);
+    check(mkdd::g_cleared == std::vector<uint32_t>{18, 19} && (read(kPeCtrl) & 0xC) == 4,
+          "pe: acknowledging finish lowers only the finish line");
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
+int vertex_array_test() {
+    gx::set_rendering(true);
+    constexpr uint32_t positions = 0x00740000, matrices = 0x00742000;
+    rt::poke32(0x80000000u + positions + 12, f2u(7));
+    rt::poke32(0x80000000u + positions + 0x10C, f2u(77));
+    rt::poke32(0x80000000u + matrices + 4, f2u(2));
+    rt::poke32(0x80000000u + matrices + 0x104, f2u(99));
+    Stream stream;
+    stream.setup();
+    stream.cp(0x50, 2u << 9), stream.cp(0x70, 1u | (4u << 1));  // indexed positions: xyz f32
+    stream.cp(0xA0, positions), stream.cp(0xB0, 0x10C);
+    stream.cp(0xAC, matrices), stream.cp(0xBC, 0x104);
+    stream.u8(0x20), stream.u32(1u << 16);  // index 1 in XF array A, one word at position-matrix address 0
+    stream.u8(0xB8), stream.u16(1), stream.u8(1);  // one point at position index 1
+    stream.end_frame();
+    stream.send();
+    auto frame = gx::next_frame(0);
+    if (!frame || frame->draws.empty()) {
+        check(false, "the indexed point produces a draw");
+        return 1;
+    }
+    const auto& draw = frame->draws[0];
+    const float x = draw.pipeline.small_vertices == gx::kLayoutTiny ? frame->tiny[draw.first_index].pos[0]
+                  : draw.pipeline.small_vertices == gx::kLayoutSmall ? frame->small[draw.first_index].pos[0]
+                                                                   : frame->vertices[draw.first_index].pos[0];
+    check(x == 7, "indexed vertices use only the low byte of the CP array stride");
+    check(frame->states[draw.state].posmtx[0][0] == 2, "indexed XF loads use only the low byte of the CP array stride");
+    gx::recycle_frame(std::move(frame));
+
+    constexpr uint32_t normals = gx::kMem1Size - 30;  // index 3's normal is the final three bytes of MEM1
+    rt::poke8(0x80000000u + normals + 27, 64);         // N[3].x
+    rt::poke8(0x80000000u + normals + 13, 32);         // T[1].y
+    rt::poke8(0x80000000u + normals + 26, 192);        // B[2].z
+    stream.cp(0x70, 1u | (4u << 1) | (1u << 9) | (1u << 10) | (1u << 31));
+    stream.cp(0xA1, normals), stream.cp(0xB1, 9);
+    for (unsigned how : {2u, 3u}) {
+        stream.cp(0x50, (1u << 9) | (how << 11));
+        stream.u8(0xB8), stream.u16(1);
+        stream.u32(f2u(0)), stream.u32(f2u(0)), stream.u32(f2u(0));
+        for (unsigned index : {3u, 1u, 2u}) {
+            if (how == 2) stream.u8(uint8_t(index));
+            else stream.u16(index);
+        }
+    }
+    stream.end_frame();
+    stream.send();
+    frame = gx::next_frame(0);
+    const auto correct_vectors = [](const gx::Vertex& v) {
+        return v.normal[0] == 1 && v.tangent[1] == 0.5f && v.binormal[2] == -1;
+    };
+    check(frame && frame->vertices.size() == 2 && std::ranges::all_of(frame->vertices, correct_vectors),
+          "8- and 16-bit NBT indices read individual vectors at the MEM1 boundary");
+    gx::set_rendering(false);
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }
@@ -2525,6 +2636,15 @@ int shader_journal_test(host::Gpu& gpu) {
 // is one that keeps taking frames before the copy's; one that stands still is given up on.
 namespace cpu_copy {
 std::atomic<uint64_t> g_reached{0};
+struct BlockingWait {
+    std::promise<void> entered, release;
+    static bool run(void* opaque, uint64_t, uint64_t) {
+        auto& self = *static_cast<BlockingWait*>(opaque);
+        self.entered.set_value();
+        self.release.get_future().wait();
+        return true;
+    }
+};
 bool wait(void*, uint64_t ticket, uint64_t timeout_ns) {
     const uint64_t until = gx::now_ns() + timeout_ns;
     while (g_reached.load() < ticket)
@@ -2575,6 +2695,35 @@ int cpu_copy_test() {
     read("a renderer that stands still is given up on after a second", false, 900, 2500);
     gx::set_ticket_wait(nullptr, nullptr);  // (and what it never drew forgotten)
     read("... and with no renderer, a read doesn't wait", true, 0, 50);
+
+    cpu_copy::BlockingWait wait;
+    auto entered = wait.entered.get_future();
+    gx::set_ticket_wait(cpu_copy::BlockingWait::run, &wait);
+    gx::cpu_copies_queued(frame);
+    gx::cpu_copy_submitted(kTile, 3, pixel, 1, 1);
+    bool read_completed = true;
+    std::thread reader([&] { read_completed = gx::await_cpu_copy(kTile); });
+    if (entered.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+        check(false, "the readback wait callback entered");
+        wait.release.set_value();
+        gx::set_ticket_wait(nullptr, nullptr);
+        reader.join();
+        return 1;
+    }
+    std::promise<void> detach_started, detached;
+    auto detach_done = detached.get_future();
+    std::thread teardown([&] {
+        detach_started.set_value();
+        gx::set_ticket_wait(nullptr, nullptr);
+        detached.set_value();
+    });
+    detach_started.get_future().wait();
+    check(detach_done.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
+          "renderer teardown waits for an in-flight callback to release its context");
+    wait.release.set_value();
+    reader.join();
+    teardown.join();
+    check(!read_completed, "a read canceled by renderer teardown reports failure");
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }
@@ -2585,6 +2734,10 @@ int main(int argc, char** argv) {
         rt::init({kNoFunctions, {}});
         return pe_interrupts();
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--vertex-array-test") == 0) {
+        rt::init({kNoFunctions, {}});
+        return vertex_array_test();
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--cpu-copy-test") == 0) {  // (no GPU needed)
         rt::init({kNoFunctions, {}});
         return cpu_copy_test();
@@ -2593,17 +2746,25 @@ int main(int argc, char** argv) {
         rt::init({kNoFunctions, {}});  // guest memory, for textures
         return pack_test();
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) {
+        rt::init({kNoFunctions, {}});
+        return mtxtag_bytes();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--bench-dff") == 0) {
+        const auto times = argc == 4 ? rt::parse_integer<unsigned>(argv[3]) : std::optional<unsigned>(200);
+        if (argc < 3 || argc > 4 || !times || !*times || *times > UINT32_MAX - 5) {
+            std::fputs("usage: mkdd_render_test --bench-dff <file.dff> [positive count]\n", stderr);
+            return 2;
+        }
+        rt::init({kNoFunctions, {}});
+        return bench_dff(argv[2], *times);
+    }
     if (!vulkan_13_device()) {
         std::puts("render_test: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
     }
     rt::init({kNoFunctions, {}});  // guest memory, for textures
-    if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) return mtxtag_bytes();
     if (argc >= 2 && std::strcmp(argv[1], "--pipe") == 0) return pipe_bytes(argc >= 3 && std::strcmp(argv[2], "bench") == 0);
-    if (argc >= 3 && std::strcmp(argv[1], "--bench-dff") == 0) {
-        gx::set_rendering(true);
-        return bench_dff(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
-    }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-pipe") == 0) {  // gpu.hpp's bench_handover, the GPU thread running
         mkdd::init_gpu();
         const int code = mkdd::bench_handover(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);

@@ -395,8 +395,10 @@ private:
     AudioTransitions transitions_;
     bool discontinuity_ = false;  // under the stream lock: a producer trimmed the queue
     std::vector<int16_t> feeding_;  // the device thread's own
-    std::atomic<uint64_t> sum_us_{0}, dropped_us_{0};
-    std::atomic<uint32_t> max_us_{0}, pushes_{0}, empty_{0}, dropped_{0}, ratio_ppm_{1000000}, callbacks_{0};
+    // Producer statistics describe the same reporting interval under device_lock_.
+    uint64_t sum_us_ = 0, dropped_us_ = 0;
+    uint32_t max_us_ = 0, pushes_ = 0, dropped_ = 0, ratio_ppm_ = 1000000;
+    std::atomic<uint32_t> empty_{0}, callbacks_{0};
 };
 
 // The queue's target and cap for the latency asked for and the device's period

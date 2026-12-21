@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -45,6 +46,12 @@ final class DeviceBuild {
     static boolean installed(Context context) { return context.getPackageName().endsWith(".device"); }
 
     static File log(Context context) { return new File(context.getFilesDir(), "device-build.log"); }
+
+    static List<Troubleshooting.Section> unfinishedLogs(Context context) {
+        if (!installed(context)) return List.of();
+        Path root = work(context);
+        return Troubleshooting.unfinishedBuildLogs(List.of(root.resolve("job"), root.resolve("selftest"), root));
+    }
 
     private static Path work(Context context) {
         return context.getDir("recompile", Context.MODE_PRIVATE).toPath();
@@ -151,47 +158,34 @@ final class DeviceBuild {
         process.environment().put("HOME", home);
         process.environment().put("ZIG_GLOBAL_CACHE_DIR", home + "/zig-cache");
         process.environment().put("ZIG_LOCAL_CACHE_DIR", home + "/zig-cache");
-        process.redirectErrorStream(true);
-        process.redirectOutput(ProcessBuilder.Redirect.appendTo(log(context)));
-        Files.write(log(context).toPath(), ("\n" + stage + "\n").getBytes(StandardCharsets.UTF_8),
-            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        // Where this stage's output starts in the log: a failure quotes what the tool said (the
-        // disc check's own message: another game, another revision), not only its exit code.
-        final long outputStart = log(context).length();
-        Process child;
-        try {
-            child = process.start();
-        } catch (IOException e) {
-            throw new IOException(stage + " could not start: " + e.getMessage(), e);
-        }
-        try {
-            int code = child.waitFor();
-            if (code != 0) throw new IOException(Troubleshooting.stageFailure(stage, code, stageOutput(context, outputStart)));
-        } catch (InterruptedException e) {
-            child.destroyForcibly();
-            // Keep the job directory and lock until the native process has actually stopped.
-            for (;;) {
-                try {
-                    child.waitFor();
-                    break;
-                } catch (InterruptedException repeated) {
-                    e.addSuppressed(repeated);
-                }
+        try (Troubleshooting.BuildStageLog output = new Troubleshooting.BuildStageLog(directory, log(context).toPath(), stage)) {
+            process.redirectErrorStream(true);
+            process.redirectOutput(output.output.toFile());
+            Process child;
+            try {
+                child = process.start();
+            } catch (IOException e) {
+                throw new IOException(stage + " could not start: " + e.getMessage(), e);
             }
+            try {
+                int code = child.waitFor();
+                if (code != 0) throw new IOException(Troubleshooting.stageFailure(stage, code, output.detail()));
+            } catch (InterruptedException e) {
+                child.destroyForcibly();
+                // Keep the job directory and lock until the native process has actually stopped.
+                for (;;) {
+                    try {
+                        child.waitFor();
+                        break;
+                    } catch (InterruptedException repeated) {
+                        e.addSuppressed(repeated);
+                    }
+                }
+                throw e;
+            }
+        } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw e;
-        }
-    }
-
-    // What a failed stage wrote to the log from `start` (its last 64 KB at most), as one line.
-    private static String stageOutput(Context context, long start) {
-        try {
-            Path file = log(context).toPath();
-            long size = Files.size(file);
-            byte[] end = Troubleshooting.readEnd(file, Math.min(64 * 1024, Math.max(0, size - start)));
-            return Troubleshooting.failureDetail(end);
-        } catch (IOException | RuntimeException e) {
-            return "";
         }
     }
 
@@ -393,44 +387,19 @@ final class DeviceBuild {
         // Start larger jobs first so they overlap the smaller ones. The link still uses source order.
         if (workers > 1) compiles.sort(Comparator.comparingLong((PendingCompile job) -> job.sourceBytes).reversed());
         progress.accept(Troubleshooting.compileProgress(reused, total, reused, workers));
-        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(workers);
-        java.util.concurrent.ExecutorCompletionService<Void> jobs = new java.util.concurrent.ExecutorCompletionService<>(pool);
-        try {
-            for (PendingCompile job : compiles) {
-                jobs.submit(() -> {
-                    run(context, stage, "Native compilation", job.command);
-                    // Kept only whole: a compile cut short leaves nothing under the kept name.
-                    if (job.cached != null)
-                        Files.move(job.output, job.cached, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                    return null;
-                });
-            }
-            for (int done = 0; done < compiles.size(); ++done) {
-                try {
-                    jobs.take().get();
-                    progress.accept(Troubleshooting.compileProgress(reused + done + 1, total, reused, workers));
-                } catch (java.util.concurrent.ExecutionException e) {
-                    Throwable cause = e.getCause();
-                    if (cause instanceof IOException) throw (IOException) cause;
-                    if (cause instanceof InterruptedException) throw (InterruptedException) cause;
-                    if (cause instanceof RuntimeException) throw (RuntimeException) cause;
-                    throw new IOException(cause);
-                }
-            }
-        } finally {
-            // The others stopped (run destroys its compiler when interrupted) before the stage
-            // folder they write in is removed.
-            pool.shutdownNow();
-            boolean interrupted = false;
-            for (;;) {
-                try {
-                    if (pool.awaitTermination(1, java.util.concurrent.TimeUnit.MINUTES)) break;
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
-            if (interrupted) Thread.currentThread().interrupt();
+        List<Callable<Void>> tasks = new ArrayList<>(compiles.size());
+        for (PendingCompile job : compiles) {
+            tasks.add(() -> {
+                run(context, stage, "Native compilation", job.command);
+                NativeBuildTools.requireOutput(job.output, "native compiler");
+                // Only complete objects enter the cache.
+                if (job.cached != null)
+                    Files.move(job.output, job.cached, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                return null;
+            });
         }
+        NativeBuildTools.runCompiles(workers, tasks,
+            done -> progress.accept(Troubleshooting.compileProgress(reused + done, total, reused, workers)));
     }
 
     private static Path link(Context context, Path kit, Path stage, String clang, List<String> objects)
@@ -450,6 +419,7 @@ final class DeviceBuild {
             "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
             "--end-group", "-ldl", "-lm", "-lc", apiLib.resolve("crtend_so.o").toString()));
         run(context, stage, "Native linker", link);
+        NativeBuildTools.requireOutput(output, "native linker");
         return output;
     }
 
@@ -479,8 +449,7 @@ final class DeviceBuild {
                     "lift", program.toString(), "-o", generated.toString()));
                 // The program has no sound microcode for qilin-dsp: its empty table stands in.
                 Files.copy(kit.resolve("selftest/dsp_no_ucode.cpp"), generated.resolve("dsp_ucode.cpp"));
-                Path output = compileAndLink(context, kit, job.stage, generated, null, progress);
-                if (Files.size(output) == 0) throw new IOException("The self-test linked an empty library.");
+                compileAndLink(context, kit, job.stage, generated, null, progress);
             }
         });
     }
@@ -524,7 +493,7 @@ final class DeviceBuild {
             }
             Path output = compileAndLink(context, kit, stage, generated, kept, progress);
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
-            if (Files.size(output) == 0 || !output.toFile().setReadOnly())
+            if (!output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
             Path receipt = stage.resolve("complete");
             writeText(receipt, input);

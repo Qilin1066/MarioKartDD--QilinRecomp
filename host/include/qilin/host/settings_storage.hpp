@@ -10,6 +10,8 @@
 #include <string_view>
 #include <utility>
 
+#include "qilin/rt/file.hpp"
+
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -33,10 +35,11 @@ namespace qilin::settings_io {
 // enforce the same limit while reading in case the file is still growing.
 inline constexpr size_t max_settings_bytes = 1024 * 1024;
 
-inline bool read_text(const std::filesystem::path& file, std::string& bytes, bool& missing) {
+inline bool read_text(const std::filesystem::path& path, std::string& bytes, bool& missing) {
     namespace fs = std::filesystem;
     missing = false;
-    if (file.empty() || file.native().find(fs::path::value_type{}) != fs::path::string_type::npos) return false;
+    if (path.empty() || path.native().find(fs::path::value_type{}) != fs::path::string_type::npos) return false;
+    const auto file = rt::storage_path(path);
     std::error_code ec;
     const auto entry = fs::symlink_status(file, ec);
     if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory ||
@@ -67,7 +70,7 @@ namespace detail {
 
 inline bool publish_backup(const std::filesystem::path& stage, const std::filesystem::path& backup) {
 #if defined(_WIN32)
-    return MoveFileExW(stage.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+    return MoveFileExW(stage.c_str(), rt::storage_path(backup).c_str(), MOVEFILE_WRITE_THROUGH) != 0;
 #else
 #if defined(__linux__) && defined(SYS_renameat2)
     constexpr unsigned no_replace = 1;
@@ -112,6 +115,7 @@ inline std::filesystem::path keep_bad_copy(const std::filesystem::path& file, st
         stage = file.parent_path() / (".qilin-settings-backup-" + std::to_string(tick) + "-" +
                                      std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
 #if defined(_WIN32)
+        stage = rt::storage_path(stage);
         out = _wfopen(stage.c_str(), L"wbx");
 #else
         out = std::fopen(stage.c_str(), "wbx");
@@ -132,7 +136,7 @@ inline std::filesystem::path keep_bad_copy(const std::filesystem::path& file, st
                 break;
             }
             std::error_code ec;
-            if (!fs::exists(fs::symlink_status(backup, ec))) break;
+            if (!fs::exists(fs::symlink_status(rt::storage_path(backup), ec))) break;
         }
     }
     std::error_code ignored;

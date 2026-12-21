@@ -176,12 +176,20 @@ void arithmetic() {
     c.acc_current = 0x25;
     CHECK_EQ(c.hw_read(0xFFD3), 0xB);
     c.ifx[0xD1] = 0x0A;
+    c.hw_write(0xFFD8, 0), c.hw_write(0xFFD9, 0x0040);
+    c.hw_write(0xFFD3, 0xABCD);
+    CHECK(aram[0x80] == 0 && aram[0x81] == 0 && c.acc_current == 0x0040 && c.aram_writes == 0);
     c.hw_write(0xFFD8, 0x8000), c.hw_write(0xFFD9, 0x0040);
     c.hw_write(0xFFD3, 0xBEEF);
     CHECK(aram[0x80] == 0xBE && aram[0x81] == 0xEF);
+    c.hw_write(0xFFD1, 0x0005);  // byte reads still allow word writes
+    c.hw_write(0xFFD3, 0xCDEF);
+    CHECK(aram[0x82] == 0xCD && aram[0x83] == 0xEF && c.acc_current == 0x80000042u);
+    c.hw_write(0xFFD1, 0x000A);
     aram[aram.size() - 2] = 0x89, aram.back() = 0xAB;
     c.acc_current = uint32_t(aram.size() / 2 - 1);
     CHECK_EQ(c.hw_read(0xFFD3), 0x89AB);  // the last word in ARAM
+    c.acc_current |= 0x80000000u;       // enable writes through the raw port
     c.hw_write(0xFFD3, 0xCDEF);          // the mirrored address at the start
     CHECK(aram[0] == 0xCD && aram[1] == 0xEF);
 
@@ -189,6 +197,26 @@ void arithmetic() {
     CHECK_EQ(c.rd_second(0x0100, 0x0120), 1);
     CHECK_EQ(c.rd_second(0x0100, 0x0500), 3);
     CHECK_EQ(mkdd::dsp::ector_hash(reinterpret_cast<const uint8_t*>("\x01\x02"), 2), 0x50);
+}
+
+void dma_registers() {
+    Core c;
+    uint8_t mem[] = {0x12, 0x34, 0xAB, 0xCD};
+    c.user = mem;
+    c.memory = [](void* user, uint32_t address, uint32_t) {
+        return static_cast<uint8_t*>(user) + address;
+    };
+    c.hw_write(0xFFCD, 0x0200);
+    c.hw_write(0xFFEF, 1);
+    c.hw_write(0xFFCB, sizeof mem);
+    CHECK(c.dram[0x200] == 0 && c.dram[0x201] == 0 && c.dma_bytes == 0);
+    CHECK_EQ(c.hw_read(0xFFCB), 0);
+    c.hw_write(0xFFEF, 0);
+    CHECK(c.dram[0x200] == 0 && c.dma_bytes == 0);
+    c.hw_write(0xFFCB, sizeof mem);
+    CHECK(c.dram[0x200] == 0x1234 && c.dram[0x201] == 0xABCD && c.dma_bytes == sizeof mem);
+    CHECK_EQ(c.hw_read(0xFFCB), 0);
+    CHECK_EQ(c.hw_read(0xFFC9) & 4, 0);
 }
 
 // ---- the lifted program ----
@@ -285,6 +313,7 @@ void program() {
 }  // namespace
 
 int main() {
+    dma_registers();
     arithmetic();
     program();
     if (g_failed) {

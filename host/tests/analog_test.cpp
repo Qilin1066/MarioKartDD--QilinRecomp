@@ -17,6 +17,18 @@ int main() {
     check(!axis_pressed(15500, 50, false), "jitter cannot press it again");
     check(axis_pressed(32768, 95, false), "negative stick endpoint (negated INT16_MIN)");
     check(!axis_pressed(0, 5, true), "centre always releases");
+    check(!axis_pressed(300, 5, true) && axis_pressed(1000, 5, true) && !axis_pressed(1000, 5, false),
+          "the lowest threshold releases neutral drift while retaining hysteresis");
+    check(sampled_trigger(300, 5000, 5) == 5000,
+          "a quick low-threshold trigger press is retained after returning to neutral drift");
+    check(sampled_trigger(200, 25000, 50) == 25000,
+          "a quick trigger pull remains visible when it returns to a nonzero idle value");
+    check(sampled_trigger(15500, 25000, 50) == 15500,
+          "a trigger above the release threshold keeps its current pressure");
+    check(sampled_trigger(200, 10000, 50) == 200,
+          "a subthreshold peak does not replace a nonzero analogue sample");
+    check(sampled_trigger(0, 10000, 50) == 10000,
+          "a completed partial pull remains visible at exact rest");
     const auto stick = [](float x, float y, unsigned zone) {
         stick_deadzone(x, y, zone);
         return std::pair<float, float>(x, y);

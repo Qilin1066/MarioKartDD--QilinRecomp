@@ -22,6 +22,7 @@ namespace mkdd::enhance {
 // the game takes it up at the end of the frame it is drawing.
 inline bool aspect_supported() { return true; }
 void set_aspect(float aspect, Hud hud);
+void set_draw_distance(unsigned multiplier);
 // The shape to show the newest recorded frame at: the aspect asked for if it
 // was drawn during a race, else 4:3.
 float shown_aspect();

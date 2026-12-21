@@ -2,7 +2,7 @@
 // with an error, the player may save a .tar.gz in work/crash-reports to send
 // with a problem report. It holds report.txt (the game, its build, the kit's
 // version, the system, the game program's SHA-256 and how it stopped), the
-// last MiB of run.log, run-errors.log and build.log, and the newest capture
+// last MiB or less of run.log, run-errors.log and build.log, and the newest capture
 // in game.txt's crash_captures folder (relative to the game's data folder),
 // if it names one: a <YYYYMMDD-HHMMSS>.tar, or such a folder's trace.txt and
 // images where the game stopped before packing it. A capture can show the
@@ -17,6 +17,13 @@
 #include "kit.hpp"
 
 namespace qilin::launcher {
+
+struct GameDiagnostics {
+    std::string log_name, text;
+};
+
+// The recent output for the launcher screen when a game stops.
+GameDiagnostics game_diagnostics(const Kit& kit);
 
 // Where the game keeps its captures (game.txt's crash_captures in its data
 // folder), or nothing if game.txt names none.

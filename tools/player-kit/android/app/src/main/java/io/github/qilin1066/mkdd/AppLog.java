@@ -11,9 +11,10 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 // The app's side of the troubleshooting log (Troubleshooting.java): its own events, uncaught
 // exceptions in either process (the launcher's and the game's), and the saved log that puts
@@ -104,25 +105,33 @@ final class AppLog {
         List<Troubleshooting.Section> sections = new ArrayList<>();
         sections.add(new Troubleshooting.Section("App events (app-events.log)", events(context).toPath()));
         sections.add(new Troubleshooting.Section("Build on this device (device-build.log)", DeviceBuild.log(context).toPath()));
+        sections.addAll(DeviceBuild.unfinishedLogs(context));
         sections.add(new Troubleshooting.Section("The game (mkdd.log)", new File(files, "qilin/mkdd/mkdd.log").toPath()));
         sections.add(new Troubleshooting.Section("The game, the start before (mkdd.old.log)", new File(files, "qilin/mkdd/mkdd.old.log").toPath()));
-        java.lang.Process logcat = null;
+        Path logcat = null;
         try {
+            String captureNote = "";
             try {
-                logcat = new ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "4000").redirectErrorStream(true).start();
+                logcat = Files.createTempFile(context.getCacheDir().toPath(), "qilin-logcat-", ".txt");
+                captureNote = Troubleshooting.captureLog(new ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "4000"),
+                    logcat, 2000);
             } catch (IOException e) {
-                event(context, "logcat can't be read: " + e);
+                captureNote = "couldn't capture: " + Troubleshooting.errorText(e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                captureNote = "interrupted";
             }
-            Troubleshooting.write(out, summary(context), sections, "The app's logcat (the last 4000 lines)",
-                logcat != null ? logcat.getInputStream() : null);
+            if (!captureNote.isEmpty()) event(context, "logcat: " + captureNote);
+            if (logcat != null) {
+                String title = "The app's logcat (the last 4000 lines)";
+                if (!captureNote.isEmpty()) title += " [" + captureNote + "]";
+                sections.add(new Troubleshooting.Section(title, logcat));
+            }
+            Troubleshooting.write(out, summary(context), sections);
         } finally {
             if (logcat != null) {
-                try {
-                    if (!logcat.waitFor(2, TimeUnit.SECONDS)) logcat.destroy();
-                } catch (InterruptedException e) {
-                    logcat.destroy();
-                    Thread.currentThread().interrupt();
-                }
+                try { Files.deleteIfExists(logcat); }
+                catch (IOException e) { event(context, "couldn't remove the temporary logcat file: " + e); }
             }
         }
     }

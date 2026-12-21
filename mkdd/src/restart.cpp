@@ -22,6 +22,7 @@
 
 #include "os.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
@@ -32,15 +33,30 @@
 
 namespace mkdd {
 namespace {
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+std::filesystem::path g_launch_directory;
+#endif
+#if !defined(_WIN32) && !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
 std::vector<std::string> g_args;  // argv, with argv[0] made absolute if it was a path
+#endif
 }
 
 void set_command_line(int argc, char** argv) {
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    // Relative arguments and environment paths belong to the original launch directory.
+    std::error_code ec;
+    g_launch_directory = std::filesystem::current_path(ec);
+#endif
+#if !defined(_WIN32) && !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
     g_args.assign(argv, argv + argc);
     // A relative path to the program would break if anything changed folder;
     // a bare name is found on PATH again.
     if (!g_args.empty() && g_args[0].find_first_of("/\\") != std::string::npos)
         g_args[0] = qilin::utf8_path(std::filesystem::absolute(qilin::native_path(g_args[0])));
+#else
+    (void)argc;
+    (void)argv;
+#endif
 }
 
 void restart_program() {
@@ -49,14 +65,13 @@ void restart_program() {
     // An app can't start its process again; the launcher (LauncherActivity, in its own
     // process) sees this file when it comes back in front as the game's process ends, and opens
     // the game again: the reset (or a save restore) lands in the game, not on the launcher.
-    if (const char* files = SDL_GetAndroidInternalStoragePath(); files && *files) {
-        const std::string marker = std::string(files) + "/restart-game";
-        if (std::FILE* f = std::fopen(marker.c_str(), "w")) {
-            std::fputs("the game's reset\n", f);
-            std::fclose(f);
-        }
+    const char* files = SDL_GetAndroidInternalStoragePath();
+    std::error_code error = std::make_error_code(std::errc::no_such_file_or_directory);
+    if (files && *files && qilin::rt::write_file_atomically(qilin::native_path(files) / "restart-game", "the game's reset\n", &error)) {
+        qilin::rt::log("reset: closing the game's Android process; the launcher opens it again");
+    } else {
+        qilin::rt::log("reset: cannot request another launch (%s); closing to the launcher", error.message().c_str());
     }
-    qilin::rt::log("reset: closing the game's Android process; the launcher opens it again");
     std::fflush(nullptr);
     std::_Exit(0);
 #elif defined(QILIN_IOS)
@@ -75,10 +90,15 @@ void restart_program() {
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
     std::wstring line = GetCommandLineW();
+    std::wstring executable(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (!length || length >= executable.size())
+        qilin::rt::fatal(nullptr, "reset: cannot resolve the running executable (error %lu)", GetLastError());
+    const wchar_t* directory = g_launch_directory.empty() ? nullptr : g_launch_directory.c_str();
     // The data folder's lock goes first: the new process starts before this one ends, and
     // waits for the lock (main.cpp).
     if (g_before_restart) g_before_restart();
-    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+    if (!CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, directory, &si, &pi))
         qilin::rt::fatal(nullptr, "reset: cannot start the program again (error %lu)", GetLastError());
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -88,6 +108,8 @@ void restart_program() {
     std::vector<char*> argv;
     for (std::string& a : g_args) argv.push_back(a.data());
     argv.push_back(nullptr);
+    if (!g_launch_directory.empty() && chdir(g_launch_directory.c_str()) != 0)
+        qilin::rt::fatal(nullptr, "reset: cannot return to the launch directory (%s)", std::strerror(errno));
     execvp(argv[0], argv.data());  // returns only on failure
     // With the system's reason: the program moved or deleted since it started (an update), or no
     // longer executable, is something the player can put right.

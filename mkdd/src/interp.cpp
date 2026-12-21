@@ -25,7 +25,13 @@ bool scene_projection(const float p[4][4], const gx::Frame& f, uint16_t view) {
     const auto& v = f.views[view];
     if (!v.has_projection) return true;
     const float values[6] = {p[0][0], p[0][2], p[1][1], p[1][2], p[2][2], p[2][3]};
-    return std::memcmp(values, v.projection, sizeof values) == 0;
+    return std::ranges::equal(values, v.projection);
+}
+
+float far_distance(const gx::View& view) {
+    if (!view.has_projection || view.projection[4] == 0) return 0;
+    const float distance = std::fabs(view.projection[5] / view.projection[4]);
+    return std::isfinite(distance) ? distance : 0;
 }
 
 }  // namespace
@@ -148,6 +154,10 @@ PoseParts parts_of(const float m[12]) {
     quaternion_of(r, p.q);
     p.t[0] = m[3], p.t[1] = m[7], p.t[2] = m[11];
     return p;
+}
+bool rigid_view(const PoseParts& p) {
+    return p.rigid && std::ranges::all_of(p.s, [](float scale) { return std::fabs(scale - 1.0f) < 1e-2f; }) &&
+           std::ranges::all_of(p.t, [](float translation) { return std::isfinite(translation); });
 }
 void matrix_of(const float q[4], const float s[3], const float t[3], float m[12]) {
     float r[9];
@@ -305,12 +315,12 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         for (int i = 0; i < 3; ++i) vp.from.t[i] = eye_a[4 * i + 3], vp.to.t[i] = vp.inverse[4 * i + 3];  // the eyes, not the translations
         // A cut: a turn of more than 60 degrees in a tick, or the eye moving far beyond its last
         // step and beyond a hundredth of the view's depth. Then this view isn't blended.
-        const float far_z = b.has_projection && b.projection[4] != 0 ? std::fabs(b.projection[5] / b.projection[4]) : 0.0f;
+        const float far_z = far_distance(b);
         float step = 0;
         for (int i = 0; i < 3; ++i) step += (vp.to.t[i] - vp.from.t[i]) * (vp.to.t[i] - vp.from.t[i]);
         step = std::sqrt(step);
         const float dot = std::fabs(pa.q[0] * pb.q[0] + pa.q[1] * pb.q[1] + pa.q[2] * pb.q[2] + pa.q[3] * pb.q[3]);
-        const bool rigid = pa.rigid && pb.rigid && std::fabs(pa.s[0] - 1) < 1e-2f && std::fabs(pb.s[0] - 1) < 1e-2f && pa.s[2] > 0 && pb.s[2] > 0;
+        const bool rigid = rigid_view(pa) && rigid_view(pb);
         const bool cut = !rigid || dot < kCutTurn || (step > kCutStep * far_z && last_step_[v] >= 0 && step > 6.0f * last_step_[v]) ||
                          (last_step_[v] < 0 && far_z > 0 && step > kCutStep * far_z);
         if (g_probe) {
@@ -374,7 +384,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
                 multiply(inverse0, l0->mv, m0);
                 // A jump (a rescue, a cannon, an item changing hands): more than a fiftieth of the
                 // view's depth in a tick. It keeps its new place.
-                const float far_z = vp.has_projection && vp.projection[1][4] != 0 ? std::fabs(vp.projection[1][5] / vp.projection[1][4]) : 0.0f;
+                const float far_z = far_distance(cur.views[l1.view]);
                 float moved = 0;
                 for (int k = 0; k < 3; ++k) moved += (m1[4 * k + 3] - m0[4 * k + 3]) * (m1[4 * k + 3] - m0[4 * k + 3]);
                 if (g_probe && far_z > 0) ++g_probe->model_move[Probe::bucket(std::sqrt(moved) / far_z)];
@@ -586,7 +596,7 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
         // The projection (a boost widens the field of view), where it is the view's own.
         if (vp.has_projection) {
             const float now[6] = {was.projection[0][0], was.projection[0][2], was.projection[1][1], was.projection[1][2], was.projection[2][2], was.projection[2][3]};
-            if (std::memcmp(now, vp.projection[1], sizeof now) == 0 && std::memcmp(vp.projection[0], vp.projection[1], sizeof now) != 0) {
+            if (std::ranges::equal(now, vp.projection[1]) && !std::ranges::equal(vp.projection[0], vp.projection[1])) {
                 float p[6];
                 for (int k = 0; k < 6; ++k) p[k] = vp.projection[0][k] + (vp.projection[1][k] - vp.projection[0][k]) * t;
                 s.projection[0][0] = p[0], s.projection[0][2] = p[1], s.projection[1][1] = p[2], s.projection[1][2] = p[3];
@@ -610,7 +620,6 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
 namespace {
 std::atomic<uint8_t> g_rate{uint8_t(FrameRate::original)};
 std::atomic<double> g_display_hz{0.0};
-constexpr double kTickNs = 1e9 * 1.001 / 60.0;  // the game's tick: NTSC's 59.94 a second
 }  // namespace
 
 bool supported() { return mtxtag::installed(); }
@@ -618,16 +627,18 @@ void set_frame_rate(FrameRate rate, double display_hz) {
     g_rate.store(uint8_t(rate), std::memory_order_relaxed);
     g_display_hz.store(display_hz, std::memory_order_relaxed);
 }
-bool between_frames() {
+bool between_frames(double field_hz) {
     const FrameRate r = FrameRate(g_rate.load(std::memory_order_relaxed));
-    return supported() && (r == FrameRate::display || r == FrameRate::unlimited);
+    const double display_hz = g_display_hz.load(std::memory_order_relaxed);
+    return supported() && (r == FrameRate::unlimited || (r == FrameRate::display && display_hz > std::round(field_hz) + 0.5));
 }
 bool unlimited() { return supported() && FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::unlimited; }
-double phase(uint64_t arrived_ns, uint64_t now_ns) {
-    double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / kTickNs : 0.0;
+double phase(uint64_t arrived_ns, uint64_t now_ns, double field_hz) {
+    const double tick_ns = 1e9 / field_hz;
+    double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / tick_ns : 0.0;
     if (FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::display) {
         // A display at n times the game's rate (within half a percent): n even steps.
-        const double per_tick = g_display_hz.load(std::memory_order_relaxed) * kTickNs / 1e9, n = std::round(per_tick);
+        const double per_tick = g_display_hz.load(std::memory_order_relaxed) / field_hz, n = std::round(per_tick);
         if (n >= 1 && std::fabs(per_tick - n) < 0.005 * n) p = std::ceil(p * n - 0.5) / n;
     }
     return std::clamp(p, 1.0 / 64.0, 1.0);

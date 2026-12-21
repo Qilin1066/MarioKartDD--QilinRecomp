@@ -8,11 +8,13 @@ A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 200
 
 ## Your disc
 
+Later revisions of GM4E01 or GM4P01 can use the corresponding build if their executable digest matches. Their disc data remains untested.
+
 | Game | Release | Disc ID | Revision | `main.dol` | Standing |
 |---|---|---|---|---|---|
 | Mario Kart: Double Dash!! | USA | `GM4E01` | 0 | SHA-256 `e96b8578451b9157e2b68fe5e918ebb572940c3ea54d6c8c7d45c24382bf12ae` | supported: played and checked here |
 | Mario Kart: Double Dash!! | Europe | `GM4P01` | 0 | SHA-1 `f3bf225dd81cd9eb094fa9f8415f95f6bbcb9d10` | unchecked: described from the [decompilation](https://github.com/doldecomp/mkdd), never played here |
-| Mario Kart: Double Dash!! | any other (Japan `GM4J01`, another revision, a European `main.dol` with another SHA-1) | | | | refused, named with its `main.dol`'s SHA-256 and SHA-1 |
+| Mario Kart: Double Dash!! | Japan `GM4J01` or a different executable | | | | refused, named with its `main.dol`'s SHA-256 and SHA-1 |
 
 The European release is taken **unchecked**: its `main.dol` must be the one the decompilation records (its SHA-1 above, the decomp's `config/Release_eu`), and every address the port uses in it is described from the decompilation's symbols, or from the USA build's where the decompilation has none (`recomp/src/builds.cpp`, `builds_gm4p01.inc`), with its own library plan (`data/GM4P01/plan.tsv`). The lift and the game check that description against the build's own code, and anything it gets wrong stops with a message naming it rather than playing on. It hasn't been played here: please [open an issue](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues) saying how it goes, with the SHA-256 `qilin identify` prints for it, so that a working copy can be pinned. One download serves both releases: the game chooses its build from `main.dol` when it starts.
 
@@ -20,9 +22,29 @@ The European release is taken **unchecked**: its `main.dol` must be the one the 
 - **The European release's console:** a PAL console, at 50 Hz, or at 60 Hz (EuRGB60) with the settings menu's **60 Hz** switch (`mkdd.ini`'s `[console]` `pal60 = true`), set at start-up without the game's own question; it has that switch in place of progressive scan. It has five languages, English, German, French, Spanish and Italian: `[console] language = english|german|french|spanish|italian` in `mkdd.ini`, or the settings menu. The USA release has English only.
 
 - **File types:** a disc image, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`, read by this download itself (GameCube discs aren't encrypted): no Dolphin or anything else to install, and nothing is uploaded.
-- **Not read:** an NKit image (convert it back to a full ISO with NKit), a `.wia` compressed with bzip2 (convert it to `.rvz` in Dolphin: right-click the game, Convert File), and a `.wbfs`, which holds a Wii game.
+- **Not read:** an NKit image (convert it back to a full ISO with NKit), and a `.wbfs`, which holds a Wii game.
 - **From your own console:** dump your disc as in [Dolphin's guide to ripping games](https://dolphin-emu.org/docs/guides/ripping-games/) (Dolphin's Properties, Info tab, shows the disc's ID and revision).
 - **Checking a dump:** the launcher checks it when you choose it, and so can you, in the download folder: `kit\qilin.exe identify <image> --json --build "Mario Kart: Double Dash!! (USA)"` (`kit/qilin` on Linux and macOS). It checks the disc header and `main.dol`'s SHA-256, and for the European release its SHA-1 (above). The right disc says `This is Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0: the right disc.`; the European release says `This is Mario Kart: Double Dash!! (Europe), disc GM4P01 revision 0: unchecked. Its main.dol matches the decompilation's (SHA-1 f3bf225d…), but this port has never played it: …`, with its SHA-256 to report; anything else says what it is, its `main.dol`'s SHA-256 and SHA-1, and what is needed, for example `This is Mario Kart: Double Dash!! for Japan (GM4J01 revision 0), main.dol SHA-256 … (SHA-1 …). Please report it with its SHA-256. This download is for Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0.`
+
+## Mario Kart Arcade GP on Windows
+
+Run **Play Mario Kart Arcade GP.bat** from this checkout and choose Arcade GP (USA), Arcade GP 2 (USA), or Arcade GP 2 (Japan). You can also open the same menu with `"Play Double Dash.bat" -Arcade`, or launch a specific version with `"Play Double Dash.bat" -Arcade gp2-us`. The launcher finds supported ISOs by disc ID in the `ROMs` folder next to the checkout. These games run in Dolphin's Triforce emulator. The native recompilation supports Double Dash.
+
+Use [Dolphin 2512-395 or newer](https://dolphin-emu.org/download/). You can set `QILIN_ARCADE_DOLPHIN` or pass `-DolphinPath` with the path to `Dolphin.exe` or its installation folder. To start a specific game, pass `-Game gp`, `-Game gp2-us`, or `-Game gp2-jp` to the batch file. Use `-RomDirectory` to select a different folder.
+
+The arcade launcher accepts raw ISO and GCM disc images. If it finds more than one copy of a game, the menu asks which file to use. To play an image by path, drop it onto **Play Mario Kart Arcade GP.bat**, pass `-Image "path to game.iso"`, or give the path after `"Play Double Dash.bat" -Arcade`. When you choose an image directly, the launcher looks next to it for `segaboot.gcm`. Use `-RomDirectory` with `-Image` if you keep Segaboot elsewhere.
+
+Run `"Play Mario Kart Arcade GP.bat" -List` for a JSON inventory of detected images, read errors, and the SegaBoot file in the ROMs folder. Listing does not start Dolphin.
+
+In the Windows download, open **Play Double Dash.exe** and select **Play Mario Kart Arcade GP / GP 2 in Dolphin**. You can also open the companion launcher directly under `kit\arcade`. Put the arcade discs in the `ROMs` folder beside `Play Double Dash.exe`.
+
+Open Dolphin directly to configure Coin and Start in its Triforce controller settings. If Dolphin reports that `segaboot.gcm` is missing, click **OK** to continue. Segaboot is required for the cabinet service menus. [Dolphin's Triforce setup guide](https://dolphin-emu.org/blog/2026/02/16/rise-of-the-triforce/#setting-up-dolphin-for-triforce-emulation)
+
+Put your own `segaboot.gcm` in the same folder as the arcade ISOs. The launcher copies it into Dolphin's `Triforce` folder if that profile needs it. Pass `-DolphinUserDirectory` to use a separate Dolphin profile for arcade games. [Dolphin's user directory guide](https://dolphin-emu.org/docs/guides/controlling-global-user-directory/)
+
+A clean cabinet profile may stop at **CAMERA ERROR**. Press **Test** during the device check, go to **Enter Game Test > Game Options**, set the camera to **Off**, and exit the menus to save it. Use **Service** to move through the menus and **Test** to select. Dolphin's default Windows keyboard bindings are **1** for Test, **2** for Service, and **3** for Coin. [Namco's Arcade GP operator manual](https://www.manualslib.com/manual/1303341/Namco-Mario-Kart.html?page=49) · [Dolphin's Arcade GP 2 compatibility notes](https://wiki.dolphin-emu.org/index.php?title=Mario_Kart_Arcade_GP_2#NamCam2)
+
+With Dolphin's default Windows keyboard mapping, press **Enter** to start, **← / →** to steer, **W** to accelerate, **Q** to brake, and **X** to use an item. [Dolphin's Mario Kart arcade input mapping](https://github.com/dolphin-emu/dolphin/blob/2609/Source/Core/Core/HW/Triforce/MarioKartGP.cpp)
 
 ## Features
 
@@ -31,6 +53,7 @@ The European release is taken **unchecked**: its `main.dol` must be the one the 
 - **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides rather than a stretched picture, with the HUD at the edges, in the middle or stretched. In a race the HUD can also be moved in from the screen's edges (HUD placement Custom: 0-25% across and down, at any shape).
 - **Higher resolution:** the game drawn at 1x to 8x the GameCube's 640x480, or at whatever fills the window line for line.
 - **Anti-aliasing and upscaling:** MSAA (2x, 4x or 8x: polygons' and cut-outs' edges smoothed), SMAA, AMD FSR 1 upscaling with adjustable sharpening, and AMD FSR 3's temporal anti-aliasing, upscaling and frame generation of the 3D scene (the effects and the HUD drawn whole after it; from render resolution 2x).
+- **Draw distance:** Increase the race camera's visibility range up to 16x under **F1 > Display > Draw distance**.
 - **Sharper textures and colour:** anisotropic filtering up to 16x, a texture LOD bias (sharper or softer in the distance), and 24-bit colour in place of the console's 18-bit dither.
 - **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from and a reload while the game runs.
 - **CRT look:** raster lines and phosphor stripes, if you want the old television back.
@@ -91,7 +114,7 @@ The same requirements and scope as the author's other recompilations (Grabbed by
 
 The game's code is built on your own computer from your own disc, and never distributed. The downloads do that for you; the source build is for working on the project.
 
-Your disc is an image of it as it is: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself); a `.wia` compressed with bzip2 has to be converted to `.rvz` in Dolphin (right-click the game, Convert File), and an NKit image back to a full one with NKit. The launcher says which it is and what to do. (The source build also takes a folder extracted from an image, the one holding `sys` and `files`.)
+Your disc is an image of it as it is: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). WIA and RVZ also support bzip2 compression. Convert NKit images back to full images with NKit. The launcher says which it is and what to do. The launcher can also build and play from an extracted folder containing `sys` and `files`.
 
 ### The downloads
 
@@ -106,7 +129,7 @@ Each release on the [Releases page](https://github.com/Qilin1066/MarioKartDD--Qi
 | iPad or iPhone, iOS 16 or newer | through the Mac download | build the game on the Mac, then **Play on iPad** (needs Xcode and your own Apple ID, a free one included) |
 | Android 13 or newer, ARM64 (experimental) | `MarioKartDD--QilinRecomp-<version>-android.apk` | install it on the phone and open **Double Dash**: see [Android](#android) below |
 
-Then choose your disc image (or drag it onto the window). The launcher says straight away if it is another game, region or revision. The first start builds the game from it: it takes `main.dol` from the image, recompiles it and the sound processor's program in it into C++, and compiles that with the compiler the download brings (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's command line tools, which the launcher offers to install). That takes a few minutes on a desktop PC (an hour or more on a Raspberry Pi 4). After that, Play starts the game at once. The launcher remembers the image (the game reads it while it runs), keeps a cache of compiled files so that an update rebuilds only what changed, and updates itself from the Releases page. Each download's `README.txt` has the details: what's in it, the logs, the Raspberry Pi's settings.
+Choose or drag in your disc image, extracted folder, or the `sys/main.dol` inside that folder. The launcher says straight away if it is another game, region or revision. The first start builds the game from it: it takes `main.dol` from the image, recompiles it and the sound processor's program in it into C++, and compiles that with the compiler the download brings (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's command line tools, which the launcher offers to install). That takes a few minutes on a desktop PC (an hour or more on a Raspberry Pi 4). After that, Play starts the game at once. The launcher remembers the image (the game reads it while it runs), keeps a cache of compiled files so that an update rebuilds only what changed, and updates itself from the Releases page. Each download's `README.txt` has the details: what's in it, the logs, the Raspberry Pi's settings.
 
 The downloads are made by `.github/workflows/player-kit.yml` (Windows), `player-kit-linux.yml` and `player-kit-macos.yml` from `tools/player-kit/`. The launcher (`tools/player-kit/launcher/`) is the one shared by the QilinRecomp projects, copied unchanged from Toy Commander's; what it knows of this game is `kit/game.txt` (written by `tools/player-kit/games.sh`) and `qilin identify` (`recomp/src/identify.cpp`).
 

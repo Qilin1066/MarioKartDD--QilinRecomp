@@ -3,6 +3,7 @@
 // same in every way; malformed ones must be refused with a message that says
 // what is wrong. No game files (runs in CI).
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -408,6 +409,8 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     REFUSED(iso, "shorter than its root entry");
     with([](Bytes& d) { d[kFstAt] = 0; });
     REFUSED(iso, "root entry is not a directory");
+    with([](Bytes& d) { put32(d, kFstAt + 4, 1); });
+    REFUSED(iso, "root directory has a nonzero parent");
     with([](Bytes& d) { put32(d, kFstAt + 8, 0x10000); });
     REFUSED(iso, "cannot hold them");
     with([](Bytes& d) { put32(d, kFstAt + 8, 0); });
@@ -455,6 +458,13 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     CHECK(problems([&](Bytes& d) { put32(d, entry("a.bin") + 4, 0x2610); }).contains("main.dol (0x2600 to 0x2730) and file a.bin"));
     CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0xE0, 0x80004000); }).contains("entry point 0x80004000"));
     CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x48, 0x81800000); }).contains("text0 loads at 0x81800000"));
+    CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0xE0, 0x80003102); }).contains("entry point 0x80003102 is not word-aligned"));
+    CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x90, 0x1F); }).contains("text0 is not word-aligned in memory"));
+    CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x64, 0x80003110); }).contains("overlap in memory"));
+    CHECK(problems([](Bytes& d) {
+        put32(d, kDolAt + 0xD8, 0x817FFFF0);
+        put32(d, kDolAt + 0xDC, 0x20);
+    }).contains("BSS at 0x817FFFF0 (32 bytes) is outside the console's memory"));
     CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x1C, 0x110); }).contains("overlap in the file"));
     CHECK(problems([](Bytes& d) { put32(d, kDolAt + 0x00, 0x80); }).contains("inside the header"));
     CHECK(problems([](Bytes& d) {
@@ -532,6 +542,50 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     const auto at = [&](std::string_view path) { return 12 * index_of(reference, path); };
     fs::create_directories(dir / "no disc here");
     REFUSED(dir / "no disc here", "no sys folder");
+    {
+        const auto mixed = dir / "mixed case folder";
+        write_folder(mixed, good, root);
+        const auto rename_case = [&](const fs::path& from, const fs::path& to) {
+            const auto temporary = mixed / "case rename temporary";
+            fs::rename(mixed / from, temporary);
+            fs::rename(temporary, mixed / to);
+        };
+        rename_case("sys", "SYS");
+        rename_case("SYS/boot.bin", "SYS/BOOT.BIN");
+        rename_case("SYS/main.dol", "SYS/MAIN.DOL");
+        rename_case("files", "FILES");
+        rename_case("FILES/Course", "FILES/COURSE");
+        rename_case("FILES/COURSE/Luigi.arc", "FILES/COURSE/LUIGI.ARC");
+        const auto boot = extracted_boot_path(mixed);
+        CHECK(boot && boot->filename() == "BOOT.BIN");
+        {
+            const auto disc = Disc::open(mixed);
+            CHECK(disc);
+            if (disc) check_same(*disc, reference, good);
+        }
+        if (!fs::exists(mixed / "FILES/COURSE/luigi.arc")) {
+            fs::copy_file(mixed / "FILES/COURSE/LUIGI.ARC", mixed / "FILES/COURSE/luigi.arc");
+            REFUSED(mixed, "more than one file or folder matches this name ignoring case");
+            fs::copy_file(mixed / "FILES/COURSE/LUIGI.ARC", mixed / "FILES/COURSE/Luigi.arc");
+            CHECK(Disc::open(mixed));
+        }
+        rename_case("FILES", "ROOT");
+        {
+            const auto rooted = Disc::open(mixed);
+            CHECK(rooted);
+            if (rooted) check_same(*rooted, reference, good);
+        }
+        write(mixed / "files", Bytes{1});
+        {
+            const auto with_legacy_root = Disc::open(mixed);
+            CHECK(with_legacy_root);
+            if (with_legacy_root) check_same(*with_legacy_root, reference, good);
+        }
+        fs::rename(mixed / "ROOT", mixed / "other");
+        REFUSED(mixed, "expected an extracted files directory");
+        fs::remove(mixed / "files");
+        REFUSED(mixed, "no extracted files or root directory");
+    }
     folder_with([&] { fs::remove(bad / "sys" / "boot.bin"); });
     REFUSED(bad, "boot.bin");
     folder_with([&] { write(bad / "sys" / "boot.bin", Bytes(100)); });
@@ -554,6 +608,14 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     REFUSED(bad, "is 5 bytes, not the 33");
     folder_with([&] { fs::remove_all(bad / "files" / "Course" / "Deep"); });
     REFUSED(bad, "zero.dat");
+    folder_with([&] {
+        const auto empty = bad / "files" / "Course" / "Empty";
+        CHECK(fs::remove(empty));
+        CHECK(Disc::open(bad));
+        write(empty, Bytes{1});
+        REFUSED(bad, "file system table lists this path as a directory");
+        fs::remove(empty);
+    });
     folder_with([&] { fst_with([&](Bytes& fst) { put32(fst, at("b.bin") + 4, 0x4000); }); });
     REFUSED(bad, "overlap on the disc");
     folder_with([&] { fst_with([&](Bytes& fst) { put32(fst, at("a.bin") + 4, 0x100); }); });  // inside boot.bin
@@ -604,6 +666,34 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         const auto disc = Disc::open(output);
         CHECK(disc && reads(*disc, good, 0x4000, 100));
     }
+    // An extraction failing because another writer created files/ owns only sys/.
+    {
+        bool exercised = false;
+        for (unsigned attempt = 0; attempt < 8 && !exercised; ++attempt) {
+            const auto output = dir / ("concurrent files " + std::to_string(attempt));
+            fs::create_directory(output);
+            std::atomic<bool> done{false};
+            std::error_code insertion_error;
+            bool inserted = false;
+            std::thread other([&] {
+                while (!done.load(std::memory_order_acquire)) {
+                    if (!fs::is_directory(output / "sys", insertion_error)) continue;
+                    inserted = fs::create_directory(output / "files", insertion_error);
+                    break;
+                }
+            });
+            const auto result = extract(reference, output);
+            done.store(true, std::memory_order_release);
+            other.join();
+            if (inserted) {
+                CHECK(!result && result.error().contains("already exists"));
+                CHECK(fs::is_directory(output / "files") && !fs::exists(output / "sys"));
+                exercised = true;
+            }
+        }
+        CHECK(exercised);
+    }
+
     // A file that changes under an open folder is an error when read, not zeros.
     folder_with([] {});
     {
@@ -626,6 +716,14 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         const fs::path dol = dir / "partial main.dol";
         const auto written = disc ? write_dol(*disc, dol) : Result<void>{};
         CHECK(!written && written.error().contains("main.dol") && !fs::exists(dol));
+        const Bytes previous{0x51, 0x52, 0x53};
+        write(dol, previous);
+        if (disc) {
+            CHECK(!write_dol(*disc, dol) && contents(dir).at("partial main.dol") == previous);
+            CHECK(std::ranges::none_of(fs::directory_iterator(dir), [](const fs::directory_entry& entry) {
+                return entry.path().filename().string().starts_with(".qilin-dol-");
+            }));
+        }
         const fs::path fresh = dir / "partial extraction";
         const auto extracted = disc ? extract(*disc, fresh) : Result<void>{};
         CHECK(!extracted && extracted.error().contains("main.dol") && !fs::exists(fresh));
@@ -728,8 +826,9 @@ int main() {
                                                             {"disc.wia", t::write_wia(source, {false, t::kLzma2, 0x200000})},
                                                             {"disc.rvz", t::write_wia(source, {true, t::kZstd, 0x8000})},
                                                             {"purged.wia", t::write_wia(source, {false, t::kPurge, 0x200000})},
-                                                            {"lzma.rvz", t::write_wia(source, {true, t::kLzma, 0x10000})}};
-            const Format formats[] = {Format::gcz, Format::wia, Format::rvz, Format::wia, Format::rvz};
+                                                            {"lzma.rvz", t::write_wia(source, {true, t::kLzma, 0x10000})},
+                                                            {"bzip2.wia", t::write_wia(source, {false, t::kBzip2, 0x200000})}};
+            const Format formats[] = {Format::gcz, Format::wia, Format::rvz, Format::wia, Format::rvz, Format::wia};
             for (size_t k = 0; k < std::size(packed); ++k) {
                 write(dir / packed[k].first, packed[k].second);
                 const auto disc = Disc::open(dir / packed[k].first);
@@ -757,15 +856,10 @@ int main() {
                 CHECK(disc && disc->format() == Format::gcz);
                 if (disc) check_same(*disc, *iso, image);
             }
-            // A Wii disc in one is refused, as a Wii ISO is; a bzip2 WIA with advice.
+            // A Wii disc in one is refused, as a Wii ISO is.
             write(dir / "wii.rvz", t::write_wia(t::wii_sample(), {true, t::kZstd, 0x8000}));
             const auto wii = Disc::open(dir / "wii.rvz");
             CHECK(!wii && wii.error().contains("Wii disc") && wii.error().contains("wii.rvz"));
-            Bytes bzip = t::write_wia(source, {false, t::kNone, 0x200000});
-            t::put32(bzip, 0x48 + 4, t::kBzip2);
-            write(dir / "bzip.wia", bzip);
-            const auto bzip_disc = Disc::open(dir / "bzip.wia");
-            CHECK(!bzip_disc && bzip_disc.error().contains("convert it to RVZ"));
         }
 
         // Extracted from each, the folder is the one written here; and a disc moved is still a disc.
@@ -785,7 +879,59 @@ int main() {
 
         const auto reference = Disc::open(dir / "disc.iso");
         if (!reference) return 1;
-        test_malformed(dir, image, root, *reference);
+        const auto extracted = Disc::open(dir / "folder");
+        CHECK(extracted);
+        if (extracted) {
+            for (const auto* input : {"sys/main.dol", "sys/boot.bin", "files/Course/Luigi.arc", "files/empty.bin"}) {
+                const auto result = write_dol(*extracted, dir / "folder" / input);
+                CHECK(!result && result.error().contains("the extracted disc's files"));
+                CHECK(contents(dir / "folder").at(input) == original.at(input));
+            }
+            std::error_code alias_error;
+            const auto alias = dir / "boot alias";
+            fs::create_hard_link(dir / "folder/sys/boot.bin", alias, alias_error);
+            if (!alias_error) {
+                CHECK(!write_dol(*extracted, alias));
+                CHECK(fs::equivalent(alias, dir / "folder/sys/boot.bin"));
+            }
+        }
+        auto invalid_name = (dir / "disc.iso").native();
+        invalid_name.push_back(fs::path::value_type{});
+        invalid_name += fs::path(".extra").native();
+        const auto invalid_disc = Disc::open(invalid_name);
+        CHECK(!invalid_disc && invalid_disc.error().contains("invalid disc path"));
+        const auto invalid_output = write_dol(*reference, invalid_name);
+        CHECK(!invalid_output && invalid_output.error().contains("invalid main.dol output path"));
+        const auto invalid_folder = extract(*reference, invalid_name);
+        CHECK(!invalid_folder && invalid_folder.error().contains("invalid extraction folder path"));
+        const auto same_file = write_dol(*reference, dir / "disc.iso");
+        CHECK(!same_file && same_file.error().contains("separate from the disc image"));
+        CHECK(reads(*reference, image, kDolAt, 32));
+        const auto old_working_directory = fs::current_path();
+        fs::current_path(dir);
+        const auto relative_source = Disc::open("disc.iso");
+        fs::current_path(old_working_directory);
+        if (relative_source) {
+            const auto kept = write_dol(*relative_source, dir / "disc.iso");
+            CHECK(!kept && kept.error().contains("separate from the disc image"));
+        } else {
+            CHECK(relative_source);
+        }
+        std::error_code alias_error;
+        const auto alias = dir / "disc alias.iso";
+        fs::create_hard_link(dir / "disc.iso", alias, alias_error);
+        if (!alias_error) {
+            const auto same_source = write_dol(*reference, alias);
+            CHECK(!same_source && same_source.error().contains("separate from the disc image"));
+            CHECK(fs::equivalent(alias, dir / "disc.iso"));
+            fs::remove(alias);
+        }
+        try {
+            test_malformed(dir, image, root, *reference);
+        } catch (const std::filesystem::filesystem_error& error) {
+            std::println(stderr, "malformed disc fixture: {}", error.what());
+            ++failures;
+        }
     }
 
     // parse_fst on its own.
@@ -793,6 +939,20 @@ int main() {
     const Bytes fst(image.begin() + kFstAt, image.begin() + kFstAt + get32(image, 0x428));
     const auto entries = parse_fst(fst);
     CHECK(entries && entries->size() == 6 + kMany + 4 + 1 && (*entries)[0].directory && (*entries)[0].end == entries->size());
+    const auto parse_tree = [](const Node& node) {
+        Bytes entries, names;
+        flatten(node, 0, entries, names);
+        entries.insert(entries.end(), names.begin(), names.end());
+        return parse_fst(entries);
+    };
+    const auto maximum = parse_tree(make_folder("", {make_file(std::string(4096, 'a'), 0, {})}));
+    CHECK(maximum && maximum->back().path.size() == 4096);
+    const auto long_name = parse_tree(make_folder("", {make_file(std::string(4097, 'a'), 0, {})}));
+    CHECK(!long_name && long_name.error().contains("its name exceeds"));
+    const auto long_path = parse_tree(make_folder("", {
+        make_folder(std::string(2048, 'a'), {make_file(std::string(2048, 'b'), 0, {})}),
+    }));
+    CHECK(!long_path && long_path.error().contains("its full path exceeds"));
 
     std::error_code ec;
     fs::remove_all(dir, ec);
