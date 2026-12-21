@@ -510,12 +510,12 @@ struct LoadedDff {
         size_t used = 0;
         for (; next < updates.size(); ++next) {
             const auto& update = updates[next];
-            decode(c, commands.data(), update.at, used, false);
+            decode(c, commands.data(), update.at, used, Commands::replay);
             if (used != update.at)
                 rt::fatal(nullptr, "FIFO memory update at byte %u splits the command at byte %zu", update.at, used);
             restore(update);
         }
-        decode(c, commands.data(), commands.size(), used, false);
+        decode(c, commands.data(), commands.size(), used, Commands::replay);
         if (used != commands.size()) rt::fatal(nullptr, "FIFO command at byte %zu is incomplete", used);
     }
 };
