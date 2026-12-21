@@ -17,7 +17,7 @@
 # 20 minutes on a desktop and about an hour on a Pi 4.
 set -eu
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
-root=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$(dirname "$0")" && pwd -P)
 build="$root/build-game"
 disc_file="$build/disc-folder.txt"
 mode=play

@@ -234,8 +234,12 @@ int main(int argc, char** argv) {
         fs::create_directories(captures);
         const auto older = captures / "capture-20261205-032109-9-100-0.tar";
         const auto newer = captures / "capture-20261205-032109-10-102-0.tar";
-        write(older, "earlier capture");
-        write(newer, "latest capture");
+        const auto contents = root / "capture-contents";
+        fs::create_directory(contents);
+        write(contents / "trace.txt", "earlier capture");
+        check(pack_staged(older, contents).has_value(), "could not pack the earlier fixture capture");
+        write(contents / "trace.txt", "latest capture");
+        check(pack_staged(newer, contents).has_value(), "could not pack the latest fixture capture");
         const auto now = fs::file_time_type::clock::now();
         fs::last_write_time(older, now - std::chrono::seconds(2));
         fs::last_write_time(newer, now);
@@ -245,8 +249,13 @@ int main(int argc, char** argv) {
             const auto unpacked = root / "unpacked-report";
             fs::create_directory(unpacked);
             check(unpack(*report, unpacked, root / "crash-unpack.log").has_value(), "same-second capture report could not be unpacked");
-            check(read_file(unpacked / newer.filename()) == "latest capture" && !fs::exists(unpacked / older.filename()),
+            check(fs::is_regular_file(unpacked / newer.filename()) && !fs::exists(unpacked / older.filename()),
                   "crash report picked the lexically greater process ID instead of the newest capture");
+            const auto decoded = root / "unpacked-capture";
+            fs::create_directory(decoded);
+            check(unpack(unpacked / newer.filename(), decoded, root / "capture-unpack.log").has_value(),
+                  "same-second fixture capture could not be unpacked");
+            check(read_file(decoded / "trace.txt") == "latest capture", "crash report changed the selected capture's contents");
         }
     }
 

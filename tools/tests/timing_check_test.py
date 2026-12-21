@@ -122,7 +122,7 @@ class TimingTest(unittest.TestCase):
         capture = self.root / "capture.json"
         capture.write_text('{"frames":"frames","frame_index":"index.csv"}', encoding="utf-8-sig")
         paths, indices = timing.video_frames(timing.load_capture(capture))
-        self.assertEqual(paths, [frames / "frame.png"])
+        self.assertEqual(paths, [(frames / "frame.png").resolve()])
         self.assertEqual(indices, [10])
 
     def test_capture_metadata_cannot_override_derived_video_index(self):
@@ -130,7 +130,7 @@ class TimingTest(unittest.TestCase):
         frames.mkdir()
         (frames / "frame.png").touch()
         data = self.capture("capture.json", {"frames": "frames", "_video": [[], []]})
-        self.assertEqual(timing.video_frames(data), ([frames / "frame.png"], [0]))
+        self.assertEqual(timing.video_frames(data), ([(frames / "frame.png").resolve()], [0]))
 
     def test_capture_index_reports_malformed_columns_and_rows(self):
         frames = self.root / "frames"

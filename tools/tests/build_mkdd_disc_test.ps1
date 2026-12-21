@@ -23,6 +23,7 @@ function Assert-Resolved([string]$inputPath, [string]$expected) {
 }
 
 $folder = Join-Path ([IO.Path]::GetTempPath()) ("qilin-disc-path-" + [Guid]::NewGuid().ToString("N"))
+$root = $folder
 $systemFolder = Join-Path $folder "sys"
 $imageName = "Double Dash [USA].ciso"
 $image = Join-Path $folder $imageName
@@ -95,12 +96,13 @@ try {
     }
 
     [IO.File]::WriteAllText($selection, "the path ends in an intentional space `r`n", [Text.UTF8Encoding]::new($true))
-    if ((Read-GameSelection $selection) -cne "the path ends in an intentional space ") {
+    if ((Read-GameSelection $selection) -cne (Join-Path $root "the path ends in an intentional space ")) {
         throw "A remembered path lost trailing whitespace or retained its BOM and line ending"
     }
     [IO.File]::WriteAllText($staged, "new selection")
     Publish-BuildFile $staged $selection
-    if ((Read-GameSelection $selection) -cne "new selection" -or [IO.File]::Exists($staged)) {
+    $publishedSelection = Join-Path $root "new selection"
+    if ((Read-GameSelection $selection) -cne $publishedSelection -or [IO.File]::Exists($staged)) {
         throw "Publishing a staged selection did not replace the old file"
     }
     [IO.File]::WriteAllText($staged, "must not replace a locked selection")
@@ -108,7 +110,7 @@ try {
     try {
         $failed = $false
         try { Publish-BuildFile $staged $selection } catch { $failed = $true }
-        if (-not $failed -or (Read-GameSelection $selection) -cne "new selection") {
+        if (-not $failed -or (Read-GameSelection $selection) -cne $publishedSelection) {
             throw "Failed publication changed the locked file"
         }
     } finally {
@@ -132,9 +134,11 @@ try {
     [IO.File]::Delete($selection)
     [IO.File]::Delete($staged)
     [IO.File]::Delete($single)
-    [IO.File]::Delete($multi)
     [IO.File]::Delete($cacheFile)
-    if ([IO.Directory]::Exists($releaseFolder)) { [IO.Directory]::Delete($releaseFolder) }
+    if ([IO.Directory]::Exists($releaseFolder)) {
+        [IO.File]::Delete($multi)
+        [IO.Directory]::Delete($releaseFolder)
+    }
     [IO.Directory]::Delete($systemFolder)
     [IO.Directory]::Delete($folder)
 }
