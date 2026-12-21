@@ -419,11 +419,12 @@ void test_launcher_selection(const Kit& kit) {
     const auto built = build_game(relative_kit, relative_image, progress, cancel, options);
     const auto command = game_command(relative_kit, relative_image);
     CHECK(built.has_value());
-    CHECK(command && command->args == std::vector<std::string>{show(caller / relative_image)});
+    CHECK(command && command->args.size() == 1 && from_utf8(command->args.front()) == caller / relative_image);
     fs::current_path(previous_cwd);
     if (built && command) {
         const auto code = run(*command);
-        CHECK(code && *code == 0 && read_file(relative_kit.work / "launched.txt") == show(caller / relative_image));
+        const auto launched = read_file(relative_kit.work / "launched.txt");
+        CHECK(code && *code == 0 && launched && from_utf8(*launched) == caller / relative_image);
     }
 }
 
