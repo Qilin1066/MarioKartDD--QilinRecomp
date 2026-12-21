@@ -537,8 +537,8 @@ void Menu::finish_capture(bool exiting) {
     for (size_t i = 0; i < frames_.size(); ++i)
         tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
     const std::string settings = settings_text(s_);
-    tar.add(name + "/mkdd.ini", settings.data(), settings.size());
-    tar.add_file(name + "/mkdd.log", folder_ / "mkdd.log");  // (a run with MKDD_SAVE_DIR elsewhere has none here: left out)
+    tar.add_text(name + "/mkdd.ini", settings);
+    tar.add_text_file(name + "/mkdd.log", folder_ / "mkdd.log");  // (a run with MKDD_SAVE_DIR elsewhere has none here: left out)
     std::string info = std::string("Mario Kart: Double Dash!! QilinRecomp ") + MKDD_VERSION + " (" + qilin::rt::platform() + ")\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "render resolution: " + std::to_string(running_scale_) + "x\n";
@@ -556,7 +556,7 @@ void Menu::finish_capture(bool exiting) {
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "game frames so far: " + std::to_string(frame_count()) + "\n";
-    tar.add(name + "/info.txt", info.data(), info.size());
+    tar.add_text(name + "/info.txt", info);
     const bool ok = tar.close();
     frames_.clear();
     banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
