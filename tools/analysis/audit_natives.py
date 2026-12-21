@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the native replacement tables against the plan and the ported symbols.
 
-Every `{0x8xxxxxxx, "name", fn}` entry in the sources is checked: the address
+Every replacement-table entry in the sources (gcdol.native_tables: GM4E01's places) is checked: the address
 must be the start of a function, in a replaced range of the plan (rt::provide
 is fatal otherwise), and the function there should be the one the entry names
 (symbols.txt). Then every replaced function that lifted code calls, or that
@@ -20,14 +20,14 @@ import json
 import os
 import pathlib
 import re
-import struct
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gcdol  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
-ENTRY = re.compile(r"\{\s*0x(8[0-9A-Fa-f]{7})u?\s*,\s*\"([^\"]+)\"")
+NEEDS_REPLACEMENT = gcdol.NATIVE_KINDS | {"drop"}
 
 
 def base_name(mangled):
@@ -43,36 +43,48 @@ def main():
     ap.add_argument("--symbols", required=True)
     ap.add_argument("--dol", required=True)
     ap.add_argument("--plan", default=str(ROOT / "data/GM4E01/plan.tsv"))
+    ap.add_argument("--build", choices=("GM4E01", "GM4P01"), help="native table build when the plan is outside its normal directory")
     ap.add_argument("--sources", action="append", required=True)
     ap.add_argument("--notes")
     ap.add_argument("-o", "--output")
     args = ap.parse_args()
 
+    target = pathlib.Path(args.output) if args.output else None
+    if target is not None:
+        for item in (args.cfg, args.symbols, args.dol, args.plan, args.notes):
+            if not item:
+                continue
+            source = pathlib.Path(item)
+            if target.resolve() == source.resolve() or (target.exists() and source.exists() and target.samefile(source)):
+                raise ValueError("the native audit output must be separate from its inputs")
     plan = gcdol.Plan(args.plan)
     symbols = {a: (n, lib, obj, c) for a, _, n, lib, obj, c in gcdol.read_symbols(args.symbols)}
-    functions = gcdol.cfg_functions(json.load(open(args.cfg)))
+    with open(args.cfg, encoding="utf-8-sig") as cfg:
+        functions = gcdol.cfg_functions(json.load(cfg))
     starts = [f[0] for f in functions]
+    start_set = set(starts)
     notes = {}
     if args.notes:
-        for line in open(args.notes, encoding="utf-8"):
-            if "\t" in line and not line.startswith("#"):
-                k, v = line.rstrip("\n").split("\t", 1)
-                notes[k] = v
+        with open(args.notes, encoding="utf-8-sig") as source:
+            for line in source:
+                if "\t" in line and not line.startswith("#"):
+                    k, v = line.rstrip("\n").split("\t", 1)
+                    notes[k] = v
 
     bound = {}
     problems = []
-    for a, entry, fname, tree in gcdol.native_tables(args.sources):
+    for a, entry, fname, tree in gcdol.native_tables(args.sources, plan=args.plan, build=args.build):
         where = f"{tree}/{fname}"
         kind, lib = plan.decide(a)
         sym = symbols.get(a)
         if a in bound:
             problems.append(f"{a:08X} {entry} ({where}): also bound in {bound[a][1]} as {bound[a][0]}")
         bound[a] = (entry, where)
-        if a not in starts:
+        if a not in start_set:
             i = bisect.bisect_right(starts, a) - 1
             inside = symbols.get(starts[i], ("?",))[0] if i >= 0 and a < functions[i][1] else "no function"
             problems.append(f"{a:08X} {entry} ({where}): not a function start (inside {inside})")
-        elif kind != "replace":
+        elif kind not in gcdol.NATIVE_KINDS:
             problems.append(f"{a:08X} {entry} ({where}): in a {kind} range ({lib}): rt::provide is fatal")
         elif sym is None:
             problems.append(f"{a:08X} {entry} ({where}): no name in symbols.txt to compare")
@@ -82,32 +94,26 @@ def main():
     # replaced functions lifted code calls or points at
     needed = {}
     for start, _, calls in functions:
-        if plan.decide(start)[0] != "lift":
+        if plan.decide(start)[0] not in gcdol.LIFTED_KINDS:
             continue
         for c in calls:
-            if plan.decide(c)[0] == "replace":
+            if plan.decide(c)[0] in NEEDS_REPLACEMENT:
                 needed.setdefault(c, set()).add(start)
     dol = gcdol.Dol(args.dol)
-    start_set = set(starts)
     pointed = {}
     internal = ("dolphin/os", "dolphin/vi", "dolphin/dvd", "dolphin/card", "dolphin/exi", "dolphin/si", "dolphin/pad",
                 "dolphin/ar", "dolphin/eth", "dolphin/db", "dolphin/base", ".init")
     for a, w in dol.data_words():
-        if w in start_set and plan.decide(w)[0] == "replace" and not plan.decide(w)[1].startswith(internal):
-            pointed.setdefault(w, []).append(a)
+        if w in start_set:
+            kind, library = plan.decide(w)
+            if kind in NEEDS_REPLACEMENT and not library.startswith(internal):
+                pointed.setdefault(w, []).append(a)
     for start, end, _ in functions:
-        if plan.decide(start)[0] != "lift":
+        if plan.decide(start)[0] not in gcdol.LIFTED_KINDS:
             continue
-        high = {}
-        for a in range(start, end, 4):
-            w = dol.u32(a) or 0
-            op, rd, ra, imm = w >> 26, (w >> 21) & 31, (w >> 16) & 31, w & 0xFFFF
-            if op == 15 and ra == 0:
-                high[rd] = imm << 16
-            elif op == 14 and ra in high:
-                v = (high[ra] + imm - (0x10000 if imm & 0x8000 else 0)) & 0xFFFFFFFF
-                if v in start_set and plan.decide(v)[0] == "replace":
-                    pointed.setdefault(v, []).append(a)
+        for address, value in gcdol.built_addresses(dol, start, end):
+            if value in start_set and plan.decide(value)[0] in NEEDS_REPLACEMENT:
+                pointed.setdefault(value, []).append(address)
 
     def name(a):
         return symbols.get(a, ("?",))[0]
@@ -116,11 +122,14 @@ def main():
     out.append(f"# Native replacements: {len(bound)} table entries in {', '.join(args.sources)}")
     out.append(f"# Table entries with a problem: {len(problems)}")
     out += ["#   " + p for p in problems]
-    have = [a for a in needed if a in bound]
-    miss = sorted(a for a in needed if a not in bound)
-    out.append(f"# Replaced functions lifted code calls: {len(needed)}; bound {len(have)}, missing {len(miss)}")
-    ptr_miss = sorted(a for a in pointed if a not in bound and a not in needed)
-    out.append(f"# Replaced functions only pointed at (data or lis/addi in lifted code): "
+    def usable(address):
+        return address in bound and plan.decide(address)[0] in gcdol.NATIVE_KINDS
+
+    have = [a for a in needed if usable(a)]
+    miss = sorted(a for a in needed if not usable(a))
+    out.append(f"# Replaced or dropped functions lifted code calls: {len(needed)}; bound {len(have)}, missing {len(miss)}")
+    ptr_miss = sorted(a for a in pointed if not usable(a) and a not in needed)
+    out.append(f"# Replaced or dropped functions only pointed at (data or address loads in lifted code): "
                f"{len([a for a in pointed if a not in needed])}; missing {len(ptr_miss)}")
     out.append("#")
     out.append("# MISSING (address name [library]; what it does; callers)")
@@ -136,18 +145,18 @@ def main():
             out.append("    pointed at from: " + " ".join(f"{p:08X}" for p in pointed[a][:6]))
     out.append("#")
     out.append("# BOUND (address name: file)")
-    for a in sorted(have + [a for a in pointed if a in bound and a not in needed]):
+    for a in sorted(have + [a for a in pointed if usable(a) and a not in needed]):
         out.append(f"{a:08X} {name(a)}: {bound[a][1]}" + ("" if base_name(name(a)) == base_name(bound[a][0]) else f" as {bound[a][0]}"))
     out.append("#")
     out.append("# BOUND BUT NOT CALLED by lifted code directly (internal, by pointer, or unused)")
     for a in sorted(a for a in bound if a not in needed and a not in pointed):
         out.append(f"{a:08X} {bound[a][0]}: {bound[a][1]}")
     text = "\n".join(out) + "\n"
-    if args.output:
-        tmp = args.output + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-        os.replace(tmp, args.output)
+    if target is not None:
+        with tempfile.TemporaryDirectory(prefix=".native-audit-", dir=target.parent) as stage:
+            tmp = pathlib.Path(stage) / "audit.txt"
+            tmp.write_text(text, encoding="utf-8", newline="\n")
+            tmp.replace(target)
         print("\n".join(out[:4 + len(problems)]))
     else:
         sys.stdout.write(text)
@@ -155,4 +164,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f"audit_natives: {error}")

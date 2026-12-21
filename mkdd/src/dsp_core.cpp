@@ -9,16 +9,32 @@
 //   D1 FORMAT (bits 0-1 the raw port's unit: 0 nibble, 1 byte, 2 word)
 //   D3 ACDRAW a unit of ARAM at the current address, which then steps; written, it stores a word
 //   D4/D5 start, D6/D7 end, D8/D9 current address (in units; bit 31 is set for writing)
+//   EF AMDM  DMA request mask (zero permits transfers)
 //   FB DIRQ  bit 0: interrupt the CPU
 //   FC/FD    mail to the CPU (FD sets "unread")    FE/FF  mail from the CPU (reading FF takes it)
 #include "dsp_core.hpp"
 
+#include <bit>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 namespace mkdd::dsp {
+
+namespace {
+uint16_t load_be16(const uint8_t* p) {
+    uint16_t v;
+    std::memcpy(&v, p, sizeof v);
+    if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
+    return v;
+}
+
+void store_be16(uint8_t* p, uint16_t v) {
+    if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
+    std::memcpy(p, &v, sizeof v);
+}
+}  // namespace
 
 uint32_t ector_hash(const uint8_t* p, size_t n) {
     uint32_t h = 0;
@@ -135,7 +151,8 @@ void Core::hw_write(uint16_t a, uint16_t v) {
         case 0xFD: dsp_mail = (dsp_mail.load() & 0x7FFF0000u) | v | 0x80000000u; return;
         case 0xCB:
             ifx[n] = v;
-            dma();
+            if (ifx[0xEF] == 0) dma();
+            ifx[n] = 0;  // the immediately completed request leaves no pending length
             return;
         case 0xD3: accelerator_write(v); return;
         case 0xD4: acc_start = (acc_start & 0xFFFF) | (uint32_t(v) << 16); return;
@@ -168,13 +185,9 @@ void Core::dma() {
     dma_bytes += words * 2;
     if (dma_hook) dma_hook(user, control, at, words, p);
     if (control & 1) {
-        for (unsigned i = 0; i < words; ++i) {
-            const uint16_t w = dram[at + i];
-            p[2 * i] = static_cast<uint8_t>(w >> 8);
-            p[2 * i + 1] = static_cast<uint8_t>(w);
-        }
+        for (unsigned i = 0; i < words; ++i) store_be16(p + 2 * i, dram[at + i]);
     } else {
-        for (unsigned i = 0; i < words; ++i) dram[at + i] = static_cast<uint16_t>((p[2 * i] << 8) | p[2 * i + 1]);
+        for (unsigned i = 0; i < words; ++i) dram[at + i] = load_be16(p + 2 * i);
     }
 }
 
@@ -189,7 +202,7 @@ uint16_t Core::accelerator_read() {
             v = (a & 1) ? (v & 0xF) : (v >> 4);
             break;
         case 1: v = aram[a & mask]; break;
-        case 2: v = static_cast<uint16_t>((aram[(a * 2) & mask] << 8) | aram[(a * 2 + 1) & mask]); break;
+        case 2: v = load_be16(aram + ((a * 2) & mask)); break;
         default: die("the accelerator's raw port is read with format %04X: not known", ifx[0xD1]);
     }
     if (++acc_current >= acc_end)
@@ -198,11 +211,13 @@ uint16_t Core::accelerator_read() {
 }
 
 void Core::accelerator_write(uint16_t v) {
+    constexpr uint32_t kWriteEnable = 0x80000000u;
+    if ((acc_current & kWriteEnable) == 0) return;
+    // The format chooses how reads step. Raw writes always store a full word.
     ++aram_writes;
-    if ((ifx[0xD1] & 3) != 2) die("the accelerator's raw port is written with format %04X: only words are known", ifx[0xD1]);
     const uint32_t a = acc_current, mask = static_cast<uint32_t>(kAramSize - 1);
-    aram[(a * 2) & mask] = static_cast<uint8_t>(v >> 8);
-    aram[(a * 2 + 1) & mask] = static_cast<uint8_t>(v);
+    // A word always starts at an even byte, so both bytes lie within the mirror.
+    store_be16(aram + ((a * 2) & mask), v);
     if (++acc_current >= acc_end)
         die("the accelerator's raw port reached its end address %08X (at %04X): not handled", acc_end, pc);
 }

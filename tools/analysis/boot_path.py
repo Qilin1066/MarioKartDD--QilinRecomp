@@ -41,9 +41,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gcdol  # noqa: E402
 import port_data  # noqa: E402
+from analysis_output import check_output_paths, publish_outputs  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
-ENTRY = re.compile(r"\{\s*0x(8[0-9A-Fa-f]{7})u?\s*,\s*\"")
 
 
 class Shim:
@@ -57,29 +57,37 @@ def main():
     ap.add_argument("--data", required=True, help="symbols-data.txt: the vtables")
     ap.add_argument("--dol", required=True)
     ap.add_argument("--plan", default=str(ROOT / "data/GM4E01/plan.tsv"))
+    ap.add_argument("--build", choices=("GM4E01", "GM4P01"), help="native table build when the plan is outside its normal directory")
     ap.add_argument("--hardware", help="output of hardware_access.py --symbols")
     ap.add_argument("--sources", action="append", default=[])
     ap.add_argument("--stage", action="append", default=[], help="a class whose functions start a further stage")
     ap.add_argument("-o", "--output")
     args = ap.parse_args()
+    check_output_paths((args.output,),
+                       (args.cfg, args.symbols, args.data, args.dol, args.plan, args.hardware,
+                        *(path for folder in args.sources for path in pathlib.Path(folder).glob("*.cpp"))))
 
     dol = gcdol.Dol(args.dol)
     plan = gcdol.Plan(args.plan)
-    functions = gcdol.cfg_functions(json.load(open(args.cfg)))
+    with open(args.cfg, encoding="utf-8-sig") as cfg:
+        functions = gcdol.cfg_functions(json.load(cfg))
+    if not functions:
+        raise ValueError("the CFG contains no retail functions")
     index = {f[0]: n for n, f in enumerate(functions)}
-    names = {a: n for a, _, n, _, _, _ in gcdol.read_symbols(args.symbols)}
-    by_name = {}
-    for a, n in names.items():
+    names, by_name = {}, {}
+    for a, _, n, _, _, _ in gcdol.read_symbols(args.symbols):
+        names.setdefault(a, n)
         by_name.setdefault(n, a)
 
-    bound = {a: fname for a, _, fname, _ in gcdol.native_tables(args.sources)}
+    bound = {a: fname for a, _, fname, _ in gcdol.native_tables(args.sources, plan=args.plan, build=args.build)}
 
     hardware = {}
     if args.hardware:
-        for line in open(args.hardware, encoding="utf-8"):
-            m = re.match(r"^  ([0-9A-F]{8}) \S+ \[.*?\]: (.*)$", line)
-            if m:
-                hardware[int(m.group(1), 16)] = m.group(2)
+        with open(args.hardware, encoding="utf-8-sig") as listing:
+            for line in listing:
+                m = re.match(r"^  ([0-9A-F]{8}) \S+ \[.*?\]: (.*)$", line)
+                if m:
+                    hardware[int(m.group(1), 16)] = m.group(2)
 
     # edges
     shim = Shim()
@@ -87,46 +95,43 @@ def main():
     _, r2, r13 = gcdol.small_data_bases(dol)
     refs = port_data.data_references(shim, r2, r13)
     vtables = {}
-    for line in open(args.data, encoding="utf-8"):
-        p = line.split()
-        if not line.startswith("#") and len(p) >= 6 and p[2].startswith("__vt__"):
-            a, size = int(p[0], 16), int(p[1], 16)
-            vtables[a] = (p[2], [w for w in (dol.u32(a + o) for o in range(8, size - size % 4, 4)) if w in index])
-    pointers = []
-    for start, end, _ in functions:
-        high, out = {}, []
-        for a in range(start, end, 4):
-            w = dol.u32(a) or 0
-            op, rd, ra, imm = w >> 26, (w >> 21) & 31, (w >> 16) & 31, w & 0xFFFF
-            if op == 15 and ra == 0:
-                high[rd] = imm << 16
-            elif op == 14 and ra in high:
-                v = (high[ra] + imm - (0x10000 if imm & 0x8000 else 0)) & 0xFFFFFFFF
-                if v in index and v not in out:
-                    out.append(v)
-        pointers.append(out)
+    for address, size, name, _, _, _ in gcdol.read_symbols(args.data):
+        if not name.startswith("__vt__"):
+            continue
+        span = dol.span(address)
+        if span is None or size < 8 or size % 4 or size > span[1]:
+            raise ValueError(f"{args.data}: invalid bounds for vtable {name} at {address:08X}")
+        vtables[address] = [word for offset in range(8, size, 4) if (word := dol.u32(address + offset)) in index]
+    pointers = [list(dict.fromkeys(value for _, value in gcdol.built_addresses(dol, start, end) if value in index))
+                for start, end, _ in functions]
 
     ctors = []
+    last_text = max(a + size for a, size, _, text, _ in dol.sections if text)
     for a, size, _, text, _ in dol.sections:
-        if not text and a > max(s[0] for s in dol.sections if s[3]):
-            ctors = [w for w in (dol.u32(a + o) for o in range(0, size, 4)) if w in index]
+        if not text and a >= last_text:
+            for offset in range(0, size - 3, 4):
+                entry = dol.u32(a + offset)
+                if entry == 0:
+                    break
+                if entry in index:
+                    ctors.append(entry)
             break
 
     seen = {}
     out = []
 
-    def walk(roots, how):
+    def walk(roots, how, origins=None):
         """Depth-first in call order. Returns the functions visited."""
         visited = []
-        stack = [(r, None, how) for r in reversed(roots)]
+        stack = [(r, origins.get(r) if origins else None, how) for r in reversed(roots)]
         while stack:
             f, via, kind = stack.pop()
             if f in seen:
                 continue
             seen[f] = (via, kind)
             visited.append(f)
-            if plan.decide(f)[0] != "lift":
-                continue  # a replaced function's own calls are not the game's
+            if f not in index or plan.decide(f)[0] not in gcdol.LIFTED_KINDS:
+                continue  # a fully replaced function's original body cannot run
             n = index[f]
             nxt = [(c, f, kind) for c in functions[n][2]]
             nxt += [(c, f, "ptr" if kind == "direct" else kind) for c in pointers[n]]
@@ -145,13 +150,17 @@ def main():
         for f in visited:
             kind, lib = plan.decide(f)
             how = seen[f][1]
-            if kind == "replace":
+            if kind in gcdol.NATIVE_KINDS:
                 state = "" if not args.sources else (f"bound in {bound[f]}" if f in bound else "MISSING")
+                if kind == "wrap":
+                    state = ("WRAPPED " + state).rstrip()
                 rows.append(f"  {how:7s} {f:08X} {names.get(f, '?')} [{lib}] {state}\n            via {chain(f)}")
             elif kind == "drop":
                 rows.append(f"  {how:7s} {f:08X} {names.get(f, '?')} DROPPED [{lib}]\n            via {chain(f)}")
             elif f in hardware:
                 rows.append(f"  {how:7s} {f:08X} {names.get(f, '?')} touches {hardware[f]}\n            via {chain(f)}")
+            elif f not in index:
+                rows.append(f"  {how:7s} {f:08X} {names.get(f, '?')} has no CFG body\n            via {chain(f)}")
         out.append(f"== {title}: {len(visited)} functions reached, {len(rows)} to note")
         out.extend(rows)
         out.append("")
@@ -161,14 +170,17 @@ def main():
         report(title, visited)
         wave = visited
         for n in (1, 2):
-            targets = []
+            origins = {}
             for f in wave:
+                if f not in index or plan.decide(f)[0] not in gcdol.LIFTED_KINDS:
+                    continue
                 for a in sorted(refs[index[f]]):
-                    if a in vtables:
-                        targets += [t for t in vtables[a][1] if t not in seen]
-            if not targets:
+                    for target in vtables.get(a, ()):
+                        if target not in seen:
+                            origins.setdefault(target, f)
+            if not origins:
                 break
-            wave = walk(list(dict.fromkeys(targets)), "virtual")
+            wave = walk(origins, "virtual", origins)
             report(f"{title}: virtual functions of the classes built there (wave {n})", wave)
 
     out.append("# Boot path, static (tools/analysis/boot_path.py). direct = by direct calls from the stage's roots;")
@@ -180,20 +192,20 @@ def main():
                         ("3. System::run (the frame loop)", "run__6SystemFv")):
         if name not in by_name:
             raise SystemExit(f"{name} is not in the symbols")
+        if by_name[name] not in index:
+            raise SystemExit(f"{name} is not in the control-flow graph")
         stage(title, [by_name[name]])
     for n, cls in enumerate(args.stage, 4):
         tag = f"__{len(cls)}{cls}F"
-        roots = sorted(a for a, nm in names.items() if tag in nm or nm.endswith(f"__{len(cls)}{cls}"))
+        roots = sorted(a for a, nm in names.items() if a in index and (tag in nm or nm.endswith(f"__{len(cls)}{cls}")))
+        if not roots:
+            raise SystemExit(f"class {cls} has no functions in the control-flow graph")
         # on its own: these were reached above through some vtable, but this is the class's share
         seen.clear()
-        report(f"{n}. class {cls}, by direct calls and built addresses from its own functions "
-               "(listed again if listed above)", walk(roots, "direct"))
+        stage(f"{n}. class {cls}, from its own functions (listed again if listed above)", roots)
     text = "\n".join(out) + "\n"
     if args.output:
-        tmp = args.output + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-        os.replace(tmp, args.output)
+        publish_outputs([(pathlib.Path(args.output), text)])
         print("\n".join(line for line in out if line.startswith("==")))
     else:
         sys.stdout.write(text)
@@ -201,4 +213,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f"boot_path: {error}")

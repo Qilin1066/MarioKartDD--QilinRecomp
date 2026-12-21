@@ -1,33 +1,161 @@
 #!/usr/bin/env python3
 """Package the cross-built Android runtime; no game data or generated code."""
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 import tempfile
 import zipfile
 
 
+# Each ABI: zig 0.17.1's executable for that CPU's Linux (unmodified), clang's names for it.
+# x86_64 is the emulator's: CI's self-test APK, which runs without ARM translation.
+ABIS = {
+    "arm64-v8a": {"zig": "e7eef14c4b674845fa65bbd6ad0dbf82037f6cb4364db7973ed23579a5fc26c0",
+                  "triple": "aarch64-linux-android", "clang_arch": "aarch64", "machine": 183},
+    "x86_64": {"zig": "58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b",
+               "triple": "x86_64-linux-android", "clang_arch": "x86_64", "machine": 62},
+}
+
+
+def build_settings(build):
+    settings = {}
+    cache = build / "CMakeCache.txt"
+    if cache.is_file():
+        for line in cache.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                settings[key.partition(":")[0]] = value
+    return settings
+
+
+def sdl_source(build, settings):
+    if override := settings.get("FETCHCONTENT_SOURCE_DIR_SDL3"):
+        return Path(override)
+    deps = settings.get("FETCHCONTENT_BASE_DIR") or build / "_deps"
+    return Path(deps) / "sdl3-src"
+
+
+def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
+    spec = ABIS[abi]
+    with compiler.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != spec["zig"]:
+            raise ValueError(f"Use the unmodified Zig 0.17.1 Linux executable for {abi}.")
+    properties = dict(line.split("=", 1) for line in (ndk / "source.properties").read_text().splitlines()
+                      if "=" in line)
+    properties = {key.strip(): value.strip() for key, value in properties.items()}
+    if properties.get("Pkg.Revision") != "29.0.14206865":
+        raise ValueError("The device builder requires the Android NDK r29 used for the game runtime.")
+    toolchains = sorted(path for path in (ndk / "toolchains/llvm/prebuilt").glob("*")
+                        if (path / "sysroot/usr/include/stdio.h").is_file())
+    if len(toolchains) != 1:
+        raise ValueError(f"Expected one complete Android NDK toolchain under {ndk / 'toolchains/llvm/prebuilt'}.")
+    prebuilt = toolchains[0]
+    sysroot = prebuilt / "sysroot"
+    clang = prebuilt / "lib/clang/21"
+    triple = spec["triple"]
+    lib = sysroot / "usr/lib" / triple
+    # The compiler's own headers (its intrinsics), from zig's release beside the executable:
+    # the NDK's are its clang 21's, and zig's clang 22 doesn't have some builtins they use.
+    headers = compiler.parent / "lib/include"
+    if not (headers / "arm_neon.h").is_file():
+        raise ValueError(f"Zig's lib/include folder is missing beside {compiler}: use its whole release.")
+    tools = (("qilin", "lift"), ("qilin-disc", "disc"), ("qilin-dsp", "dsp"))
+    for tool, _ in tools:
+        path = build / tool
+        with path.open("rb") as source:
+            header = source.read(64)
+        # ELF64 little-endian, executable or position-independent, for this ABI.
+        kind = int.from_bytes(header[16:18], "little")
+        machine = int.from_bytes(header[18:20], "little")
+        if len(header) != 64 or header[:6] != b"\x7fELF\x02\x01" or kind not in (2, 3) or machine != spec["machine"]:
+            raise ValueError(f"{path} is not an ELF executable for {abi}.")
+    builder = kit / "device-builder"
+    native = builder / "jniLibs" / abi
+    native.mkdir(parents=True)
+    shutil.copy2(compiler, native / "libqilin_clang.so")
+    for source, bundled in tools:
+        shutil.copy2(build / source, native / f"libqilin_{bundled}.so")
+    assets = builder / "assets"
+    assets.mkdir()
+    shutil.copytree(kit / "LICENSES", assets / "licenses")
+    shutil.copy2(kit / "LICENSE.txt", assets / "licenses/Project.txt")
+    shutil.copy2(compiler.with_name("LICENSE"), assets / "licenses/Zig.txt")
+    shutil.copy2(ndk / "NOTICE.toolchain", assets / "licenses/NDK.txt")
+    with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for source, prefix in ((kit / "include", "include"),
+                               (headers, "clang/include"),
+                               (sysroot / "usr/include", "sysroot/usr/include")):
+            for path in sorted(source.rglob("*")):
+                if path.is_file():
+                    archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
+        archive.write(kit / "plan.tsv", "plan.tsv")
+        for plan in sorted((kit / "plans").glob("*/plan.tsv")):
+            archive.write(plan, "plans/" + plan.parent.name + "/plan.tsv")
+        # The self-test's stand-in for the sound recompiler's output (DeviceBuild.selfTest):
+        # its program has no microcode.
+        root = Path(__file__).resolve().parents[2]
+        archive.write(root / "mkdd/src/dsp_no_ucode.cpp", "selftest/dsp_no_ucode.cpp")
+        archive.write(kit / "lib/libmkdd_android_kit.a", "runtime.a")
+        archive.write(clang / f"lib/linux/libclang_rt.builtins-{spec['clang_arch']}-android.a", "builtins.a")
+        prefix = f"sysroot/usr/lib/{triple}"
+        archive.write(clang / f"lib/linux/{spec['clang_arch']}/libunwind.a", f"{prefix}/libunwind.a")
+        for name in ("libc++_static.a", "libc++abi.a"):
+            archive.write(lib / name, f"{prefix}/{name}")
+        for name in ("crtbegin_so.o", "crtend_so.o", "libandroid.so", "liblog.so",
+                     "libOpenSLES.so", "libdl.so", "libm.so", "libc.so"):
+            archive.write(lib / "33" / name, f"{prefix}/33/{name}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("build", type=Path)
-    p.add_argument("--sdl", type=Path, required=True)
+    p.add_argument("--sdl", type=Path, help="SDL3 checkout (default: from the Android build's CMake cache)")
     p.add_argument("--licenses", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--device-zig", type=Path, help="stage the on-device builder with this Zig executable")
+    p.add_argument("--ndk", type=Path, help="NDK r29 used to build the Android runtime")
+    p.add_argument("--abi", choices=sorted(ABIS), default="arm64-v8a",
+                   help="the on-device builder's CPU (x86_64: CI's emulator self-test only)")
     a = p.parse_args()
+    if (a.device_zig is None) != (a.ndk is None):
+        p.error("--device-zig and --ndk must be supplied together")
+    if a.abi != "arm64-v8a" and a.device_zig is None:
+        p.error("--abi x86_64 is only supported with the on-device builder")
+    settings = build_settings(a.build)
+    for key in ("ANDROID_ABI", "CMAKE_ANDROID_ARCH_ABI"):
+        cached_abi = settings.get(key)
+        if cached_abi and cached_abi != a.abi:
+            p.error(f"The runtime build targets {cached_abi} ({key}), but the package requests {a.abi}.")
+    runtime_archive = a.build / "android-kit/lib/libmkdd_android_kit.a"
+    if not runtime_archive.is_file() or not runtime_archive.stat().st_size:
+        p.error(f"The Android runtime archive is missing or empty: {runtime_archive}")
+    sdl_project = (a.sdl or sdl_source(a.build, settings)) / "android-project"
+    for required in ("app/src/main/java/org/libsdl/app/SDLActivity.java", "gradlew", "gradlew.bat",
+                     "gradle/wrapper/gradle-wrapper.jar"):
+        if not (sdl_project / required).is_file():
+            p.error(f"SDL3's Android project is missing {sdl_project / required}")
     root = Path(__file__).resolve().parents[2]
     import re
     version = re.search(r"project\(MarioKartDDQilinRecomp VERSION ([0-9.]+)", (root / "CMakeLists.txt").read_text())[1]
+    architecture = "arm64" if a.abi == "arm64-v8a" else a.abi
     with tempfile.TemporaryDirectory() as temporary:
-        kit = Path(temporary) / f"MarioKartDD--QilinRecomp-{version}-android-arm64"
-        shutil.copytree(root / "tools/player-kit/android", kit, ignore=shutil.ignore_patterns("__pycache__"))
+        kit = Path(temporary) / f"MarioKartDD--QilinRecomp-{version}-android-{architecture}"
+        shutil.copytree(root / "tools/player-kit/android", kit, ignore=shutil.ignore_patterns(
+            "__pycache__", ".gradle", ".cxx", ".externalNativeBuild", "build", "generated",
+            "local.properties", "*.apk", "*.aab", "*.keystore", "*.jks"))
         (kit / "lib").mkdir()
-        shutil.copy2(a.build / "android-kit/lib/libmkdd_android_kit.a", kit / "lib")
+        shutil.copy2(runtime_archive, kit / "lib")
         shutil.copytree(root / "runtime/include", kit / "include")
         shutil.copy2(root / "mkdd/src/dsp_core.hpp", kit / "include")
         shutil.copy2(root / "data/GM4E01/plan.tsv", kit)
-        shutil.copytree(a.sdl / "android-project/app/src/main/java/org", kit / "app/src/main/java/org")
+        # Each build's plan, for qilin lift --plans (GM4E01's; GM4P01's, the European release's, unchecked).
+        for plan in sorted(root.glob("data/*/plan.tsv")):
+            (kit / "plans" / plan.parent.name).mkdir(parents=True)
+            shutil.copy2(plan, kit / "plans" / plan.parent.name / "plan.tsv")
+        shutil.copytree(sdl_project / "app/src/main/java/org", kit / "app/src/main/java/org")
         for name in ("gradlew", "gradlew.bat", "gradle"):
-            src, dst = a.sdl / "android-project" / name, kit / name
+            src, dst = sdl_project / name, kit / name
             shutil.copytree(src, dst) if src.is_dir() else shutil.copy2(src, dst)
         properties = kit / "gradle/wrapper/gradle-wrapper.properties"
         properties.write_text("distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\n"
@@ -37,11 +165,19 @@ def main():
         shutil.copytree(a.licenses, kit / "LICENSES")
         shutil.copy2(root / "LICENSE", kit / "LICENSE.txt")
         (kit / "VERSION").write_text(version + "\n")
+        if a.device_zig:
+            try:
+                package_device_builder(kit, a.build, a.device_zig, a.ndk, a.abi)
+            except (OSError, ValueError) as error:
+                p.error(str(error))
         a.output.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(a.output, "w", compression=zipfile.ZIP_DEFLATED) as z:
-            for path in sorted(kit.rglob("*")):
-                if path.is_file():
-                    z.write(path, path.relative_to(kit.parent))
+        with tempfile.TemporaryDirectory(prefix=".qilin-package-", dir=a.output.parent) as archive_dir:
+            archive = Path(archive_dir) / "package.zip"
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                for path in sorted(kit.rglob("*")):
+                    if path.is_file():
+                        z.write(path, path.relative_to(kit.parent))
+            archive.replace(a.output)
     print(a.output)
 
 

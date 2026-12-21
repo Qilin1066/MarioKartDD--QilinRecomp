@@ -8,16 +8,20 @@
 #pragma once
 
 #include <algorithm>
+#include <span>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <vector>
 
 namespace qilin::host {
 
 class FrameTimes {
 public:
-    static constexpr size_t kWindow = 1200;  // 20 s at 60 fps
+    static constexpr double kHistoryMs = 20'000.0;
+    static constexpr size_t kWindow = 20'000;  // 20 s at 1000 fps; caps unlimited rendering
 
     struct Summary {
         size_t frames = 0;      // in the window
@@ -29,31 +33,60 @@ public:
     };
 
     void add(double ms) {
-        ring_[next_] = static_cast<float>(ms);
-        next_ = (next_ + 1) % kWindow;
-        if (count_ < kWindow) ++count_;
+        if (!std::isfinite(ms) || ms <= 0 || ms > std::numeric_limits<float>::max()) return;
+        const auto sample = static_cast<float>(ms);
+        if (sample == 0) return;  // a positive double can still underflow the stored float
+        if (count_ == kWindow) discard_oldest();
+        ring_[next_] = sample;
+        if (++next_ == kWindow) next_ = 0;
+        ++count_;
+        elapsed_ms_ += contribution(sample);
+        // Keep an interval that ends inside the window, including a long
+        // stall that starts before it. Its full length matters to the lows.
+        while (count_ > 1 && elapsed_ms_ - contribution(ring_[oldest()]) >= kHistoryMs)
+            discard_oldest();
+        summary_current_ = false;
     }
-    void clear() { count_ = next_ = 0; }
+
+    void clear() {
+        count_ = next_ = 0;
+        elapsed_ms_ = 0;
+        summary_current_ = false;
+    }
     size_t size() const { return count_; }
 
-    // The most recent n frame times, oldest first (for a graph).
+    // Fill caller-owned storage with the most recent frame times, oldest first.
+    std::span<const float> recent(std::span<float> out) const {
+        const size_t n = std::min(out.size(), count_);
+        if (!n) return out.first(0);
+        const size_t first = previous(n);
+        const size_t tail = std::min(n, kWindow - first);
+        std::copy_n(ring_.data() + first, tail, out.data());
+        if (tail != n) std::copy_n(ring_.data(), n - tail, out.data() + tail);
+        return out.first(n);
+    }
+
     std::vector<float> recent(size_t n) const {
-        n = std::min(n, count_);
-        std::vector<float> out(n);
-        for (size_t i = 0; i < n; ++i) out[i] = ring_[(next_ + kWindow - n + i) % kWindow];
+        std::vector<float> out(std::min(n, count_));
+        recent(std::span<float>(out));
         return out;
     }
 
     Summary summary() const {
+        if (count_ == 0) return {};
+        if (summary_current_) return cached_summary_;
         Summary s;
         s.frames = count_;
-        if (count_ == 0) return s;
-        std::vector<float> t(ring_.begin(), ring_.begin() + count_);
+        auto& t = scratch_;
+        if (t.size() < count_) t.resize(count_);
+        recent(std::span<float>(t).first(count_));
+        const auto end = t.begin() + count_;
         double sum = 0;
-        for (float v : t) sum += v;
+        for (auto it = t.begin(); it != end; ++it) sum += *it;
         s.average_ms = sum / double(count_);
         s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
-        std::sort(t.begin(), t.end(), std::greater<float>());
+        const size_t slowest = std::max<size_t>(1, count_ / 100);
+        std::partial_sort(t.begin(), t.begin() + slowest, end, std::greater<float>());
         s.worst_ms = t[0];
         const auto low = [&](size_t per_thousand) {
             const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);
@@ -64,12 +97,29 @@ public:
         };
         s.low1_fps = low(10);
         s.low01_fps = low(1);
+        cached_summary_ = s;
+        summary_current_ = true;
         return s;
     }
 
 private:
+    // Anything longer than the entire window contributes the same cutoff.
+    // Bounding the bookkeeping also avoids losing short intervals in sums
+    // that contain an extremely large recorded stall.
+    static double contribution(float sample) { return std::min(double(sample), kHistoryMs); }
+    size_t previous(size_t n) const { return n <= next_ ? next_ - n : kWindow - (n - next_); }
+    size_t oldest() const { return previous(count_); }
+    void discard_oldest() {
+        elapsed_ms_ -= contribution(ring_[oldest()]);
+        --count_;
+    }
+
     std::array<float, kWindow> ring_{};
     size_t next_ = 0, count_ = 0;
+    double elapsed_ms_ = 0;
+    mutable std::vector<float> scratch_;
+    mutable Summary cached_summary_;
+    mutable bool summary_current_ = false;
 };
 
 }  // namespace qilin::host

@@ -1,6 +1,7 @@
 // A player's pad, as the host layer reports it (display.hpp).
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 namespace qilin::host {
@@ -11,7 +12,7 @@ namespace qilin::host {
 // can bind them like any other. The keyboard is read key by key (key_down).
 enum PadButton : uint32_t {
     kPadUp = 1u << 0, kPadDown = 1u << 1, kPadLeft = 1u << 2, kPadRight = 1u << 3,  // the D-pad
-    kPadA = 1u << 4, kPadB = 1u << 5, kPadX = 1u << 6, kPadY = 1u << 7,  // by position: south, east, west, north
+    kPadA = 1u << 4, kPadB = 1u << 5, kPadX = 1u << 6, kPadY = 1u << 7,  // by position: south, east, west, north (face_buttons)
     kPadStart = 1u << 8, kPadBack = 1u << 9, kPadGuide = 1u << 10,
     kPadClick = 1u << 11,  // the mouse's left button
     kPadLB = 1u << 12, kPadRB = 1u << 13,  // the shoulder buttons
@@ -20,6 +21,39 @@ enum PadButton : uint32_t {
     kPadLSUp = 1u << 18, kPadLSDown = 1u << 19, kPadLSLeft = 1u << 20, kPadLSRight = 1u << 21,  // the left stick
     kPadRSUp = 1u << 22, kPadRSDown = 1u << 23, kPadRSLeft = 1u << 24, kPadRSRight = 1u << 25,  // the right stick
 };
+
+// The letter printed on a face button, as SDL reports it (SDL_GetGamepadButtonLabel); SDL's
+// gamepad buttons themselves are by position (south, east, west, north).
+enum class FaceLabel : uint8_t { unknown, a, b, x, y, other };
+
+// The bits a pad's four face buttons give, south, east, west, north, from their letters. The
+// names A B X Y are an Xbox pad's, by position, and the GameCube controller's buttons sit at those
+// places by default (settings.cpp default_controls: its A south, B west, X east, Y north). An
+// Xbox-lettered pad, a PlayStation pad (shapes) or one SDL can't say goes by position. A pad with
+// the four letters in another order (a Switch Pro controller or Joy-Cons, B A Y X; a GameCube-style
+// pad, A X B Y) goes by its letters, read as the GameCube controller's: its A is the GameCube's A
+// (kPadA), its B the GameCube's B (kPadX), its X the GameCube's X (kPadB), its Y the Y (kPadY), so
+// the button marked A plays A. A GameCube-style pad comes out by position, as before.
+inline std::array<uint32_t, 4> face_buttons(const std::array<FaceLabel, 4>& labels) {
+    constexpr std::array<uint32_t, 4> by_position{kPadA, kPadB, kPadX, kPadY};
+    constexpr std::array<FaceLabel, 4> xbox{FaceLabel::a, FaceLabel::b, FaceLabel::x, FaceLabel::y};
+    if (labels == xbox) return by_position;
+    std::array<uint32_t, 4> out{};
+    uint32_t seen = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        switch (labels[i]) {
+        case FaceLabel::a: out[i] = kPadA; break;
+        case FaceLabel::b: out[i] = kPadX; break;
+        case FaceLabel::x: out[i] = kPadB; break;
+        case FaceLabel::y: out[i] = kPadY; break;
+        case FaceLabel::unknown:
+        case FaceLabel::other: return by_position;
+        }
+        if (seen & out[i]) return by_position;  // a letter twice: not a layout to trust
+        seen |= out[i];
+    }
+    return out;
+}
 
 // One controller, as of the last poll: the buttons above, and the analogue
 // inputs as the device gives them (no dead zone): sticks -1 to 1 (y up),

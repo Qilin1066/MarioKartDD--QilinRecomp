@@ -104,6 +104,20 @@ std::string listing(const Case& t) {
     return s;
 }
 
+// The window's random bytes, eight a step of a SplitMix64 seeded from the trial's generator: as
+// random as a draw a byte, at a fraction of the cost (a mt19937 draw for each of 64 KiB a trial
+// was most of the test's run).
+static_assert(kWinSize % 8 == 0);
+void fill_random(std::vector<uint8_t>& bytes, uint64_t seed) {
+    for (size_t i = 0; i < bytes.size(); i += 8) {
+        uint64_t z = (seed += 0x9E3779B97F4A7C15ull);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        std::memcpy(&bytes[i], &z, 8);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -201,7 +215,8 @@ int main() {
             }
             c.reserve = rng() % 2;
             c.reserved = kWin + (rng() % 0x400) * 4;
-            for (uint8_t& b : init) b = static_cast<uint8_t>(rng());
+            const uint64_t seed = uint64_t{rng()} << 32;  // (two statements: the same draws, in order, with every compiler)
+            fill_random(init, seed | rng());
 
             ref::State s;
             std::memcpy(s.gpr, c.r, sizeof s.gpr);

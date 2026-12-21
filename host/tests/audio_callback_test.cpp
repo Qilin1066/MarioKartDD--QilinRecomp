@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -25,10 +26,64 @@ void play(qilin::host::AudioOut& out, const std::atomic<bool>& stop, int gap_at 
         if (const uint64_t now = SDL_GetTicksNS(); next > now) SDL_DelayPrecise(next - now);
     }
 }
+// The stats from now on, added up: over at least `least_ms`, then until the device has called back,
+// at most 5 s more. (A fixed wait failed under load: the device's thread can get no time for 100 ms
+// and more, so the callbacks read 0. Nothing is pushed here: the pushes are counted, and pushing
+// with no callback for a second would take the device for lost.)
+qilin::host::AudioOut::Stats stats_after(qilin::host::AudioOut& out, unsigned least_ms) {
+    qilin::host::AudioOut::Stats total{};
+    double queued_ms = 0;
+    const uint64_t start = SDL_GetTicksNS(), least = uint64_t(least_ms) * 1'000'000, most = least + 5'000'000'000;
+    for (uint64_t waited = 0; waited < least || (total.callbacks == 0 && waited < most); waited = SDL_GetTicksNS() - start) {
+        SDL_Delay(10);
+        const auto s = out.take_stats();
+        queued_ms += s.average_ms * s.pushes;
+        total.max_ms = s.max_ms > total.max_ms ? s.max_ms : total.max_ms;
+        total.ratio = s.ratio;
+        total.dropped_ms += s.dropped_ms;
+        total.pushes += s.pushes, total.empty += s.empty, total.dropped += s.dropped, total.callbacks += s.callbacks;
+    }
+    total.average_ms = total.pushes ? queued_ms / total.pushes : 0;
+    return total;
+}
+// Multiple samples in one reporting interval must describe the same pushes.
+bool consistent_audio_stats() {
+    constexpr unsigned pushes = 8000;
+    qilin::host::AudioOut out;
+    std::vector<int16_t> samples(2048 * 2, 0);
+    std::atomic<bool> done{false};
+    std::thread producer([&] {
+        for (unsigned i = 0; i < pushes; ++i) out.push(samples.data(), 2048, 32000);
+        done.store(true, std::memory_order_release);
+    });
+    bool consistent = true;
+    unsigned total = 0;
+    const auto collect = [&] {
+        const auto stats = out.take_stats();
+        consistent &= stats.average_ms <= stats.max_ms + 1e-9 &&
+                      (stats.pushes > 0 || stats.max_ms == 0.0) &&
+                      (stats.dropped > 0 || stats.dropped_ms == 0.0);
+        total += stats.pushes;
+    };
+    while (!done.load(std::memory_order_acquire)) {
+        collect();
+        std::this_thread::yield();
+    }
+    producer.join();
+    collect();
+    if (consistent && total == pushes) return true;
+    std::printf("FAIL inconsistent audio queue snapshots (%u/%u pushes)\n", total, pushes);
+    return false;
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using qilin::host::AudioOut;
+    if (argc == 2 && std::string_view(argv[1]) == "--stats-only") {
+        if (!consistent_audio_stats()) return 1;
+        std::puts("concurrent audio queue snapshots: passed");
+        return 0;
+    }
     for (int cycle = 0; cycle < 3; ++cycle) {
         AudioOut::Options options;
         if (cycle == 2) options.output = qilin::host::SoundOutput::surround;
@@ -46,8 +101,7 @@ int main() {
         for (unsigned i = 0; i < 200; ++i) { out.set_volume(i % 101, i % 3 == 0); SDL_Delay(1); }
         producer.join(); second.join();
         out.push(samples.data(), 8192, 32000);
-        SDL_Delay(60);
-        const auto stats = out.take_stats();
+        const auto stats = stats_after(out, 60);
         if (stats.callbacks == 0 || stats.dropped == 0 || stats.pushes != 401 || stats.ratio < .995 || stats.ratio > 1.005) {
             std::printf("FAIL callbacks=%u drops=%u pushes=%u ratio=%f\n", stats.callbacks, stats.dropped, stats.pushes, stats.ratio);
             return 1;
@@ -79,15 +133,46 @@ int main() {
             return 1;
         }
         out.take_stats();
-        SDL_Delay(300);
-        const auto stats = out.take_stats();
+        const auto stats = stats_after(out, 300);
         stop.store(true);
         producer.join();
         if (stats.callbacks == 0 || stats.pushes == 0) {
             std::printf("FAIL the new device doesn't play: callbacks=%u pushes=%u\n", stats.callbacks, stats.pushes);
             return 1;
         }
-        std::printf("a lost device: %s; then %u callbacks in 300 ms\n", note.c_str(), stats.callbacks);
+        std::printf("a lost device: %s; then %u callbacks in 300 ms or more\n", note.c_str(), stats.callbacks);
+    }
+    // A device by name that stays listed and opens but never asks for sound: each time it is taken
+    // back it goes quiet again, so it is taken back further apart (2, 4, 8 s... on the default), not every 2-3 s.
+    {
+        const auto devices = AudioOut::playback_devices();
+        if (devices.empty()) {
+            std::puts("FAIL no playback device listed");
+            return 1;
+        }
+        AudioOut::Options options;
+        options.device = devices.front();
+        AudioOut out(options);
+        if (!out.on_named_device_for_test()) {
+            std::printf("FAIL the device by name didn't open (%s)\n", out.device_name().c_str());
+            return 1;
+        }
+        std::vector<int16_t> silence(160 * 2, 0);
+        int returns = 0;
+        bool was_named = true;
+        const uint64_t until = SDL_GetTicksNS() + 8'000'000'000;
+        while (SDL_GetTicksNS() < until) {
+            const bool named = out.on_named_device_for_test();
+            if (named) out.stop_device_for_test();  // (again on each reopen: a device that stays quiet)
+            returns += named && !was_named;
+            was_named = named;
+            out.push(silence.data(), 160, 32000), (void)out.keep_playing(), SDL_Delay(5);
+        }
+        if (returns > 1) {  // (every 2-3 s before: quiet 1 s, then 1 s on the default)
+            std::printf("FAIL a quiet listed device was taken back %d times in 8 s\n", returns);
+            return 1;
+        }
+        std::printf("a quiet listed device: taken back %d time(s) in 8 s\n", returns);
     }
     {
         // No sound output at start (here no sound system at all: a driver SDL doesn't have) doesn't
@@ -109,8 +194,14 @@ int main() {
             return 1;
         }
         out.take_stats();
-        for (int i = 0; i < 60; ++i) out.push(samples.data(), 160, 32000), SDL_Delay(5);
-        const auto stats = out.take_stats();
+        // 300 ms of the game's pushes, then on until the device has called back (at most 5 s more: under
+        // load the device's thread can get no time for 100 ms and more).
+        qilin::host::AudioOut::Stats stats{};
+        for (int i = 0; i < 1060 && (i < 60 || stats.callbacks == 0); ++i) {
+            out.push(samples.data(), 160, 32000), SDL_Delay(5);
+            const auto s = out.take_stats();
+            stats.callbacks += s.callbacks, stats.pushes += s.pushes;
+        }
         if (stats.callbacks == 0 || stats.pushes == 0) {
             std::printf("FAIL the device found later doesn't play: callbacks=%u pushes=%u\n", stats.callbacks, stats.pushes);
             return 1;

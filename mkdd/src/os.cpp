@@ -15,6 +15,7 @@
 #include "audio.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -34,6 +35,7 @@
 #include "guest_clock.hpp"
 #include "priority.hpp"
 #include "qilin/rt/report.hpp"
+#include "threads.hpp"
 
 namespace mkdd {
 namespace rt = qilin::rt;
@@ -53,16 +55,29 @@ void returns_zero(Cpu& c) { c.r[3] = 0; }
 void returns_one(Cpu& c) { c.r[3] = 1; }
 
 // ---- SRAM (OSRtc.c): the console's settings, kept where the SDK keeps its
-// copy (build::kSramControl), so a lock hands out the pointer it always did.
+// copy (the build's Scb), so a lock hands out the pointer it always did.
 // The copy is filled from the port's settings instead of the clock chip's SRAM
 // over EXI. Layout (the code at 800EA764 and the accessors after it): checksum
-// +0, its inverse +2, counter bias +0xC, language +0x12, flags +0x13 (bits 0-1
-// video mode, bit 2 stereo, bit 7 progressive), then the extended part at
-// +0x14 (wireless pad IDs +0x30, Game Boy Player mode +0x3C).
+// +0, its inverse +2, counter bias +0xC, NTD +0x11 (bit 6 EuRGB60), language +0x12, flags
+// +0x13 (video mode, stereo and progressive). The extended part at +0x14 includes wireless
+// pad IDs at +0x30 and Game Boy Player mode at +0x3C.
 unsigned g_language = 0;
-bool g_stereo = true, g_progressive = false;
-constexpr uint32_t kSram = build::kSramControl, kSramFlags = kSram + 0x13;
-constexpr uint32_t kSramEnabled = kSram + 0x44, kSramLocked = kSram + 0x48, kSramSync = kSram + 0x4C;
+bool g_stereo = true, g_progressive = false, g_eurgb60 = false;
+// Scb's place in the running build (OSRtc.c's static: 64 bytes of SRAM, then
+// offset +0x40, enabled +0x44, locked +0x48, sync +0x4C).
+uint32_t g_sram = 0;
+uint8_t g_sram_committed_flags = 0, g_sram_committed_ntd = 0;
+uint32_t sram_at(uint32_t offset) {
+    if (!g_sram) g_sram = build::at("Scb");
+    return g_sram + offset;
+}
+#define kSram sram_at(0)
+#define kSramNtd sram_at(0x11)
+#define kSramFlags sram_at(0x13)
+#define kSramGbs sram_at(0x3C)
+#define kSramEnabled sram_at(0x44)
+#define kSramLocked sram_at(0x48)
+#define kSramSync sram_at(0x4C)
 
 void sram_checksum() {  // over the four 16-bit words from +0xC, as UnlockSram does
     uint16_t sum = 0, inverse = 0;
@@ -75,11 +90,39 @@ void sram_checksum() {  // over the four 16-bit words from +0xC, as UnlockSram d
 }
 void init_sram() {  // __OSInitSram
     std::memset(rt::guest_ptr(kSram), 0, 0x50);
+    const bool pal = build::current().video == qilin::Video::Pal;
+    g_sram_committed_flags = static_cast<uint8_t>((pal ? 1 : 0) | (g_stereo ? 0x04 : 0) | (g_progressive ? 0x80 : 0));
+    g_sram_committed_ntd = g_eurgb60 ? 0x40 : 0;
+    rt::poke8(kSramNtd, g_sram_committed_ntd);
     rt::poke8(kSram + 0x12, static_cast<uint8_t>(g_language));
-    rt::poke8(kSramFlags, static_cast<uint8_t>((g_stereo ? 0x04 : 0) | (g_progressive ? 0x80 : 0)));
+    rt::poke8(kSramFlags, g_sram_committed_flags);
     sram_checksum();
     rt::poke32(kSram + 0x40, 64);  // offset: nothing waits to be written
     rt::poke32(kSramSync, 1);
+}
+uint16_t normalize_gbs_mode(uint16_t mode) {
+    return (mode & 0x7C00) == 0x5000 || (mode & 0xC0) == 0xC0 ? 0 : mode;
+}
+void commit_sram(uint32_t part) {
+    if (part == 0) {
+        uint8_t flags = *rt::guest_ptr(kSramFlags);
+        if ((flags & 3) == 3) {
+            flags &= 0xFCu;
+            rt::poke8(kSramFlags, flags);
+        }
+        sram_checksum();
+        const uint8_t ntd = *rt::guest_ptr(kSramNtd);
+        const uint8_t changed = flags ^ g_sram_committed_flags;
+        const bool pal = build::current().video == qilin::Video::Pal;
+        if (changed & 0x04) g_game_set_stereo.store((flags >> 2) & 1, std::memory_order_relaxed);
+        if (!pal && (changed & 0x80)) g_game_set_progressive.store(flags >> 7, std::memory_order_relaxed);
+        if (pal && ((ntd ^ g_sram_committed_ntd) & 0x40)) g_game_set_eurgb60.store((ntd >> 6) & 1, std::memory_order_relaxed);
+        g_sram_committed_flags = flags;
+        g_sram_committed_ntd = ntd;
+    }
+    const uint16_t mode = rt::peek16(kSramGbs);
+    const uint16_t normalized = normalize_gbs_mode(mode);
+    if (mode != normalized) rt::poke16(kSramGbs, normalized);
 }
 void lock_sram(Cpu& c, uint32_t part) {  // -> the SRAM, or NULL while it's locked; interrupts stay off until the unlock
     if (rt::peek32(kSramLocked)) {
@@ -92,13 +135,7 @@ void lock_sram(Cpu& c, uint32_t part) {  // -> the SRAM, or NULL while it's lock
     c.r[3] = kSram + part;
 }
 void unlock_sram(Cpu& c, bool commit, uint32_t part) {  // -> written (always: there's no chip to wait for)
-    if (commit) {
-        if (part == 0) {
-            const uint8_t flags = *rt::guest_ptr(kSramFlags);
-            if ((flags & 3) > 2) rt::poke8(kSramFlags, flags & 0xFCu);
-            sram_checksum();
-        }
-    }
+    if (commit) commit_sram(part);
     rt::poke32(kSramLocked, 0);
     set_interrupts_enabled(rt::peek32(kSramEnabled) != 0);
     deliver_interrupts(c);
@@ -110,26 +147,23 @@ void __OSUnlockSram(Cpu& c) { unlock_sram(c, c.r[3] != 0, 0); }
 void __OSUnlockSramEx(Cpu& c) { unlock_sram(c, c.r[3] != 0, 0x14); }
 void __OSSyncSram(Cpu& c) { c.r[3] = 1; }
 uint8_t sram_flags() { return *rt::guest_ptr(kSramFlags); }
-void set_sram_flag(uint8_t bit, bool on) {
-    const uint8_t flags = static_cast<uint8_t>((sram_flags() & ~bit) | (on ? bit : 0));
-    if (flags == sram_flags()) return;
-    rt::poke8(kSramFlags, flags);
-    sram_checksum();
+void set_sram_flag(uint32_t address, uint8_t bit, bool on) {
+    const uint8_t before = *rt::guest_ptr(address);
+    const uint8_t after = static_cast<uint8_t>((before & ~bit) | (on ? bit : 0));
+    if (after == before) return;
+    rt::poke8(address, after);
+    commit_sram(0);
 }
 void OSGetSoundMode(Cpu& c) { c.r[3] = (sram_flags() & 0x04) ? 1 : 0; }  // 0 mono, 1 stereo
-void OSSetSoundMode(Cpu& c) {
-    set_sram_flag(0x04, c.r[3] & 1);
-    g_game_set_stereo.store(c.r[3] & 1, std::memory_order_relaxed);
-}
-void OSGetProgressiveMode(Cpu& c) { c.r[3] = sram_flags() >> 7; }
-void OSSetProgressiveMode(Cpu& c) {
-    set_sram_flag(0x80, c.r[3] & 1);
-    g_game_set_progressive.store(c.r[3] & 1, std::memory_order_relaxed);
-}
+void OSSetSoundMode(Cpu& c) { set_sram_flag(kSramFlags, 0x04, c.r[3] & 1); }
+void OSGetProgressiveMode(Cpu& c) { c.r[3] = sram_flags() >> 7; }  // (NTSC's SDK)
+void OSSetProgressiveMode(Cpu& c) { set_sram_flag(kSramFlags, 0x80, c.r[3] & 1); }
+void OSGetEuRgb60Mode(Cpu& c) { c.r[3] = sram_eurgb60(); }
+void OSSetEuRgb60Mode(Cpu& c) { set_sram_flag(kSramNtd, 0x40, c.r[3] & 1); }
 void OSGetWirelessID(Cpu& c) { c.r[3] = rt::peek16(kSram + 0x30 + 2 * (c.r[3] & 3)); }  // (channel)
 void OSSetWirelessID(Cpu& c) { rt::poke16(kSram + 0x30 + 2 * (c.r[3] & 3), static_cast<uint16_t>(c.r[4])); }
-void OSGetGbsMode(Cpu& c) { c.r[3] = rt::peek16(kSram + 0x3C); }
-void OSSetGbsMode(Cpu& c) { rt::poke16(kSram + 0x3C, static_cast<uint16_t>(c.r[3])); }
+void OSGetGbsMode(Cpu& c) { c.r[3] = rt::peek16(kSramGbs); }
+void OSSetGbsMode(Cpu& c) { rt::poke16(kSramGbs, normalize_gbs_mode(static_cast<uint16_t>(c.r[3]))); }
 
 // ---- start-up
 void DBInit(Cpu&) {}  // no debugger
@@ -137,9 +171,12 @@ void DBInit(Cpu&) {}  // no debugger
 bool g_enabled = false;         // interrupts: one flag, as MSR[EE] is (os.hpp)
 uint32_t g_mask = 0xFFFFFFFFu;  // the OS's interrupt mask (the two words in low memory, ORed): all masked until OSInit
 void set_mask(uint32_t user) {
+    constexpr uint32_t ai_mask = 0x80000000u >> 8;
+    const uint32_t before = g_mask;
     rt::poke32(kUserMask, user);
     g_mask = user | rt::peek32(kOsMask);
     dsp_interrupt_enables(g_mask);
+    if ((before ^ g_mask) & ai_mask) ai_interrupt_enable(!(g_mask & ai_mask));
 }
 
 // OSInit (800E5B8C), in its order, less what only the hardware needs: the
@@ -148,39 +185,39 @@ void OSInit(Cpu& c) {  // once: the game calls it again
     static bool done = false;
     if (done) return;
     done = true;
-    namespace b = build;
+    const uint32_t start_time = build::at("__OSStartTime"), arena_lo = build::at("__OSArenaLo"), arena_hi = build::at("__OSArenaHi");
     const uint64_t start = time_base();  // __OSStartTime (system time: the offset is 0)
-    rt::poke32(b::kStartTime, static_cast<uint32_t>(start >> 32));
-    rt::poke32(b::kStartTime + 4, static_cast<uint32_t>(start));
+    rt::poke32(start_time, static_cast<uint32_t>(start >> 32));
+    rt::poke32(start_time + 4, static_cast<uint32_t>(start));
     set_interrupts_enabled(false);
-    rt::poke32(b::kBootInfo, 0x80000000u);
+    rt::poke32(build::at("BootInfo"), 0x80000000u);
     // BI2, where the apploader left it: the debug flag and the pad specification.
     const uint32_t bi2 = rt::peek32(0x800000F4u);
     if (!bi2) rt::fatal(&c, "OSInit: no BI2 in low memory (boot.cpp places it)");
-    rt::poke32(b::kBi2DebugFlag, bi2 + 0x0C);
-    rt::poke32(b::kPadSpec, rt::peek32(bi2 + 0x24));
+    rt::poke32(build::at("BI2DebugFlag"), bi2 + 0x0C);
+    rt::poke32(build::at("__PADSpec"), rt::peek32(bi2 + 0x24));
     rt::poke8(0x800030E8u, static_cast<uint8_t>(rt::peek32(bi2 + 0x0C)));
     rt::poke8(0x800030E9u, static_cast<uint8_t>(rt::peek32(bi2 + 0x24)));
     // The arena: from low memory, or the linker's bounds where it gives none.
     const uint32_t lo = rt::peek32(0x80000030u), hi = rt::peek32(0x80000034u);
-    rt::poke32(b::kArenaLo, lo ? lo : b::kArenaLoValue);
-    rt::poke32(b::kArenaHi, hi ? hi : 0x81700000u);
+    rt::poke32(arena_lo, lo ? lo : build::at("__ArenaLo"));
+    rt::poke32(arena_hi, hi ? hi : 0x81700000u);
     // __OSInterruptInit: no handlers, everything masked.
     std::memset(rt::guest_ptr(kInterruptTable), 0, 32 * 4);
     rt::poke32(kUserMask, 0);
     rt::poke32(kOsMask, 0);
     set_mask(0xFFFFFFE0u);
-    rt::call(c, b::kEXIInit);
-    rt::call(c, b::kSIInit);
+    rt::call(c, build::at("EXIInit"));
+    rt::call(c, build::at("SIInit"));
     init_sram();
     // __OSThreadInit is init_threads (threads.cpp), done before the game starts.
-    rt::call(c, b::kInitAudioSystem);  // lifted: it runs a stub program on the DSP (dsp.cpp) and resets it
+    rt::call(c, build::at("__OSInitAudioSystem"));  // lifted: it runs a stub program on the DSP (dsp.cpp) and resets it
     rt::log("OSInit: Dolphin OS, console type %08X, %u MB, arena %08X-%08X", rt::peek32(0x8000002Cu), rt::peek32(0x80000028u) >> 20,
-            rt::peek32(b::kArenaLo), rt::peek32(b::kArenaHi));
+            rt::peek32(arena_lo), rt::peek32(arena_hi));
     // ClearArena: after a cold boot, the arena is zeroed.
-    std::memset(rt::guest_ptr(rt::peek32(b::kArenaLo)), 0, rt::peek32(b::kArenaHi) - rt::peek32(b::kArenaLo));
+    std::memset(rt::guest_ptr(rt::peek32(arena_lo)), 0, rt::peek32(arena_hi) - rt::peek32(arena_lo));
     set_interrupts_enabled(true);  // as OSInit does before DVDInit (800E5EF4)
-    rt::call(c, b::kDVDInit);
+    rt::call(c, build::at("DVDInit"));
     // DVDInquiryAsync's callback stores the drive's device code (the inquiry's
     // word at +2) in low memory, with the top bit: a retail drive answers 0.
     rt::poke16(0x800030E6u, 0x8000);
@@ -217,7 +254,7 @@ void OSGetPhysicalMemSize(Cpu& c) { c.r[3] = rt::peek32(0x80000028u); }
 // Memory protection (the MI's four ranges) traps nothing here: a stray access
 // isn't caught by it, on the console or in this port.
 void OSProtectRange(Cpu&) {}
-void OSGetFontEncode(Cpu& c) { c.r[3] = 0; }  // OS_FONT_ENCODE_ANSI: an NTSC console that isn't Japanese (800E8724)
+void OSGetFontEncode(Cpu& c) { c.r[3] = 0; }  // OS_FONT_ENCODE_ANSI: a console that isn't Japanese, NTSC or PAL (800E8724)
 
 // ---- error handlers (crash screens for CPU exceptions): kept in the OS's
 // own table, never called; a fault in the guest stops the runtime with its
@@ -226,11 +263,12 @@ void OSGetFontEncode(Cpu& c) { c.r[3] = 0; }  // OS_FONT_ENCODE_ANSI: an NTSC co
 void OSSetErrorHandler(Cpu& c) {  // (error, handler) -> the previous handler
     const uint32_t e = c.r[3] & 0xFFFFu;
     if (e >= 17) rt::fatal(&c, "OSSetErrorHandler for error %u", e);
-    const uint32_t was = rt::peek32(build::kErrorTable + 4 * e);
-    rt::poke32(build::kErrorTable + 4 * e, c.r[4]);
+    const uint32_t table = build::at("__OSErrorTable");
+    const uint32_t was = rt::peek32(table + 4 * e);
+    rt::poke32(table + 4 * e, c.r[4]);
     if (e == 16 && c.r[4] && !was)
         rt::log("the game installs a handler for floating-point exceptions (enable bits %02X): none are raised here",
-                rt::peek32(build::kFpscrEnableBits) & 0xF8u);
+                rt::peek32(build::at("__OSFpscrEnableBits")) & 0xF8u);
     c.r[3] = was;
 }
 
@@ -303,7 +341,8 @@ void __OSMaskInterrupts(Cpu& c) {  // (mask) -> the mask before
     set_mask(was | c.r[3]);
     c.r[3] = was;
 }
-uint32_t g_held = 0;  // raised while masked: the hardware's line stays up, so they arrive when unmasked
+uint32_t g_held = 0;  // lines held by the OS mask
+std::array<uint64_t, 32> g_interrupt_generation{};  // invalidates queued deliveries when a line falls
 void __OSUnmaskInterrupts(Cpu& c) {
     const uint32_t was = rt::peek32(kUserMask);
     set_mask(was & ~c.r[3]);
@@ -361,10 +400,22 @@ constexpr uint32_t kHid2Lce = 0x10000000u;
 void LCEnable(Cpu&) { g_hid2 |= kHid2Lce; }
 void LCDisable(Cpu&) { g_hid2 &= ~kHid2Lce; }
 uint32_t blocks(uint32_t n) { return n == 0 ? 128 : n; }  // 0 means 128 blocks of 32 bytes
-void LCStoreBlocks(Cpu& c) { std::memmove(rt::guest_ptr(c.r[3] | 0x80000000u), rt::guest_ptr(c.r[4]), 32 * blocks(c.r[5])); }
+void store_locked_cache(Cpu& c, uint32_t block_count) {
+    constexpr uint32_t kRam = 0x80000000u, kRamSize = 24u << 20;
+    constexpr uint32_t kLockedCache = 0xE0000000u, kLockedCacheSize = 16u << 10;
+    if (block_count == 0) return;
+    // DMA uses the physical MEM1 address, regardless of which alias the caller uses.
+    const uint32_t dest = c.r[3] & 0x3FFFFFFFu;
+    const uint32_t src = c.r[4] - kLockedCache;
+    const uint64_t bytes = uint64_t{block_count} * 32;
+    if (dest + bytes > kRamSize || src + bytes > kLockedCacheSize)
+        rt::fatal(&c, "locked cache store out of range (dest=%08X src=%08X blocks=%u)", c.r[3], c.r[4], block_count);
+    std::memmove(rt::guest_ptr(kRam + dest), rt::guest_ptr(kLockedCache + src), static_cast<size_t>(bytes));
+}
+void LCStoreBlocks(Cpu& c) { store_locked_cache(c, blocks(c.r[5])); }
 void LCStoreData(Cpu& c) {  // (dest, srcLC, bytes) -> DMA transactions issued
-    const uint32_t n = (c.r[5] + 31) / 32;
-    std::memmove(rt::guest_ptr(c.r[3] | 0x80000000u), rt::guest_ptr(c.r[4]), 32 * n);
+    const uint32_t n = static_cast<uint32_t>((uint64_t{c.r[5]} + 31) / 32);
+    store_locked_cache(c, n);
     c.r[3] = (n + 127) / 128;
 }
 
@@ -396,7 +447,7 @@ void OSTicksToCalendarTime(Cpu& c) {
     int64_t year;
     unsigned mon, mday;
     civil_from_days(z, year, mon, mday);
-    const auto put = [&](unsigned field, int64_t v) { rt::poke32(td + 4 * field, static_cast<uint32_t>(v)); };
+    const auto put = [&](unsigned field, int64_t v) { rt::write32(c, td + 4 * field, static_cast<uint32_t>(v)); };
     put(0, secs % 60);
     put(1, secs / 60 % 60);
     put(2, secs / 3600);
@@ -417,6 +468,7 @@ void OSTicksToCalendarTime(Cpu& c) {
 std::vector<uint32_t> g_reset_functions;  // guest OSResetFunctionInfo, by priority
 void OSRegisterResetFunction(Cpu& c) {
     const uint32_t info = c.r[3], priority = rt::peek32(info + 4);
+    if (std::ranges::find(g_reset_functions, info) != g_reset_functions.end()) return;
     auto at = g_reset_functions.begin();
     while (at != g_reset_functions.end() && rt::peek32(*at + 4) <= priority) ++at;
     g_reset_functions.insert(at, info);
@@ -438,19 +490,28 @@ bool call_reset_functions(Cpu& c, bool final) {
 }
 void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; resetCode; forceMenu)
     const uint32_t reset = c.r[3], code = c.r[4], menu = c.r[5];
-    if (reset > 1) rt::fatal(&c, "OSResetSystem(%u, %08X, %u): only a restart (0) and a hot reset (1) are modelled", reset, code, menu);
+    if (reset > 2) rt::fatal(&c, "OSResetSystem(%u, %08X, %u): unknown reset type", reset, code, menu);
     const Cpu saved = c;
     // As the OS's first call: no other thread runs while the reset functions
     // do, though interrupts come (what they wait for), at a lifted loop too.
-    constexpr uint32_t kOSDisableScheduler = 0x800EB1B8u;
-    rt::call(c, kOSDisableScheduler);
-    for (unsigned tries = 0; !call_reset_functions(c, false); ++tries) {
-        if (tries == 10000) rt::fatal(&c, "OSResetSystem: a reset function never says it's ready");
+    rt::call(c, build::at("OSDisableScheduler"));
+    // Given ten seconds of the game's time, not a count of waits: each wait ends at the next
+    // timer's deadline, which can be microseconds away (the audio counter's steps), so ten
+    // thousand of them could pass in a fraction of a second on one machine and not on another.
+    const uint64_t give_up = time_base() + 10 * kTimerHz;
+    while (!call_reset_functions(c, false)) {
+        if (time_base() >= give_up) rt::fatal(&c, "OSResetSystem: a reset function never says it's ready (10 s)");
         poll_loop(c);  // what it waits for arrives as an interrupt
     }
+    // A memory card write still under way (committed when its time is up, card.cpp) is let
+    // finish, as the SDK's own card reset function (CARDInit's, which card.cpp replaces) would
+    // have it: a reset during "Saving..." lost the save. (A write takes a second or so.)
+    if (g_reset_waits_for)
+        for (const uint64_t card_give_up = time_base() + 10 * kTimerHz; g_reset_waits_for() && time_base() < card_give_up;) poll_loop(c);
     set_interrupts_enabled(false);
     call_reset_functions(c, true);
     c = saved;
+    if (reset == 2) leave("shutdown");
     if (reset == 1 && menu) leave("the console's menu");
     rt::log("the game chose to reset (code %08X): starting again", code);
     std::fflush(nullptr);
@@ -460,97 +521,110 @@ void OSGetResetCode(Cpu& c) { c.r[3] = 0; }  // a cold boot
 // The reset switch: the host says when it's held (os.hpp's g_reset_button).
 void OSGetResetButtonState(Cpu& c) { c.r[3] = g_reset_button.load(std::memory_order_relaxed) ? 1 : 0; }
 
-const rt::Provided kReplacements[] = {
+const build::Native kReplacements[] = {
     // db.c
-    {build::kDBInit, "DBInit", DBInit},
-    {0x800F07B0u, "DBPrintf", nothing},
+    {"DBInit", DBInit},
+    {"DBPrintf", nothing},
     // OS.c
-    {build::kOSInit, "OSInit", OSInit},
-    {0x800E5A00u, "OSGetConsoleType", OSGetConsoleType},
-    {0x800E6398u, "OSRegisterVersion", OSRegisterVersion},
+    {"OSInit", OSInit},
+    {"OSGetConsoleType", OSGetConsoleType},
+    {"OSRegisterVersion", OSRegisterVersion},
     // EXIUart.c and the debugger's console behind MSL's __write_console
-    {0x800C56F4u, "InitializeUART", InitializeUART},
-    {0x800C5764u, "WriteUARTN", WriteUARTN},
-    {0x801116DCu, "__TRK_write_console (no debugger)", returns_zero},
-    {0x80111798u, "__read_console (no debugger: an I/O error)", returns_one},  // stdin's read procedure, in MSL's FILE tables
+    {"InitializeUART", InitializeUART},
+    {"WriteUARTN", WriteUARTN},
+    {"__TRK_write_console", returns_zero, "__TRK_write_console (no debugger)"},
+    {"__read_console", returns_one, "__read_console (no debugger: an I/O error)"},  // stdin's read procedure, in MSL's FILE tables
     // OSError.c, OSFont.c, OSMemory.c
-    {0x800E80F8u, "OSPanic", OSPanic},
-    {0x800E8224u, "OSSetErrorHandler", OSSetErrorHandler},
-    {0x800E8724u, "OSGetFontEncode", OSGetFontEncode},
-    {0x800E92D8u, "OSGetPhysicalMemSize", OSGetPhysicalMemSize},
-    {0x800E938Cu, "OSProtectRange", OSProtectRange},
+    {"OSPanic", OSPanic},
+    {"OSSetErrorHandler", OSSetErrorHandler},
+    {"OSGetFontEncode", OSGetFontEncode},
+    {"OSGetPhysicalMemSize", OSGetPhysicalMemSize},
+    {"OSProtectRange", OSProtectRange},
     // PPCArch.c
-    {0x800A9600u, "PPCMfmsr", PPCMfmsr},
-    {0x800A9608u, "PPCMtmsr", PPCMtmsr},
-    {0x800A9638u, "PPCSync", PPCSync},
-    {0x800A9640u, "PPCHalt", PPCHalt},
-    {0x800A96CCu, "PPCMfhid2", PPCMfhid2},
-    {0x800A96D4u, "PPCMthid2", PPCMthid2},
-    {0x800A96DCu, "PPCMtwpar", PPCMtwpar},
+    {"PPCMfmsr", PPCMfmsr},
+    {"PPCMtmsr", PPCMtmsr},
+    {"PPCSync", PPCSync},
+    {"PPCHalt", PPCHalt},
+    {"PPCMfhid2", PPCMfhid2},
+    {"PPCMthid2", PPCMthid2},
+    {"PPCMtwpar", PPCMtwpar},
     // OSInterrupt.c
-    {0x800E877Cu, "OSDisableInterrupts", OSDisableInterrupts},
-    {0x800E8790u, "OSEnableInterrupts", OSEnableInterrupts},
-    {0x800E87A4u, "OSRestoreInterrupts", OSRestoreInterrupts},
-    {0x800E87C8u, "__OSSetInterruptHandler", __OSSetInterruptHandler},
-    {0x800E87E4u, "__OSGetInterruptHandler", __OSGetInterruptHandler},
-    {0x800E8B44u, "__OSMaskInterrupts", __OSMaskInterrupts},
-    {0x800E8BCCu, "__OSUnmaskInterrupts", __OSUnmaskInterrupts},
+    {"OSDisableInterrupts", OSDisableInterrupts},
+    {"OSEnableInterrupts", OSEnableInterrupts},
+    {"OSRestoreInterrupts", OSRestoreInterrupts},
+    {"__OSSetInterruptHandler", __OSSetInterruptHandler},
+    {"__OSGetInterruptHandler", __OSGetInterruptHandler},
+    {"__OSMaskInterrupts", __OSMaskInterrupts},
+    {"__OSUnmaskInterrupts", __OSUnmaskInterrupts},
     // OSCache.c
-    {0x800E7064u, "DCEnable", nothing},
-    {0x800E7078u, "DCInvalidateRange", nothing},
-    {0x800E70A4u, "DCFlushRange", nothing},
-    {0x800E70D4u, "DCStoreRange", nothing},
-    {0x800E7104u, "DCFlushRangeNoSync", nothing},
-    {0x800E7130u, "DCStoreRangeNoSync", nothing},
-    {0x800E715Cu, "DCZeroRange", DCZeroRange},
-    {0x800E7188u, "ICInvalidateRange", nothing},
-    {0x800E71BCu, "ICFlashInvalidate", nothing},
-    {0x800E71CCu, "ICEnable", nothing},
-    {0x800E72ACu, "LCEnable", LCEnable},
-    {0x800E72E4u, "LCDisable", LCDisable},
-    {0x800E730Cu, "LCStoreBlocks", LCStoreBlocks},
-    {0x800E7330u, "LCStoreData", LCStoreData},
-    {0x800E73DCu, "LCQueueWait", nothing},
+    {"DCEnable", nothing},
+    {"DCInvalidateRange", nothing},
+    {"DCFlushRange", nothing},
+    {"DCStoreRange", nothing},
+    {"DCFlushRangeNoSync", nothing},
+    {"DCStoreRangeNoSync", nothing},
+    {"DCZeroRange", DCZeroRange},
+    {"ICInvalidateRange", nothing},
+    {"ICFlashInvalidate", nothing},
+    {"ICEnable", nothing},
+    {"LCEnable", LCEnable},
+    {"LCDisable", LCDisable},
+    {"LCStoreBlocks", LCStoreBlocks},
+    {"LCStoreData", LCStoreData},
+    {"LCQueueWait", nothing},
     // OSContext.c
-    {0x800E7930u, "OSSetCurrentContext", OSSetCurrentContext},
-    {0x800E798Cu, "OSGetCurrentContext", OSGetCurrentContext},
-    {0x800E7AF0u, "OSGetStackPointer", OSGetStackPointer},
-    {0x800E7AF8u, "OSClearContext", OSClearContext},
-    {0x800E7F4Cu, "OSFillFPUContext", OSFillFPUContext},
+    {"OSSetCurrentContext", OSSetCurrentContext},
+    {"OSGetCurrentContext", OSGetCurrentContext},
+    {"OSGetStackPointer", OSGetStackPointer},
+    {"OSClearContext", OSClearContext},
+    {"OSFillFPUContext", OSFillFPUContext},
     // OSReset.c, OSResetSW.c
-    {0x800E9C28u, "OSRegisterResetFunction", OSRegisterResetFunction},
-    {0x800E9D64u, "OSResetSystem", OSResetSystem},
-    {0x800EA01Cu, "OSGetResetCode", OSGetResetCode},
-    {0x800EA140u, "OSGetResetButtonState", OSGetResetButtonState},
-    {0x800EA3D8u, "OSGetResetSwitchState", OSGetResetButtonState},
+    {"OSRegisterResetFunction", OSRegisterResetFunction},
+    {"OSResetSystem", OSResetSystem},
+    {"OSGetResetCode", OSGetResetCode},
+    {"OSGetResetButtonState", OSGetResetButtonState},
+    {"OSGetResetSwitchState", OSGetResetButtonState},
     // OSRtc.c
-    {0x800EA6ACu, "__OSLockSram", __OSLockSram},
-    {0x800EA708u, "__OSLockSramEx", __OSLockSramEx},
-    {0x800EAAA0u, "__OSUnlockSram", __OSUnlockSram},
-    {0x800EAAC4u, "__OSUnlockSramEx", __OSUnlockSramEx},
-    {0x800EAAE8u, "__OSSyncSram", __OSSyncSram},
-    {0x800EAAF8u, "OSGetSoundMode", OSGetSoundMode},
-    {0x800EAB78u, "OSSetSoundMode", OSSetSoundMode},
-    {0x800EAC1Cu, "OSGetProgressiveMode", OSGetProgressiveMode},
-    {0x800EAC8Cu, "OSSetProgressiveMode", OSSetProgressiveMode},
-    {0x800EAD30u, "OSGetWirelessID", OSGetWirelessID},
-    {0x800EADB4u, "OSSetWirelessID", OSSetWirelessID},
-    {0x800EAE60u, "OSGetGbsMode", OSGetGbsMode},
-    {0x800EAED0u, "OSSetGbsMode", OSSetGbsMode},
+    {"__OSLockSram", __OSLockSram},
+    {"__OSLockSramEx", __OSLockSramEx},
+    {"__OSUnlockSram", __OSUnlockSram},
+    {"__OSUnlockSramEx", __OSUnlockSramEx},
+    {"__OSSyncSram", __OSSyncSram},
+    {"OSGetSoundMode", OSGetSoundMode},
+    {"OSSetSoundMode", OSSetSoundMode},
+    {"OSGetProgressiveMode", OSGetProgressiveMode, nullptr, true},  // NTSC's SDK
+    {"OSSetProgressiveMode", OSSetProgressiveMode, nullptr, true},
+    {"OSGetEuRgb60Mode", OSGetEuRgb60Mode, nullptr, true},  // PAL's, at the same place
+    {"OSSetEuRgb60Mode", OSSetEuRgb60Mode, nullptr, true},
+    {"OSGetWirelessID", OSGetWirelessID},
+    {"OSSetWirelessID", OSSetWirelessID},
+    {"OSGetGbsMode", OSGetGbsMode},
+    {"OSSetGbsMode", OSSetGbsMode},
     // OSTime.c
-    {0x800EC33Cu, "OSGetTime", OSGetTime},
-    {0x800EC354u, "OSGetTick", OSGetTick},
-    {0x800EC35Cu, "__OSGetSystemTime", __OSGetSystemTime},
-    {0x800EC5B4u, "OSTicksToCalendarTime", OSTicksToCalendarTime},
+    {"OSGetTime", OSGetTime},
+    {"OSGetTick", OSGetTick},
+    {"__OSGetSystemTime", __OSGetSystemTime},
+    {"OSTicksToCalendarTime", OSTicksToCalendarTime},
 };
 
 }  // namespace
 
-void set_console(unsigned language, bool stereo, bool progressive) {
-    g_language = language, g_stereo = stereo, g_progressive = progressive;
+bool sram_eurgb60() { return (*rt::guest_ptr(kSramNtd) & 0x40) != 0; }
+
+void set_console(unsigned language, bool stereo, bool progressive, bool eurgb60) {
+    // The settings file is shared by every release: a language this disc hasn't (German on
+    // the USA one) reads as its default, and each region's video flag only on its own.
+    const qilin::Build& b = build::current();
+    g_language = b.offers_language(language) ? language : b.default_language;
+    g_stereo = stereo;
+    g_progressive = b.video == qilin::Video::Ntsc && progressive;
+    g_eurgb60 = b.video == qilin::Video::Pal && eurgb60;
 }
 
-std::span<const rt::Provided> os_replacements() { return kReplacements; }
+std::span<const rt::Provided> os_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 void post_interrupt(std::function<void(Cpu&)> work) { g_pending.push_back(std::move(work)); }
 
@@ -562,9 +636,15 @@ bool call_interrupt_handler(Cpu& c, uint32_t n) {
     return true;
 }
 void raise_interrupt(uint32_t n) {
-    post_interrupt([n](Cpu& c) {
+    const uint64_t generation = g_interrupt_generation[n];
+    post_interrupt([n, generation](Cpu& c) {
+        if (g_interrupt_generation[n] != generation) return;
         if (!call_interrupt_handler(c, n)) g_held |= 0x80000000u >> n;  // masked: held until it's unmasked
     });
+}
+void clear_interrupt(uint32_t n) {
+    g_held &= ~(0x80000000u >> n);
+    ++g_interrupt_generation[n];
 }
 bool interrupts_enabled() { return g_enabled; }
 uint32_t interrupt_mask() { return g_mask; }
@@ -577,7 +657,11 @@ const auto g_boot = std::chrono::steady_clock::now();
 // Here: the PC's local time at start-up, then a steady clock.
 const uint64_t g_epoch = [] {
     const std::time_t now = std::time(nullptr);
-    const std::tm local = *std::localtime(&now);  // before any other thread
+    // (Null for a time it can't convert: a clock that failed (time_t -1, which MSVC's localtime
+    // refuses) or one set far outside its range. The console's clock starts at 2000 then.)
+    const std::tm* const converted = now == std::time_t(-1) ? nullptr : std::localtime(&now);  // before any other thread
+    if (!converted) return uint64_t{0};
+    const std::tm local = *converted;
     const int64_t days = days_from_civil(local.tm_year + 1900, unsigned(local.tm_mon + 1), unsigned(local.tm_mday)) -
                          days_from_civil(2000, 1, 1);
     const int64_t seconds = days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + std::min(local.tm_sec, 59);
@@ -615,7 +699,7 @@ GuestClock g_clock;
     rt::log("the host's clock moved %.1f s with nothing of the game running (the PC asleep, or the program stopped): "
             "the game's clock goes on from where it was", double(gap_ns) / 1e9);
 }, true);
-int64_t host_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count(); }
+int64_t host_ns() noexcept { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count(); }
 std::atomic<bool> g_pause_asked{false};  // for either reason below
 bool g_menu_pause = false, g_background_pause = false;  // under g_pause_lock
 // Never destroyed: a guest thread parked on them at exit (the window closed
@@ -656,7 +740,7 @@ bool game_parked() {
 void park_if_requested() {
     if (!g_pause_asked.load(std::memory_order_relaxed)) return;
     std::unique_lock l(g_pause_lock);
-    const bool froze = g_clock.freeze(host_ns());  // the time base stands still meanwhile
+    const bool froze = g_clock.freeze(host_ns);  // the time base stands still meanwhile
     g_parked = true;
     g_pause_cv.wait(l, [] { return !g_pause_asked.load(std::memory_order_relaxed); });
     g_parked = false;
@@ -701,6 +785,13 @@ struct IdleTimer {
         fine = h != nullptr;
         if (!h) h = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);  // older Windows: the 1 ms tick's
     }
+    // (thread_local: closed as its thread ends. Before, every guest thread that ended left its
+    // timers' handles behind for the rest of the run.)
+    ~IdleTimer() {
+        if (h) CloseHandle(h);
+    }
+    IdleTimer(const IdleTimer&) = delete;
+    IdleTimer& operator=(const IdleTimer&) = delete;
 };
 }  // namespace
 static void idle_sleep_for(uint64_t ns, bool on_time) {
@@ -711,14 +802,28 @@ static void idle_sleep_for(uint64_t ns, bool on_time) {
     const auto slack = timer.fine ? std::chrono::microseconds(500) : std::chrono::microseconds(1500);
     const auto os_end = on_time ? end - slack : end;
     const HANDLE event = idle_event();
-    for (auto now = clock::now(); now < os_end && timer.h && event; now = clock::now()) {
-        LARGE_INTEGER due;
-        due.QuadPart = -std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(os_end - now).count() / 100);
-        if (!SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) break;
-        const HANDLE both[2] = {event, timer.h};
-        const DWORD r = WaitForMultipleObjects(2, both, FALSE, INFINITE);
+    for (auto now = clock::now(); now < os_end; now = clock::now()) {
+        DWORD r = WAIT_FAILED;
+        if (timer.h && event) {
+            LARGE_INTEGER due;
+            due.QuadPart = -std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(os_end - now).count() / 100);
+            if (SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
+                const HANDLE both[2] = {event, timer.h};
+                r = WaitForMultipleObjects(2, both, FALSE, INFINITE);
+            }
+        }
+        if (r == WAIT_FAILED && event) {
+            // A coarse wait still sleeps and responds to a wake if the precise timer is unavailable.
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(os_end - clock::now()).count();
+            const auto ms = static_cast<DWORD>(std::clamp<int64_t>(remaining, 0, INFINITE - 1));
+            r = WaitForSingleObject(event, ms);
+        }
+        if (r == WAIT_FAILED) {
+            std::this_thread::sleep_until(os_end);
+            break;
+        }
         if (g_idle_woken.exchange(false, std::memory_order_acq_rel)) return;
-        if (r != WAIT_OBJECT_0) break;  // the timer (or a failure): on to the last stretch
+        if (r != WAIT_OBJECT_0) break;  // the timer or timeout: on to the last stretch
         // The event without the flag: a wake already taken. Wait on.
     }
     if (!on_time) return;
@@ -819,9 +924,19 @@ void wake_clock() {
 }
 #endif
 void publish_deadline(uint64_t t, uint64_t now) {
-    const uint64_t was = g_due_at.exchange(t, std::memory_order_relaxed);
+    // Woken only for a deadline sooner than its wait. The clock stores its wait and then reads
+    // the deadline again, this exchanges the deadline and then reads the wait (all four
+    // sequentially consistent): one of the two sees the other's, so no sooner deadline is
+    // missed. A wake made before the clock's wait starts stays set.
+    // Refresh the age even if the devices have kept the same deadline. Only a
+    // change needs the read-modify-write and wake handshake with the poll clock.
+    if (g_due_at.load(std::memory_order_relaxed) == t) {
+        g_published_at.store(now, std::memory_order_relaxed);
+        return;
+    }
+    const uint64_t was = g_due_at.exchange(t);
     g_published_at.store(now, std::memory_order_relaxed);
-    if (t < was && t < g_clock_until.load(std::memory_order_relaxed) && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
+    if (t < was && t < g_clock_until.load() && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
 }
 }  // namespace
 
@@ -829,30 +944,38 @@ void note_deadline(uint64_t t) {
     if (t < g_due_at.load(std::memory_order_relaxed)) publish_deadline(t, time_base());
 }
 
-uint64_t next_timer_deadline(bool& exact) {
+namespace {
+template<bool ReportExact>
+uint64_t find_timer_deadline(bool* exact) {
     uint64_t t = UINT64_MAX, t_exact = UINT64_MAX;
     for (const auto& timer : g_timers) {
         const uint64_t d = timer.deadline();
         t = std::min(t, d);
-        if (timer.exact) t_exact = std::min(t_exact, d);
+        if constexpr (ReportExact)
+            if (timer.exact) t_exact = std::min(t_exact, d);
     }
-    // An inexact one just before an exact one is met on time too: a wake as late as the OS's
-    // slack (up to a couple of milliseconds) would make the exact one late with it.
-    exact = t_exact != UINT64_MAX && t_exact - t <= kTimerHz / 500;
+    if constexpr (ReportExact) {
+        // An inexact one just before an exact one is met on time too: a wake as late as the OS's
+        // slack (up to a couple of milliseconds) would make the exact one late with it.
+        *exact = t_exact != UINT64_MAX && t_exact - t <= kTimerHz / 500;
+    }
     publish_deadline(t, time_base());
     return t;
 }
-uint64_t next_timer_deadline() {
-    bool exact;
-    return next_timer_deadline(exact);
-}
+}  // namespace
+uint64_t next_timer_deadline(bool& exact) { return find_timer_deadline<true>(&exact); }
+uint64_t next_timer_deadline() { return find_timer_deadline<false>(nullptr); }
 bool has_pending_interrupts() { return !g_pending.empty(); }
 void set_interrupts_enabled(bool on) { g_enabled = on; }
 bool in_interrupt() { return g_in_interrupt; }
 
 namespace {
-bool run_pending(Cpu& c) {
+void poll_timers() {
     for (const auto& timer : g_timers) timer.poll();
+}
+
+bool run_pending(Cpu& c) {
+    poll_timers();
     bool ran = false;
     while (!g_pending.empty()) {
         auto work = std::move(g_pending.front());
@@ -874,6 +997,11 @@ void deliver_interrupts(Cpu& c) {
     if (run_pending(c)) preempt(c);
 }
 
+namespace {
+std::atomic<bool> g_masked_poll_report{false};
+}
+void request_masked_poll_report() { g_masked_poll_report.store(true, std::memory_order_release); }
+
 void poll_loop(Cpu& c) {
     if (g_enabled && !g_in_interrupt) {
         if (run_pending(c)) {
@@ -881,7 +1009,14 @@ void poll_loop(Cpu& c) {
             return;
         }
     } else {
-        for (const auto& timer : g_timers) timer.poll();  // the hardware's state moves on; delivery waits
+        poll_timers();  // the hardware's state moves on; delivery waits
+        // A game standing still in a loop with interrupts off (the AI library's timing of the
+        // sample counter, issue #7) never takes the retrace that would report it: said here.
+        if (g_masked_poll_report.load(std::memory_order_relaxed) && g_masked_poll_report.exchange(false, std::memory_order_acq_rel)) {
+            rt::log("the game's thread is in a loop polling the hardware with interrupts %s (lr %08X); its threads:",
+                    g_in_interrupt ? "being handled" : "off", c.lr);
+            log_threads();
+        }
     }
     // Nothing came: wait for the next timed event, a millisecond at most, rather than spin.
     // Only a timer's own deadline needs meeting on time; the millisecond is a bound. Every
@@ -898,7 +1033,8 @@ uint64_t poll_clock_count() { return g_clock_sets.load(std::memory_order_relaxed
 void poll_point(Cpu& c) {
     rt::g_poll_due.store(false, std::memory_order_relaxed);
     g_poll_points.fetch_add(1, std::memory_order_relaxed);
-    deliver_interrupts(c);
+    if (g_enabled && !g_in_interrupt) deliver_interrupts(c);
+    else poll_timers();
     next_timer_deadline();  // published: the clock's next wait
 }
 
@@ -915,12 +1051,14 @@ void clock_wait(uint64_t until) {
     const HANDLE event = clock_event();
     LARGE_INTEGER due;
     due.QuadPart = -std::max<int64_t>(1, ns / 100);
-    if (!timer.h || !event || !SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
-        std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
-        return;
+    if (timer.h && event && SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
+        const HANDLE both[2] = {event, timer.h};
+        if (WaitForMultipleObjects(2, both, FALSE, INFINITE) != WAIT_FAILED) return;
     }
-    const HANDLE both[2] = {event, timer.h};
-    WaitForMultipleObjects(2, both, FALSE, INFINITE);
+    // A normal event wait still notices a new deadline if the timer is unavailable.
+    const auto milliseconds = static_cast<DWORD>((ns + 999999) / 1000000);
+    if (event && WaitForSingleObject(event, milliseconds) != WAIT_FAILED) return;
+    std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
 #else
     std::unique_lock l(g_clock_lock);
     g_clock_cv.wait_for(l, std::chrono::nanoseconds(ns), [] { return g_clock_woken; });
@@ -959,7 +1097,10 @@ void clock_main() {
         } else {
             until = flagged_stale == published ? due : std::min(due, published + kStale);
         }
-        g_clock_until.store(until, std::memory_order_relaxed);
+        g_clock_until.store(until);
+        // A deadline published meanwhile that ends the wait sooner (publish_deadline). Against
+        // `until`, not `due`: when already due the wait runs past it.
+        if (const uint64_t d = g_due_at.load(); d != due && d < until) continue;
         clock_wait(until);
     }
 }

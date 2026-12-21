@@ -4,6 +4,160 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-19
+
+- Batch Vulkan texture uploads and post-processing descriptor updates, reuse copy descriptors, samplers and recently used pipelines, and create multisample shaders only when multisampling is used.
+- Decode more GX texture formats with ARM64 NEON, skip redundant allocation and initialization, and retain palette and texture-cache metadata across frames.
+- Reduce work in GX FIFO, vertex decoding, HUD classification, guest memory access, controller polling and Android touch handling.
+- Reduce scratch copies and repeated timer work in audio, and accelerate CPU-drawn screens on ARM64.
+- Read contiguous CISO and GCZ blocks together, reduce RVZ padding and decode overhead, and improve compressed-disc caching.
+- Use less memory hashing Android compilation inputs, carry forward completed generation and compilation work when restarting a build, and reduce kit extraction and launcher overhead.
+
+## [0.8.5] - 2026-12-19
+
+- Android uses the GameCube's 1× internal resolution on Auto, including on existing installs. New settings use the game's own frame rate to avoid drawing extra frames on high-refresh phones. Update the APK and tap **Build game** to pick up the new runtime. ([#8](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues/8))
+- ARM64 decodes full RGB565 and RGB5A3 texture tiles with NEON. The renderer also skips redundant work during presentation, and the texture cache skips locking the pack worker when it has no updates.
+
+## [0.8.4] - 2026-12-18
+
+- Run the Android JVM tests on Java 17 in Windows CI.
+
+## [0.8.3] - 2026-12-18
+
+- Fix compiler compatibility for the Windows UTF-16 path fallback.
+
+## [0.8.2] - 2026-12-18
+
+- The sun's glare and other effects that read the picture's depth back no longer go wrong for a frame on a slow or busy computer: the game's read of such a copy waits for the renderer as long as it keeps going (a second without progress, five seconds at most), not a fixed quarter of a second after which it read stale memory. A new test, `mkdd_cpu_copy_test`, runs without a GPU.
+- mkdd.ini's `texture_lod_bias` is written and read with a decimal point whatever the system's number format (where a comma is the decimal point it was written "-0,5" and then refused), and "0,5" is taken too; values like "inf" or "0x0.4" are refused. A settings file whose lines end in CR alone (old Mac line endings) is read line by line instead of all its settings going back to their defaults.
+- Disc images: an image another program also has open (a download manager, a sync client, a copy still being made) is read on Windows instead of being reported as damaged; on Linux and macOS a pipe or device given as the disc is refused at once instead of waiting for ever; `qilin-disc dol` and `extract` leave no half-written file or folder behind after a failure; a GCZ whose last block was compressed with its padding is read; the disc check says when a folder can't be opened (closed to the player, or the drive not answering) rather than calling it moved or deleted.
+- `qilin`, `qilin-dsp` and `qilin-disc`: `--help` prints the usage and succeeds; a listing written over its own main.dol is refused; a folder that can't be made is said plainly instead of an internal error or a crash; `identify --build` without a title says so.
+- Windows: a game started without `LOCALAPPDATA` in its environment uses the profile's AppData\Local instead of stopping; the data folder's lock still held for a moment by a virus scanner after the last run is waited for, so a second copy of the game on the same folder is still noticed.
+- The game's reset (when the game resets itself through the console's OS, as it does with the memory card busy) lets a memory card write under way finish first, up to ten seconds, as the console's card library does: before, resetting during "Saving..." lost that save.
+- Android: **Back now opens the settings menu.** SDL's game view took the Back key (and the edge swipe) as a key of its own, so the earlier change never ran and Back did nothing; it is now taken before SDL (a controller's or mouse's Back is still the game's).
+- Android: copying the game image and building the game run under a foreground service with a notification showing the progress, so they go on when you switch to another app or the screen turns off (Android could end the app and lose the build); the app asks once for permission to show the notification.
+- Android: the build compiles several of the game's files at a time (up to four, as the phone's cores and free memory allow) instead of one by one, and a build that is interrupted (the app closed, the phone restarted) goes on from where it stopped: files already compiled are kept until the build finishes. Before starting, it checks there are about 600 MB free and says how much is needed if not.
+- Android: a new **Export saves** button puts the game's saves (the memory cards' `.gci` files, which Dolphin reads too, the previous saves and `mkdd.ini`) in a zip wherever you choose: the app's own storage is private and is deleted when the app is uninstalled.
+- docs/input.md describes the Android touch controls: the layout, automatic acceleration and when it applies, B and the rocket start, the Settings button and Back.
+
+- Scripts: `mkdd.sh` and the packaging and check scripts clear `CDPATH`, so with it set a relative `cd` no longer goes to a folder of that name elsewhere or prints the folder into a path (`$(cd ... && pwd)` held it twice); a new test, `mkdd_shell_syntax_test`, parses every shell script with sh and bash (bash alone for bash scripts)
+- mkdd.ini saved as UTF-16 (Notepad's "Unicode", PowerShell's Out-File) is read; before, every setting in it went back to its default.
+- mkdd.ini takes values as the menu and README show them: render_resolution = 4x, msaa = 8x, anisotropy = 16x, volume = 80%, latency = 40 ms (a wrong unit is still reported).
+- Previous saves (settings menu) names the game's save and time trial ghosts plainly ("Card A: MarioKart Double Dash!!", "Time trial ghost"), not by their encoded file names.
+- Android: the game's log also goes to the system log (fatal errors and crashes as errors), so *Save troubleshooting log* has it even when mkdd.log couldn't be written; the start-up hint names the Settings button, and restoring a save says the game reopens.
+- Linux and macOS: a restart after the game's reset that can't start the program again says why (the system's reason).
+- The settings menu's About credits AMD FSR 3 as well as FSR 1; the README lists .gcz, .rvz and .wia for the disc reader and the APK, says where Android keeps saves (uninstalling deletes them) and what to send when the app stops on the logo.
+- **The launcher no longer rebuilds the game at every start** (Windows and Linux downloads): `game.txt`'s list of old files to tidy away named `work/built-with.txt`, the launcher's own record of the build, so it was deleted before being checked.
+- On GPUs whose images can't be as large as the render resolution asks (a Raspberry Pi 4 at 7x or 8x, many phones at the highest settings with a wide picture), the game uses the largest resolution that fits and says so in the log, instead of stopping with a Vulkan error.
+- A game that stands still in a loop with interrupts off (where no retrace comes to report it, as on the Nintendo logo in issue #7) now says so in the log at the watchdog's 10 s and 60 s, with what each of the game's threads waits on.
+- The game's reset waits for its reset functions for ten seconds of game time, not ten thousand short waits, which could pass in well under a second when timers fell close together and stop the game with "a reset function never says it's ready".
+- A disc of another region or revision is refused with a message that names both supported releases (USA GM4E01 and Europe GM4P01), not the USA one alone.
+- Source build on Windows (`Play Double Dash.bat`, `Update Double Dash.bat`): checking whether the disc's main.dol changed takes 0.1 s instead of 25 s, and the disc picker shows .gcz, .rvz and .wia images, which the build reads (`mkdd.sh` names them too).
+- Android: a failed build says why: the disc check's own words (another game or revision), or the step's last line, instead of an exit code; a compiler stopped by Android's low-memory killer is named as running out of memory, with what to do.
+- Android: error messages read plainly (no empty dialog, no "java.io.IOException:" prefix, "This phone ran out of storage space" for a full phone), and a failed log save has its own title.
+- Android: choosing an image checks there is room for its copy first and says how much is needed; the copy shows "N of M MB" as it goes.
+- Android: the screen stays on while the game image is copied and the game is built, and a build survives the launcher's screen being re-created (rotation, font size, language): its progress and result reach the screen that is showing.
+- Android: a phone whose driver offers an older Vulkan than 1.3 is told which version it has (and that a system update may bring a newer one).
+- Android (PC-built app): playing a second time no longer closes the app: the game runs in its own process, as in the APK.
+- Android: touch buttons work while another finger rests elsewhere on the screen.
+- Android: the game's reset and restoring a save reopen the game instead of leaving you on the launcher.
+- Android: the in-app help, `tools/player-kit/android/README.txt` and the PC builder (`build-apk.py`, `android_setup.py`, the Windows setup's picker) take .gcz, .rvz and .wia images as well; the README starts with the APK, and names the *Save troubleshooting log* button rightly.
+- Android: *Save troubleshooting log* saves one file with everything a report needs: the phone (model, chip, Android version, Vulkan version, memory, free space), the copied game image (its size and what it holds, read from its first bytes), the app's own events, the build's log, the game's log and the one before it, and the app's recent logcat (the system's, SDL's and the GPU driver's messages). It works before anything is built, too.
+- Android: an exception that closes the app (the launcher or the game) is written to the app's events first, with its stack, as are a failed build or copy and the game's screen opening and closing; an Android re-creation of the game's screen, which SDL answers by closing the app, is named there too.
+- Android: the game's screen is no longer re-created (and so closed by SDL) when the font size or weight, language, layout direction, colour mode, touch screen or mobile network changes while it runs.
+- Android: a build or copy that ends after Android has closed the app's screen no longer crashes the app with its message.
+- A game that stands still says where: the watchdog's line after 10 s (and 60 s) without a new frame names the last file the game opened on the disc and what the main loop was doing, and at the next retrace the log lists what each of the game's threads waits on and the drive's state. The log names each movie the game opens, a stage of the start-up (the opening movie follows the logos), and the main loop's stop after 5 s says where it stopped (drawing, presenting).
+
+## [0.8.1] - 2026-12-18
+
+- Add **Start** to Android touch controls for the title screen and race pause menu.
+
+- Fix the game standing still on the Nintendo logo: the console's audio initialisation (during the logo) times one step of the audio interface's sample counter and tries again until it is right, and its wait woke only at the next of the game's other deadlines, so it came out right by chance. On a busy PC that took half a minute (31 s measured with every core busy; none now), and on a phone, whose wake-ups are coarser, it could last indefinitely (issue #7). While the game reads the counter, its next step is now a deadline the wait wakes at.
+
+## [0.8.0] - 2026-12-17
+
+- Tests no longer fail only because other builds are loading the computer: the guest clock's four-reader test waits with atomic wait/notify instead of spinning with yields (10 to 80 s under load, past its 30 s limit; now about 1 s); the thread model's safe-point checks loop until the alarm's thread has run (up to 30 s) instead of a fixed 100 ms; the periodic-backlog check bounds the next firing by times read before and after it instead of one read late; the thread tests' limit is 300 s (0.3 s idle, 107 s measured with every core busy).
+- Groundwork for the European release (GM4P01): every address the lifter, `qilin-dsp` and the runtime used is now a named place in a per-build description (`recomp/src/builds.cpp`), chosen by `main.dol`'s hash; the USA disc's is exactly the old values (its lift is byte-identical), and the European one's is derived from the decomp's symbols and marked unchecked, verified against its own code (start-up registers, `__start`'s calls, every function, every datum's use) before it is lifted or run. Not yet played: it needs a European disc.
+- The console's region comes from the build: a European disc gets a PAL console (50 Hz, or 60 Hz with the new `[console] pal60` setting, which the game saves when it asks), and its five languages (`language = english`, `german`, `french`, `spanish` or `italian`; the menu lists the disc's own). A language the disc hasn't reads as English.
+- One memory-card save for every region: a release opens another region's save of the game when it has none of its own.
+- The European release (`GM4P01`, revision 0) is taken, **unchecked**: `qilin identify` accepts it when its `main.dol` is the one the decompilation describes (by its SHA-1), says it has never been played here and prints its SHA-256 to report (`"checked": false`); another European `main.dol`, or any other region or revision, is refused with its SHA-256 and SHA-1. The downloads lift either release with its own plan (`qilin lift --plans kit/plans`), on the PC, the Mac, Linux and Android (on the PC and on the phone), `tools/build-mkdd.ps1` and `mkdd.sh` take the European disc and clear an old build folder's cached USA plan, RecompLauncher's manifest takes `GM4P01`, and the README's "Your disc" has the European row, the shared saves and the European release's 50/60 Hz switch and five languages.
+- GCZ, WIA and RVZ disc images are read directly, by the game, the launcher and `qilin-disc`: no converting to ISO first. WIA (LZMA, LZMA2, purge or uncompressed) and RVZ (Zstandard, LZMA or LZMA2) are read; only a `.wia` compressed with bzip2 is refused, with how to convert it to RVZ in Dolphin. Every byte read was checked against the ISO for each format, and the game was built and run from an `.rvz`. `qilin identify` names a GCZ, WIA or RVZ image's game, disc ID and revision as it does an ISO's. The decompressors come from libchdr (BSD-3-Clause); their licences are in the download's `LICENSES/libchdr`.
+- The launcher says plainly which discs work and what they need: an unsupported disc image or file is named with its game, disc ID, region, revision and format before anything is unpacked or built, a wrong file type says which types this download reads, and the identify answer for an unchanged file is kept, so a restart doesn't check the disc again.
+- The README has a "Your disc" section near the top: the exact release, disc ID and revision, the file types and what each needs, how to dump your own disc, and how a dump is checked.
+- Android: after each rotation, resize or return to the app the swapchain is no longer rebuilt three more times (each with a wait for the GPU, a visible hitch): with the identity pre-transform Android calls every frame suboptimal, which is what is wanted.
+- Keep pictures the game copied from the screen (EFB copies) however long they go unused, as long as their memory is unchanged: they were dropped after ten seconds, and couldn't be made again from memory.
+- Matrix indices the game writes to the transform unit's registers (XF 0x1018 and 0x1019) now count as the command processor's do, so the vertices that use them are placed with the right matrix.
+- Fix textures with a level-of-detail bias being drawn at twice it (blurrier or sharper than they should be): the game's bias was given both by the sampler and by the shader.
+- Android: the picture is no longer squeezed when the phone's screen reports its size the portrait way round (not yet tested on a device).
+- A memory-card folder that can't be listed (its permissions changed, a network share's hiccup) no longer makes every save disappear, and one unreadable file no longer hides the saves after it.
+- Linux: a relative `XDG_DATA_HOME` is ignored, as the launcher already did, so the saves no longer end up under whatever folder the game was started from.
+- Linux and macOS: a save interrupted by a signal while being written to disk is tried again rather than reported as failed.
+- The game no longer crashes at start when the PC's clock can't be read as a local time.
+- The Windows build script works when the folder holding the game has `[ ]` in its name, and no longer lifts the whole game again on every update there.
+- `./mkdd.sh` says when the compiler is too old (GCC 12 on Debian 12 or Raspberry Pi OS Bookworm, say) before CMake keeps it in `build-game`, where installing a newer one didn't help.
+- The settings menu: the AMD FSR 3 modes follow the render resolution chosen in the same visit, instead of staying greyed out until the menu is opened again.
+- The settings menu: *Restore and restart* works when the settings file couldn't be read at start, and says why when the settings can't be saved.
+- A save restore that can't finish (the save held by another program) now says how to start the game: close that program, or delete the named restore request.
+- `render_resolution`'s error message mentions `auto`; the README gives the macOS version needed (14.5), quotes the by-hand build's path, and says where the settings and saves are on every platform.
+- The log says when a disc read worked on a retry, not only that it failed.
+- The launcher: a build that fails because the drive filled up says so, naming the drive and its free space (it said only "failed (exit code 1)", with "No space left on device" in build.log), and its text wraps only between words (a file type such as `.wbfs` was split as "(." and "wbfs").
+- Windows: the data folder's `.lock` file is no longer left behind after the game closes. It is deleted when it is let go, by the game or by Windows however the game ends, as in Billy Hatcher; a player took the one left there for a sign the game hadn't closed properly.
+- Android: every release now has an APK (`-android.apk`) that builds the game on the phone from your own disc image, with no PC needed. It's signed with the same key every release, so updates install over it; the earlier on-device preview APK must be uninstalled first. The runtime is now linked without OpenGL ES (it draws with Vulkan), which the phone's build was missing and couldn't finish without. CI builds the APK and runs its on-device toolchain in an Android emulator before each release.
+
+## [0.7.9] - 2026-12-16
+
+- Let the Controls page's *Add* take a controller's buttons for a player whose controller is chosen by name: the open menu kept those presses from the binding as well as the game, so only a stick or a trigger could be set. Keys, and players on Automatic, were unaffected.
+- Read a Switch Pro controller's and Joy-Cons' face buttons by their letters, so the button marked A plays the GameCube's A (and B, X, Y theirs) rather than the one at an Xbox pad's A (Qilin1066/RhythmHeavenFever--QilinRecomp#7). Xbox, PlayStation and GameCube-style pads are unchanged. Face-button bindings saved before with a Switch pad, whether set on the Controls page or by hand in the ini, now land on other buttons: set them again on the Controls page, or go back to the defaults there.
+- The settings menu now takes controller and keyboard input every time it is opened, not only the first time.
+- Keep a player's chosen controller when it comes back on another USB port or over Bluetooth, and say a controller that can't be opened once rather than every second (forgotten once it is unplugged).
+- Try a chosen sound device that refuses to open less and less often (up to every 32 seconds) instead of every second, which could hold up a frame.
+- Fix the disc check failing on Windows when the disc's path has characters outside the system's code page. A disc path that can't be reached no longer says "no such file or folder", and a remembered disc that has moved is explained clearly.
+- Copy the memory cards (`card-a/`, `card-b/`) with `--save` instead of a Wii-style `nand/` folder, and say why when a memory-card or settings save fails.
+- Fix `./mkdd.sh` running one compile per core on macOS with no memory limit, and printing script code after its `--help` text.
+- Point the README to the releases that have Android downloads (#1).
+- The build's version and platform are now the first line of every log and crash report.
+
+## [0.7.8] - 2026-12-15
+
+- Keep DVD transfer counts in sync with file opens and reads.
+- Include the verified runtime and Windows launcher build fixes.
+
+## [0.7.3] - 2026-12-14
+
+- Fix Windows launchers reporting a complete player kit as incomplete
+- Fix a compiler error in the desktop launcher build
+- Keep guest clock readings consistent across pauses
+- Keep Nintendo save restores verifiable and retryable
+- Handle long Windows launcher input and tool paths
+- Fix Windows launcher reopening player kit files
+- Publish display state only after a successful present
+- Recover playback across audio device and queue changes
+- Keep Nintendo save restores from replaying after a committed replacement
+- Keep the active Android game intact until its replacement is ready
+- Recover Android on-device builds and serialize game imports
+- Preserve offscreen frame dump runs and validate capture output
+- Record diagnostics only for successfully presented frames
+- Preserve pending F9 reports on exit and track accepted presents
+- Finish F9 reports with the readable frames collected
+- Keep settings navigation in focus and consume picture preview presses
+- Route Escape to active settings widgets and reset menu state between visits
+- Track settings shortcuts in event order and honor binding deadlines
+- Keep settings menus usable after resizing, reopening and controller changes
+- Fix Vulkan settings menu initialization and format recovery
+- Select a compute-capable Vulkan queue from complete device lists
+- Use FSR only for supported viewport upscaling
+- Synchronize frame readback and skip targets without rendered pixels
+- Cancel queued texture dumps when their destination changes
+- Make texture pack scans resilient and select duplicates consistently
+
+## [0.7.2] - 2026-12-14
+
+### Fixed
+
+- Fixed Windows launchers reporting a complete player kit as incomplete when opening the icon object or another file with an extended-length path.
+
+## [0.7.1] - 2026-12-13
+
 ### Added
 
 - **AMD FSR 3** (FidelityFX Super Resolution 3.1.6, from AMD's FidelityFX SDK v2.4.0, MIT): temporal anti-aliasing and upscaling of the 3D scene, before the effects that copy the EFB and the HUD, which are drawn whole after it (`fsr3 = native | quality | balanced | performance`, and the settings menu's AMD FSR 3 list; off by default), and frame generation (`fsr3_frame_generation = on`: a frame made between each two, for a display of 120 Hz). The scene is drawn with AMD's sub-pixel jitter, and smaller in the upscaling modes (1.5, 1.7 or 2 times). A mode is offered only where the scene it is given has twice the console's resolution or more: render resolution 2x for native, 3x for quality, 4x for balanced and performance; below that the menu greys it and says how far to raise the render resolution, and MSAA is used as before. FSR 3 takes MSAA's place and works at the game's own frame rate (with pictures between frames, MSAA is used). The projection comes from GX's projection registers; the motion vectors from the position matrices, which hold the camera's view: each draw of the scene that writes depth is drawn again into the motion image with this frame's matrices and last frame's, paired as for the pictures between frames, so the karts, their drivers and the camera's turns move alike (`mkdd/src/fsr3/`, docs/graphics.md, "FSR 3"). The shaders are AMD's HLSL compiled once with DXC by `tools/fsr3_sdk.py` (pinned files and SHA-256s; the `.inc` files are committed).

@@ -54,10 +54,9 @@ CLASSES = [
     ("lowmem", 0x80000000, 0x80003100),
 ]
 REGISTERS = ("wgpipe", "cp", "pe", "vi", "pi", "mi", "dsp", "dvd", "si", "exi", "ai")
-MEMOP = re.compile(r"^(l|st)(b|h|w|f|mw|sw|psq_)\w*$|^(dcbz|dcbz_l|dcbf|dcbst|dcbi|icbi)$")
-DISP = re.compile(r"^(\w+) (\w+),(-?\d+)\((r\d+)\)$")      # stw r4,-32768(r3)
-INDEXED = re.compile(r"^(\w+) (\w+),(r\d+),(r\d+)$")        # stwx r4,r3,r5 / dcbz r3,r4 (via rA0)
-PSQ = re.compile(r"^(psq_\w+) (\w+),(-?\d+)\((r\d+)\),\d+,\d+$")
+MEMOP = re.compile(r"^(?:(?:l|st)(?:b|h|w|f|mw|sw)\w*\.?|psq_(?:l|st)\w*)$")
+DISP = re.compile(r"([+-]?(?:0[xX][0-9A-Fa-f]+|\d+))\((r\d+|0)\)")
+CACHE = {"dcbz", "dcbz_l", "dcbf", "dcbst", "dcbi", "icbi"}
 VOLATILE = {0} | set(range(3, 13))
 
 
@@ -68,12 +67,16 @@ def classify(a):
     return None
 
 
-def sx(v):
-    return v - 0x10000 if v & 0x8000 else v
-
-
 def reg(t):
-    return int(t[1:]) if t.startswith("r") and t[1:].isdigit() else None
+    if 2 <= len(t) <= 3 and t[0] == "r" and t[1:].isascii() and t[1:].isdigit():
+        register = int(t[1:])
+        if register < 32:
+            return register
+    return None
+
+
+def integer(t):
+    return int(t, 16 if t.lstrip("+-").lower().startswith("0x") else 10)
 
 
 NO_DEST = ("cmp", "cmpi", "cmpl", "cmpli", "tw", "twi", "mtspr", "mtcrf", "mtmsr", "mtsr", "mtsrin", "mtfsf",
@@ -82,29 +85,32 @@ NO_DEST = ("cmp", "cmpi", "cmpl", "cmpli", "tw", "twi", "mtspr", "mtcrf", "mtmsr
 
 
 def operands(text):
-    return text.split(" ", 1)[1].split(",") if " " in text else []
+    parts = text.split(None, 1)
+    return [word.strip() for word in parts[1].split(",")] if len(parts) == 2 else []
 
 
-def gpr_writes(m, text):
+def updated_base(m, ops):
+    if not m.endswith(("u", "ux")) or len(ops) < 2 or not MEMOP.fullmatch(m):
+        return None
+    operand = DISP.fullmatch(ops[1])
+    return reg(operand[2] if operand else ops[1])
+
+
+def gpr_writes(m, text, ops=None):
     """GPRs an instruction may write, from its text (objdump prints the destination first)."""
-    ops = operands(text)
+    if ops is None:
+        ops = operands(text)
     if m.startswith(("b", "dcb", "icb")) or m in NO_DEST or not ops:
         return set()
-    out = set()
-    if m.startswith("st"):  # stores write only the base of the update forms
-        if m.endswith(("u", "ux")) and len(ops) >= 2:
-            base = ops[1].split("(")[1].rstrip(")") if "(" in ops[1] else ops[1]
-            if reg(base) is not None:
-                out.add(reg(base))
+    base = updated_base(m, ops)
+    out = {base} if base is not None else set()
+    if m.startswith(("st", "psq_st")):  # stores write only the base of the update forms
         return out
     if m == "lmw":
-        return set(range(reg(ops[0]), 32))
+        first = reg(ops[0])
+        return set(range(first, 32)) if first is not None else out
     if m in ("lswi", "lswx"):
         return set(range(32))
-    if m.startswith("l") and m.endswith(("u", "ux")) and len(ops) >= 2:
-        base = ops[1].split("(")[1].rstrip(")") if "(" in ops[1] else ops[1]
-        if reg(base) is not None:
-            out.add(reg(base))
     if reg(ops[0]) is not None:
         out.add(reg(ops[0]))
     return out
@@ -116,57 +122,74 @@ class Tracer:
         self.dol = dol
         self.r2, self.r13 = r2, r13
 
+    def address(self, mnemonic, ops, pc, start, depth=0):
+        def value(token):
+            return 0 if token == "0" else self.value(reg(token), pc, start, depth)
+
+        args = ops if mnemonic in CACHE else ops[1:]
+        if not args:
+            return None
+        displacement = DISP.fullmatch(args[0])
+        if displacement:
+            offset, token = displacement.groups()
+            base = value(token)
+            return None if base is None else (base + integer(offset)) & 0xFFFFFFFF
+        if mnemonic in ("lswi", "stswi"):
+            return value(args[0])
+        if len(args) >= 2:
+            left = value(args[0])
+            if left is not None:
+                right = value(args[1])
+                if right is not None:
+                    return (left + right) & 0xFFFFFFFF
+        return None
+
     def value(self, r, before, start, depth=0):
         """The constant in GPR r just before `before`, walking back on the straight line to `start`."""
-        if depth > 8 or r is None or r == 0:
+        if depth > 8 or r is None:
             return None
         p = before
         while p > start:
             p -= 4
-            w, m, text = self.insns.get(p, (0, "", ""))
+            instruction = self.insns.get(p)
+            if instruction is None:
+                return None
+            _, m, text = instruction
             ops = operands(text)
-            if m == "rfi" or m == "b" or (m in ("bclr", "bcctr") and ops and ops[0] == "20"):
+            if m in ("rfi", "b", "ba") or (m in ("bclr", "bcctr", "bc", "bca") and ops and integer(ops[0]) & 20 == 20):
                 return None  # code above can't fall through to here
-            if m in ("bl", "bclrl", "bcctrl", "bla") or (m == "bcl"):
+            if m in ("bl", "bclrl", "bcctrl", "bla", "bcl", "bcla"):
                 if r in VOLATILE:
                     return None  # a call may change it
                 continue
-            if r not in gpr_writes(m, text):
+            if r not in gpr_writes(m, text, ops):
                 continue
+            if r == updated_base(m, ops):
+                return self.address(m, ops, p, start, depth + 1)
             if m == "addis":
-                hi = (int(ops[2]) & 0xFFFF) << 16
+                hi = (integer(ops[2]) & 0xFFFF) << 16
                 if ops[1] == "0":
                     return hi
                 base = self.value(reg(ops[1]), p, start, depth + 1)
                 return None if base is None else (base + hi) & 0xFFFFFFFF
             if m == "addi":
-                lo = int(ops[2])
+                lo = integer(ops[2])
                 if ops[1] == "0":
                     return lo & 0xFFFFFFFF
                 rb = reg(ops[1])
-                if rb in (2, 13):
-                    return ((self.r2 if rb == 2 else self.r13) + lo) & 0xFFFFFFFF
                 base = self.value(rb, p, start, depth + 1)
                 return None if base is None else (base + lo) & 0xFFFFFFFF
-            if m == "ori":
+            if m in ("ori", "oris"):
                 base = self.value(reg(ops[1]), p, start, depth + 1)
-                return None if base is None else base | (int(ops[2]) & 0xFFFF)
+                immediate = (integer(ops[2]) & 0xFFFF) << (16 if m == "oris" else 0)
+                return None if base is None else base | immediate
             if m == "or" and len(ops) == 3 and ops[1] == ops[2]:  # mr
                 return self.value(reg(ops[1]), p, start, depth + 1)
-            if m == "lwz" and "(" in ops[1]:  # a pointer variable with an initial value
-                disp, base_reg = ops[1].rstrip(")").split("(")
-                rb = reg(base_reg)
-                if rb in (2, 13):
-                    addr = ((self.r2 if rb == 2 else self.r13) + int(disp)) & 0xFFFFFFFF
-                else:
-                    base = self.value(rb, p, start, depth + 1)
-                    if base is None:
-                        return None
-                    addr = (base + int(disp)) & 0xFFFFFFFF
-                v = self.dol.u32(addr)
-                return v if v and classify(v) else None
+            if m in ("lwz", "lwzu", "lwzx", "lwzux"):  # a pointer variable with an initial value
+                addr = self.address(m, ops, p, start, depth + 1)
+                return None if addr is None else self.dol.u32(addr)
             return None
-        return None
+        return self.r2 if r == 2 else self.r13 if r == 13 else None
 
 
 def main():
@@ -189,62 +212,43 @@ def main():
 
     per_lib = collections.defaultdict(collections.Counter)
     funcs_lib = collections.defaultdict(lambda: collections.defaultdict(set))
-    kinds = {}
     order = []
     found = []
     for s, e, _ in funcs:
         kind, lib = plan.decide(s)
-        if lib not in kinds:
-            kinds[lib] = kind
-            order.append(lib)
+        group = (lib, kind)
+        if group not in per_lib:
+            order.append(group)
+            per_lib[group] = collections.Counter()
         for a in range(s, e, 4):
-            w, m, text = insns.get(a, (0, "", ""))
-            if not MEMOP.match(m):
+            _, m, text = insns.get(a, (0, "", ""))
+            if m not in CACHE and not MEMOP.fullmatch(m):
                 continue
-            base = disp = None
-            md = DISP.match(text) or PSQ.match(text)
-            if md:
-                base, disp = reg(md.group(4)), int(md.group(3))
-            else:
-                mx = INDEXED.match(text)
-                if mx:  # rA (0 means 0) + rB: known only when one side is 0
-                    ra_, rb_ = reg(mx.group(3)), reg(mx.group(4))
-                    if ra_ == 0 or ra_ is None:
-                        base, disp = rb_, 0
-                    else:
-                        vb = tracer.value(rb_, a, s)
-                        base, disp = (ra_, vb) if vb is not None and vb < 0x10000 else (None, None)
-                elif m in ("dcbz", "dcbz_l", "dcbf", "dcbst", "dcbi", "icbi"):
-                    parts = text.split()[1].split(",") if " " in text else []
-                    if len(parts) == 2:
-                        base, disp = reg(parts[1]), 0
-            if base is None or base == 1:
+            addr = tracer.address(m, operands(text), a, s)
+            if addr is None:
                 continue
-            v = tracer.value(base, a, s)
-            if v is None:
-                continue
-            addr = (v + disp) & 0xFFFFFFFF
             cls = classify(addr)
             if not cls:
                 continue
-            per_lib[lib][cls] += 1
-            funcs_lib[lib][cls].add(s)
-            found.append((a, s, lib, cls, addr, text))
+            per_lib[group][cls] += 1
+            funcs_lib[group][cls].add(s)
+            if kind in gcdol.LIFTED_KINDS:
+                found.append((a, s, lib, cls, addr, text))
 
-    used = [c[0] for c in CLASSES if any(per_lib[lib][c[0]] for lib in order)]
-    print("| Library | Plan | " + " | ".join(used) + " |")
+    used = [c[0] for c in CLASSES if any(per_lib[group][c[0]] for group in order)]
+    print("| " + " | ".join(["Library", "Plan", *used]) + " |")
     print("|---|---|" + "---|" * len(used))
-    for lib in order:
-        if not per_lib[lib]:
+    for group in order:
+        lib, kind = group
+        if not per_lib[group]:
             continue
-        cells = [f"{per_lib[lib][c]} ({len(funcs_lib[lib][c])})" if per_lib[lib][c] else "" for c in used]
-        print(f"| {lib} | {kinds[lib]} | " + " | ".join(cells) + " |")
+        cells = [f"{per_lib[group][c]} ({len(funcs_lib[group][c])})" if per_lib[group][c] else "" for c in used]
+        print("| " + " | ".join([lib.replace("|", "\\|"), kind, *cells]) + " |")
     print()
     print("Cells: accesses (functions).")
-    lifted = [f for f in found if kinds[f[2]] == "lift"]
-    print(f"Accesses in lifted code: {len(lifted)} in {len({f[1] for f in lifted})} functions")
+    print(f"Accesses in lifted code: {len(found)} in {len({f[1] for f in found})} functions")
     by_func = collections.defaultdict(list)
-    for f in lifted:
+    for f in found:
         by_func[f[1]].append(f)
     for s in sorted(by_func):
         hits = by_func[s]
@@ -266,4 +270,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f"hardware_access: {error}")

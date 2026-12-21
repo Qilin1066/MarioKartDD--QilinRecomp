@@ -2,14 +2,19 @@
 // interrupt from the host clock, and the frame buffer the game hands over each
 // frame, which the renderer presents.
 //
-// The console is NTSC: 59.94 fields a second, interlaced (480i), or the same
-// number of whole frames with progressive scan (480p), which the game offers
-// when a component cable is there (the settings' component_cable) and SRAM's
-// progressive flag or the player says so.
+// The console is the build's (builds.hpp). NTSC: 59.94 fields a second,
+// interlaced (480i), or the same number of whole frames with progressive scan
+// (480p), which the game offers when a component cable is there (the
+// settings' component_cable) and SRAM's progressive flag or the player says
+// so. PAL: 50 fields a second (PAL 576i, TV format 1), or EuRGB60's 59.94
+// (TV format 5), which the PAL game asks about at every start and SRAM's
+// EuRGB60 flag (the settings' pal60) answers here.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <vector>
 #include <atomic>
 
@@ -17,16 +22,21 @@
 #include "recorder.hpp"
 #include "texture.hpp"
 #include "audio.hpp"
+#include "build.hpp"
 #include "gpu.hpp"
 #include "video.hpp"
 #include "os.hpp"
 #include "threads.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace mkdd {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
+void set_pal50(bool on);  // (below: the field rate of a PAL console showing PAL)
+
 namespace {
+std::atomic<bool> g_stuck_report{false};  // request_stuck_report: at the next retrace
 
 constexpr uint64_t kRetraceTicks = kTimerHz * 1001 / 60000;  // 59.94 Hz until the main thread matches it to the display
 // The retrace period in time-base ticks: set by the main thread, read by the game's.
@@ -36,6 +46,7 @@ constexpr uint32_t kRetraceQueue = 0x00000100u;  // threads in VIWaitForRetrace 
 uint32_t g_pre_cb = 0, g_post_cb = 0;
 uint32_t g_retraces = 0;       // VIGetRetraceCount
 uint64_t g_next_retrace = 0;   // time base of the next retrace
+bool g_retrace_pending = false;
 std::atomic<uint64_t> g_next_retrace_seen{0};  // the same, for the main thread (next_retrace_ns)
 // What the game has set, what VIFlush has passed on for the next retrace, and
 // what is on the screen: the hardware's registers change only at a retrace,
@@ -45,6 +56,7 @@ struct Picture {
     bool black = true;    // VISetBlack
     uint32_t width = 0, height = 0;  // the frame buffer's size (VIConfigure)
     bool progressive = false;
+    uint32_t tv = 0;      // the TV format: 0 NTSC, 1 PAL (50 Hz), 5 EuRGB60
 };
 Picture g_set, g_flushed, g_shown;
 bool g_flush_pending = false;
@@ -141,6 +153,50 @@ void report() {
     d_last = now;
 }
 
+std::vector<double> thread_report_times() {
+    std::vector<double> times;
+    if (const char* option = std::getenv("MKDD_THREADS")) {
+        std::string_view text(option);
+        while (!text.empty()) {
+            const auto comma = text.find(',');
+            const auto part = text.substr(0, comma);
+            const auto parsed = rt::parse_finite_real(part);
+            if (parsed && *parsed >= 0 && *parsed <= double(UINT32_MAX) / 60.0)
+                times.push_back(*parsed);
+            else
+                rt::log("MKDD_THREADS: ignoring invalid time [%s]", std::string(part).c_str());
+            if (comma == text.npos) break;
+            text.remove_prefix(comma + 1);
+        }
+    }
+    std::ranges::sort(times);
+    times.erase(std::unique(times.begin(), times.end()), times.end());
+    return times;
+}
+
+void log_guest_words() {
+    const char* option = std::getenv("MKDD_PEEK");
+    if (!option) return;
+    const std::string_view text(option);
+    const auto colon = text.find(':');
+    const auto address = rt::parse_integer<uint32_t>(text.substr(0, colon), 16);
+    const auto words = colon == text.npos ? std::nullopt : rt::parse_integer<uint32_t>(text.substr(colon + 1), 16);
+    constexpr uint32_t first = 0x80000000u, end = 0x81800000u;
+    if (!address || !words || *address < first || *address > end - 4) {
+        rt::log("MKDD_PEEK: expected a guest RAM address and a word count in hexadecimal");
+        return;
+    }
+    const uint32_t count = std::min(*words, (end - *address) / 4);
+    for (uint32_t i = 0; i < count;) {
+        char line[46];
+        auto size = std::snprintf(line, sizeof line, "%08X:", *address + 4 * i);
+        const uint32_t last = std::min(i + 4, count);
+        for (; i < last; ++i)
+            size += std::snprintf(line + size, sizeof line - size, " %08X", rt::peek32(*address + 4 * i));
+        rt::log("%s", line);
+    }
+}
+
 // Post the retrace once the host clock reaches it. One at a time: after a
 // stall of more than a frame the schedule starts again from now instead of
 // posting the missed ones back to back, which would run several game frames
@@ -149,8 +205,8 @@ void report() {
 void poll_retrace() {
     if (g_next_retrace == 0) return;  // before VIInit
     const uint64_t now = time_base();
-    const uint64_t period = g_period.load(std::memory_order_relaxed);
     if (now >= g_next_retrace) {
+        const uint64_t period = g_period.load(std::memory_order_relaxed);
         const uint64_t late = now - g_next_retrace;
         const uint64_t late_us = late * 1000000 / kTimerHz;
         ++g_late.retraces, g_late.total_us += late_us;
@@ -160,38 +216,51 @@ void poll_retrace() {
         if (late >= period) {  // a whole frame behind: start again from now
             ++g_late.resyncs;
             g_next_retrace = now + period;
-            g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
         } else {
             g_next_retrace += period;
-            g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
         }
+        g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
+        // Keep counting deadlines while a masked retrace waits for delivery: one waits at most,
+        // as the VI's interrupt is one bit, however many retraces pass meanwhile.
+        if (g_retrace_pending) return;
+        g_retrace_pending = true;
         post_interrupt([](Cpu& c) {
+            // Taken: acknowledged first, as the SDK's __VIRetraceHandler clears the VI's interrupt
+            // before its callbacks (and a periodic alarm is rearmed before its handler, threads.cpp).
+            // A retrace due while the callbacks run is then delivered after them, as on the console,
+            // and the retrace never depends on this handler reaching its end.
+            g_retrace_pending = false;
             park_if_requested();  // the settings menu's pause: here, between frames
             ++g_retraces;
-            static const std::vector<double> threads_at = [] {  // MKDD_THREADS (threads.hpp): one time, or several with commas
-                std::vector<double> times;
-                for (const char* e = std::getenv("MKDD_THREADS"); e && *e;) {
-                    char* end = nullptr;
-                    times.push_back(std::strtod(e, &end));
-                    e = *end == ',' ? end + 1 : "";
-                }
-                return times;
-            }();
+            static const std::vector<double> threads_at = thread_report_times();
+            // The watchdog's report of a game that stands still (request_stuck_report): what each
+            // guest thread waits on, and the drive, from here, where the guest's state can be read.
+            if (g_stuck_report.exchange(false, std::memory_order_acq_rel)) {
+                rt::log("the game's threads, %u retraces in (what a game that stands still waits for):", g_retraces);
+                log_threads();
+                log_dvd_state();
+            }
             static size_t threads_said = 0;
             if (threads_said < threads_at.size() && g_frames >= threads_at[threads_said] * 60) {
                 ++threads_said;
-                rt::log("guest threads at %.0f s of game time:", double(g_frames) / 60.0);
+                rt::log("guest threads at %.3f s of game time:", double(g_frames) / 60.0);
                 log_threads();
-                // MKDD_PEEK=<address>:<words> (hex): that much guest memory with it.
-                unsigned at = 0, words = 0;
-                if (const char* e = std::getenv("MKDD_PEEK"); e && std::sscanf(e, "%x:%x", &at, &words) == 2 && at >= 0x80000000u && at < 0x81800000u)
-                    for (unsigned i = 0; i < words && at + 4 * i < 0x81800000u - 16; i += 4)
-                        rt::log("%08X: %08X %08X %08X %08X", at + 4 * i, rt::peek32(at + 4 * i), rt::peek32(at + 4 * i + 4), rt::peek32(at + 4 * i + 8),
-                                rt::peek32(at + 4 * i + 12));
+                log_guest_words();
             }
             if (g_retraces % 300 == 0) report();
             if (g_pre_cb) guest_callback(c, g_pre_cb, g_retraces, 0);
-            if (g_flush_pending) g_shown = g_flushed, g_flush_pending = false;
+            if (g_flush_pending) {
+                const bool was_pal50 = vi_pal50();
+                g_shown = g_flushed, g_flush_pending = false;
+                const bool pal50 = vi_pal50();
+                if (pal50 != was_pal50) {
+                    set_pal50(pal50);
+                    // The field beginning at the flush uses the new period.
+                    g_next_retrace = time_base() + g_period.load(std::memory_order_relaxed);
+                    g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
+                    note_deadline(g_next_retrace);
+                }
+            }
             show_frame(g_shown.black ? 0 : g_shown.fb, g_shown.width, g_shown.height);
             if (g_post_cb) guest_callback(c, g_post_cb, g_retraces, 0);
             wake_all(c, kRetraceQueue);
@@ -201,7 +270,9 @@ void poll_retrace() {
 
 void VIInit(Cpu&) {
     if (g_next_retrace) return;
+    set_pal50(vi_pal50());
     g_next_retrace = time_base() + g_period.load(std::memory_order_relaxed);
+    g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
     add_timer_source(poll_retrace, [] { return g_next_retrace; }, true);  // it paces the frames
 }
 
@@ -225,13 +296,19 @@ void VIWaitForRetrace(Cpu& c) {
 
 // VIConfigure(GXRenderModeObj*): the TV mode at +0 (format in the bits above
 // the two of the scan mode: 0 interlaced, 1 double-strike, 2 progressive), the
-// frame buffer's width at +4 and height at +8.
+// frame buffer's width at +4 and height at +8. An NTSC console takes format 0;
+// a PAL one 1 (PAL, 50 Hz) and 5 (EuRGB60).
 void VIConfigure(Cpu& c) {
-    const uint32_t mode = c.r[3], tv = rt::peek32(mode);
-    if (tv >> 2 != 0) rt::fatal(&c, "VIConfigure for TV format %u: this is an NTSC console (0)", tv >> 2);
-    g_set.width = rt::peek16(mode + 4);
-    g_set.height = rt::peek16(mode + 8);
+    const uint32_t mode = c.r[3], tv = rt::read32(c, mode), format = tv >> 2;
+    if (build::current().video == qilin::Video::Ntsc) {
+        if (format != 0) rt::fatal(&c, "VIConfigure for TV format %u: this is an NTSC console (0)", format);
+    } else if (format != 1 && format != 5) {
+        rt::fatal(&c, "VIConfigure for TV format %u: this is a PAL console (1, or 5 for EuRGB60)", format);
+    }
+    g_set.width = rt::read16(c, mode + 4);
+    g_set.height = rt::read16(c, mode + 8);
     g_set.progressive = (tv & 3) == 2;
+    g_set.tv = format;
 }
 void VIFlush(Cpu&) {
     g_flushed = g_set;
@@ -262,10 +339,13 @@ void VIGetNextField(Cpu& c) { c.r[3] = (g_retraces & 1) ^ 1; }
 void VIGetCurrentLine(Cpu& c) {
     const uint64_t period = g_period.load(std::memory_order_relaxed), now = time_base();
     const uint64_t since = g_next_retrace > now ? period - std::min(period, g_next_retrace - now) : period - 1;
-    const uint64_t half_lines = g_shown.progressive ? 1050 : 525;
+    const uint64_t half_lines = g_shown.progressive ? 1050 : vi_pal50() ? 625 : 525;  // (PAL: 625 lines, 312.5 a field)
     c.r[3] = static_cast<uint32_t>(since * half_lines / period / 2);
 }
-void VIGetTvFormat(Cpu& c) { c.r[3] = 0; }  // VI_NTSC
+// VI_NTSC 0, VI_PAL 1, VI_EURGB60 5: the mode last configured, else the console's own.
+void VIGetTvFormat(Cpu& c) {
+    c.r[3] = g_set.width ? g_set.tv : build::current().video == qilin::Video::Pal ? 1u : 0u;
+}
 void VIGetDTVStatus(Cpu& c) { c.r[3] = g_component_cable.load(std::memory_order_relaxed); }
 
 // JFWDisplay::endRender (8007AE78, the plan's wrap): the pass's drawing ends in it, with
@@ -273,15 +353,15 @@ void VIGetDTVStatus(Cpu& c) { c.r[3] = g_component_cable.load(std::memory_order_
 void JFWDisplay_endRender(Cpu& c) {
     // The copy filter the next beginRender will set: GXSetCopyFilter(rmode->aa,
     // rmode->sample_pattern, GX_TRUE, rmode->vfilter) at 8007AC0C, the render mode being
-    // JUTVideo::sManager's (803CAD40, +4); its seven vertical taps at +0x32.
+    // JUTVideo::sManager's (GM4E01: 803CAD40, +4); its seven vertical taps at +0x32.
     int vfilter = -1;
-    if (const uint32_t video = rt::peek32(0x803CAD40u))
+    if (const uint32_t video = rt::peek32(build::at("sManager__8JUTVideo")))
         if (const uint32_t mode = rt::peek32(video + 4)) {
             const uint8_t* t = rt::guest_ptr(mode + 0x32);
             vfilter = (t[0] + t[1]) | ((t[2] + t[3] + t[4]) << 8) | ((t[5] + t[6]) << 16);
         }
     gx::request_frame_end(vfilter);
-    rt::wrapped(0x8007AE78u)(c);
+    rt::wrapped(build::at("endRender__10JFWDisplayFv"))(c);
 }
 
 // LogoApp::calc (801CFB24, the plan's wrap): progressive scan without the question. At
@@ -293,59 +373,86 @@ void JFWDisplay_endRender(Cpu& c) {
 // saved flag alone becomes 3; holding B at start-up still asks (the way to say no).
 // mShowDialog is first read in mcDolbyFadeIn, seconds later; restart() comes back
 // through the start-up state, which this sees again.
+// The PAL build (the decomp's REGION_EU) sets mShowDialog to 1 at every start and asks
+// "60 Hz?" with SRAM's EuRGB60 flag as the answer offered: here the flag answers it, 3
+// (switch to EuRGB60 without asking) or 0 (stay at 50 Hz), and B held still asks.
+// (UNCHECKED on a PAL disc: mShowDialog's offset is taken to be the USA build's.)
 void LogoApp_calc(Cpu& c) {
     const uint32_t self = c.r[3];
-    rt::wrapped(0x801CFB24u)(c);
-    constexpr uint32_t kShowDialog = 0x10, kPad1Buttons = 0x803B4428u, kButtonB = 0x200;  // gGamePad1P's held buttons (801CFBF4)
-    if (rt::peek32(self + kShowDialog) == 1 && !(rt::peek32(kPad1Buttons) & kButtonB)) rt::poke32(self + kShowDialog, 3);
+    rt::wrapped(build::at("calc__7LogoAppFv"))(c);
+    constexpr uint32_t kShowDialog = 0x10, kHeldButtons = 0x18, kButtonB = 0x200;  // gGamePad1P's held buttons (801CFBF4)
+    if (rt::peek32(self + kShowDialog) != 1 || (rt::peek32(build::at("gGamePad1P") + kHeldButtons) & kButtonB)) return;
+    if (build::current().video == qilin::Video::Ntsc) rt::poke32(self + kShowDialog, 3);
+    else rt::poke32(self + kShowDialog, sram_eurgb60() ? 3 : 0);
 }
 
-const rt::Provided kReplacements[] = {
-    {0x8007AE78u, "JFWDisplay::endRender (wrapped: the early frame end)", JFWDisplay_endRender},
-    {0x800AEEB0u, "VISetPreRetraceCallback", VISetPreRetraceCallback},
-    {0x800AEEF4u, "VISetPostRetraceCallback", VISetPostRetraceCallback},
-    {0x800AF1D8u, "VIInit", VIInit},
-    {0x800AF688u, "VIWaitForRetrace", VIWaitForRetrace},
-    {0x800AFB50u, "VIConfigure", VIConfigure},
-    {0x800B0378u, "VIFlush", VIFlush},
-    {0x800B04A8u, "VISetNextFrameBuffer", VISetNextFrameBuffer},
-    {0x800B0514u, "VIGetNextFrameBuffer", VIGetNextFrameBuffer},
-    {0x800B051Cu, "VIGetCurrentFrameBuffer", VIGetCurrentFrameBuffer},
-    {0x800B0524u, "VISetBlack", VISetBlack},
-    {0x800B05A0u, "VIGetRetraceCount", VIGetRetraceCount},
-    {0x800B064Cu, "VIGetNextField", VIGetNextField},
-    {0x800B06E8u, "VIGetCurrentLine", VIGetCurrentLine},
-    {0x800B0780u, "VIGetTvFormat", VIGetTvFormat},
-    {0x800B07E8u, "VIGetDTVStatus", VIGetDTVStatus},
-    {0x801CFB24u, "LogoApp::calc (wrapped: progressive scan without the question)", LogoApp_calc},
+const build::Native kReplacements[] = {
+    {"endRender__10JFWDisplayFv", JFWDisplay_endRender, "JFWDisplay::endRender (wrapped: the early frame end)"},
+    {"VISetPreRetraceCallback", VISetPreRetraceCallback},
+    {"VISetPostRetraceCallback", VISetPostRetraceCallback},
+    {"VIInit", VIInit},
+    {"VIWaitForRetrace", VIWaitForRetrace},
+    {"VIConfigure", VIConfigure},
+    {"VIFlush", VIFlush},
+    {"VISetNextFrameBuffer", VISetNextFrameBuffer},
+    {"VIGetNextFrameBuffer", VIGetNextFrameBuffer},
+    {"VIGetCurrentFrameBuffer", VIGetCurrentFrameBuffer},
+    {"VISetBlack", VISetBlack},
+    {"VIGetRetraceCount", VIGetRetraceCount},
+    {"VIGetNextField", VIGetNextField},
+    {"VIGetCurrentLine", VIGetCurrentLine},
+    {"VIGetTvFormat", VIGetTvFormat},
+    {"VIGetDTVStatus", VIGetDTVStatus, nullptr, true},  // NTSC's SDK only
+    {"calc__7LogoAppFv", LogoApp_calc, "LogoApp::calc (wrapped: progressive scan without the question)"},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> vi_replacements() { return kReplacements; }
+std::span<const rt::Provided> vi_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 uint32_t frame_count() { return g_frames_seen.load(std::memory_order_relaxed); }
+bool vi_pal50() { return g_shown.width ? g_shown.tv == 1 : build::current().video == qilin::Video::Pal; }
+void request_stuck_report() { g_stuck_report.store(true, std::memory_order_release); }
 
 namespace {
-std::atomic<double> g_base_period{double(kRetraceTicks)};  // the rate's period, before set_retrace_speed
-std::atomic<double> g_speed{1.0};
-void apply_period() {
-    g_period.store(uint64_t(g_base_period.load(std::memory_order_relaxed) / g_speed.load(std::memory_order_relaxed) + 0.5),
-                   std::memory_order_relaxed);
+std::mutex g_period_lock;  // the UI's rate and the guest's mode change independently
+double g_base_period = double(kRetraceTicks);
+double g_speed = 1.0;
+std::atomic<bool> g_pal50{false};  // a PAL console showing PAL (50 Hz) follows its own rate
+void apply_period() {  // with g_period_lock held
+    const double base = g_pal50.load(std::memory_order_relaxed) ? double(kTimerHz) / 50.0 : g_base_period;
+    const auto rounded = static_cast<uint64_t>(base / g_speed + 0.5);
+    g_period.store(rounded ? rounded : kRetraceTicks, std::memory_order_relaxed);
 }
 }  // namespace
 
+double vi_field_hz() { return g_pal50.load(std::memory_order_relaxed) ? 50.0 : 60000.0 / 1001.0; }
+
 void set_retrace_rate(uint32_t num, uint32_t den) {
     if (num == 0 || den == 0) num = 60000, den = 1001;  // the console's own
-    g_base_period.store(double(kTimerHz) * double(den) / double(num), std::memory_order_relaxed);
+    const std::lock_guard lock(g_period_lock);
+    g_base_period = double(kTimerHz) * double(den) / double(num);
     apply_period();
 }
 uint64_t next_retrace_ns() {
     const uint64_t t = g_next_retrace_seen.load(std::memory_order_relaxed);
     return t ? steady_ns_at(t) : 0;
 }
+void set_pal50(bool on) {
+    {
+        const std::lock_guard lock(g_period_lock);
+        if (g_pal50.load(std::memory_order_relaxed) == on) return;
+        g_pal50.store(on, std::memory_order_relaxed);
+        apply_period();
+    }
+    rt::log("VI: %s", on ? "PAL, 50 fields a second" : "60 fields a second (59.94)");
+}
 void set_retrace_speed(double speed) {
-    g_speed.store(std::clamp(speed, 0.99, 1.01), std::memory_order_relaxed);
+    const std::lock_guard lock(g_period_lock);
+    g_speed = std::isfinite(speed) ? std::clamp(speed, 0.99, 1.01) : 1.0;
     apply_period();
 }
 

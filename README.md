@@ -1,10 +1,50 @@
 # MarioKartDD--QilinRecomp
 
-**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone. An experimental Android ARM64 kit builds a personal APK on your desktop. The Windows Android download includes a guided setup with automatic tool installation; physical-device testing is still needed.
+**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone. Android (ARM64) is experimental: each release has an APK that builds the game on the phone itself, from your own disc image, with no PC step. It hasn't been tested on a physical Android device yet.
 
-A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
+A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 14.5 or later, Apple silicon or Intel).
 
-> **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GM4E01`, revision 0. You point the game at it the first time you play.
+> **No game data is included, and none ever will be.** You need your own copy of the game: the USA release, disc `GM4E01`, revision 0 (the European release, `GM4P01` revision 0, is taken too, unchecked: "Your disc" below). You point the game at it the first time you play.
+
+## Your disc
+
+Later revisions of GM4E01 or GM4P01 can use the corresponding build if their executable digest matches. Their disc data remains untested.
+
+| Game | Release | Disc ID | Revision | `main.dol` | Standing |
+|---|---|---|---|---|---|
+| Mario Kart: Double Dash!! | USA | `GM4E01` | 0 | SHA-256 `e96b8578451b9157e2b68fe5e918ebb572940c3ea54d6c8c7d45c24382bf12ae` | supported: played and checked here |
+| Mario Kart: Double Dash!! | Europe | `GM4P01` | 0 | SHA-1 `f3bf225dd81cd9eb094fa9f8415f95f6bbcb9d10` | unchecked: described from the [decompilation](https://github.com/doldecomp/mkdd), never played here |
+| Mario Kart: Double Dash!! | Japan `GM4J01` or a different executable | | | | refused, named with its `main.dol`'s SHA-256 and SHA-1 |
+
+The European release is taken **unchecked**: its `main.dol` must be the one the decompilation records (its SHA-1 above, the decomp's `config/Release_eu`), and every address the port uses in it is described from the decompilation's symbols, or from the USA build's where the decompilation has none (`recomp/src/builds.cpp`, `builds_gm4p01.inc`), with its own library plan (`data/GM4P01/plan.tsv`). The lift and the game check that description against the build's own code, and anything it gets wrong stops with a message naming it rather than playing on. It hasn't been played here: please [open an issue](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues) saying how it goes, with the SHA-256 `qilin identify` prints for it, so that a working copy can be pinned. One download serves both releases: the game chooses its build from `main.dol` when it starts.
+
+- **Saves:** the memory cards (`.gci` files in the data folder's card folders, below, "Settings") are shared between the releases: a release opens another region's save of the game (`GM4E01-*.gci`, `GM4P01-*.gci`) when it has none of its own, so a save carries over. Whether the European release reads the USA save's data, and the reverse, is still to confirm.
+- **The European release's console:** a PAL console, at 50 Hz, or at 60 Hz (EuRGB60) with the settings menu's **60 Hz** switch (`mkdd.ini`'s `[console]` `pal60 = true`), set at start-up without the game's own question; it has that switch in place of progressive scan. It has five languages, English, German, French, Spanish and Italian: `[console] language = english|german|french|spanish|italian` in `mkdd.ini`, or the settings menu. The USA release has English only.
+
+- **File types:** a disc image, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`, read by this download itself (GameCube discs aren't encrypted): no Dolphin or anything else to install, and nothing is uploaded.
+- **Not read:** an NKit image (convert it back to a full ISO with NKit), and a `.wbfs`, which holds a Wii game.
+- **From your own console:** dump your disc as in [Dolphin's guide to ripping games](https://dolphin-emu.org/docs/guides/ripping-games/) (Dolphin's Properties, Info tab, shows the disc's ID and revision).
+- **Checking a dump:** the launcher checks it when you choose it, and so can you, in the download folder: `kit\qilin.exe identify <image> --json --build "Mario Kart: Double Dash!! (USA)"` (`kit/qilin` on Linux and macOS). It checks the disc header and `main.dol`'s SHA-256, and for the European release its SHA-1 (above). The right disc says `This is Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0: the right disc.`; the European release says `This is Mario Kart: Double Dash!! (Europe), disc GM4P01 revision 0: unchecked. Its main.dol matches the decompilation's (SHA-1 f3bf225d…), but this port has never played it: …`, with its SHA-256 to report; anything else says what it is, its `main.dol`'s SHA-256 and SHA-1, and what is needed, for example `This is Mario Kart: Double Dash!! for Japan (GM4J01 revision 0), main.dol SHA-256 … (SHA-1 …). Please report it with its SHA-256. This download is for Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0.`
+
+## Mario Kart Arcade GP on Windows
+
+Run **Play Mario Kart Arcade GP.bat** from this checkout and choose Arcade GP (USA), Arcade GP 2 (USA), or Arcade GP 2 (Japan). You can also open the same menu with `"Play Double Dash.bat" -Arcade`, or launch a specific version with `"Play Double Dash.bat" -Arcade gp2-us`. The launcher finds supported ISOs by disc ID in the `ROMs` folder next to the checkout. These games run in Dolphin's Triforce emulator. The native recompilation supports Double Dash.
+
+Use [Dolphin 2512-395 or newer](https://dolphin-emu.org/download/). You can set `QILIN_ARCADE_DOLPHIN` or pass `-DolphinPath` with the path to `Dolphin.exe` or its installation folder. To start a specific game, pass `-Game gp`, `-Game gp2-us`, or `-Game gp2-jp` to the batch file. Use `-RomDirectory` to select a different folder.
+
+The arcade launcher accepts raw ISO and GCM disc images. If it finds more than one copy of a game, the menu asks which file to use. To play an image by path, drop it onto **Play Mario Kart Arcade GP.bat**, pass `-Image "path to game.iso"`, or give the path after `"Play Double Dash.bat" -Arcade`. When you choose an image directly, the launcher looks next to it for `segaboot.gcm`. Use `-RomDirectory` with `-Image` if you keep Segaboot elsewhere.
+
+Run `"Play Mario Kart Arcade GP.bat" -List` for a JSON inventory of detected images, read errors, and the SegaBoot file in the ROMs folder. Listing does not start Dolphin.
+
+In the Windows download, open **Play Double Dash.exe** and select **Play Mario Kart Arcade GP / GP 2 in Dolphin**. You can also open the companion launcher directly under `kit\arcade`. Put the arcade discs in the `ROMs` folder beside `Play Double Dash.exe`.
+
+Open Dolphin directly to configure Coin and Start in its Triforce controller settings. If Dolphin reports that `segaboot.gcm` is missing, click **OK** to continue. Segaboot is required for the cabinet service menus. [Dolphin's Triforce setup guide](https://dolphin-emu.org/blog/2026/02/16/rise-of-the-triforce/#setting-up-dolphin-for-triforce-emulation)
+
+Put your own `segaboot.gcm` in the same folder as the arcade ISOs. The launcher copies it into Dolphin's `Triforce` folder if that profile needs it. Pass `-DolphinUserDirectory` to use a separate Dolphin profile for arcade games. [Dolphin's user directory guide](https://dolphin-emu.org/docs/guides/controlling-global-user-directory/)
+
+A clean cabinet profile may stop at **CAMERA ERROR**. Press **Test** during the device check, go to **Enter Game Test > Game Options**, set the camera to **Off**, and exit the menus to save it. Use **Service** to move through the menus and **Test** to select. Dolphin's default Windows keyboard bindings are **1** for Test, **2** for Service, and **3** for Coin. [Namco's Arcade GP operator manual](https://www.manualslib.com/manual/1303341/Namco-Mario-Kart.html?page=49) · [Dolphin's Arcade GP 2 compatibility notes](https://wiki.dolphin-emu.org/index.php?title=Mario_Kart_Arcade_GP_2#NamCam2)
+
+With Dolphin's default Windows keyboard mapping, press **Enter** to start, **← / →** to steer, **W** to accelerate, **Q** to brake, and **X** to use an item. [Dolphin's Mario Kart arcade input mapping](https://github.com/dolphin-emu/dolphin/blob/2609/Source/Core/Core/HW/Triforce/MarioKartGP.cpp)
 
 ## Features
 
@@ -13,6 +53,7 @@ A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 200
 - **Any aspect ratio:** 16:10, 16:9, 21:9, 32:9 or anything up to 4:1, or the screen's own; the cameras are widened (Hor+), so you see more at the sides rather than a stretched picture, with the HUD at the edges, in the middle or stretched. In a race the HUD can also be moved in from the screen's edges (HUD placement Custom: 0-25% across and down, at any shape).
 - **Higher resolution:** the game drawn at 1x to 8x the GameCube's 640x480, or at whatever fills the window line for line.
 - **Anti-aliasing and upscaling:** MSAA (2x, 4x or 8x: polygons' and cut-outs' edges smoothed), SMAA, AMD FSR 1 upscaling with adjustable sharpening, and AMD FSR 3's temporal anti-aliasing, upscaling and frame generation of the 3D scene (the effects and the HUD drawn whole after it; from render resolution 2x).
+- **Draw distance:** Increase the race camera's visibility range up to 16x under **F1 > Display > Draw distance**.
 - **Sharper textures and colour:** anisotropic filtering up to 16x, a texture LOD bias (sharper or softer in the distance), and 24-bit colour in place of the console's 18-bit dither.
 - **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from and a reload while the game runs.
 - **CRT look:** raster lines and phosphor stripes, if you want the old television back.
@@ -31,13 +72,15 @@ A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 200
 - **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
 - **Platforms:** Windows, Linux on x86-64 and ARM64 (Raspberry Pi 4 and 5 included), macOS on Apple silicon and Intel, and iPad or iPhone through the Mac download.
 
+In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
+
 ## Status
 
 The game plays from the disc through the opening movie, the title and every menu into races, a whole cup, time trials with ghosts, split screen and battle, with sound and memory cards. Besides play, the project checks itself with runs without a window (`--headless`) or drawing without one (`--offscreen`), with input played by a script (`docs/input.md`, "Runs without a player"), read from logs, frame dumps and sound dumps.
 
 | Part | State |
 |---|---|
-| Disc reader | ✅ `.iso`, `.gcm`, `.ciso` images and extracted folders, read in place (`docs/disc.md`) |
+| Disc reader | ✅ `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` and `.wia` images and extracted folders, read in place (`docs/disc.md`) |
 | Recompiler (decoder, function discovery, lifter) | ✅ every one of the DOL's 13,472 functions accounted for: 12,755 lifted to C++, 511 replaced, 206 dropped, 0 stubs; differential tests against a reference interpreter: 0 differences (`docs/recompiler-core.md`) |
 | Names and the library plan (`data/GM4E01/plan.tsv`) | ✅ names ported from the disc's own map of its debug build; what is lifted, replaced or dropped, library by library (`docs/code-analysis.md`) |
 | Runtime: OS, threads, disc, video | ✅ boots and runs every scene tried; a 15-minute unattended run without a stop and without memory growth (`docs/runtime.md`) |
@@ -71,7 +114,7 @@ The same requirements and scope as the author's other recompilations (Grabbed by
 
 The game's code is built on your own computer from your own disc, and never distributed. The downloads do that for you; the source build is for working on the project.
 
-Your disc is an image of it as it is: `.iso`, `.gcm` or `.ciso` (GameCube discs aren't encrypted, so nothing has to be extracted first). Dolphin's compressed formats aren't read: convert an `.rvz`, `.wia` or `.gcz` image to ISO in Dolphin (right-click the game, Convert File); an NKit image has to be converted back to a full one with NKit. The launcher says which it is and what to do. (The source build also takes a folder extracted from an image, the one holding `sys` and `files`.)
+Your disc is an image of it as it is: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). WIA and RVZ also support bzip2 compression. Convert NKit images back to full images with NKit. The launcher says which it is and what to do. The launcher can also build and play from an extracted folder containing `sys` and `files`.
 
 ### The downloads
 
@@ -84,15 +127,22 @@ Each release on the [Releases page](https://github.com/Qilin1066/MarioKartDD--Qi
 | Linux on ARM64 (a Raspberry Pi 4 or 5 with the 64-bit Raspberry Pi OS) | `MarioKartDD--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
 | macOS 14.5 or newer, Apple silicon or Intel | `MarioKartDD--QilinRecomp-<version>-macos.dmg` | drag **Double Dash.app** onto Applications and open it (the first time, allow it in System Settings, Privacy & Security, Open Anyway: it isn't signed by an Apple developer account) |
 | iPad or iPhone, iOS 16 or newer | through the Mac download | build the game on the Mac, then **Play on iPad** (needs Xcode and your own Apple ID, a free one included) |
-| Android 13 or newer, ARM64 (experimental) | `MarioKartDD--QilinRecomp-<version>-android-setup-windows-x64.zip` on Windows; `-android-arm64.zip` for manual builds | on Windows, extract and open **Set up Double Dash for Android.exe**, choose your game and click **Create Android app**; save **DoubleDash-Android.apk** and install it on your phone; see [Android instructions](tools/player-kit/android/README.txt) |
+| Android 13 or newer, ARM64 (experimental) | `MarioKartDD--QilinRecomp-<version>-android.apk` | install it on the phone and open **Double Dash**: see [Android](#android) below |
 
-**Android disclaimer:** a device GPU driver supporting **Vulkan 1.3 is required**. This ARM64 build is experimental and has not been tested on a physical Android device by the maintainer. Touch driving with auto-acceleration can be toggled in the Android launcher. A separate Settings button opens the F1 menu, which accepts touch. Hold B to release the accelerator and let B go at your chosen start timing. A single Drift button handles drifting; Confirm appears in the game's menus. There is no A button in the driving layout. Controllers are supported too. The download contains the runtime and tools to build an APK from your own supported disc, with no game code or playable APK included. Thanks to [JimmyMota for requesting Android support](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues/1).
-
-Then choose your disc image (or drag it onto the window). The launcher says straight away if it is another game, region or revision. The first start builds the game from it: it takes `main.dol` from the image, recompiles it and the sound processor's program in it into C++, and compiles that with the compiler the download brings (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's command line tools, which the launcher offers to install). That takes a few minutes on a desktop PC (an hour or more on a Raspberry Pi 4). After that, Play starts the game at once. The launcher remembers the image (the game reads it while it runs), keeps a cache of compiled files so that an update rebuilds only what changed, and updates itself from the Releases page. Each download's `README.txt` has the details: what's in it, the logs, the Raspberry Pi's settings.
+Choose or drag in your disc image, extracted folder, or the `sys/main.dol` inside that folder. The launcher says straight away if it is another game, region or revision. The first start builds the game from it: it takes `main.dol` from the image, recompiles it and the sound processor's program in it into C++, and compiles that with the compiler the download brings (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's command line tools, which the launcher offers to install). That takes a few minutes on a desktop PC (an hour or more on a Raspberry Pi 4). After that, Play starts the game at once. The launcher remembers the image (the game reads it while it runs), keeps a cache of compiled files so that an update rebuilds only what changed, and updates itself from the Releases page. Each download's `README.txt` has the details: what's in it, the logs, the Raspberry Pi's settings.
 
 The downloads are made by `.github/workflows/player-kit.yml` (Windows), `player-kit-linux.yml` and `player-kit-macos.yml` from `tools/player-kit/`. The launcher (`tools/player-kit/launcher/`) is the one shared by the QilinRecomp projects, copied unchanged from Toy Commander's; what it knows of this game is `kit/game.txt` (written by `tools/player-kit/games.sh`) and `qilin identify` (`recomp/src/identify.cpp`).
 
 **iPad.** On a Mac with Xcode, the app can also build the game for an iPad (or iPhone) and install it there: **Play on iPad** compiles the same recompiled code for iPadOS, signs the app with your own Apple ID (with a free one it must be installed again every 7 days: Reinstall on iPad) and copies your disc image across. The Mac app carries the runtime built for iPadOS for this (the iOS kit: `tools/player-kit/package-ios-kit.sh`, `ios.cmake`, the Xcode project in `ios/`; `docs/runtime.md`, "iPadOS and iOS"). It is played with a controller; saves, settings and `mkdd.log` are in the Files app (On My iPad, Double Dash). CI builds the kit for a device and for the Simulator and runs its self test in an iPad Simulator.
+
+### Android
+
+For Android 13 or newer on ARM64, with your own USA disc image (GM4E01, revision 0; the European GM4P01 revision 0 is taken too, unchecked):
+
+- **The APK (every release).** Download `MarioKartDD--QilinRecomp-<version>-android.apk` from the [latest release](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/releases/latest) to the phone and tap it to install (allow installs from your browser or file manager if Android asks). Open **Double Dash**, choose your disc image (`.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`) and tap **Build game**: the app copies the image, recompiles the game and compiles it on the phone (several files at a time where the phone has the cores and memory), which takes a while and about 600 MB of free storage. The build goes on in the background, with a notification, if you switch app; if it is interrupted, **Build game** goes on from where it stopped. Then tap **Play**. If the app closes, or the game stops (on the Nintendo logo, say), tap **Save troubleshooting log** on the app's start screen and attach the file it saves to an [issue](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues), with the phone's model: it holds the build's and the game's logs and what the phone says about the app. The APK is signed with the project's key, the same for every release, so a new release installs over the old one and keeps your build, saves and settings. If you installed the earlier on-device preview (`MarioKartDD-on-device-preview.apk`, debug-signed), uninstall it first: Android won't install over it. Before each release CI builds the APK and runs its on-device toolchain (the recompiler, compiler and linker) in an Android emulator (`.github/workflows/android-apk.yml`, `tools/player-kit/build-android-apk.sh`).
+- **Build the APK on a Windows PC (older).** [v0.7.0](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/releases/tag/v0.7.0) is the latest release with `MarioKartDD--QilinRecomp-0.7.0-android-setup-windows-x64.zip` (and `-android-arm64.zip` for manual builds on Windows, Linux or macOS, with the 0.7.0 desktop download's tools). Extract the whole zip, open **Set up Double Dash for Android.exe**, choose your game and click **Create Android app**; save **DoubleDash-Android.apk** and install it on your phone. See the [Android instructions](tools/player-kit/android/README.txt).
+
+**Android disclaimer:** a device GPU driver supporting **Vulkan 1.3 is required**. The Android builds are experimental and have not been tested on a physical Android device by the maintainer. Touch driving with auto-acceleration can be toggled in the Android launcher. A separate Settings button (or Back) opens the F1 menu, which accepts touch. Hold B to release the accelerator and let B go at your chosen start timing. A single Drift button handles drifting; Confirm appears in the game's menus. There is no A button in the driving layout. Controllers are supported too. Neither download contains game code: the APK and the Windows setup both build the game from your own supported disc. Thanks to [JimmyMota for requesting Android support](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues/1).
 
 ### From the source on Windows
 
@@ -118,7 +168,7 @@ cmake -S . -B build-game -DCMAKE_BUILD_TYPE=Release
 cmake --build build-game --target qilin qilin_disc_tool
 build-game/qilin identify path/to/your/disc.iso --json        # is it GM4E01 revision 0, with the right main.dol?
 build-game/qilin-disc dol  path/to/your/disc.iso build-game/main.dol
-cmake -S . -B build-game -DQILIN_GAME_DOL=$PWD/build-game/main.dol
+cmake -S . -B build-game "-DQILIN_GAME_DOL=$PWD/build-game/main.dol"
 cmake --build build-game --parallel --target mkdd           # lifts the game's code and its DSP microcode, then compiles
 build-game/mkdd path/to/your/disc.iso
 ```
@@ -140,7 +190,7 @@ Four controller ports, each a GameCube controller. Controllers take the ports in
 | C-stick | Right stick | I, K, J, L |
 | D-pad | D-pad | T, G, F, H |
 
-The pad's buttons go by where they are, not by their letters: the GameCube's B is beside its large A, where an Xbox pad has X.
+The pad's buttons go by where they are, not by their letters: the GameCube's B is beside its large A, where an Xbox pad has X. A pad lettered like a Nintendo one (a Switch Pro controller, Joy-Cons, a GameCube-style pad) goes by its letters instead: its A, B, X and Y are the GameCube's A, B, X and Y. A PlayStation pad goes by position, like an Xbox pad.
 
 | Key | What |
 |---|---|
@@ -149,6 +199,8 @@ The pad's buttons go by where they are, not by their letters: the GameCube's B i
 | F9 | Capture the next frames for a bug report (`captures/` in the data folder) |
 | F11 or Alt+Enter | Full screen |
 
+Any control can be given other keys or controller buttons in the settings menu's Controls page: *Add*, then press the key, button, stick direction or trigger (Esc cancels); click one to remove it, and *Back to the defaults* restores the table above. The choices are kept in `mkdd.ini` in the data folder.
+
 The console's reset button has no key by default (a stray press loses the race being played); give it one in the settings menu's Controls page, "Reset (console button)".
 
 ### Settings
@@ -156,12 +208,12 @@ The console's reset button has no key by default (a stray press loses the race b
 The menu has three pages, as in the author's other recompilations.
 
 - **Controls:** which controller plays which port, rumble for each, every control's inputs (keys, a pad's buttons, sticks and triggers, the mouse), the console's reset button, the sticks' dead zone, where the triggers click, rumble strength.
-- **Display:** full screen and on which display; the picture's size (whole multiples, fit, fill); render resolution (following the window, or 1x to 8x of 640x480); MSAA and SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; AMD FSR 3 (native, quality, balanced, performance) and its frame generation; a plain or CRT look; vsync and low latency; presets; anisotropic filtering; texture LOD bias; true colour; the graphics device; frame times; texture packs (below).
+- **Display:** full screen and on which display; the picture's size (whole multiples, fit, fill); render resolution (following the window, or 1x to 8x of 640x480); MSAA and SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; AMD FSR 3 (native, quality, balanced, performance) and its frame generation; a plain or CRT look; vsync and low latency; anisotropic filtering; texture LOD bias; the graphics device; frame times; texture packs (below). 24-bit colour is enabled by default.
 - **Game:** volume, sound output (stereo, or 5.1 decoded from the game's Dolby Surround) and device; the console's own settings (sound, progressive scan, whether a component cable is plugged in); previous saves.
 
 Two groups of options go beyond the console: a picture wider than 4:3 (aspect ratio, HUD placement; `docs/enhancements.md`) and frame rates above the game's own 59.94, which are pictures drawn between its frames (`docs/graphics.md`, `docs/runtime.md`).
 
-The settings (`mkdd.ini`, editable by hand), the saves, captures, the pipeline cache and the log live in `qilin/mkdd` in your per-user application data (Windows: `%LOCALAPPDATA%\qilin\mkdd`). Send a capture (F9), or `mkdd.log`, with any bug report.
+The settings (`mkdd.ini`, editable by hand), the saves, captures, the pipeline cache and the log live in `qilin/mkdd` in your per-user application data: on Windows `%LOCALAPPDATA%\qilin\mkdd`, on macOS `~/Library/Application Support/qilin/mkdd`, on Linux `~/.local/share/qilin/mkdd` (or under `$XDG_DATA_HOME` when that is set to an absolute path), on an iPad or iPhone `qilin/mkdd` in the app's Documents, on Android in the app's private storage (the app's **Save troubleshooting log** gathers `mkdd.log`; uninstalling the app deletes the saves and settings with it: its **Export saves** button first puts the memory cards (`.gci` files, which Dolphin reads too), previous saves and `mkdd.ini` in a zip wherever you choose). `QILIN_SAVE_DIR` names another folder (the launcher's too), or `MKDD_SAVE_DIR` for the game alone. Send a capture (F9), or `mkdd.log`, with any bug report.
 
 ### Texture packs
 
@@ -208,7 +260,7 @@ build/qilin insns    path/to/main.dol [-o listing.txt]     # every word of the c
 build/qilin cfg      path/to/main.dol [--json cfg.json]    # function discovery and control flow
 build/qilin coverage path/to/main.dol [--list]             # every word: code, padding, data or unknown
 build/qilin suspects path/to/main.dol                      # functions with problems, for review
-build/qilin lift     path/to/main.dol -o generated --plan data/GM4E01/plan.tsv   # the game as C++
+build/qilin lift     path/to/main.dol -o generated --plans data   # the game as C++, with its build's plan (data/<ID>/plan.tsv)
 build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp     # the DSP microcode in it as C++ (docs/audio.md)
 ```
 
@@ -223,7 +275,7 @@ build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp     # the DSP microcode i
 | `runtime/` | The guest CPU state, the guest address space, system and error reporting for lifted code |
 | `host/` | The platform layer: window, Vulkan presentation and the picture's passes, controllers, sound output, captures, paths |
 | `mkdd/` | The game's runtime: OS, disc, video, controllers, memory cards, the GX renderer, sound, settings and the menu |
-| `data/GM4E01/` | `plan.tsv`: what is lifted, replaced or dropped, library by library |
+| `data/GM4E01/`, `data/GM4P01/` | `plan.tsv`: what is lifted, replaced or dropped, library by library (GM4P01's derived from the decompilation, unchecked) |
 | `tools/` | Checks, analysis scripts, the shader build, the downloads' packaging and their launcher (`tools/player-kit/`), launcher tests |
 | `docs/` | Design targets and roadmap, naming, prior art, and a note for each part |
 

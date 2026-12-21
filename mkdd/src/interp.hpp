@@ -1,7 +1,7 @@
 // Pictures between two of the game's frames (frame rates above its own).
 //
-// The game steps its logic and draws once per retrace, 59.94 times a second,
-// and has no time step to scale (docs/enhancements.md, A), so more pictures a
+// The game steps its logic and draws once per retrace (59.94 Hz or 50 Hz),
+// with no time step to scale (docs/enhancements.md, A), so more pictures a
 // second can only come from here: the renderer keeps two consecutive recorded
 // frames and draws the newer one's draw list again with its position matrices
 // moved part of the way back towards the older one's. The guest takes no part
@@ -55,9 +55,9 @@ bool supported();
 // one logic tick while pictures blended from the one before towards it are
 // shown, one a refresh (display) or as fast as they draw (unlimited).
 void set_frame_rate(FrameRate rate, double display_hz);
-// display or unlimited is chosen (and supported): the main loop asks the
-// renderer for pictures between frames (Renderer::render_between).
-bool between_frames();
+// Display or unlimited interpolation is supported and enabled at the current
+// VI rate. Display mode also needs a refresh rate faster than the game.
+bool between_frames(double field_hz);
 // unlimited: present without waiting for the retrace.
 bool unlimited();
 // The phase of the picture to present at `now_ns` (the time it will reach the
@@ -65,7 +65,7 @@ bool unlimited();
 // having come at `arrived_ns`: above 0, the frame before, up to 1, the newest
 // frame itself, reached one tick after it came. Where the display's rate is a
 // whole multiple n of the game's, phases are the n even steps k/n.
-double phase(uint64_t arrived_ns, uint64_t now_ns);
+double phase(uint64_t arrived_ns, uint64_t now_ns, double field_hz);
 
 // Whether state `state` of `f` draws the 3D scene (FSR 3's, renderer.cpp): a perspective
 // projection, the one first drawn under its camera's view where the frame has views (not a

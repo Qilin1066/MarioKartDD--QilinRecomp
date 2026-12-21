@@ -1,9 +1,13 @@
 // Flush a complete write to the backing file before replacing the previous copy.
 #pragma once
+#include <cerrno>
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #if defined(_WIN32)
 #include <io.h>
@@ -13,12 +17,39 @@
 #endif
 
 namespace qilin::rt {
+inline bool valid_file_path(const std::filesystem::path& path) {
+    return !path.empty() &&
+           path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
+
+// Use the Windows extended form when the path or a sibling staging file may
+// run into the Win32 limit. Keep the ordinary path for display.
+inline std::filesystem::path storage_path(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    if (path.native().starts_with(L"\\\\?\\") || path.native().starts_with(L"\\\\.\\")) return path;
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(path, ec);
+    if (ec) return path;
+    absolute = absolute.lexically_normal().make_preferred();
+    const auto& name = absolute.native();
+    if (name.size() < 248 && absolute.parent_path().native().size() < 196) return path;
+    if (name.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + name.substr(2);
+    return L"\\\\?\\" + name;
+#else
+    return path;
+#endif
+}
+
 // std::fopen on a path: through its UTF-16 name on Windows, where a narrow
 // name is read in the ANSI code page (a folder named in Japanese, say).
 inline FILE* open_file(const std::filesystem::path& path, const char* mode) {
+    if (!valid_file_path(path)) {
+        errno = EINVAL;
+        return nullptr;
+    }
 #if defined(_WIN32)
     const std::wstring wide_mode(mode, mode + std::char_traits<char>::length(mode));
-    return _wfopen(path.c_str(), wide_mode.c_str());
+    return _wfopen(storage_path(path).c_str(), wide_mode.c_str());
 #else
     // Not kept across an exec: the reset (restart.cpp) starts the game again in this process, and
     // each file open then (the log, a save) stayed open, unseen, in the new copy, one more a reset.
@@ -45,15 +76,35 @@ inline int64_t tell_file(FILE* file) {
 // through on Windows, the folder synced elsewhere): a file synced and swapped in this way is the
 // new one after a power cut that follows, not the one it replaced. ec as std::filesystem::rename's.
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec);
+// Read a complete file, changing bytes only on success.
+bool read_file(const std::filesystem::path& path, std::string& bytes);
+// Reserve a frame dump directory and initialize its CSV index. Occupied roots get numbered run folders.
+std::filesystem::path open_frame_dump(const std::filesystem::path& root, std::error_code& ec);
+// Read an environment variable as a native filesystem path.
+std::filesystem::path environment_path(const char* name);
+// Write a centered crop of a complete RGBA readback as PPM.
+bool write_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
+               uint32_t source_width, uint32_t source_height, uint32_t width, uint32_t height);
+// Store a complete file through an exclusive sibling temporary, preserving an old copy on failure.
+bool write_file_atomically(const std::filesystem::path& path, std::string_view bytes, std::error_code* error = nullptr);
+// The writer can stream into the temporary in chunks and returns true when it has written all data.
+bool write_stream_atomically(const std::filesystem::path& path, const std::function<bool(std::FILE*)>& write,
+                             std::error_code* error = nullptr);
 #if !defined(_WIN32)
 // fsync, but on macOS and iOS F_FULLFSYNC first: their fsync only hands the data to the drive, whose
 // own cache can still lose it at a power cut (Apple's fsync(2)); F_FULLFSYNC has the drive write it
 // out. A file system that doesn't take it (some network or FAT ones) gets the fsync.
 inline bool sync_descriptor(int fd) {
+// A signal arriving meanwhile (EINTR: on NFS or FUSE a sync can wait long enough) is tried again,
+// not taken for a failed save (as cache_file's and capture's).
 #if defined(__APPLE__) && defined(F_FULLFSYNC)
-    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+    int full;
+    do full = fcntl(fd, F_FULLFSYNC); while (full == -1 && errno == EINTR);
+    if (full == 0) return true;
 #endif
-    return fsync(fd) == 0;
+    int result;
+    do result = fsync(fd); while (result == -1 && errno == EINTR);
+    return result == 0;
 }
 #endif
 inline bool sync_file(FILE* file) {

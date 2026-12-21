@@ -20,6 +20,9 @@
 // the main thread. Runtime code: no std::format.
 #pragma once
 
+#include "qilin/host/menu_shortcut.hpp"
+#include "qilin/host/menu_preview_input.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -64,7 +67,11 @@ public:
     void set_frame_details(std::vector<std::string> lines) { frame_details_ = std::move(lines); }
     bool frame_times_shown() const;
 
+    void finish_pending_capture();
+
 private:
+    qilin::MenuShortcut menu_shortcut_;
+    qilin::MenuPreviewInput preview_input_;
     bool handle(const void* sdl_event);
     void toggle();
     void close();
@@ -75,14 +82,19 @@ private:
     void game_page();
     void draw_hint();
     void draw_frame_times();
+    void begin_capture(int control);
+    void end_capture(uint32_t release_buttons);
+    bool capture_ready();
+    uint32_t capture_buttons() const;
     void bind(const Binding& b);
-    void take_capture_frame();
-    void finish_capture();
+    bool take_capture_frame();
+    void finish_capture(bool exiting = false);
 
     qilin::host::Display& display_;
     Settings& s_;
     std::filesystem::path folder_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
+    bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float dpi_ = 1.0f;  // the display's scale the menu is drawn at
     bool drawn_ = false, peek_ = false, controls_changed_ = false, reload_textures_ = false;
@@ -94,10 +106,12 @@ private:
     unsigned player_ = 0;        // whose controls the page shows
     int capture_ = -1;           // the Control being set (kCaptureReset: the reset button), or -1
     static constexpr int kCaptureReset = int(kControlCount);
+    int capture_pad_ = -1;  // a player with an explicitly assigned controller
     uint64_t capture_until_ = 0;
-    uint32_t capture_held_ = 0;  // the pad's buttons held when it began (they don't count)
+    uint32_t capture_held_ = 0;  // held inputs to ignore during capture, or wait for after it
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
     std::string note_;           // said under the table (what moved where)
+    bool restore_pending_ = false;
     std::string restore_note_;   // why a save couldn't be restored (the Game page's own)
     bool history_loaded_ = false;
     std::vector<SaveBackup> save_history_;
@@ -107,10 +121,8 @@ private:
     // F9: the frames still to take, and those taken (PNG).
     unsigned frames_wanted_ = 0;
     std::vector<std::vector<uint8_t>> frames_;
-    // When F9 was pressed, and the game's frame count then: with no new frame a
-    // second later (the game stuck), the picture as it is, once.
-    uint64_t capture_asked_ms_ = 0;
-    uint32_t capture_asked_frame_ = 0;
+    // When F9 was pressed or the most recent frame arrived.
+    uint64_t capture_last_frame_ms_ = 0, capture_last_picture_ms_ = 0;
     bool capture_stuck_ = false;
 };
 

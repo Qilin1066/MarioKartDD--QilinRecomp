@@ -22,6 +22,7 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <winioctl.h>
 #else
 #include <cstdlib>
 #endif
@@ -29,15 +30,21 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
+#include <future>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "build.hpp"
 #include "crash_report.hpp"
 #include "disc_image.hpp"
 #include "input.hpp"
+#include "ios_archive.hpp"
+#include "ios_text.hpp"
+#include "ios_transfer.hpp"
 #include "kit.hpp"
 #include "platform.hpp"
 #include "process.hpp"
@@ -105,8 +112,429 @@ void copy_program(const fs::path& from, const fs::path& to) {
     fs::permissions(to, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add, ec);
 }
 
+void test_identify_cache(const Kit& kit, const fs::path& disc, const fs::path& track, bool check_standalone = true) {
+    const auto kept = kit.top / "kept answer.chd";
+    if (check_standalone) put(kept, "right");
+    // The fixtures and the tool need stable timestamps before the cache is used.
+    std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+    const auto cache = kit.work / "logs" / "identify-cache.txt";
+    const auto check_cached = [&](const fs::path& path) {
+        CHECK(check_input(kit, path).ok);
+        const auto text = read_file(cache).value_or("");
+        const auto said = text.rfind("This is Fixture");
+        CHECK(said != std::string::npos);
+        if (said == std::string::npos) return;
+        CHECK(write_file(cache, text.substr(0, said) + "Kept from before.").has_value());
+        const auto again = check_input(kit, path);
+        CHECK(again.ok && again.code == 0 && again.message == "Kept from before.");
+    };
+    if (check_standalone) {
+        check_cached(kept);
+        put(kept, "wrong");
+        const auto changed = check_input(kit, kept);
+        CHECK(!changed.ok && changed.code == 3 && changed.message.starts_with("This is Other Game (Europe)."));
+    }
+
+    std::error_code ec;
+    const auto relative = fs::relative(disc, fs::current_path(), ec);
+    const auto input = !ec && !relative.empty() ? relative : disc;
+    check_cached(input);
+    // The stub reads only the sheet, so a fresh answer restores its original message.
+    const auto original = read_file(track);
+    CHECK(original.has_value());
+    if (!original) return;
+    put(track, "new track bytes");
+    const auto refreshed = check_input(kit, input);
+    CHECK(refreshed.ok && refreshed.message == "This is Fixture (World), T-0 version 1.000: the right one.");
+    put(track, *original);
+}
+
+void test_build_cache_inputs(const Kit& kit, const fs::path& disc) {
+    const auto header = kit.kit / "include" / "cache-freshness.hpp";
+    put(header, "first");
+    const auto original_time = fs::last_write_time(header);
+    // Files old enough to be kept in FileDigests are used for both warm-cache cases.
+    std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+    Kit escaped = kit;
+    escaped.steps = {"{qilin} lift {input} --literal={{tool:not-a-tool}}"};
+    const auto original = build_identity(escaped);
+    CHECK(original.has_value());
+    CHECK(build_identity(escaped) == original);
+    put(header, "patch");
+    fs::last_write_time(header, original_time);
+    const auto modified = build_identity(escaped);
+    CHECK(modified && original && modified != original);
+
+    FileDigests digests(kit.user / "cancel-cache-test.txt");
+    CHECK(digests.digest(disc).has_value());
+    const std::atomic<bool> cancelled{true};
+    CHECK(!digests.digest(disc, &cancelled));
+    CHECK(!build_input_identity(disc, &cancelled, &digests));
+
+    CompileJob job;
+    job.cwd = kit.work / "cache fixture";
+    job.cache = job.cwd / "objects-cache";
+    job.compiler = kit.compiler();
+    job.toolchain = job.cwd / "toolchain";
+    job.target = "fixture toolchain";
+    job.jobs = 1;
+    const auto log_root = job.cwd / "logs";
+    job.logs = log_root;
+#if defined(_WIN32)
+    while ((job.logs / "compiler-version.txt").native().size() <= MAX_PATH) job.logs /= "nested compiler logs";
+#endif
+    fs::create_directories(job.cwd / job.gen);
+    fs::create_directories(job.toolchain);
+    put(job.cwd / job.gen / "example.cpp", "// fixture\n");
+    const auto tool_header = job.toolchain / "header.hpp";
+    put(tool_header, "first");
+    const auto tool_time = fs::last_write_time(tool_header);
+    const auto build_log = log_root / "build.log";
+    fs::create_directories(log_root);
+    {
+        BuildLog log(build_log);
+        const std::atomic<bool> running{false};
+        const auto compile = [&](int count) {
+            BuildProgress progress;
+            const auto objects = compile_lifted(job, log, progress, running);
+            check(objects.has_value() && progress.cached == count,
+                  objects ? "wrong number of cached toolchain objects" : objects.error(), __LINE__);
+        };
+        compile(0);
+        compile(1);
+        put(tool_header, "patch");
+        fs::last_write_time(tool_header, tool_time);
+        compile(0);
+        const auto log_text = read_file(build_log);
+        CHECK(log_text && log_text->find("stub clang version") != std::string::npos);
+        CHECK(!fs::exists(long_path(job.logs / "compiler-version.txt")));
+    }
+    fs::remove_all(long_path(log_root));
+    fs::remove(header);
+}
+
+void test_ios_archive(const fs::path& top) {
+    const auto folder = top / "iPad archive";
+    const auto sources = folder / "gen";
+    fs::create_directories(sources);
+    const auto cpp = sources / "game.cpp";
+    put(cpp, "original");
+    const auto first_sources = ios::archive_tree_digest(sources);
+    CHECK(first_sources && first_sources->size() == 64);
+    if (!first_sources) return;
+    const auto recipe = sha256_hex("iOS flags, SDK and kit");
+    const auto archive = folder / "libqilin_lifted.a";
+    const auto staged = folder / "incoming.a";
+    put(archive, "!<arch>\nprevious iPad code");
+    CHECK(!ios::reusable_lifted_archive(archive, recipe, *first_sources, false));
+    put(staged, "!<arch>\n");  // libtool can produce an archive with no members
+    CHECK(!ios::publish_lifted_archive(staged, archive, recipe, *first_sources));
+    CHECK(read_file(archive) == "!<arch>\nprevious iPad code");
+    put(staged, "an unexpected compiler output file");
+    CHECK(!ios::publish_lifted_archive(staged, archive, recipe, *first_sources));
+    CHECK(read_file(archive) == "!<arch>\nprevious iPad code");
+    put(staged, "!<arch>\nreplacement iPad code");
+    CHECK(!ios::publish_lifted_archive(staged, archive, recipe, ""));
+    CHECK(read_file(archive) == "!<arch>\nprevious iPad code");
+    CHECK(ios::publish_lifted_archive(staged, archive, recipe, *first_sources).has_value());
+    CHECK(ios::reusable_lifted_archive(archive, recipe, *first_sources, false));
+    CHECK(!ios::reusable_lifted_archive(archive, sha256_hex("different SDK"), *first_sources, false));
+    CHECK(!ios::reusable_lifted_archive(archive, recipe, "", false));
+    CHECK(ios::reusable_lifted_archive(archive, recipe, "", true));
+
+    const auto time = fs::last_write_time(cpp);
+    put(cpp, "modified");
+    fs::last_write_time(cpp, time);
+    const auto changed_sources = ios::archive_tree_digest(sources);
+    CHECK(changed_sources && *changed_sources != *first_sources &&
+          !ios::reusable_lifted_archive(archive, recipe, *changed_sources, false));
+
+    const auto archived = read_file(archive);
+    if (archived && !archived->empty()) {
+        auto corrupt = *archived;
+        corrupt.back() ^= 1;
+        const auto archived_time = fs::last_write_time(archive);
+        put(archive, corrupt);
+        fs::last_write_time(archive, archived_time);
+        CHECK(!ios::reusable_lifted_archive(archive, recipe, *first_sources, false));
+    } else CHECK(false);
+}
+
+void test_launcher_selection(const Kit& kit) {
+    const auto fixture = kit.top / "selection fixture";
+    const auto metadata = fixture / "kit";
+    const auto games = metadata / "games";
+    const auto launch = fixture / "Play Fixture.exe";
+    const auto user = fixture / "user";
+    fs::create_directories(games);
+    put(metadata / "VERSION", "\xEF\xBB\xBF" "1.2.3\r\n");
+    const std::string shared = "\nexe=fixture.exe\nbuild=Fixture\n";
+    put(metadata / "game.txt", "game=fixture\ntitle=Fixture" + shared);
+    const auto single = load_kit(launch, user);
+    CHECK(single && single->version == "1.2.3");
+
+#if defined(_WIN32)
+    {
+        const auto arcade = metadata / "arcade";
+        const auto script = arcade / "tools" / "play-arcade.ps1";
+        const auto batch = arcade / "Play Mario Kart Arcade GP.bat";
+        put(metadata / "game.txt", "game=mkdd\ntitle=Fixture" + shared);
+        const auto double_dash = load_kit(launch, user);
+        CHECK(double_dash.has_value());
+        if (double_dash) {
+            CHECK(!has_arcade_companion(*double_dash));
+            fs::create_directories(arcade / "tools");
+            put(batch, "fixture batch");
+            CHECK(!has_arcade_companion(*double_dash));
+            CHECK(!open_arcade_companion(*double_dash));
+            put(script, "fixture script");
+            CHECK(has_arcade_companion(*double_dash));
+            if (single) CHECK(!has_arcade_companion(*single));
+            fs::remove(batch);
+            CHECK(!has_arcade_companion(*double_dash));
+            fs::remove(script);
+        }
+    }
+    put(metadata / "game.txt", "game=fixture\ntitle=Fixture\ngames=one;two" + shared);
+    put(games / "one.txt", "title=One\ngame=\xC3\x89" "clair\n");
+    put(games / "two.txt", "title=Two\ngame=\xC3\xA9" "clair\n");
+    const auto aliases = load_kits(launch, user);
+    CHECK(!aliases && aliases.error().find("same game data folder") != std::string::npos);
+    put(metadata / "game.txt", "game=fixture\ntitle=Fixture\ngames=\xC3\x89" "clair;\xC3\xA9" "clair" + shared);
+    put(games / fs::path(u8"\u00C9clair.txt"), "title=One\n");
+    const auto definitions = load_kits(launch, user);
+    CHECK(!definitions && definitions.error().find("more than once") != std::string::npos);
+#endif
+
+    Kit scanner = kit;
+    scanner.work = fixture / "scan work";
+    const auto folder = fixture / "disc folder";
+    fs::create_directories(folder);
+    const auto disc = folder / "duplicate.disc";
+    put(disc, "fixture");
+    const auto wrong_kind = scan_library(scanner, disc);
+    CHECK(!wrong_kind && wrong_kind.error().find("as a directory") != std::string::npos);
+    CHECK(!fs::exists(scanner.work));
+#if defined(_WIN32)
+    if (scanner.work.native().size() < 249)
+        scanner.work /= std::string(249 - scanner.work.native().size(), 'x');
+    CHECK((scanner.work / "logs/library.json").native().size() >= MAX_PATH);
+#endif
+    const auto found = scan_library(scanner, folder);
+    check(found && found->size() == 1,
+          found ? "a scan returned the same disc more than once" : found.error(), __LINE__);
+    CHECK(found && found->size() == 1 && fs::equivalent(found->front().path, disc));
+    CHECK(fs::is_regular_file(long_path(scanner.work / "logs/library.json")));
+    fs::remove_all(long_path(scanner.work));
+
+    Kit raw = kit;
+    raw.input_extensions = {"cue"};
+    Kit extractor = kit;
+    extractor.game = "folder-game";
+    extractor.input = InputKind::Either;
+    extractor.input_extensions = {"iso"};
+    extractor.input_inside = {"default.xbe"};
+    extractor.extract_disc_images = true;
+    extractor.user = fixture / "extractor-data";
+    extractor.work = fixture / "extractor-work";
+    const auto image = fixture / "chosen game.iso";
+    put(image, "xboximage fixture");
+    const std::vector<Kit> games_for_choice{raw, extractor};
+    CHECK(preparation_kit(games_for_choice, image) == 1);
+    CHECK(preparation_kit(games_for_choice, image, 1) == 1);
+    CHECK(preparation_kit(games_for_choice, disc, 0) == 0);
+    auto overlapping = raw;
+    overlapping.input_extensions = {"iso"};
+    CHECK(preparation_kit({overlapping, extractor}, image, 0) == 0);
+    const std::string previous_space = environment("QILIN_FREE_SPACE_MB");
+    set_env("QILIN_FREE_SPACE_MB", "4096");
+    const auto prepared = prepare_input(games_for_choice[preparation_kit(games_for_choice, image)], image);
+    set_env("QILIN_FREE_SPACE_MB", previous_space.empty() ? nullptr : previous_space.c_str());
+    CHECK(prepared.ok && prepared.unpacked && fs::exists(prepared.input / "default.xbe"));
+    if (prepared.ok && prepared.unpacked) {
+        const auto nested = prepared.input / "default.xbe";
+        CHECK(preparation_kit(games_for_choice, nested) == 1);
+        CHECK(prepare_input(games_for_choice[preparation_kit(games_for_choice, nested)], nested).input == prepared.input);
+    }
+
+    Kit extracted = kit;
+    extracted.input = InputKind::Folder;
+    const auto extracted_root = fixture / "extracted game";
+    const auto data_folder = extracted_root / fs::path(u8"m\u00fasica");
+    const auto companion = data_folder / "pista.bin";
+    fs::create_directories(data_folder);
+    put(companion, "fixture");
+    extracted.input_inside = {"m\xc3\xba" "sica/pista.bin"};
+    CHECK(input_folder_for(extracted, data_folder) == extracted_root);
+    CHECK(input_folder_for(extracted, companion) == extracted_root);
+    fs::create_directories(extracted_root / "sys");
+    const auto executable = extracted_root / "sys" / "main.dol";
+    put(executable, "fixture");
+    extracted.input_inside = {"./sys/./main.dol"};
+    CHECK(input_folder_for(extracted, executable.parent_path()) == extracted_root);
+    CHECK(input_folder_for(extracted, executable) == extracted_root);
+    CHECK(!input_folder_for(extracted, extracted_root));
+
+    Kit dolphin = kit;
+    dolphin.game = "dolphin-game";
+    dolphin.input = InputKind::Folder;
+    dolphin.disc_images = {"wbfs"};
+    dolphin.user = fixture / "dolphin-data";
+    dolphin.work = fixture / "dolphin-work";
+    const auto app = fixture / "Dolphin folder";
+    fs::create_directories(app);
+#if defined(_WIN32)
+    put(app / "DolphinTool.exe", "synthetic tool path");
+#else
+    put(app / "dolphin-tool", "synthetic tool path");
+#endif
+    const std::vector<Kit> mixed{raw, dolphin};
+    CHECK(preparation_kit(mixed, app) == 1);
+    const auto wrong_image = fixture / "wrong game.wbfs";
+    put(wrong_image, "wrong image");
+    const auto wrong = refused_image(mixed, wrong_image, 0);
+    CHECK(wrong && wrong->code == 3 && wrong->title.starts_with("Other Game"));
+    put(wrong_image, "right image");
+    CHECK(!refused_image(mixed, wrong_image, 0));
+
+    // A launcher started elsewhere can receive a relative player path. The
+    // recompiler and the game both run with a different working directory.
+    const auto caller = fixture / "caller";
+    fs::create_directories(caller);
+    const fs::path relative_image = "relative choice.cue";
+    put(caller / relative_image, "right: a synthetic cue\nFILE \"track.bin\" BINARY\n  TRACK 01 MODE1/2352\n");
+    put(caller / "track.bin", "synthetic track");
+    Kit relative_kit = kit;
+    relative_kit.work = kit.top / "relative build work";
+    relative_kit.user = fixture / "relative data";
+    fs::create_directories(relative_kit.user);
+    const auto previous_cwd = fs::current_path();
+    fs::current_path(caller);
+    CHECK(absolute_input_path(relative_image) == caller / relative_image);
+    BuildOptions options;
+    options.need_bytes = 0;
+    options.jobs = 1;
+    BuildProgress progress;
+    const std::atomic<bool> cancel{false};
+    const auto built = build_game(relative_kit, relative_image, progress, cancel, options);
+    const auto command = game_command(relative_kit, relative_image);
+    CHECK(built.has_value());
+    CHECK(command && command->args == std::vector<std::string>{show(caller / relative_image)});
+    fs::current_path(previous_cwd);
+    if (built && command) {
+        const auto code = run(*command);
+        CHECK(code && *code == 0 && read_file(relative_kit.work / "launched.txt") == show(caller / relative_image));
+    }
+}
+
+void test_ios_transfer(const fs::path& top) {
+    const auto folder = top / "iPad data";
+    fs::create_directories(folder / "sub folder");
+    const auto datafile = folder / "sub folder" / "game.bin";
+    put(datafile, "track");
+    const auto directory = ios::plan_transfer(folder / ".");
+    CHECK(directory && directory->total == 5 && directory->files.size() == 1 &&
+          directory->files[0].destination == "iPad data/sub folder/game.bin");
+    if (directory) {
+        const auto before = fs::last_write_time(datafile);
+        const auto original_transfer = ios::transfer_contents(*directory);
+        CHECK(original_transfer && ios::transfer_contents(*directory) == original_transfer);
+        put(datafile, "patch");
+        fs::last_write_time(datafile, before);
+        const auto same_metadata = ios::plan_transfer(folder);
+        CHECK(same_metadata && same_metadata->fingerprint == directory->fingerprint);
+        if (same_metadata && original_transfer) {
+            const auto changed_contents = ios::transfer_contents(*same_metadata);
+            CHECK(changed_contents && *changed_contents != *original_transfer);
+            std::atomic<bool> stopped{true};
+            CHECK(!ios::transfer_contents(*same_metadata, &stopped));
+        }
+        fs::last_write_time(datafile, before + std::chrono::seconds(10));
+        const auto changed = ios::plan_transfer(folder);
+        CHECK(changed && changed->total == directory->total && changed->fingerprint != directory->fingerprint);
+        const auto stale = ios::transfer_contents(*directory);
+        CHECK(!stale && stale.error().find("changed after the transfer was planned") != std::string::npos);
+
+        ios::Install receipt;
+        receipt.device = "device";
+        receipt.bundle_id = "app";
+        receipt.disc = show(folder);
+        receipt.transfer_fingerprint = directory->fingerprint;
+        CHECK(ios::same_transfer_target(receipt, "device", "app", show(folder)));
+        CHECK(!ios::same_transfer_target(receipt, "device", "different app", show(folder)));
+        CHECK(!ios::same_transfer_target(receipt, "device", "app", show(folder / "other")));
+        CHECK(!ios::same_transfer_target(receipt, "different device", "app", show(folder)));
+        CHECK(ios::matches_transfer(receipt, directory->fingerprint));
+        CHECK(changed && !ios::matches_transfer(receipt, changed->fingerprint));
+    }
+
+    const auto descriptor = folder / "disc.CUE";
+    put(descriptor, "FILE \"sub folder/game.bin\" BINARY\n");
+    const auto cue = ios::plan_transfer(descriptor);
+    CHECK(cue && cue->files.size() == 2 && cue->files[0].destination == "disc.CUE" &&
+          cue->files[1].destination == "sub folder/game.bin");
+    put(descriptor, "FILE \"sub folder/missing.bin\" BINARY\n");
+    const auto missing = ios::plan_transfer(descriptor);
+    CHECK(!missing && missing.error().find("missing.bin") != std::string::npos);
+#if defined(_WIN32)
+    put(folder / fs::path(u8"replacement-\uFFFD.bin"), "a separate track");
+    put(descriptor, "FILE \"replacement-\xff.bin\" BINARY\n");
+    const auto legacy_encoding = ios::plan_transfer(descriptor);
+    CHECK(!legacy_encoding && legacy_encoding.error().find("isn't UTF-8") != std::string::npos);
+#endif
+    const auto empty = folder / "empty";
+    fs::create_directory(empty);
+    CHECK(!ios::plan_transfer(empty));
+    std::error_code link_error;
+    const auto linked = folder / "linked directory";
+    fs::create_directory_symlink(folder / "sub folder", linked, link_error);
+    if (!link_error) {
+        const auto incomplete = ios::plan_transfer(folder);
+        CHECK(!incomplete && incomplete.error().find("linked directory") != std::string::npos);
+        fs::remove(linked);
+    }
+
+    const auto image = folder / "large.CHD";
+    constexpr std::uint64_t length = 3ull << 30;
+#if defined(_WIN32)
+    const HANDLE sparse = CreateFileW(image.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool created = false;
+    if (sparse != INVALID_HANDLE_VALUE) {
+        DWORD transferred = 0;
+        if (DeviceIoControl(sparse, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &transferred, nullptr)) {
+            LARGE_INTEGER end{};
+            end.QuadPart = length;
+            created = SetFilePointerEx(sparse, end, nullptr, FILE_BEGIN) && SetEndOfFile(sparse);
+        }
+        CloseHandle(sparse);
+    }
+#else
+    put(image, "");
+    std::error_code ec;
+    fs::resize_file(image, length, ec);
+    const bool created = !ec;
+#endif
+    if (created) {
+        const auto large = ios::plan_transfer(image);
+        CHECK(large && large->total == length && large->files.size() == 1 &&
+              large->files[0].destination == "large.CHD");
+    }
+}
+
 // crash_report = 1: the report's contents, the logs' ends and the newest capture.
 void test_crash_report(Kit kit) {
+#if defined(_WIN32)
+    struct RestoreProfile {
+        std::string previous = environment("USERPROFILE");
+        ~RestoreProfile() { set_env("USERPROFILE", previous.empty() ? nullptr : previous.c_str()); }
+    } restore_profile;
+    set_env("USERPROFILE", "C:\\Users\\Report Fixture");
+    const std::string profile_path = "c:/USERS/report fixture";
+    const std::string display_profile = "%USERPROFILE%";
+#else
+    const std::string profile_path = "/home/report fixture";
+    const std::string display_profile = profile_path;
+#endif
     kit.work = kit.top / "report-work";
     kit.user = kit.top / "report-user";
     kit.crash_report = true;
@@ -117,13 +545,39 @@ void test_crash_report(Kit kit) {
     CHECK(captures == kit.user / "captures");
     const fs::path latest = captures / "20261206-030405";
     fs::create_directories(latest);
-    put(latest / "trace.txt", "interrupted capture\n");
+    put(latest / "trace.txt", "interrupted capture " + profile_path + "/settings.toml\n");
     put(latest / "save.bin", "unrelated save\n");
     put(captures / "20261205-030405.tar", "older capture\n");
+    put(captures / "20261231-999999.tar", "impossible timestamp\n");
+    put(captures / "20270231-235959.tar", "impossible date\n");
+    put(captures / "20261220-030405.tar", "");
+    put(captures / "20261218-030405" / "unrelated.txt", "not capture data\n");
     put(kit.game_exe(), "report fixture executable\n");
-    put(kit.run_log(), "discard this\n" + std::string(1 << 20, 'x') + "retain this\n");
+    put(kit.run_log(), "old line\r\nprogress: 45%\rprogress: 90%\rdevice lost\r\n");
+    put(kit.run_errors(), " \r\n\t");
+    const auto from_stdout = game_diagnostics(kit);
+    CHECK(from_stdout.log_name == "run.log" && from_stdout.text.ends_with("progress: 90%\ndevice lost"));
+    CHECK(tail(kit.run_log(), 2) == "progress: 90%\ndevice lost");
+    constexpr std::size_t tail_limit = 256 * 1024;
+    put(kit.run_log(), "\xE2\x82\xAC" + std::string(tail_limit - 2, 'x'));
+    const auto partial_line = tail(kit.run_log(), 1);
+    CHECK(partial_line.size() == tail_limit - 2 && partial_line.starts_with('x'));
+    constexpr std::string_view ending = "retain this\n";
+    put(kit.run_log(), "discard this\n\xE2\x82\xAC" + std::string((1 << 20) - 2 - ending.size(), 'x') + std::string(ending));
     put(kit.run_errors(), "fixture error\n");
-    put(kit.build_log(), "fixture build\n");
+    const auto from_stderr = game_diagnostics(kit);
+    CHECK(from_stderr.log_name == "run-errors.log" && from_stderr.text == "fixture error");
+
+    put(kit.run_errors(), "fixture error \"" + profile_path + "\"\n");
+    put(kit.build_log(), "fixture build " + profile_path + "/settings.toml\n");
+#if defined(_WIN32)
+    const HANDLE locked_log = CreateFileW(kit.run_errors().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(locked_log != INVALID_HANDLE_VALUE);
+    const auto partial = save_crash_report(kit, 3);
+    CHECK(partial && fs::is_regular_file(*partial));
+    if (locked_log != INVALID_HANDLE_VALUE) CloseHandle(locked_log);
+    if (partial) fs::remove(*partial);
+#endif
     const auto report = save_crash_report(kit, 3);
     CHECK(report.has_value());
     if (!report) {
@@ -131,6 +585,21 @@ void test_crash_report(Kit kit) {
         return;
     }
     CHECK(report->parent_path() == kit.work / "crash-reports");
+    {
+        // crash-<YYYYMMDD-HHMMSS>.tar.gz, and another in the same second gets a name of its own.
+        const std::string name = show(report->filename());
+        CHECK(name.size() >= 28 && name.starts_with("crash-") && name.ends_with(".tar.gz") && name[14] == '-' &&
+              std::all_of(name.begin() + 6, name.begin() + 14, [](char c) { return c >= '0' && c <= '9'; }));
+        auto again = std::async(std::launch::async, [&] { return save_crash_report(kit, 3); });
+        auto also = std::async(std::launch::async, [&] { return save_crash_report(kit, 3); });
+        const auto second = again.get(), third = also.get();
+        if (!second) std::printf("Saving the second report failed: %s\n", second.error().c_str());
+        if (!third) std::printf("Saving the third report failed: %s\n", third.error().c_str());
+        CHECK(second && third && *second != *third && *second != *report && *third != *report);
+        CHECK(second && third && fs::is_regular_file(*second) && fs::is_regular_file(*third) && fs::is_regular_file(*report));
+        if (second) fs::remove(*second);
+        if (third) fs::remove(*third);
+    }
     const fs::path extracted = kit.work / "extracted";
     fs::create_directory(extracted);
     const auto unpacked = unpack(*report, extracted, kit.work / "unpack.log");
@@ -139,22 +608,166 @@ void test_crash_report(Kit kit) {
     const auto metadata = read_file(extracted / "report.txt");
     CHECK(metadata && metadata->contains(file_hash(kit.game_exe())) && metadata->contains("Exit: exit code 3"));
     const auto output = read_file(extracted / "run.log");
-    CHECK(output && output->size() == (1 << 20) && output->ends_with("retain this\n"));
-    CHECK(read_file(extracted / "run-errors.log") == "fixture error\n");
-    CHECK(read_file(extracted / "build.log") == "fixture build\n");
-    CHECK(read_file(extracted / latest.filename() / "trace.txt") == "interrupted capture\n");
+    CHECK(output && output->size() == (1 << 20) - 2 && output->starts_with('x') && output->ends_with(ending));
+    CHECK(read_file(extracted / "run-errors.log") == "fixture error \"" + display_profile + "\"\n");
+    CHECK(read_file(extracted / "build.log") == "fixture build " + display_profile + "/settings.toml\n");
+    CHECK(read_file(extracted / latest.filename() / "trace.txt") == "interrupted capture " + display_profile + "/settings.toml\n");
+    CHECK(read_file(kit.build_log()) == "fixture build " + profile_path + "/settings.toml\n");
     CHECK(!fs::exists(extracted / latest.filename() / "save.bin"));
+
+    const fs::path prefixed = captures / "capture-20261223-040506.tar";
+    const fs::path fixture = kit.work / "capture-fixture";
+    fs::create_directories(fixture / "capture");
+    put(fixture / "capture" / "run.log", "older capture " + profile_path + "/settings.toml\n");
+    put(fixture / "capture" / "settings.ini", "path=" + profile_path + "/config\n");
+    put(fixture / "capture" / "frame.png", "frame bytes");
+    CHECK(pack_staged(prefixed, fixture).has_value());
+    const auto prefixed_report = save_crash_report(kit, 4);
+    CHECK(prefixed_report && *prefixed_report != *report && fs::is_regular_file(*prefixed_report));
+    if (prefixed_report) {
+        const fs::path packed_capture = kit.work / "extracted-prefixed";
+        fs::create_directory(packed_capture);
+        CHECK(unpack(*prefixed_report, packed_capture, kit.work / "unpack-prefixed.log").has_value());
+        const fs::path inner = packed_capture / "inner";
+        fs::create_directory(inner);
+        CHECK(unpack(packed_capture / prefixed.filename(), inner, kit.work / "unpack-inner.log").has_value());
+        CHECK(read_file(inner / "capture" / "run.log") == "older capture " + display_profile + "/settings.toml\n");
+        CHECK(read_file(inner / "capture" / "settings.ini") == "path=" + display_profile + "/config\n");
+        CHECK(read_file(inner / "capture" / "frame.png") == "frame bytes");
+        CHECK(!fs::exists(packed_capture / latest.filename()));
+        CHECK(fs::is_regular_file(*report));
+    }
+    // The host's own names (host/src/capture.cpp): the time, then the process, a tick and a serial.
+    const fs::path hosted = captures / "capture-20261224-050607-4242-123456789-0.tar";
+    put(fixture / "trace.txt", "host capture\n");
+    CHECK(pack_staged(hosted, fixture).has_value());
+    put(captures / "capture-20261225-050607x.tar", "not a capture name\n");
+    const auto hosted_report = save_crash_report(kit, 6);
+    CHECK(hosted_report && fs::is_regular_file(*hosted_report));
+    if (hosted_report) {
+        const fs::path packed_capture = kit.work / "extracted-hosted";
+        fs::create_directory(packed_capture);
+        CHECK(unpack(*hosted_report, packed_capture, kit.work / "unpack-hosted.log").has_value());
+        CHECK(fs::is_regular_file(packed_capture / hosted.filename()));
+        CHECK(!fs::exists(packed_capture / prefixed.filename()));
+    }
+
+    // Older launches can leave names reserved by their temporary folders.
+    // Exhaust those names in the current seconds without creating any archives.
+    const auto now = std::time(nullptr);
+    for (int delta = -1; delta <= 5; ++delta) {
+        const auto sample = now + delta;
+        std::tm local{};
+#if defined(_WIN32)
+        if (localtime_s(&local, &sample) != 0) continue;
+#else
+        if (!localtime_r(&sample, &local)) continue;
+#endif
+        char stamp[32]{};
+        if (!std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &local)) continue;
+        for (int i = 1; i <= 100; ++i) {
+            const auto name = "crash-" + std::string(stamp) + (i == 1 ? "" : "-" + std::to_string(i));
+            fs::create_directory(report->parent_path() / (name + ".tmp"));
+        }
+    }
+    const auto recovered = save_crash_report(kit, 5);
+    CHECK(recovered && *recovered != *report && fs::is_regular_file(*recovered));
+    if (recovered && prefixed_report) CHECK(*recovered != *prefixed_report);
     CHECK(!fs::exists(extracted / "20261205-030405.tar"));
     std::error_code ec;
     fs::remove_all(kit.work, ec);
     fs::remove_all(kit.user, ec);
 }
 
+void test_dolphin_selection(const Kit& kit, const fs::path& top) {
+    Kit images = kit;
+    images.disc_images = {"wbfs"};
+    const fs::path dolphin = top / "standalone Dolphin";
+#if defined(_WIN32)
+    const fs::path tool_name = "DolphinTool.exe", program_name = "Dolphin.exe";
+#else
+    const fs::path tool_name = "dolphin-tool", program_name = "dolphin-emu";
+#endif
+    fs::create_directories(dolphin / "Sys");
+    put(dolphin / tool_name, "fixture tool");
+    put(dolphin / program_name, "fixture program");
+    const auto installation = dolphin_at(dolphin);
+    CHECK(installation && installation->exe == dolphin / tool_name);
+
+    const auto bundle = top / "Dolphin.app";
+    const auto bundled_tool = bundle / "Contents" / "MacOS" / tool_name;
+    fs::create_directories(bundled_tool.parent_path());
+    put(bundled_tool, "fixture tool");
+    const auto from_bundle = dolphin_at(bundle / "");
+    CHECK(from_bundle && from_bundle->exe == bundled_tool);
+
+    const fs::path previous_cwd = fs::current_path();
+    const std::string previous_tool = environment("QILIN_DOLPHIN_TOOL");
+    set_env("QILIN_DOLPHIN_TOOL", nullptr);
+    fs::current_path(top);
+    const fs::path relative_tool = dolphin.filename() / tool_name;
+    const auto relative = dolphin_at(dolphin.filename() / program_name);
+    CHECK(relative && relative->exe == dolphin / tool_name);
+    Kit remembered_kit = images;
+    remembered_kit.user = top / "remembered Dolphin";
+    CHECK(remember_dolphin_tool(remembered_kit, {relative_tool, {}}).has_value());
+    fs::current_path(previous_cwd);
+    const auto remembered = named_dolphin_tool(remembered_kit);
+    CHECK(remembered && remembered->exe == dolphin / tool_name);
+
+#if defined(_WIN32)
+    const std::string quoted_tool = "\"" + show(dolphin / tool_name) + "\"";
+    set_env("QILIN_DOLPHIN_TOOL", quoted_tool.c_str());
+    const auto from_override = named_dolphin_tool(images);
+    CHECK(from_override && from_override->exe == dolphin / tool_name);
+    const std::string previous_path = environment("PATH");
+    set_env("QILIN_DOLPHIN_TOOL", nullptr);
+    const std::string path = "\"" + show(dolphin) + "\";" + previous_path;
+    set_env("PATH", path.c_str());
+    const auto from_path = find_dolphin_tool(images);
+    set_env("PATH", previous_path.c_str());
+    CHECK(from_path && from_path->exe == dolphin / tool_name);
+#endif
+    fs::path deep = top / "dolphin deep";
+    while (deep.native().size() < 270) deep /= "a rather long directory name";
+    fs::create_directories(long_path(deep / "Sys"));
+    CHECK(write_file(deep / tool_name, "fixture tool").has_value());
+    CHECK(write_file(deep / program_name, "fixture program").has_value());
+    CHECK(write_file(deep / "selected.WBFS", "fixture image").has_value());
+    const auto direct = dolphin_at(deep / program_name);
+    CHECK(direct && direct->exe == deep / tool_name);
+    CHECK(is_disc_image(images, deep / "selected.WBFS"));
+    Kit deep_preferences = images;
+    deep_preferences.user = deep / "new profile";
+    CHECK(remember_dolphin_tool(deep_preferences, {deep / tool_name, {}}).has_value());
+    const auto deep_choice = named_dolphin_tool(deep_preferences);
+    CHECK(deep_choice && deep_choice->exe == deep / tool_name);
+    set_env("QILIN_DOLPHIN_TOOL", previous_tool.empty() ? nullptr : previous_tool.c_str());
+
+    const auto partitions = deep / "Partitions";
+    fs::create_directories(long_path(partitions / "sys"));
+    fs::create_directories(long_path(partitions / "DATA" / "sys"));
+    CHECK(write_file(partitions / "DATA" / "sys" / "main.dol", "fixture DOL").has_value());
+    CHECK(write_file(partitions / tool_name, "unrelated file").has_value());
+    CHECK(!dolphin_at(partitions));
+    CHECK(prepare_input(images, partitions).input == partitions / "DATA");
+    CHECK(write_file(partitions / "sys" / "main.dol", "fixture DOL").has_value());
+    CHECK(prepare_input(images, partitions).input == partitions);
+    fs::remove_all(long_path(top / "dolphin deep"));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::printf("usage: qilin_launcher_build_test <test_stub> <qilin> <scratch folder>\n");
+    const bool identify_only = argc == 5 && std::string_view(argv[4]) == "--identify-only";
+    const bool ios_io_only = argc == 5 && std::string_view(argv[4]) == "--ios-io-only";
+    const bool build_cache_only = argc == 5 && std::string_view(argv[4]) == "--build-cache-only";
+    const bool selection_only = argc == 5 && std::string_view(argv[4]) == "--selection-only";
+    const bool dolphin_only = argc == 5 && std::string_view(argv[4]) == "--dolphin-only";
+    const bool crash_only = argc == 5 && std::string_view(argv[4]) == "--crash-only";
+    if (argc != 4 && !identify_only && !ios_io_only && !build_cache_only && !selection_only && !dolphin_only && !crash_only) {
+        std::printf("usage: qilin_launcher_build_test <test_stub> <qilin> <scratch folder> "
+                    "[--identify-only|--ios-io-only|--build-cache-only|--selection-only|--dolphin-only|--crash-only]\n");
         return 2;
     }
 #if defined(_WIN32)
@@ -162,7 +775,7 @@ int main(int argc, char** argv) {
     // The command line as UTF-16 (the scratch folder may be anywhere).
     int wargc = 0;
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
-    if (!wargv || wargc != 4) return 2;
+    if (!wargv || wargc != argc) return 2;
     const fs::path stub = wargv[1], qilin = wargv[2], scratch = wargv[3];
     LocalFree(wargv);
 
@@ -187,6 +800,53 @@ int main(int argc, char** argv) {
     fs::remove_all(top, ec);
     for (const char* dir : {"kit/lib", "kit/include", "user"}) fs::create_directories(top / dir);
     fs::create_directories(compiler.parent_path());
+#if defined(_WIN32)
+    {
+        // Build identity reopens the verbatim paths produced by directory enumeration.
+        const auto icon = top / "kit" / "lib" / "icon.o";
+        put(icon, "fixture icon");
+        const auto prefixed = long_path(icon);
+        CHECK(long_path(prefixed).native() == prefixed.native());
+        const auto digest = sha256_file(icon);
+        CHECK(digest.has_value() && sha256_file(prefixed) == digest);
+        fs::remove(icon);
+    }
+#endif
+#if defined(_WIN32)
+    {
+        const auto output = top / "startup-stdout.log";
+        const auto errors = top / "startup-stderr.log";
+        put(output, "previous stdout");
+        put(errors, "previous stderr");
+        Command child = tool(top / "missing.exe", {}, top, output);
+        child.err = errors;
+        CHECK(!run(child));
+        CHECK(read_file(output) == "previous stdout" && read_file(errors) == "previous stderr");
+        child.exe = stub;
+        child.cwd = top / "missing working directory";
+        CHECK(!run(child));
+        CHECK(read_file(output) == "previous stdout" && read_file(errors) == "previous stderr");
+        child.cwd = top;
+        child.err = top / "missing log directory" / "stderr.log";
+        CHECK(!run(child));
+        CHECK(read_file(output) == "previous stdout");
+    }
+#endif
+#if !defined(_WIN32) && !defined(__APPLE__)
+    {
+        // A relative XDG_DATA_HOME is ignored, as the game's data folder ignores it: the saves
+        // don't follow the working directory.
+        const std::string old_xdg = environment("XDG_DATA_HOME"), old_home = environment("HOME");
+        const bool had_xdg = std::getenv("XDG_DATA_HOME") != nullptr, had_home = std::getenv("HOME") != nullptr;
+        set_env("HOME", "/fixture-home");
+        set_env("XDG_DATA_HOME", "relative/data");
+        CHECK(user_data_base() == fs::path("/fixture-home/.local/share"));
+        set_env("XDG_DATA_HOME", "/fixture-data");
+        CHECK(user_data_base() == fs::path("/fixture-data"));
+        set_env("XDG_DATA_HOME", had_xdg ? old_xdg.c_str() : nullptr);
+        set_env("HOME", had_home ? old_home.c_str() : nullptr);
+    }
+#endif
     const fs::path launcher = top / ("Play Fixture" + suffix);
     copy_program(stub, launcher);
     copy_program(stub, top / "kit" / ("qilin" + suffix));
@@ -202,7 +862,9 @@ int main(int argc, char** argv) {
     put(archive, "fixture");
     put(top / "kit" / "build-flags.txt", "cxxflags = -O2 -I$kit/include\nldflags = -static\nlibs = $kit/lib/libfixture_kit.a\n");
     const fs::path disc = top / fs::path(u8"disc %PATH% & \u4fdd\u5b58.cue");
-    put(disc, "right: a synthetic cue, no game data");  // what the stub's identify reads
+    const fs::path track = top / fs::path(u8"track 01 \u00e9.bin");
+    put(track, "synthetic track");
+    put(disc, "right: a synthetic cue\nFILE \"" + show(track.filename()) + "\" BINARY\n  TRACK 01 MODE1/2352\n");
 
     auto loaded = load_kit(launcher, top / "user");
     CHECK(loaded.has_value());
@@ -212,10 +874,55 @@ int main(int argc, char** argv) {
     }
     const Kit kit = *loaded;
     CHECK(kit.title == "Fixture" && kit.exe == exe && kit.version == "launcher-test");
+    if (identify_only) {
+        test_identify_cache(kit, disc, track, false);
+        return failures ? 1 : 0;
+    }
+    if (ios_io_only) {
+        test_ios_transfer(top);
+        test_ios_archive(top);
+        return failures ? 1 : 0;
+    }
+    if (build_cache_only) {
+        test_build_cache_inputs(kit, disc);
+        return failures ? 1 : 0;
+    }
+    if (selection_only) {
+        test_launcher_selection(kit);
+        return failures ? 1 : 0;
+    }
+    if (crash_only) {
+        test_crash_report(kit);
+        return failures ? 1 : 0;
+    }
+    test_dolphin_selection(kit, top);
+    if (dolphin_only) return failures ? 1 : 0;
     // The optional features: all off unless game.txt switches them on.
     CHECK(!kit.extract_disc_images && !kit.prepare_shaders && !kit.library_scan && !kit.crash_report && kit.ios && kit.runner_lib.empty() &&
           kit.crash_captures.empty());
     test_crash_report(kit);
+    test_ios_transfer(top);
+    test_ios_archive(top);
+    test_build_cache_inputs(kit, disc);
+    test_launcher_selection(kit);
+    {
+        // "Show build.log" before there is one: a reason for the window, nothing started.
+        const auto opened = open_with_system(top / "work" / "no such build.log");
+        CHECK(!opened && opened.error().find("no such build.log") != std::string::npos);
+    }
+    {
+        // A build.log that can't be written (a folder is in its place): the build says so at
+        // once, rather than going on with every line of its log lost.
+        Kit unwritable = kit;
+        unwritable.work = top / "work-log-blocked";
+        fs::create_directories(unwritable.work / "logs");
+        fs::create_directories(unwritable.build_log());
+        BuildProgress p;
+        std::atomic<bool> stop{false};
+        const auto r = build_game(unwritable, top / "missing.cue", p, stop, BuildOptions{});
+        CHECK(!r && r.error().starts_with("Can't write ") && r.error().find("build.log") != std::string::npos);
+        fs::remove_all(unwritable.work);
+    }
     CHECK(kit.compiler() == compiler);
     CHECK(kit.wanted() == "Fixture (World), T-0 version 1.000");
     // game.txt's defaults: Toy Commander's first downloads.
@@ -274,6 +981,10 @@ int main(int argc, char** argv) {
         };
         CHECK(error("prepare_shaders=yes\n") == "kit/game.txt says prepare_shaders = yes (0 or 1). Unpack the download again.");
         CHECK(error("extract_disc_images=1\n") == "kit/game.txt has extract_disc_images = 1, which needs input = either. Unpack the download again.");
+        CHECK(error("input=folder\ndolphin_images=wbfs;iso\nnative_images=rvz\n") ==
+              "kit/game.txt has native_images = rvz, each of which must be in dolphin_images too. Unpack the download again.");
+        const auto native = with("input=folder\ndolphin_images=wbfs;rvz;wia\nnative_images=rvz;wia\n");
+        CHECK(native && (native->native_images == std::vector<std::string>{"rvz", "wia"}));
         CHECK(error("input=both\n") == "kit/game.txt says input = both (file, folder or either). Unpack the download again.");
         CHECK(error("data_folder=elsewhere\n").starts_with("kit/game.txt says data_folder = elsewhere (user or beside)"));
         CHECK(error("crash_captures=../outside\n").starts_with("kit/game.txt says crash_captures = ../outside"));
@@ -316,6 +1027,48 @@ int main(int argc, char** argv) {
     };
 
     // The first build compiles; the .exe is in place and up to date.
+#if defined(_WIN32)
+    {
+        const auto relative = fs::path(std::string(125, 'a')) / std::string(125, 'b');
+        const auto deep = fs::absolute(kit.kit) / relative;
+        CHECK(deep.native().size() >= MAX_PATH);
+        fs::create_directories(long_path(deep));
+        const auto compiler_in_kit = deep / "compiler.exe";
+        fs::copy_file(stub, long_path(compiler_in_kit), fs::copy_options::overwrite_existing);
+        Kit nested = kit;
+        nested.compiler_path = show(relative / "compiler.exe");
+        CHECK(build_identity(nested).has_value());
+        const auto probe = run(tool(compiler_in_kit, {"--version"}, top, top / "deep-compiler.log"));
+        CHECK(probe && *probe == 0);
+
+        // An explicitly named bundled tool must invalidate a build when it changes.
+        const auto step = relative / "step.exe";
+        CHECK(write_file(deep / "step.exe", "first step").has_value());
+        nested.steps = {show(step)};
+        const auto old_step = build_identity(nested);
+        CHECK(write_file(deep / "step.exe", "second step, different size").has_value());
+        const auto new_step = build_identity(nested);
+        CHECK(old_step && new_step && old_step != new_step);
+
+        wchar_t short_folder[MAX_PATH];
+        const auto short_length = GetShortPathNameW(long_path(deep).c_str(), short_folder, MAX_PATH);
+        if (short_length && short_length < MAX_PATH) {
+            put(long_path(deep / "relative.cue"), "right");
+            const auto child = run(tool(stub, {"identify", "relative.cue", "--json"}, deep, top / "deep-cwd.log"));
+            CHECK(child && *child == 0);
+        }
+        const auto sheet = deep / "test.cue";
+        const auto deep_track = deep / "track.bin";
+        CHECK(write_file(sheet, "FILE \"track.bin\" BINARY\n  TRACK 01 MODE1/2352\n").has_value());
+        CHECK(write_file(deep_track, "synthetic track").has_value());
+        const auto original_disc = build_input_identity(sheet);
+        CHECK(write_file(deep_track, "changed track").has_value());
+        const auto changed_disc = build_input_identity(sheet);
+        CHECK(original_disc && changed_disc && original_disc != changed_disc);
+        std::error_code cleanup;
+        fs::remove_all(long_path(fs::absolute(kit.kit) / *relative.begin()), cleanup);
+    }
+#endif
     auto identity = build_identity(kit);
     CHECK(identity.has_value());
     CHECK(!up_to_date(kit, *identity));
@@ -323,8 +1076,79 @@ int main(int argc, char** argv) {
     CHECK_CALLS(2, 1);
     CHECK(progress.stage == Stage::Done && progress.total == 2 && progress.done == 2);
     CHECK(fs::is_regular_file(kit.game_exe()));
-    CHECK(up_to_date(kit, *identity));
+    CHECK(up_to_date(kit, *identity, disc));
     CHECK(fs::is_regular_file(kit.build_log()));
+    {
+        const auto other = top / "another supported disc.cue";
+        fs::copy_file(disc, other, fs::copy_options::overwrite_existing);
+        fs::last_write_time(other, fs::last_write_time(disc));
+        CHECK(!up_to_date(kit, *identity, other));
+        const auto original = read_file(disc);
+        const auto time = fs::last_write_time(disc);
+        CHECK(original.has_value());
+        if (original) {
+            put(disc, " modified", true);
+            CHECK(!up_to_date(kit, *identity, disc));
+            put(disc, *original);
+            fs::last_write_time(disc, time);
+            CHECK(up_to_date(kit, *identity, disc));
+            auto edited = *original;
+            const auto mode = edited.find("2352");
+            CHECK(mode != std::string::npos);
+            if (mode != std::string::npos) {
+                edited.replace(mode, 4, "2048");
+                put(disc, edited);
+                fs::last_write_time(disc, time);
+                CHECK(!up_to_date(kit, *identity, disc));
+                put(disc, *original);
+                fs::last_write_time(disc, time);
+            }
+        }
+        const auto track_content = read_file(track);
+        const auto track_time = fs::last_write_time(track);
+        CHECK(track_content.has_value());
+        if (track_content) {
+            put(track, " changed", true);
+            CHECK(!up_to_date(kit, *identity, disc));
+            fs::remove(track, ec);
+            CHECK(!up_to_date(kit, *identity, disc));
+            put(track, *track_content);
+            fs::last_write_time(track, track_time);
+            CHECK(up_to_date(kit, *identity, disc));
+        }
+        const auto executable = read_file(kit.game_exe());
+        CHECK(executable && !executable->empty());
+        if (executable && !executable->empty()) {
+            const auto write_time = fs::last_write_time(kit.game_exe());
+            auto corrupted = *executable;
+            corrupted.back() ^= 1;
+            put(kit.game_exe(), corrupted);
+            fs::last_write_time(kit.game_exe(), write_time);
+            CHECK(!up_to_date(kit, *identity, disc));
+            put(kit.game_exe(), *executable);
+            fs::last_write_time(kit.game_exe(), write_time);
+            CHECK(up_to_date(kit, *identity, disc));
+        }
+        // Remembered digests (FileDigests): files last changed over two seconds
+        // ago are read once, then known by their stamp...
+        std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+        CHECK(up_to_date(kit, *identity, disc));
+        const auto remembered = read_file(kit.user / "input-hashes.txt");
+        CHECK(remembered && remembered->find(show(track.filename()) + "|") != std::string::npos &&
+              remembered->find(show(kit.game_exe().filename()) + "|") != std::string::npos);
+        CHECK(up_to_date(kit, *identity, disc));
+        // ...and an edit of the same size with the old write time is still seen.
+        if (track_content && !track_content->empty()) {
+            auto edited = *track_content;
+            edited.back() ^= 1;
+            put(track, edited);
+            fs::last_write_time(track, track_time);
+            CHECK(!up_to_date(kit, *identity, disc));
+            put(track, *track_content);
+            fs::last_write_time(track, track_time);
+            CHECK(up_to_date(kit, *identity, disc));
+        }
+    }
     std::string hash = file_hash(kit.game_exe());
 
     // Built again, unchanged: everything from the cache, linked again. With
@@ -519,7 +1343,9 @@ int main(int argc, char** argv) {
     CHECK(!check_input(kit, top / "missing.cue").ok);
     CHECK(check_input(kit, top / "missing.cue").message.starts_with("Can't find"));
     put(top / "notes.txt", "right");
-    CHECK(check_input(kit, top / "notes.txt").message.starts_with("That's not your disc. Choose your disc's .cue file"));
+    CHECK(check_input(kit, top / "notes.txt").message.starts_with("That's a .txt file, and this download reads .cue, .gdi or .chd files. Choose your disc's .cue file"));
+    put(top / "no extension", "right");
+    CHECK(check_input(kit, top / "no extension").message.starts_with("That's not your disc. Choose your disc's .cue file"));
     CHECK(check_input(kit, top / "kit").message.starts_with("That's a folder"));
     CHECK(input_name_ok(kit, "a.CUE") && input_name_ok(kit, "a.gdi") && input_name_ok(kit, "a.chd") && !input_name_ok(kit, "a.bin"));
     {
@@ -540,6 +1366,7 @@ int main(int argc, char** argv) {
         const auto r = build_game(kit, other, progress, cancel, options);
         CHECK(!r && r.error().starts_with("This is Other Game (Europe)."));
     }
+    test_identify_cache(kit, disc, track);
 
     // A second kit: everything game.txt can say beyond the defaults.
     {
@@ -560,7 +1387,7 @@ int main(int argc, char** argv) {
         const std::string game_txt =
             "game=foldergame\ntitle=Folder Fixture\nexe=" + exe + "\nbuild=Folder Fixture (World)\npackage=Folder--QilinRecomp\n"
             "repo=example/Folder--QilinRecomp\nrelease_tag_prefix=folder-v\n" + compiler_lines +
-            "input=folder\ninput_noun=game folder\n"
+            "input=folder\ninput_noun=game folder\ninput_inside=sys/main.dol\n"
             "input_hint=Choose the folder you extracted the disc into, the one holding default.xbe.\n"
             "identify={qilin} identify {input} --json\n"
             "step.1={qilin} lift {input} --out {gen} --files 64\n"
@@ -612,6 +1439,23 @@ int main(int argc, char** argv) {
 
         // The identify contract on a folder, and what isn't one.
         CHECK(check_input(kit2, data).ok);
+        {
+            Kit gamecube = kit2;
+            gamecube.input = InputKind::Either;
+            gamecube.input_extensions = {"iso", "gcm"};
+            CHECK(std::ranges::find(gamecube.input_inside, "sys/main.dol") != gamecube.input_inside.end());
+            fs::create_directories(data / "SYS");
+            const fs::path executable = data / "SYS" / "MAIN.DOL";
+            put(executable, "dol");
+            const auto prepared = prepare_input(gamecube, executable);
+            CHECK(prepared.ok && prepared.input == data && !prepared.unpacked);
+            CHECK(check_input(gamecube, prepared.input).ok);
+            put(data / "main.dol", "loose dol");
+            CHECK(!input_folder_for(gamecube, data / "main.dol"));
+            fs::remove(data / "main.dol");
+            fs::remove(executable);
+            fs::remove(data / "SYS");
+        }
         CHECK(check_input(kit2, data / "identity.txt").message.starts_with("That's a file, not a folder. Choose the folder you extracted"));
         put(data / "identity.txt", "wrong");
         CHECK(!check_input(kit2, data).ok && check_input(kit2, data).message.starts_with("This is Other Game"));
@@ -643,6 +1487,13 @@ int main(int argc, char** argv) {
         }
         CHECK(build2());
         CHECK(count_lines(calls2, "compile") == 3 && progress.cached == 3);
+        const auto folder_identity = build_identity(kit2);
+        CHECK(folder_identity && up_to_date(kit2, *folder_identity, data));
+        const auto added = data / "other-game-file.bin";
+        put(added, "game data");
+        CHECK(folder_identity && !up_to_date(kit2, *folder_identity, data));
+        fs::remove(added, ec);
+        CHECK(folder_identity && up_to_date(kit2, *folder_identity, data));
         // A new helper tool means a new build.
         const auto before = build_identity(kit2);
         put(top2 / "kit" / ("qilin helper" + suffix), "x", true);
@@ -772,9 +1623,10 @@ int main(int argc, char** argv) {
             // Chosen with Alpha's button, it is still Beta's disc.
             CHECK(identify_input(kits, disc_b, 0).game == 1);
             CHECK(identify_input(kits, disc_a, 1).game == 0);
-            // Another region of one of them: that game is named, and what is needed.
+            // Another region of one of them: that game's own identify says it (its words name what the
+            // copy needs, a plan or the hashes to report), not the general "This download is for ...".
             const Routed eu = identify_input(kits, disc_eu);
-            CHECK(eu.game < 0 && eu.check.message == "This is Alpha (Europe), X-2 version 2. This download is for Alpha (USA), A-1 version 1.");
+            CHECK(eu.game < 0 && eu.check.code == 3 && eu.check.message == "This is Alpha (Europe), not Alpha (USA).");
             const Routed other = identify_input(kits, disc_other);
             CHECK(other.game < 0 && other.check.message == "This is Gamma (Japan), X-2 version 2. This download is for Alpha (USA), A-1 version 1 or Beta (USA), B-1.");
             // Chosen with a game's own button: that game's identify says it.
@@ -821,6 +1673,32 @@ int main(int argc, char** argv) {
         CHECK(fs::is_regular_file(b.game_exe()) && fs::is_regular_file(a.game_exe()));
         CHECK(tidy_folder(kits).problems.empty());
 
+        {
+            const std::string prior = environment("QILIN_SAVE_DIR");
+            const auto override_root = top3 / "overridden saves";
+            set_env("QILIN_SAVE_DIR", show(override_root).c_str());
+            const auto overrides = load_kits(launcher3);
+            CHECK(overrides && overrides->size() == 2);
+            if (overrides) {
+                const auto command = game_command(overrides->back(), disc_b);
+                CHECK(command && std::ranges::any_of(command->environment, [&](const auto& entry) {
+                    return entry.first == "QILIN_SAVE_DIR" && from_utf8(entry.second) == override_root / "beta";
+                }));
+            }
+            set_env("QILIN_SAVE_DIR", prior.empty() ? nullptr : prior.c_str());
+        }
+        {
+            put(top3 / "kit/game.txt", shared + "old_files=work\\legacy.log\n");
+            put(top3 / "kit/games/beta.txt", beta + "crash_captures=captures\\history/\n");
+            const auto compatible = load_kits(launcher3, top3 / "portable legacy paths");
+            CHECK(compatible && compatible->back().old_files == std::vector<std::string>{"work/legacy.log"});
+            CHECK(compatible && compatible->back().crash_captures == "captures/history/");
+
+            put(top3 / "kit/games/beta.txt", "invalid");
+            const auto unvalidated = top3 / "unused profile folders";
+            CHECK(!load_kits(launcher3, unvalidated) && !fs::exists(unvalidated));
+        }
+
         // The definitions' mistakes are said at start-up.
         const auto broken3 = [&](const std::string& game_txt, const std::string& beta_txt, std::string_view says) {
             put(top3 / "kit" / "game.txt", game_txt);
@@ -831,6 +1709,10 @@ int main(int argc, char** argv) {
         broken3(shared + "games=alpha; gamma\n", beta, "kit/games/gamma.txt");
         broken3(shared, "exe=" + exe + "\nbuild=Beta (USA)\n", "kit/games/beta.txt is incomplete");
         broken3(shared, beta + "game=alpha\n", "same game");
+        broken3(shared, beta + "game=ALPHA\n", "same game");
+        broken3(shared + "games=alpha; ALPHA\n", beta, "more than once");
+        broken3(shared + "compiler=../clang\n", beta, "compiler path outside the kit");
+        broken3(shared, beta + "ios_settings=-configuration=Release\n", "isn't NAME=value");
         broken3(shared + "title=\n", beta, "needs game and title");
         broken3(shared + "games= ; \n", beta, "empty games list");
         broken3(shared + "games=alpha; ../beta\n", beta, "plain names");
@@ -859,20 +1741,165 @@ int main(int argc, char** argv) {
         fs::create_directories(source_dir);
         put(source_dir / "a.cpp", "// identical\n");
         BuildLog log(job.cwd / "cache-test.log");
-        const auto compile = [&](int cached) {
+        // A failure says which call, why, and what build.log said of the cache.
+        const auto cache_log = [&] {
+            std::string said;
+            if (const auto text = read_file(job.cwd / "cache-test.log"))
+                for (std::size_t at = text->find("Not cached"); at != std::string::npos; at = text->find("Not cached", at + 1))
+                    said += " [" + text->substr(at, text->find('\r', at) - at) + "]";
+            return said;
+        };
+        const auto compile = [&](int cached, int line) {
             BuildProgress counters;
             const auto result = compile_lifted(job, log, counters, cancel);
-            CHECK(result.has_value() && counters.cached == cached);
+            check(result.has_value() && counters.cached == cached,
+                  "compile: " + (result ? std::string("built") : result.error()) + ", " + std::to_string(counters.cached.load()) +
+                      " from the cache, not " + std::to_string(cached) + cache_log(),
+                  line);
         };
-        compile(0);
-        compile(1);
+        compile(0, __LINE__);
+        compile(1, __LINE__);
+#if defined(_WIN32)
+        // A replaced PE may have exactly the old size, mtime and version string.
+        const auto overlay_compiler = job.cwd / "cache-compiler.exe";
+        copy_program(compiler, overlay_compiler);
+        const auto base_bytes = read_file(overlay_compiler);
+        CHECK(base_bytes.has_value());
+        if (base_bytes) {
+            put(overlay_compiler, *base_bytes + "A");
+            CHECK(read_file(overlay_compiler) == *base_bytes + "A");
+            const auto compiler_stamp = fs::last_write_time(overlay_compiler);
+            const auto original_cache = job.cache;
+            job.cache = job.cwd / "replacement-compiler-cache";
+            job.compiler = overlay_compiler;
+            compile(0, __LINE__);
+            compile(1, __LINE__);
+            put(overlay_compiler, *base_bytes + "B");
+            CHECK(read_file(overlay_compiler) == *base_bytes + "B");
+            fs::last_write_time(overlay_compiler, compiler_stamp);
+            compile(0, __LINE__);
+            compile(1, __LINE__);
+            job.compiler = compiler;
+            job.cache = original_cache;
+        }
+#endif
+        const auto record = fs::directory_iterator(job.cache)->path();
+        const auto good_record = read_file(record);
+        CHECK(good_record && !good_record->empty());
+        if (good_record && !good_record->empty()) {
+            auto corrupt = *good_record;
+            corrupt.back() ^= 1;
+            put(record, corrupt);
+            CHECK(read_file(record) == corrupt);
+            compile(0, __LINE__);
+            check(read_file(record) == *good_record, "the damaged record is written again" + cache_log(), __LINE__);
+            compile(1, __LINE__);
+
+            corrupt = *good_record;
+            corrupt.pop_back();
+            put(record, corrupt);
+            CHECK(read_file(record) == corrupt);
+            compile(0, __LINE__);
+            check(read_file(record) == *good_record, "the shortened record is written again" + cache_log(), __LINE__);
+        }
+        for (const auto& cached_object : fs::directory_iterator(job.cache)) put(cached_object.path(), "");
+        compile(0, __LINE__);
+        compile(1, __LINE__);
+        const fs::path preserved = job.cache / "user-notes.txt";
+        const fs::path abandoned = job.cache / "old.o.1-0.tmp";
+        put(preserved, "keep");
+        put(abandoned, "partial");
+        const auto yesterday = fs::file_time_type::clock::now() - std::chrono::hours(48);
+        fs::last_write_time(preserved, yesterday);
+        fs::last_write_time(abandoned, yesterday);
+        trim_cache(job.cache, UINT64_MAX);
+        CHECK(fs::is_regular_file(preserved) && !fs::exists(abandoned));
+        const auto large = job.cache / "large.o";
+        const auto good_size = fs::file_size(record);
+        put(large, std::string(static_cast<std::size_t>(good_size + 1), 'x'));
+        trim_cache(job.cache, good_size);
+        CHECK(!fs::exists(large));
+        CHECK(std::any_of(fs::directory_iterator(job.cache), fs::directory_iterator(), [](const auto& entry) {
+            return entry.path().extension() == ".o";
+        }));
+        const auto original_logs = job.logs;
+        job.logs = job.cwd / "never-start-log-directory";
+        const std::atomic<bool> cancelled(true);
+        BuildProgress cancelled_progress;
+        CHECK(!compile_lifted(job, log, cancelled_progress, cancelled) && !fs::exists(job.logs));
+        job.logs = original_logs;
+#if defined(_WIN32)
+        // Another program holding the previous object for a moment (an
+        // antivirus reading a file just written) only delays the build: the
+        // cached object is put in its place, or it is removed and compiled again.
+        const auto hold_briefly = [&](const fs::path& file) {
+            const HANDLE held = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(held != INVALID_HANDLE_VALUE);
+            return std::thread([held] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+            });
+        };
+        {
+            auto release = hold_briefly(job.cwd / job.obj / "a.o");
+            compile(1, __LINE__);
+            release.join();
+            job.use_cache = false;
+            release = hold_briefly(job.cwd / job.obj / "a.o");
+            compile(0, __LINE__);
+            release.join();
+            job.use_cache = true;
+        }
+#endif
+        job.environment = {{"QILIN_STUB_EMPTY_COMPILE", "1"}};
+#if defined(_WIN32)
+        const auto stale = job.cwd / job.obj / "a.o";
+        const HANDLE locked = CreateFileW(stale.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(locked != INVALID_HANDLE_VALUE);
+        if (locked != INVALID_HANDLE_VALUE) {
+            BuildProgress locked_progress;
+            const auto blocked = compile_lifted(job, log, locked_progress, cancel);
+            CHECK(!blocked && blocked.error().find("can't remove the previous object") != std::string::npos);
+            CloseHandle(locked);
+        }
+#endif
+        BuildProgress empty_progress;
+        const auto empty = compile_lifted(job, log, empty_progress, cancel);
+        CHECK(!empty && empty.error().find("the compiler produced no object") != std::string::npos);
+        job.environment.clear();
+        job.memory_mb = UINT64_C(1) << 44;
+        job.jobs = 0;
         fs::rename(source_dir / "a.cpp", source_dir / "b.cpp");
-        compile(0);
+        compile(0, __LINE__);
         job.compiler_args = {"c++"};
-        compile(0);
+        compile(0, __LINE__);
         job.environment = {{"QILIN_CACHE_TEST", "changed"}};
-        compile(0);
-        compile(1);
+        compile(0, __LINE__);
+        compile(1, __LINE__);
+        const fs::path old_include = job.include;
+        job.include = job.cwd / "plain-file-instead-of-include";
+        put(job.include, "not a directory");
+        BuildProgress listing_progress;
+        const auto bad_headers = compile_lifted(job, log, listing_progress, cancel);
+        CHECK(!bad_headers && bad_headers.error().find("Can't list") != std::string::npos);
+        job.include = old_include;
+        const auto generated_include = source_dir / "table.inc";
+        put(generated_include, "// first table");
+        compile(0, __LINE__);
+        compile(1, __LINE__);
+        put(generated_include, "// patched table");
+        compile(0, __LINE__);
+        compile(1, __LINE__);
+        // A toolchain whose files change (a patched header), its --version the same.
+        const fs::path toolchain = top / "cache-test-toolchain";
+        fs::create_directories(toolchain / "include" / "c++");
+        put(toolchain / "include" / "c++" / "vector", "// one\n");
+        job.toolchain = toolchain;
+        compile(0, __LINE__);
+        compile(1, __LINE__);
+        put(toolchain / "include" / "c++" / "vector", "// one, patched\n");
+        compile(0, __LINE__);
+        compile(1, __LINE__);
     }
 
     // Invalid releases and cancelled updates stop before touching staging.
@@ -913,6 +1940,68 @@ int main(int argc, char** argv) {
     CHECK(read_file(kit.user / "fixturegame.ini") == std::string("msaa = 4\n"));
     CHECK(read_file(kit.user / "memory_card_a1.bin") == std::string("saved progress"));
 
+    {
+        const auto current = build_identity(kit);
+        CHECK(current.has_value());
+        const fs::path output = kit.game_exe();
+        const auto saved = output.parent_path() / "saved-build-for-empty-link-test";
+        fs::copy_file(output, saved, fs::copy_options::overwrite_existing);
+        put(output, "");
+        CHECK(!up_to_date(kit, current.value_or("")));
+        fs::copy_file(saved, output, fs::copy_options::overwrite_existing);
+        BuildProgress counters;
+        BuildOptions opts;
+        opts.jobs = 1;
+        opts.check_input = false;
+        opts.need_bytes = 0;  // the stub tests the link result, independent of host disk space
+        set_env("QILIN_STUB_EMPTY_LINK", "1");
+        const auto empty_link = build_game(kit, disc, counters, cancel, opts);
+        set_env("QILIN_STUB_EMPTY_LINK", nullptr);
+        CHECK(!empty_link && empty_link.error().find("the linker produced no executable") != std::string::npos);
+        // A compile that fails because the drive filled up says so, not only "failed (exit code 1)".
+        fs::remove_all(kit.cache(), ec);
+        set_env("QILIN_STUB_DISK_FULL", "1");
+        const auto disk_full = build_game(kit, disc, counters, cancel, opts);
+        set_env("QILIN_STUB_DISK_FULL", nullptr);
+        CHECK(!disk_full && disk_full.error().find("failed (exit code 1). The disk is full: ") != std::string::npos &&
+              disk_full.error().find("Free some space there") != std::string::npos);
+        CHECK(fs::file_size(output) == fs::file_size(saved));
+        fs::remove(saved, ec);
+    }
+
+    {
+        const auto changed_input = top / "another supported disc.cue";
+        const auto previous = file_hash(kit.game_exe());
+        const auto previous_record = read_file(kit.work / "built-with.txt");
+        set_env("QILIN_STUB_MUTATE_LIFT_INPUT", "1");
+        const auto changed = build_game(kit, changed_input, progress, cancel, options);
+        set_env("QILIN_STUB_MUTATE_LIFT_INPUT", nullptr);
+        CHECK(!changed && changed.error().find("input changed during the build") != std::string::npos);
+        CHECK(file_hash(kit.game_exe()) == previous && read_file(kit.work / "built-with.txt") == previous_record);
+    }
+
+    {
+        Kit gdi_kit = kit;
+        gdi_kit.work = top / "gdi-work";
+        const auto gdi = top / "set" / "disc.GDI";
+        fs::create_directory(gdi.parent_path());
+        put(gdi, "1\n1 0 4 2352 ../" + show(track.filename()) + " 0\n");
+        auto gdi_options = options;
+        gdi_options.check_input = false;
+        CHECK(build_game(gdi_kit, gdi, progress, cancel, gdi_options).has_value());
+        const auto gdi_identity = build_identity(gdi_kit);
+        CHECK(gdi_identity && up_to_date(gdi_kit, *gdi_identity, gdi));
+        const auto write_time = fs::last_write_time(track);
+        const auto contents = read_file(track);
+        CHECK(contents.has_value());
+        if (contents) {
+            put(track, " GDI track changed", true);
+            CHECK(gdi_identity && !up_to_date(gdi_kit, *gdi_identity, gdi));
+            put(track, *contents);
+            fs::last_write_time(track, write_time);
+        }
+    }
+
     // The object cache in a data folder whose files' paths pass Windows' 260
     // characters (long paths off, as by default): written, renamed and
     // trimmed all the same.
@@ -928,6 +2017,11 @@ int main(int argc, char** argv) {
         fs::path temporary = cached;
         temporary += ".12345.tmp";
         CHECK(deep.native().size() + key.size() + 13 > 260);
+        const fs::path report_path = deep / (key + ".txt");
+        CHECK(write_file(report_path, "first line\nlast line\n").has_value());
+        CHECK(read_file(report_path) == "first line\nlast line\n");
+        CHECK(tail(report_path, 1) == "last line" && sha256_file(report_path).has_value());
+        fs::remove(long_path(report_path), err);
         put(temporary, "object");
         CHECK(fs::exists(temporary, err));
         fs::rename(temporary, cached, err);
@@ -952,9 +2046,11 @@ int main(int argc, char** argv) {
         copy_program(stub, tool_path);
         put(program, "not run");
         const fs::path image = top / fs::path(u8"Wii é game.WBFS");
-        put(image, "wiiimage");
+        put(image, "wiiimage first");
         CHECK(is_disc_image(ik, image) && !is_disc_image(kit, image) && !is_disc_image(ik, disc));
         // Dolphin shown by its tool, its program beside it, or their folder.
+        // Never downloaded here: the fetch is tested apart, below.
+        set_env("QILIN_DOLPHIN_FETCH", "0");
         CHECK(dolphin_at(tool_path) && dolphin_at(tool_path)->exe == tool_path);
         CHECK(dolphin_at(program) && dolphin_at(program)->exe == tool_path);
         CHECK(dolphin_at(dolphin) && dolphin_at(dolphin)->exe == tool_path);
@@ -963,29 +2059,81 @@ int main(int argc, char** argv) {
         // Shown once: remembered.
         const Prepared shown = prepare_input(ik, dolphin);
         CHECK(shown.ok && shown.input.empty() && shown.message.starts_with("Found Dolphin"));
+        // The folder Dolphin extracted the whole disc into (its partitions): DATA is the game.
+        {
+            const fs::path parts = top / "partitions";
+            fs::create_directories(parts / "DATA" / "sys");
+            fs::create_directories(parts / "UPDATE" / "sys");
+            put(parts / "DATA" / "sys" / "main.dol", "dol");
+            const Prepared data = prepare_input(ik, parts);
+            CHECK(data.ok && data.input == parts / "DATA" && !data.unpacked);
+            fs::create_directories(parts / "sys");
+            put(parts / "sys" / "main.dol", "dol");  // a sys of its own: taken as it is
+            CHECK(prepare_input(ik, parts).input == parts);
+            fs::remove_all(parts, ec);
+        }
         const auto found = find_dolphin_tool(ik);
         CHECK(found && found->exe == tool_path);
         // Unpacked into discs/<disc ID>, whole, nothing left half-done.
         const Prepared first = prepare_input(ik, image);
         if (!first.ok) std::printf("%s\n", first.message.c_str());
-        CHECK(first.ok && first.unpacked && first.input == ik.discs() / "FXTE01");
+        CHECK(first.ok && first.unpacked && first.input.parent_path() == ik.discs() && show(first.input.filename()).starts_with("FXTE01-"));
+        CHECK(check_unpacked(first.input).has_value());
+        put(first.input / "files" / "a.bin", "four");
+        put(first.input / "files" / "d" / "b.bin", "four");
+        const auto wrong_sizes = check_unpacked(first.input);
+        CHECK(!wrong_sizes && wrong_sizes.error().find("file sizes do not match") != std::string::npos);
+        put(first.input / "files" / "a.bin", "abc");
+        put(first.input / "files" / "d" / "b.bin", "bbbbb");
         CHECK(check_unpacked(first.input).has_value());
         CHECK(!fs::exists(ik.discs() / ".unpacking", ec));
         // The same image again: its folder as it is, not unpacked again.
         put(first.input / "kept.txt", "kept");
         const Prepared again = prepare_input(ik, image);
         CHECK(again.ok && again.input == first.input && fs::exists(first.input / "kept.txt", ec));
-        // A changed image: unpacked again.
-        put(image, "wiiimage, changed");
+        // Reuse the completed extraction even when DolphinTool is gone.
+        const fs::path moved_tool = tool_path.parent_path() / "missing-tool";
+        fs::rename(tool_path, moved_tool);
+        const Prepared no_tool = prepare_input(ik, image);
+        CHECK(no_tool.ok && no_tool.input == first.input);
+        fs::rename(moved_tool, tool_path);
+
+        // A kit extractor has its own output format. It must not reuse Dolphin's files.
+        auto other_backend = ik;
+        other_backend.extract_disc_images = true;
+        other_backend.input_extensions = {"wbfs"};
+        const Prepared wrong_backend = prepare_input(other_backend, image);
+        CHECK(!wrong_backend.ok && wrong_backend.input.empty());
+
+        // A cached folder with the wrong disc ID must not be reused: unpacked
+        // again in its place.
+        put(first.input / "sys" / "boot.bin", "OTHER1 synthetic");
+        const Prepared repaired = prepare_input(ik, image);
+        CHECK(repaired.ok && repaired.input == first.input && show(repaired.input.filename()).starts_with("FXTE01-"));
+        CHECK(!fs::exists(first.input / "kept.txt", ec) && read_file(first.input / "sys" / "boot.bin").value_or("").starts_with("FXTE01"));
+        // Another image of the same disc has its own folder, which stays...
+        const fs::path second_image = top / "second copy.wbfs";
+        put(second_image, "wiiimage second");
+        const Prepared second = prepare_input(ik, second_image);
+        CHECK(second.ok && second.input != first.input && fs::exists(first.input, ec));
+        // ...while a changed image is unpacked again, and its earlier folder goes.
+        const auto image_time = fs::last_write_time(image);
+        put(image, "wiiimage other");
+        fs::last_write_time(image, image_time);
         const Prepared changed = prepare_input(ik, image);
-        CHECK(changed.ok && changed.input == first.input && !fs::exists(first.input / "kept.txt", ec));
+        CHECK(changed.ok && changed.input != first.input && !fs::exists(first.input, ec) &&
+              !fs::exists(ik.discs() / (show(first.input.filename()) + ".source.txt"), ec) && fs::exists(second.input, ec));
+        const fs::path mutating_image = top / "mutating.iso";
+        put(mutating_image, "wiiimage mutate");
+        const Prepared mutated = prepare_input(ik, mutating_image);
+        CHECK(!mutated.ok && mutated.input.empty() && mutated.message.find("changed while it was being unpacked") != std::string::npos);
         // Dolphin leaving a file out yet exiting 0, and Dolphin failing: said, nothing left behind.
         const fs::path short_image = top / "short.iso";
         put(short_image, "short");
         const Prepared incomplete = prepare_input(ik, short_image);
         CHECK(!incomplete.ok && incomplete.input.empty() && incomplete.message.starts_with("Your Dolphin's DolphinTool didn't unpack short.iso correctly (it has 1 of the disc's 2 files") &&
               incomplete.message.find("Extract Entire Disc") != std::string::npos);
-        CHECK(!fs::exists(ik.discs() / ".unpacking", ec) && fs::exists(first.input / "sys" / "main.dol", ec));
+        CHECK(!fs::exists(ik.discs() / ".unpacking", ec) && fs::exists(changed.input / "sys" / "main.dol", ec));
         const fs::path bad_image = top / "bad.wbfs";
         put(bad_image, "not a disc");
         const Prepared failed = prepare_input(ik, bad_image);
@@ -997,8 +2145,86 @@ int main(int argc, char** argv) {
         CHECK(!no_room.ok && no_room.message.starts_with("Unpacking short.iso needs about 0.3 GB free on "));
         // A folder, or a kit without images: the path as it is.
         CHECK(prepare_input(ik, top).input == top && prepare_input(kit, image).input == image);
-        forget_unpacked(changed.input);
-        CHECK(!fs::exists(changed.input, ec) && !fs::exists(ik.discs() / "FXTE01.source.txt", ec));
+        CHECK(fs::exists(changed.input, ec));
+
+        // An image identify can read and that isn't the game's: refused before
+        // Dolphin runs, with what it is; one it can't read, or the game's, isn't.
+        const fs::path other_image = top / "other game.wbfs";
+        put(other_image, "wrong image");
+        const auto refused = refused_image({ik}, other_image);
+        CHECK(refused && refused->code == 3 && refused->message.starts_with("This is Other Game (Europe)."));
+        CHECK(!refused_image({ik}, image) && !refused_image({ik}, top) && !refused_image({kit}, other_image));
+        put(other_image, "right image");
+        CHECK(!refused_image({ik}, other_image));
+        // Dropped onto a list of games: what it is, which game, and the image's kind.
+        put(other_image, "wrong image");
+        Kit ik2 = ik;
+        ik2.game = "second-fixture";
+        const auto listed = refused_image({ik, ik2}, other_image);
+        CHECK(listed && listed->message.find("T-1 version 1.050, a .wbfs image. This download is for ") != std::string::npos);
+
+        // native_images: the kit's own recompiler reads them (the stub's
+        // `extract`), into discs/<disc ID>-<key>; one it declines (exit 4, an
+        // encrypted image) goes to DolphinTool.
+        Kit nk = ik;
+        nk.disc_images = {"wbfs", "iso", "rvz"};
+        nk.native_images = {"rvz"};
+        const fs::path native = top / "native.rvz";
+        put(native, "nativeimage");
+        CHECK(is_native_image(nk, native) && !is_native_image(nk, image) && !is_native_image(ik, native));
+        const Prepared read = prepare_input(nk, native);
+        if (!read.ok) std::printf("%s\n", read.message.c_str());
+        CHECK(read.ok && read.unpacked && show(read.input.filename()).starts_with("FXTE01-") && check_unpacked(read.input).has_value());
+        const Prepared read_again = prepare_input(nk, native);
+        CHECK(read_again.ok && read_again.input == read.input);
+        const fs::path encrypted = top / "encrypted.rvz";
+        put(encrypted, "wiiimage encrypted");
+        const Prepared handed_on = prepare_input(nk, encrypted);
+        CHECK(handed_on.ok && handed_on.unpacked && handed_on.input != read.input && check_unpacked(handed_on.input).has_value());
+        const fs::path broken = top / "broken.rvz";
+        put(broken, "not a disc");
+        const Prepared refused_native = prepare_input(nk, broken);
+        CHECK(!refused_native.ok && refused_native.message.starts_with("Couldn't read broken.rvz"));
+
+        // No Dolphin at all: why the fetch failed, what needs none, how to show one.
+        const std::string window = dolphin_missing(nk, false, "wbfs", "no connection"), frontend = dolphin_missing(ik, true);
+        CHECK(window.starts_with("To read a .wbfs file this download uses Dolphin's disc tool") &&
+              window.find("onto this window") != std::string::npos && window.find("nothing is uploaded") != std::string::npos &&
+              window.find("A .rvz image needs no Dolphin") != std::string::npos);
+        if (!fetched_dolphin_folder().empty()) CHECK(window.find("(no connection)") != std::string::npos);
+        CHECK(frontend.starts_with("To read a .wbfs or .iso file") && frontend.find("in the Dolphin row") != std::string::npos &&
+              frontend.find("onto this window") == std::string::npos && frontend.find("needs no Dolphin") == std::string::npos);
+
+        // The fetch: a download that isn't the pinned release is refused, and
+        // nothing is left behind (a copy stands in for the download).
+        {
+            const std::string old_appdata = environment("LOCALAPPDATA"), old_home = environment("HOME");
+            const fs::path appdata = top / "fetch appdata";
+            set_env("LOCALAPPDATA", show(appdata).c_str());
+            set_env("HOME", show(appdata).c_str());
+            const fs::path fake = top / "fake dolphin.7z";
+            put(fake, "not Dolphin");
+            set_env("QILIN_DOLPHIN_ARCHIVE", show(fake).c_str());
+            const auto off = fetch_dolphin_tool();
+            CHECK(!off);
+#if defined(_WIN32) || defined(__APPLE__)
+            CHECK(!off && off.error().find("QILIN_DOLPHIN_FETCH=0") != std::string::npos);
+#endif
+            set_env("QILIN_DOLPHIN_FETCH", nullptr);
+            const auto fetched = fetch_dolphin_tool();
+            CHECK(!fetched);
+            if (!fetched_dolphin_folder().empty()) {
+                CHECK(fetched.error().find("isn't the file this launcher expects") != std::string::npos);
+                CHECK(fs::is_empty(fetched_dolphin_folder().parent_path(), ec) && !fs::exists(fetched_dolphin_folder(), ec));
+            } else {
+                CHECK(fetched.error().find("no portable build") != std::string::npos);
+            }
+            set_env("QILIN_DOLPHIN_ARCHIVE", nullptr);
+            set_env("QILIN_DOLPHIN_FETCH", "0");
+            set_env("LOCALAPPDATA", old_appdata.empty() ? nullptr : old_appdata.c_str());
+            set_env("HOME", old_home.empty() ? nullptr : old_home.c_str());
+        }
+        set_env("QILIN_DOLPHIN_FETCH", nullptr);
     }
 
     // extract_disc_images (input = either): the kit's own extractor unpacks
@@ -1008,8 +2234,13 @@ int main(int argc, char** argv) {
         ek.input = InputKind::Either;
         ek.input_extensions = {"iso", "xiso"};
         ek.extract_disc_images = true;
+        Kit any_extension = ek;
+        any_extension.input_extensions.clear();
+        const auto extensionless = top / "disc without extension";
+        put(extensionless, "xboximage");
+        CHECK(is_disc_image(any_extension, extensionless) && image_words(any_extension) == "a file");
         const fs::path image = top / fs::path(u8"Xbox \u00e9 game.ISO");
-        put(image, "xboximage");
+        put(image, "xboximage first");
         CHECK(is_disc_image(ek, image) && !is_disc_image(ek, disc) && !is_disc_image(ek, top));
         const Prepared first = prepare_input(ek, image);
         if (!first.ok) std::printf("%s\n", first.message.c_str());
@@ -1018,15 +2249,63 @@ int main(int argc, char** argv) {
         put(first.input / "kept.txt", "kept");
         const Prepared again = prepare_input(ek, image);
         CHECK(again.ok && again.input == first.input && fs::exists(first.input / "kept.txt", ec));
+        // A whole folder of the same contents without its marker yet, as
+        // another launcher leaves it between publishing and marking it: used
+        // as it is, never deleted from under its writer.
+        CHECK(fs::remove(ek.discs() / (show(first.input.filename()) + ".source.txt"), ec));
+        const Prepared unmarked = prepare_input(ek, image);
+        CHECK(unmarked.ok && unmarked.input == first.input && fs::exists(first.input / "kept.txt", ec) &&
+              fs::exists(ek.discs() / (show(first.input.filename()) + ".source.txt"), ec));
+        // Prepares of one image at once: each ends with the same whole folder.
+        {
+            const fs::path twin = top / "twin.iso";
+            for (int round = 0; round < 3; ++round) {
+                put(twin, "xboximage twin " + std::to_string(round));
+                std::vector<Prepared> results(4);
+                std::vector<std::thread> threads;
+                for (Prepared& r : results) threads.emplace_back([&ek, &twin, &r] { r = prepare_input(ek, twin); });
+                for (std::thread& t : threads) t.join();
+                for (const Prepared& r : results)
+                    CHECK(r.ok && !r.input.empty() && r.input == results[0].input && fs::exists(r.input / "default.xbe", ec));
+            }
+        }
+
+        // Equal-size edits with the old write time must select a fresh cache entry.
+        const auto original_time = fs::last_write_time(image);
+        put(image, "xboximage other");
+        fs::last_write_time(image, original_time);
+        const Prepared modified = prepare_input(ek, image);
+        CHECK(modified.ok && modified.input != first.input && !fs::exists(first.input, ec));
+
+        // Separate games can ship different extraction formats in the kit.
+        auto other_game = ek;
+        other_game.game = "other-fixture";
+        const Prepared separate = prepare_input(other_game, image);
+        CHECK(separate.ok && separate.input != modified.input);
         const fs::path bad = top / "bad.xiso";
         put(bad, "not a disc");
         const Prepared failed = prepare_input(ek, bad);
         CHECK(!failed.ok && failed.input.empty() && failed.message.starts_with("Couldn't extract bad.xiso (exit code 1). stub: not a disc image"));
         // A folder is taken as it is; input = either takes both kinds.
         CHECK(prepare_input(ek, first.input).input == first.input);
-        CHECK(check_input(ek, disc).message.starts_with("That's not your disc."));
-        forget_unpacked(first.input);
-        CHECK(!fs::exists(first.input, ec));
+        CHECK(check_input(ek, disc).message.starts_with("That's a .cue file, and this download reads .iso or .xiso files."));
+        CHECK(fs::exists(modified.input, ec) && fs::exists(separate.input, ec));
+    }
+
+    {
+        const auto mislabelled = top / "metadata-contract.cue";
+        put(mislabelled, "identify trailing");
+        const auto trailing = check_input(kit, mislabelled);
+        CHECK(!trailing.ok && trailing.title.empty() && trailing.message.find("no answer") != std::string::npos);
+        put(mislabelled, "identify invalid field");
+        const auto wrong_type = check_input(kit, mislabelled);
+        CHECK(!wrong_type.ok && wrong_type.title.empty() && wrong_type.message.find("invalid title") != std::string::npos);
+        put(mislabelled, "identify invalid exit");
+        const auto wrong_status = check_input(kit, mislabelled);
+        CHECK(!wrong_status.ok && wrong_status.title.empty() && wrong_status.message.find("disagree") != std::string::npos);
+        put(mislabelled, "identify oversized");
+        const auto oversized = check_input(kit, mislabelled);
+        CHECK(!oversized.ok && oversized.message.find("size limit") != std::string::npos);
     }
 
     // library_scan: the recompiler's list of the discs in a folder.
@@ -1039,7 +2318,7 @@ int main(int argc, char** argv) {
         if (!found) std::printf("%s\n", found.error().c_str());
         CHECK(found && found->size() == 2 && (*found)[0].game == "alpha" && (*found)[0].path == fs::absolute(shelf / "a.disc"));
         const auto missing = scan_library(kit, top / "no such folder");
-        CHECK(!missing && missing.error() == "That folder can't be read.");
+        CHECK(!missing && missing.error().starts_with("Can't scan ") && missing.error().find("no such folder") != std::string::npos);
     }
 
     // runner_lib: the game's own archive, linked and part of its identity;
@@ -1065,6 +2344,53 @@ int main(int argc, char** argv) {
         CHECK(before && after && *before != *after);
         fs::remove(runner, ec);
         fs::remove_all(rk.work, ec);
+    }
+
+    // A stamp that cannot be replaced must leave the installed game as it was.
+    {
+        Kit rollback = kit;
+        rollback.work = top / "publish-rollback";
+        fs::create_directories(rollback.work / "built-with.txt");
+        const auto fresh = build_game(rollback, disc, progress, cancel, options);
+        CHECK(!fresh && fresh.error().find("built-with.txt") != std::string::npos);
+        CHECK(!fs::exists(rollback.game_exe()));
+        put(rollback.game_exe(), "previous executable");
+        const auto upgrade = build_game(rollback, disc, progress, cancel, options);
+        CHECK(!upgrade && upgrade.error().find("built-with.txt") != std::string::npos);
+        CHECK(read_file(rollback.game_exe()).value_or("") == "previous executable");
+        CHECK(fs::is_directory(rollback.work / "built-with.txt"));
+    }
+
+    // Replacing bytes without changing size or mtime must invalidate the installed build.
+    {
+        Kit selected = kit;
+        selected.work = top / "content-identity";
+        const auto data = top / "content-files";
+        fs::create_directories(data);
+        const auto image = data / "image.bin";
+        const auto cue = top / "content.cue";
+        const auto gdi = top / "content.gdi";
+        put(cue, "FILE \"content-files/image.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n");
+        put(gdi, "1\n1 0 4 2352 content-files/image.bin 0\n");
+        const auto id = build_identity(selected);
+        CHECK(id.has_value());
+        auto identity_options = options;
+        identity_options.check_input = false;
+        identity_options.prepare_shaders = false;
+        for (const auto& input : {image, cue, gdi, data}) {
+            put(image, "original");
+            const auto written = fs::last_write_time(image);
+            CHECK(build_game(selected, input, progress, cancel, identity_options).has_value());
+            CHECK(id && up_to_date(selected, *id, input));
+            put(image, "modified");
+            fs::last_write_time(image, written);
+            CHECK(id && !up_to_date(selected, *id, input));
+            put(image, "original");
+            CHECK(id && up_to_date(selected, *id, input));
+        }
+        cancel = true;
+        CHECK(!sha256_file(image, &cancel));
+        cancel = false;
     }
 
     if (failures) {

@@ -10,20 +10,22 @@ as a disc image.
 
 Your disc image
 ---------------
-An image of your disc as it is: an .iso, .gcm or .ciso file. GameCube discs
-aren't encrypted, so nothing has to be extracted first. Dolphin's
-compressed formats aren't read: convert an .rvz, .wia or .gcz image in
-Dolphin first (right-click the game in the list, Convert File, Format: ISO).
-An NKit image has to be converted back to a full one with NKit.
+An image of your disc as it is: an .iso, .gcm, .ciso, .gcz, .rvz or .wia
+file, read by this download itself (GameCube discs aren't encrypted, so
+nothing has to be extracted first, and nothing needs installing). WIA and RVZ also support bzip2 compression.
+Convert NKit images back to full images with NKit.
 
 
 Playing
 -------
 1. Unzip the download anywhere. Building the game needs about 2 GB free.
 2. Open the folder and double-click "Play @TITLE@.exe".
-3. Click "Choose your disc image" and pick the file above, or drag it onto
-   the window. It tells you straight away if it is the wrong game, another
-   region or another revision.
+3. Choose the disc image or the extracted folder containing sys/ and
+   files/, or drag it onto the window. The launcher checks the game and
+   release before building.
+   The European release (GM4P01, revision 0) is taken unchecked: it has
+   never been played here, so please report how it goes, with the SHA-256
+   the launcher shows for it.
 4. Wait for the first build: a few minutes (up to 15 on a slower PC). Your
    game files never leave your PC.
 5. Click Play. The window hides while the game runs. "Add a desktop
@@ -46,6 +48,18 @@ Properties, tick Unblock, OK.
 Needs: Windows 10 or 11, 64-bit, and a graphics driver with Vulkan 1.3
 (any recent NVIDIA, AMD or Intel driver).
 
+Mario Kart Arcade GP and GP 2
+-----------------------------
+Choose "Play Mario Kart Arcade GP / GP 2 in Dolphin" in Play Double Dash,
+or use "kit\arcade\Play Mario Kart Arcade GP.bat" with your own arcade
+ISO or GCM files. Drop one image onto the batch file, or put your
+images in a ROMs folder beside "Play @TITLE@.exe" and open the batch
+file to choose a game.
+
+The arcade launcher uses Dolphin 2512-395 or newer. If it cannot find
+your Dolphin installation, point QILIN_ARCADE_DOLPHIN at Dolphin.exe.
+Place your own segaboot.gcm next to the arcade images to use the cabinet
+service menu. The Double Dash executable runs the native recompilation.
 
 Controls
 --------

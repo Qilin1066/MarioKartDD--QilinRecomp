@@ -72,8 +72,8 @@ int controller_db_test() {
     return failures;
 }
 // Two identical controllers without serials (one family), at two USB ports: unplugged and plugged in
-// again in the other order, each takes its own number back. Without a path, or with its number in use,
-// the lowest free one; another family's number at the same path isn't taken.
+// again in the other order, each takes its own number back. An unknown or missing path does not
+// take a known device's number. Another family at the same path still has its own numbers.
 int controller_key_test() {
     using qilin::host::controller_key;
     std::map<std::string, std::string> last;
@@ -88,14 +88,27 @@ int controller_key_test() {
     const auto expect = [&](const std::string& got, const char* want, const char* what) {
         if (got != want) std::printf("vktest: controller keys: %s is %s, not %s\n", what, got.c_str(), want), ++failures;
     };
+    {
+        const std::map<std::string, std::string> known{{"model:n:previous:2", "HID#A"}};
+        expect(controller_key("model:n:new", "HID#A", {}, known), "model:n:previous:2", "a renamed controller");
+        expect(controller_key("model:s:serial", "HID#A", {}, known), "model:n:previous:2", "a serial that appeared");
+        expect(controller_key("model:n:previous", "HID#B", {}, known), "model:n:previous:2", "the only one remembered, on a new port");
+        expect(controller_key("model:n:previous", nullptr, {}, known), "model:n:previous:2", "the only one remembered, without a path");
+        expect(controller_key("model:n:previous", "HID#B", {"model:n:previous:2"}, known), "model:n:previous:0",
+               "a twin of the only one remembered, while it is connected");
+#if defined(_WIN32)
+        expect(controller_key("model:n:previous", "hid#a", {}, known), "model:n:previous:2", "different case in a Windows HID path");
+#endif
+    }
     expect(plug("pad", "usb1"), "pad:0", "the first");
     expect(plug("pad", "usb2"), "pad:1", "the second");
     open.clear();
     expect(plug("pad", "usb2"), "pad:1", "the second, back first");
     expect(plug("pad", "usb1"), "pad:0", "the first, back second");
     open.clear();
-    expect(plug("pad", nullptr), "pad:0", "one without a path");
-    expect(plug("pad", "usb1"), "pad:1", "the first, its number in use");
+    expect(plug("pad", nullptr), "pad:2", "one without a path");
+    expect(plug("pad", "usb3"), "pad:3", "one with an unfamiliar path");
+    expect(plug("pad", "usb1"), "pad:0", "the first, with its number still available");
     expect(plug("other", "usb2"), "other:0", "another kind at the second's port");
     expect(plug("pa", "usb2"), "pa:0", "a kind whose name begins the other's");
     return failures;

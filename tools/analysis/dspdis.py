@@ -19,8 +19,14 @@ The encodings are those of the GameCube DSP as publicly documented (the
 decoder's only knowledge, as bit patterns with a letter per operand field.
 """
 import argparse
+import io
+from pathlib import Path
+import re
 import struct
 import sys
+
+from analysis_output import check_output_paths, publish_outputs
+from gcdol import Dol
 
 REG = ["ar0", "ar1", "ar2", "ar3", "ix0", "ix1", "ix2", "ix3", "wr0", "wr1", "wr2", "wr3",
        "st0", "st1", "st2", "st3", "ac0.h", "ac1.h", "config", "sr", "prod.l", "prod.m1",
@@ -118,7 +124,7 @@ MAIN = [
     ("0110110dxxxxxxxx", "mov", "$ac{d}, $ac{d:o}"),
     ("0110111dxxxxxxxx", "movp", "$ac{d}"),
     ("011100sdxxxxxxxx", "addaxl", "$ac{d}, $ax{s}.l"),
-    ("0111010dxxxxxxxx", "incm", "$acs{d}"),
+    ("0111010dxxxxxxxx", "incm", "$ac{d}.m"),
     ("0111011dxxxxxxxx", "inc", "$ac{d}"),
     ("0111100dxxxxxxxx", "decm", "$acs{d}"),
     ("0111101dxxxxxxxx", "dec", "$ac{d}"),
@@ -332,14 +338,31 @@ def disassemble(words, base=0):
 
 
 def read_dol(path, address, size):
-    d = open(path, "rb").read()
-    offs = struct.unpack(">18I", d[0:72])
-    addrs = struct.unpack(">18I", d[72:144])
-    sizes = struct.unpack(">18I", d[144:216])
-    for a, o, s in zip(addrs, offs, sizes):
-        if s and a <= address and address + size <= a + s:
-            return d[o + address - a:o + address - a + size]
-    sys.exit("dspdis: %08X+%X is not inside one section of %s" % (address, size, path))
+    data = Dol(path).bytes(address, size)
+    if data is None:
+        raise ValueError(f"{address:08X}+{size:X} is not inside one section of {path}")
+    return data
+
+
+def parse_hex(text, maximum, where):
+    if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", text):
+        raise ValueError(f"{where}: expected a hexadecimal value")
+    value = int(text, 16)
+    if value > maximum:
+        raise ValueError(f"{where}: hexadecimal value exceeds {maximum:#x}")
+    return value
+
+
+def read_words(path, maximum):
+    words = bytearray()
+    with open(path, encoding="utf-8-sig") as file:
+        for number, line in enumerate(file, 1):
+            for token in line.split(";", 1)[0].split():
+                if len(words) == maximum:
+                    raise ValueError("the input exceeds the available DSP word address space")
+                value = parse_hex(token, 0xFFFF, f"{path}:{number}")
+                words.extend(value.to_bytes(2, "big"))
+    return words
 
 
 def ector_hash(data):
@@ -351,40 +374,41 @@ def ector_hash(data):
     return h
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("file")
-    ap.add_argument("--dol", nargs=2, metavar=("ADDRESS", "SIZE"))
-    ap.add_argument("--base", default="0")
-    ap.add_argument("--words", action="store_true", help="the file is text: hexadecimal words")
-    ap.add_argument("--stats", action="store_true")
-    ap.add_argument("-o", "--output")
-    a = ap.parse_args()
-    if a.words:  # hexadecimal words as text, ';' starts a comment (the form qilin-dsp --words takes)
-        text = [line.split(";")[0] for line in open(a.file, encoding="utf-8")]
-        data = b"".join(struct.pack(">H", int(t, 16)) for line in text for t in line.split())
-    else:
-        data = read_dol(a.file, int(a.dol[0], 16), int(a.dol[1], 16)) if a.dol else open(a.file, "rb").read()
-    words = list(struct.unpack(">%dH" % (len(data) // 2), data[:len(data) & ~1]))
-    insns = disassemble(words, int(a.base, 16))
-    targets = {}
+def hardware_address(insn):
+    if insn.mem is None:
+        return None
+    if insn.name == "si":
+        return 0xFF00 | insn.mem
+    if insn.mem >= 0xFF00:
+        return insn.mem
+    return None
+
+
+def write_listing(data, base, stats, out):
+    words = struct.unpack(f">{len(data) // 2}H", data)
+    insns = disassemble(words, base)
+    targets, loop_ends = {}, set()
     for i in insns:
-        if i.target is not None:
-            kind = "sub" if i.name.startswith("call") else "loop" if i.name.startswith("bloop") else "loc"
-            if targets.get(i.target) != "sub":
-                targets[i.target] = kind
-    out = open(a.output, "w", encoding="utf-8") if a.output else sys.stdout
+        if i.target is None:
+            continue
+        if i.name.startswith("bloop"):
+            loop_ends.add(i.target)
+        elif i.name.startswith("call"):
+            targets[i.target] = "sub"
+        else:
+            targets.setdefault(i.target, "loc")
     out.write("; %d words, hash %08X\n" % (len(words), ector_hash(data)))
     for i in insns:
-        if i.addr in targets and targets[i.addr] != "loop":
+        if i.addr in targets:
             out.write("%s_%04x:\n" % (targets[i.addr], i.addr))
-        note = ""
-        if i.mem is not None and i.name in ("si",):
-            note = "  ; " + IFX.get(0xFF00 | i.mem, "")
-        if i.addr in targets and targets[i.addr] == "loop":
-            note += "  ; loop end"
+        annotations = []
+        if i.name == "si" and (register := IFX.get(hardware_address(i))):
+            annotations.append(register)
+        if i.addr in loop_ends:
+            annotations.append("loop end")
+        note = "".join("  ; " + annotation for annotation in annotations)
         out.write("  %04x  %-9s  %s%s\n" % (i.addr, " ".join("%04x" % w for w in i.words), i.text, note))
-    if a.stats:
+    if stats:
         count = {}
         hw = {}
         rom = []
@@ -393,11 +417,9 @@ def main():
             count[key.split("'")[0]] = count.get(key.split("'")[0], 0) + 1
             if i.ext:
                 count["'" + i.ext] = count.get("'" + i.ext, 0) + 1
-            if i.mem is not None:
-                m = i.mem if i.mem > 0xFF else None
-                if m is not None and m >= 0xFF00:
-                    hw[m] = hw.get(m, 0) + 1
-            if i.target is not None and i.target >= 0x8000:
+            if (m := hardware_address(i)) is not None:
+                hw[m] = hw.get(m, 0) + 1
+            if i.target is not None and 0x8000 <= i.target < 0x9000 and not i.name.startswith("bloop"):
                 rom.append("%04x %s" % (i.addr, i.text))
             if i.imm is not None and 0x1000 <= i.imm < 0x1800 and i.name == "lri":
                 rom.append("%04x %s (a coefficient ROM address, if used as one)" % (i.addr, i.text))
@@ -412,5 +434,42 @@ def main():
             out.write(";   %s\n" % r)
 
 
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("file")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--dol", nargs=2, metavar=("ADDRESS", "SIZE"))
+    source.add_argument("--words", action="store_true", help="the file is text: hexadecimal words")
+    ap.add_argument("--base", default="0")
+    ap.add_argument("--stats", action="store_true")
+    ap.add_argument("-o", "--output")
+    a = ap.parse_args()
+    check_output_paths((a.output,), (a.file,))
+    base = parse_hex(a.base, 0xFFFF, "--base")
+    maximum = (0x10000 - base) * 2
+    if a.words:
+        data = read_words(a.file, maximum)
+    elif a.dol:
+        address = parse_hex(a.dol[0], 0xFFFFFFFF, "DOL address")
+        size = parse_hex(a.dol[1], maximum, "DOL size")
+        data = read_dol(a.file, address, size)
+    else:
+        with open(a.file, "rb") as file:
+            data = file.read(maximum + 1)
+    if len(data) > maximum:
+        raise ValueError("the input exceeds the available DSP word address space")
+    if not data or len(data) % 2:
+        raise ValueError("the input must contain a nonempty sequence of whole 16-bit words")
+    if a.output:
+        out = io.StringIO()
+        write_listing(data, base, a.stats, out)
+        publish_outputs([(Path(a.output), out.getvalue())])
+    else:
+        write_listing(data, base, a.stats, sys.stdout)
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        sys.exit(f"dspdis: {error}")

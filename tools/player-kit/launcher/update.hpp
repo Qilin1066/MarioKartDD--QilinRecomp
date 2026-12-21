@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "kit.hpp"
 #include "version.hpp"
@@ -24,10 +25,15 @@ struct UpdateCheck {
 
 std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit);
 
+// The launcher was started by the frontend that manages updates itself.
+bool updates_managed();
+
 struct UpdateProgress {
     std::atomic<std::uint64_t> received{0};
     std::atomic<std::uint64_t> total{0};  // 0 while unknown
+    std::atomic<bool> verifying{false};
     std::atomic<bool> unpacking{false};
+    std::atomic<bool> stopped{false};  // the installer acted on a stop request
 };
 
 // Downloads, unpacks and installs `release`: the new launcher's path (start
@@ -35,12 +41,14 @@ struct UpdateProgress {
 std::expected<std::filesystem::path, std::string> install_update(const Kit& kit, const Release& release, UpdateProgress& progress,
                                                 const std::atomic<bool>& cancel);
 
-// What an earlier update left behind: kit.old\, the old launcher (.old) and
-// the unpacking folder. Called at start-up; retries while the old launcher
-// is still closing.
+// Removes what updates left behind: retired launchers, earlier launchers'
+// kit.old, LICENSES.old and staged launchers, and download folders of this
+// download that no update is using and that hold no KEPT.txt (update.cpp).
+// Called at start-up, once the folder is claimed; retries while the old
+// launcher is still closing.
 void clean_after_update(const Kit& kit);
 
-// Starts a program on its own (not a build tool), for the relaunch.
-bool start_detached(const std::filesystem::path& exe, const std::filesystem::path& cwd);
+// Relaunch from the new installation folder and keep a game's shortcut selection.
+std::expected<void, std::string> start_detached(const std::filesystem::path& exe, std::string_view game);
 
 }  // namespace qilin::launcher

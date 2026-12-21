@@ -14,7 +14,7 @@ final class TouchLayout {
         Button(String label, int code, float x, float y, float radius) {
             this.label = label; this.code = code; this.x = x; this.y = y; this.radius = radius;
         }
-        boolean contains(float px, float py) { return (px-x)*(px-x)+(py-y)*(py-y) <= radius*radius; }
+        boolean contains(float px, float py) { return radius > 0 && (px-x)*(px-x)+(py-y)*(py-y) <= radius*radius; }
     }
     private static final class Pointer {
         final Button button;
@@ -29,7 +29,8 @@ final class TouchLayout {
     int held, stickX, stickY;
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
         float w = width-left-right, h = height-top-bottom, edge = height-bottom;
-        scale = Math.min(density*1.1f, Math.min(w/800, h/420));
+        float usableScale = Math.min(density*1.1f, Math.min(w/800, h/420));
+        scale = Float.isFinite(usableScale) && usableScale > 0 ? usableScale : 0;
         stick = new Button("Steer", STICK, left+96*scale, edge-104*scale, 74*scale);
         confirm = new Button("Confirm", 0x100, left+w/2+90*scale, edge-48*scale, 36*scale);
         float spacing=100*scale, secondaryRadius=30*scale, driftRadius=40*scale, margin=20*scale;
@@ -40,7 +41,8 @@ final class TouchLayout {
             new Button("Drift", 0x20, mainX, mainY, driftRadius),
             new Button("Item", 0x400, sideX, mainY-spacing*.5f, secondaryRadius),
             new Button("Swap", 0x10, sideX, mainY+spacing*.5f, secondaryRadius),
-            new Button("B", 0x200, mainX, mainY-spacing, secondaryRadius)
+            new Button("B", 0x200, mainX, mainY-spacing, secondaryRadius),
+            new Button("Start", 0x1000, left+w/2, edge-48*scale, 29*scale)
         };
     }
     void mode(boolean enabled, boolean menu) {
@@ -64,15 +66,22 @@ final class TouchLayout {
         pointers.put(id,new Pointer(found,x,y)); sample(); return true;
     }
     void move(int id, float x, float y) {
+        if (position(id, x, y)) sample();
+    }
+    // Android delivers all pointers in one motion event. Update their positions before sampling.
+    boolean position(int id, float x, float y) {
         Pointer p = pointers.get(id);
-        if (p != null) { p.x=x; p.y=y; sample(); }
+        if (p == null || (p.x == x && p.y == y)) return false;
+        p.x = x;
+        p.y = y;
+        return true;
     }
     void up(int id) {
         pointers.remove(id);
         sample();
     }
     void clear() { pointers.clear(); held=stickX=stickY=0; }
-    private void sample() {
+    void sample() {
         held=stickX=stickY=0;
         for (Pointer p : pointers.values()) {
             if (p.button == stick) {

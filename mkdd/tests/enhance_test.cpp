@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "builds.hpp"
 #include "enhance.hpp"
 #include "gx.hpp"
 #include "hud.hpp"
@@ -65,6 +66,50 @@ void race(int cameras, std::initializer_list<float> aspects) {
     rt::poke32(kKartCtrlPtr, kKartCtrl);
     unsigned i = 0;
     for (float a : aspects) rt::poke32(kKartCtrl + 0x200 + 4 * i, cam(i)), pokef(cam(i) + 0x168, a), ++i;
+}
+
+void test_draw_distance() {
+    constexpr uint32_t far = 0x154u;
+    race(2, {kWhole, kHalf});
+    pokef(cam(0) + far, 10000.0f);
+    pokef(cam(1) + far, 5000.0f);
+    enhance::set_draw_distance(16);
+    enhance::end_frame();
+    enhance::end_frame();
+    check(peekf(cam(0) + far) == 160000.0f && peekf(cam(1) + far) == 80000.0f,
+          "draw distance scales both race cameras once");
+    pokef(cam(1) + far, 4000.0f);
+    enhance::end_frame();
+    check(peekf(cam(1) + far) == 64000.0f, "game camera changes are scaled from their new original");
+    enhance::set_draw_distance(1);
+    enhance::end_frame();
+    check(peekf(cam(0) + far) == 10000.0f && peekf(cam(1) + far) == 4000.0f,
+          "original draw distance restores each camera's value");
+
+    enhance::set_draw_distance(4);
+    enhance::end_frame();
+    rt::poke32(kKartCtrl + 0x200, cam(1));
+    rt::poke32(kKartCtrl + 0x204, cam(0));
+    enhance::end_frame();
+    check(peekf(cam(0) + far) == 40000.0f && peekf(cam(1) + far) == 16000.0f,
+          "changing viewport slots keeps each camera's original draw distance");
+    rt::poke32(kRaceMgrPtr, 0);
+    enhance::end_frame();
+
+    race(2, {kWhole, kHalf});
+    pokef(cam(0) + far, 10000.0f);
+    pokef(cam(1) + far, 5000.0f);
+    enhance::end_frame();
+    rt::poke16(kRaceInfo + 0x20, 1);
+    enhance::end_frame();
+    enhance::set_draw_distance(1);
+    enhance::end_frame();
+    check(peekf(cam(0) + far) == 10000.0f && peekf(cam(1) + far) == 20000.0f,
+          "restoring draw distance only writes to the active cameras");
+    rt::poke16(kRaceInfo + 0x20, 2);
+    enhance::end_frame();
+    check(peekf(cam(1) + far) == 5000.0f, "a camera returning to the active views restores its original draw distance");
+    rt::poke32(kRaceMgrPtr, 0);
 }
 
 void test_game_side() {
@@ -635,12 +680,24 @@ void test_texture_expiry() {
     for (unsigned i = 0; i < 300; ++i) gx::textures_end_frame(frame);
     check(!released(idle) && !released(idle_copy), "unused texture entries are retained for 600 frames");
     gx::textures_end_frame(frame);
-    check(released(idle) && released(idle_copy), "unused texture entries are released on frame 601");
+    check(released(idle), "unused texture entries are released on frame 601");
+    // An EFB copy exists only on the GPU (its memory never got the copy's texels): unused, it stays
+    // while its memory holds what it did.
+    check(!released(idle_copy), "an unused EFB copy whose memory is unchanged is kept");
     check(!released(active) && !released(active_copy), "refreshed texture entries keep their own deadline");
     for (unsigned i = 0; i < 299; ++i) gx::textures_end_frame(frame);
     check(!released(active) && !released(active_copy), "refreshed entries remain until 600 frames after their hit");
     gx::textures_end_frame(frame);
-    check(released(active) && released(active_copy), "refreshed entries expire on their new deadline");
+    check(released(active), "refreshed entries expire on their new deadline");
+    check(!released(active_copy), "a refreshed EFB copy with unchanged memory is kept past its deadline");
+    for (unsigned i = 0; i < 1200; ++i) gx::textures_end_frame(frame);
+    check(!released(idle_copy) && !released(active_copy), "unchanged EFB copies are kept however long they go unused");
+    // The game writes over one copy's memory: it can never be found again, so it goes at a sweep.
+    rt::guest_ptr(0x80000000u | (kBase + 192))[5] ^= 0x5Au;
+    for (unsigned i = 0; i < 601; ++i) gx::textures_end_frame(frame);
+    check(released(active_copy), "an unused EFB copy goes once its memory has changed");
+    check(!released(idle_copy), "...and only that one");
+    check(use(kBase + 128) == idle_copy, "an EFB copy kept unused is found again at its address");
 }
 
 void test_indexed_tiles() {
@@ -772,6 +829,7 @@ void test_rgba8_tiles() {
 }  // namespace
 
 int main() {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     test_rgba8_tiles();
     test_rgb16_tiles();
     test_cmpr_palette_modes();
@@ -779,6 +837,7 @@ int main() {
     rt::init({kNoFunctions, {}});  // guest memory
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
     test_game_side();
+    test_draw_distance();
     test_hud();
     test_insets();
     test_confirming_shape();

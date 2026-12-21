@@ -1,7 +1,9 @@
 // The controller ports (mkdd/src/input.cpp): a player's bindings applied to
 // a controller and the keyboard give the GameCube controller expected, the
 // ports hold what is put in them, and scripts read and play back.
+#include <clocale>
 #include <cstdio>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -9,6 +11,7 @@
 #include "input.hpp"
 #include "input_map.hpp"
 #include "settings.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace {
 
@@ -121,6 +124,18 @@ int main() {
               "both all the way: full, with their clicks");
     }
     {
+        host::PadState p = rest;
+        uint8_t clicks = 0;
+        p.rt = 0.07f;
+        const bool pressed = (mkdd::map_gc_pad(one, p, keys, d.stick_deadzone, 5, clicks).buttons & mkdd::kGcR) != 0;
+        p.rt = 0.03f;
+        const bool held = (mkdd::map_gc_pad(one, p, keys, d.stick_deadzone, 5, clicks).buttons & mkdd::kGcR) != 0;
+        p.rt = 0.01f;
+        const GcPad released = mkdd::map_gc_pad(one, p, keys, d.stick_deadzone, 5, clicks);
+        check(pressed && held && !(released.buttons & mkdd::kGcR) && released.r == 0 && clicks == 0,
+              "a GameCube trigger set to five percent releases at a drifting neutral position");
+    }
+    {
         // The keyboard: all or nothing.
         down = {"Left", "Up", "X", "Space"};
         const GcPad g = map(one, host::PadState{});
@@ -173,6 +188,41 @@ int main() {
         check(!mkdd::gc_rumble_wanted(2), "and stops");
     }
     {
+        constexpr int port = 3;
+        GcPad rest_pad{};
+        rest_pad.connected = true;
+        GcPad press = rest_pad;
+        press.buttons = mkdd::kGcA | mkdd::kGcR;
+        press.r = 127;
+        mkdd::set_gc_pad(port, rest_pad, &rest_pad);
+        mkdd::set_gc_pad(port, press, &press);
+        rest_pad.stick_x = -42;
+        mkdd::set_gc_pad(port, rest_pad, &rest_pad);
+        check(mkdd::gc_pad(port).buttons == 0, "the non-consuming snapshot keeps the current button levels");
+        const GcPad tap = mkdd::consume_gc_pad(port);
+        check(tap.buttons == press.buttons && tap.r == 127 && tap.stick_x == -42,
+              "the guest sees an earlier physical tap with its trigger pressure and the latest steering");
+        const GcPad quiet = mkdd::consume_gc_pad(port);
+        check(quiet.buttons == 0 && quiet.r == 0 && quiet.stick_x == -42, "a buffered tap is consumed exactly once");
+
+        mkdd::set_gc_pad(port, press, &press);
+        check(mkdd::consume_gc_pad(port).buttons == press.buttons, "a physical button held at the guest read is visible");
+        mkdd::set_gc_pad(port, press, &press);
+        mkdd::set_gc_pad(port, rest_pad, &rest_pad);
+        check(mkdd::consume_gc_pad(port).buttons == 0, "a held button does not create another buffered press at each poll");
+
+        mkdd::set_gc_pad(port, press, &press);
+        mkdd::set_gc_pad(port, rest_pad);
+        check(mkdd::consume_gc_pad(port).buttons == 0, "blocking gameplay input discards a pending tap");
+        mkdd::set_gc_pad(port, press, &rest_pad);
+        mkdd::set_gc_pad(port, rest_pad, &rest_pad);
+        check(mkdd::consume_gc_pad(port).buttons == 0, "a simulated input pulse follows its own schedule");
+        mkdd::set_gc_pad(port, press, &press);
+        mkdd::set_gc_pad(port, GcPad{});
+        const GcPad missing = mkdd::consume_gc_pad(port);
+        check(!missing.connected && !missing.buttons, "an unplugged controller leaves no pending press");
+    }
+    {
         // Scripts.
         std::vector<mkdd::ScriptStep> script;
         std::string e;
@@ -183,15 +233,59 @@ int main() {
             mkdd::apply_input_script(script, now, g);
             return g;
         };
+        const std::string saved_locale = std::setlocale(LC_NUMERIC, nullptr);
+        for (const char* locale : {"German_Germany.1252", "de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8"}) {
+            if (!std::setlocale(LC_NUMERIC, locale) || std::string(std::localeconv()->decimal_point) != ",") continue;
+            std::vector<mkdd::ScriptStep> localized;
+            check(mkdd::parse_input_script("A@1.25+0.5,B@2.5", localized, e) && localized.size() == 2 &&
+                  localized.front().at == 1.25 && localized.front().duration == 0.5 && localized.back().at == 2.5,
+                  "input scripts keep decimal points and comma separators in a decimal-comma locale");
+            check(qilin::rt::parse_finite_real(" +2.5 ") == 2.5 && !qilin::rt::parse_finite_real("2,5"),
+                  "numeric runtime options use decimal points regardless of locale");
+            break;
+        }
+        std::setlocale(LC_NUMERIC, saved_locale.c_str());
         check(at(11.9).buttons == 0 && at(12.0).buttons == mkdd::kGcStart && at(12.19).buttons == mkdd::kGcStart && at(12.2).buttons == 0,
               "a press lasts a fifth of a second from its time");
         const GcPad drift = at(21.0);
         check(drift.stick_x == -100 && drift.stick_y == 50 && (drift.buttons & mkdd::kGcR) && drift.r == 255 && at(23.0).stick_x == 0,
               "a stick and a trigger held for a duration");
         check(at(1.1).c_y == -128 && at(2.2).l == 200 && !(at(2.2).buttons & mkdd::kGcL), "the C-stick, and a trigger without its click");
+        check(mkdd::parse_input_script("L@2+1,LT:70@2+2,RT:90@2+2,R@2+1", script, e),
+              "overlapping analogue pulls and clicks parse");
+        const GcPad overlap = at(2.5);
+        check(overlap.l == 255 && overlap.r == 255 &&
+                  (overlap.buttons & (mkdd::kGcL | mkdd::kGcR)) == (mkdd::kGcL | mkdd::kGcR),
+              "scripted trigger clicks take priority over overlapping pulls in either order");
+        const GcPad partial = at(3.5);
+        check(partial.l == 70 && partial.r == 90 && partial.buttons == 0,
+              "the partial pull resumes when the overlapping click ends");
+        GcPad live{};
+        live.buttons = mkdd::kGcL;
+        live.l = 180;
+        mkdd::apply_input_script(script, 3.5, live);
+        check(live.l == 70 && live.buttons == mkdd::kGcL,
+              "an analogue-only script can still override live trigger travel");
+        check(mkdd::parse_input_script("A@5", script, e), "install an existing script");
+        check(!mkdd::parse_input_script("B@2,invalid", script, e) && script.size() == 1 &&
+              at(5).buttons == mkdd::kGcA && at(2).buttons == 0,
+              "a malformed replacement keeps the installed script");
+        const std::string embedded_nul("B@2\0garbage", 11);
+        check(!mkdd::parse_input_script(embedded_nul, script, e) && at(5).buttons == mkdd::kGcA,
+              "numeric fields cannot hide trailing bytes after a NUL");
+        check(at(std::numeric_limits<double>::quiet_NaN()).buttons == 0,
+              "an invalid clock sample cannot activate scripted input");
+
+        check(!mkdd::parse_input_script("A@1e20+0.01", script, e),
+              "a press whose end rounds to its start is rejected");
+        check(mkdd::parse_input_script("A@1e16+4", script, e) && script.size() == 1,
+              "a large start time still accepts a representable press");
         check(mkdd::parse_input_script("", script, e) && script.empty(), "an empty script is no presses");
         check(!mkdd::parse_input_script("Jump@3", script, e) && e.find("isn't a button") != std::string::npos, "an unknown button is named");
         check(!mkdd::parse_input_script("A", script, e) && e.find("what@seconds") != std::string::npos, "a press needs a time");
+        check(!mkdd::parse_input_script("A@nan", script, e) && !mkdd::parse_input_script("A@1+inf", script, e) &&
+                  !mkdd::parse_input_script("A@1e308+1e308", script, e),
+              "scripted input times and their end points must be finite");
         check(!mkdd::parse_input_script("A@soon", script, e) && !mkdd::parse_input_script("A@3+", script, e) &&
                   !mkdd::parse_input_script("A@3x", script, e) && !mkdd::parse_input_script("A@-1", script, e),
               "times and durations must be numbers");

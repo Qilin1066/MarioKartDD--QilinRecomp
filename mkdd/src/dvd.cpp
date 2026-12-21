@@ -12,7 +12,7 @@
 // on the disc in bytes at +0x30, its length at +0x34 and the callback for
 // asynchronous reads at +0x38.
 #include <algorithm>
-#include <cctype>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <cstdio>
@@ -23,7 +23,9 @@
 #include <vector>
 
 #include "boot.hpp"
+#include "build.hpp"
 #include "qilin/disc/disc.hpp"
+#include "qilin/rt/options.hpp"
 #include "os.hpp"
 #include "threads.hpp"
 
@@ -40,9 +42,9 @@ const std::vector<qilin::disc::Entry>& fst() { return game_disc().entries(); }
 constexpr uint32_t kCurrentDir = 0;
 
 bool same_name(const std::string& a, std::string_view b) {
-    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
-           });
+    const auto ascii_lower = [](unsigned char byte) { return byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte; };
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(), [&](unsigned char x, unsigned char y) { return ascii_lower(x) == ascii_lower(y); });
 }
 
 // The SDK's lookup: from the current directory, or the root after a leading
@@ -114,18 +116,27 @@ uint64_t g_head = 0;     // where the last read ended on the disc
 // tests; 0: no time at all).
 double drive_speed() {
     static const double speed = [] {
-        const char* e = std::getenv("MKDD_DVD_SPEED");
-        return e ? std::max(0.0, std::atof(e)) : 1.0;
+        const auto value = rt::env_finite_real("MKDD_DVD_SPEED");
+        return value && *value >= 0.0 ? *value : 1.0;
     }();
     return speed;
 }
-uint64_t read_ticks(uint64_t offset, uint32_t length) {
-    if (drive_speed() == 0.0) return 0;
+uint64_t read_deadline(uint64_t now, uint64_t offset, uint32_t length) {
+    const double speed = drive_speed();
+    if (speed == 0.0) return now;
     constexpr double kFullDisc = double(qilin::disc::kDiscSize), kMiB = 1048576.0;
     const double rate = (2.0 + 1.125 * std::min(1.0, double(offset) / kFullDisc)) * kMiB;
     const double distance = offset > g_head ? double(offset - g_head) : double(g_head - offset);
     const double seek = distance < 32768.0 ? 0.0 : 0.020 + 0.100 * std::min(1.0, distance / kFullDisc);
-    return static_cast<uint64_t>((seek + double(length) / rate) / drive_speed() * double(kTimerHz));
+    const double normal_ticks = (seek + double(length) / rate) * double(kTimerHz);
+    const double adjusted_ticks = normal_ticks / speed;
+    const uint64_t available = UINT64_MAX - now;  // UINT64_MAX means no pending timer.
+    if (adjusted_ticks < 0x1p64) {
+        const auto ticks = static_cast<uint64_t>(adjusted_ticks);
+        if (ticks < available) return now + ticks;
+    }
+    const auto fallback = static_cast<uint64_t>(normal_ticks);
+    return fallback < available ? now + fallback : UINT64_MAX - 1;
 }
 
 void start_next() {
@@ -137,7 +148,7 @@ void start_next() {
     ++g_serial;
     const uint32_t b = g_executing.block;
     rt::poke32(b + kState, kBusy);
-    g_done_at = time_base() + read_ticks(rt::peek32(b + kOffset), rt::peek32(b + kLength));
+    g_done_at = read_deadline(time_base(), rt::peek32(b + kOffset), rt::peek32(b + kLength));
     note_deadline(g_done_at);  // the poll clock
     wake_idle();
 }
@@ -151,10 +162,11 @@ void finish(Cpu& c, const Command& cmd, uint32_t state, int32_t result, bool dri
         // comes here from the caller's own thread: off for the callback there
         // too, so nothing is delivered (and no thread switched to) inside it.
         const bool enabled = interrupts_enabled();
+        const bool was_finishing = g_finishing;
         set_interrupts_enabled(false);
-        g_finishing = drive;
+        g_finishing = was_finishing || drive;
         guest_callback(c, cmd.callback, static_cast<uint32_t>(result), cmd.block);
-        g_finishing = false;
+        g_finishing = was_finishing;
         set_interrupts_enabled(enabled);
     }
     if (drive) start_next();
@@ -171,14 +183,18 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     // can stop answering for a moment (a drive spinning up, a network hiccup). The game waits, as
     // the console's drive retries a bad sector; only then does it stop, saying why.
     auto read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
-    for (unsigned attempt = 0; !read && attempt < 6; ++attempt) {
+    unsigned retries = 0;
+    for (; !read && retries < 6; ++retries) {
         rt::log("DVD read of %u bytes at %08X failed (%s): trying again", length, offset, read.error().c_str());
-        std::this_thread::sleep_for(std::chrono::milliseconds(100u << attempt));  // 0.1 s, then twice as long: 6.3 s in all
+        std::this_thread::sleep_for(std::chrono::milliseconds(100u << retries));  // 0.1 s, then twice as long: 6.3 s in all
         read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
     }
     if (!read)
         rt::fatal(&c, "DVD read of %u bytes at %08X: %s (the disc image or folder was removed, or the drive it is on stopped "
                       "answering)", length, offset, read.error().c_str());
+    // Said too when a retry got the bytes: the log then shows a passing hiccup (the drive the image
+    // is on), not only the failures, which read as if the game had stopped there.
+    if (retries) rt::log("DVD read of %u bytes at %08X read on retry %u: the game carries on", length, offset, retries);
     g_head = uint64_t{offset} + length;
     rt::poke32(b + kTransferred, length);
     g_busy = false;
@@ -190,6 +206,11 @@ void poll_drive() {
         g_completion_posted = true;
         post_interrupt([serial = g_serial](Cpu& c) { complete(c, serial); });
     }
+}
+
+bool has_pending_read(uint32_t block) {
+    return (g_busy && g_executing.block == block) ||
+           std::any_of(g_waiting.begin(), g_waiting.end(), [block](const Command& command) { return command.block == block; });
 }
 
 // DVDReadAbsAsyncPrio: queue a read by disc offset.
@@ -228,14 +249,30 @@ void DVDConvertPathToEntrynum(Cpu& c) {
     c.r[3] = static_cast<uint32_t>(path_to_entry(reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]))));
 }
 
+// The last file opened and when (steady clock, ns), for the watchdog's report of a game that
+// stands still (dvd_last_open: any thread).
+std::atomic<int32_t> g_last_opened{-1};
+std::atomic<int64_t> g_last_opened_ns{0};
+int64_t steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 bool open_entry(uint32_t n, uint32_t fi) {
     const auto& entries = fst();
-    if (n >= entries.size() || entries[n].directory) return false;
+    if (n >= entries.size() || entries[n].directory || has_pending_read(fi)) return false;
     static const bool say = std::getenv("MKDD_DVD_LOG") != nullptr;  // development: which files the game opens, and when
     static const uint64_t first = time_base();
     if (say) rt::log("DVD: %.2f s: opens %s (%u bytes)", double(time_base() - first) / double(kTimerHz), entries[n].path.c_str(), entries[n].size);
+    g_last_opened_ns.store(steady_ns(), std::memory_order_relaxed);
+    g_last_opened.store(static_cast<int32_t>(n), std::memory_order_release);
+    // A movie (the opening one after the logos, the title's demos): a stage of the start-up that
+    // the log says each time, so a report shows how far the game came.
+    const std::string& path = entries[n].path;
+    if (!say && path.size() > 4 && same_name(path.substr(path.size() - 4), ".thp"))
+        rt::log("DVD: the game opens the movie %s (%u bytes)", path.c_str(), entries[n].size);
     rt::poke32(fi + kFileStart, entries[n].offset);
     rt::poke32(fi + kFileLength, entries[n].size);
+    rt::poke32(fi + kTransferred, 0);
     rt::poke32(fi + kFileCallback, 0);
     rt::poke32(fi + kState, kEnd);
     return true;
@@ -279,6 +316,10 @@ void DVDClose(Cpu& c) {  // (fileInfo) -> TRUE: cancels what the file still has 
 
 void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, prio) -> TRUE
     const uint32_t fi = c.r[3];
+    if (has_pending_read(fi)) {
+        c.r[3] = 0;
+        return;
+    }
     check_bounds(c, "DVDReadAsync", fi, c.r[5], c.r[6]);
     rt::poke32(fi + kFileCallback, c.r[7]);  // the SDK's own callback passes the result on to it: here it's called directly
     queue_read(fi, c.r[4], c.r[5], rt::peek32(fi + kFileStart) + c.r[6], c.r[7], static_cast<int32_t>(c.r[8]));
@@ -287,6 +328,10 @@ void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, p
 
 void DVDReadPrio(Cpu& c) {  // (fileInfo, addr, length, offset, prio) -> bytes read, -1 on a fatal error, -3 if cancelled
     const uint32_t fi = c.r[3];
+    if (has_pending_read(fi)) {
+        c.r[3] = 0xFFFFFFFFu;
+        return;
+    }
     check_bounds(c, "DVDRead", fi, c.r[5], c.r[6]);
     queue_read(fi, c.r[4], c.r[5], rt::peek32(fi + kFileStart) + c.r[6], 0, static_cast<int32_t>(c.r[7]));
     for (;;) {
@@ -311,30 +356,58 @@ void DVDGetCommandBlockStatus(Cpu& c) {
 
 void DVDGetDriveStatus(Cpu& c) {
     deliver_interrupts(c);
-    c.r[3] = g_busy ? kBusy : kEnd;
+    c.r[3] = (g_busy || g_finishing) ? kBusy : kEnd;
 }
 void DVDCheckDisk(Cpu& c) { c.r[3] = 1; }  // the game's disc is in the drive
 void DVDGetCurrentDiskID(Cpu& c) { c.r[3] = 0x80000000u; }  // where the boot ROM read it to
 
-const rt::Provided kReplacements[] = {
+}  // namespace
+
+std::string dvd_last_open() {
+    const int32_t n = g_last_opened.load(std::memory_order_acquire);
+    if (n < 0) return "the game has opened no file on the disc yet";
+    char text[512];
+    std::snprintf(text, sizeof text, "the last file the game opened: %s, %.1f s ago", fst()[static_cast<size_t>(n)].path.c_str(),
+                  double(steady_ns() - g_last_opened_ns.load(std::memory_order_relaxed)) / 1e9);
+    return text;
+}
+
+void log_dvd_state() {
+    if (!g_busy) {
+        rt::log("DVD: the drive is idle, %zu reads waiting", g_waiting.size());
+        return;
+    }
+    const uint32_t b = g_executing.block;
+    const uint64_t now = time_base();
+    rt::log("DVD: the drive reads %u bytes at %08X, due %s%.3f s%s; %zu more waiting", rt::peek32(b + kLength), rt::peek32(b + kOffset),
+            g_done_at >= now ? "in " : "", double(g_done_at >= now ? g_done_at - now : now - g_done_at) / double(kTimerHz),
+            g_done_at >= now ? "" : " ago", g_waiting.size());
+}
+
+namespace {
+
+const build::Native kReplacements[] = {
     // dvdfs.c
-    {0x800AB56Cu, "DVDConvertPathToEntrynum", DVDConvertPathToEntrynum},
-    {0x800AB860u, "DVDFastOpen", DVDFastOpen},
-    {0x800AB8D4u, "DVDOpen", DVDOpen},
-    {0x800AB99Cu, "DVDClose", DVDClose},
-    {0x800ABBE4u, "DVDReadAsyncPrio", DVDReadAsyncPrio},
-    {0x800ABCD4u, "DVDReadPrio", DVDReadPrio},
+    {"DVDConvertPathToEntrynum", DVDConvertPathToEntrynum},
+    {"DVDFastOpen", DVDFastOpen},
+    {"DVDOpen", DVDOpen},
+    {"DVDClose", DVDClose},
+    {"DVDReadAsyncPrio", DVDReadAsyncPrio},
+    {"DVDReadPrio", DVDReadPrio},
     // dvd.c
-    {0x800ABE14u, "DVDInit", DVDInit},
-    {0x800ADE4Cu, "DVDGetCommandBlockStatus", DVDGetCommandBlockStatus},
-    {0x800ADE98u, "DVDGetDriveStatus", DVDGetDriveStatus},
-    {0x800AE220u, "DVDCancel", DVDCancel},
-    {0x800AE2F0u, "DVDGetCurrentDiskID", DVDGetCurrentDiskID},
-    {0x800AE2F8u, "DVDCheckDisk", DVDCheckDisk},
+    {"DVDInit", DVDInit},
+    {"DVDGetCommandBlockStatus", DVDGetCommandBlockStatus},
+    {"DVDGetDriveStatus", DVDGetDriveStatus},
+    {"DVDCancel", DVDCancel},
+    {"DVDGetCurrentDiskID", DVDGetCurrentDiskID},
+    {"DVDCheckDisk", DVDCheckDisk},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> dvd_replacements() { return kReplacements; }
+std::span<const rt::Provided> dvd_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    return build::resolve(kReplacements, at);
+}
 
 }  // namespace mkdd

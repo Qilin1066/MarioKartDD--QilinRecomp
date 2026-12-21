@@ -11,11 +11,17 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
+#include "builds.hpp"
 #include "boot.hpp"
 #include "card.hpp"
 #include "save_history.hpp"
 #include "device_harness.hpp"
+#include "later.hpp"
 
 namespace rt = qilin::rt;
 namespace fs = std::filesystem;
@@ -36,6 +42,7 @@ fs::path user_folder() { return folder; }
 }
 
 int main() {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     // A data folder named outside the system's code page (Japanese, accents), as
     // a player's own %LOCALAPPDATA% can be, and with no UTF-8 manifest in this
     // test: every card file and message goes through it.
@@ -47,7 +54,7 @@ int main() {
     std::memcpy(rt::guest_ptr(0x80000000u), "GM4E01", 6);
     constexpr uint32_t name = 0x80100000, name2 = 0x80100040, info = 0x80100100, info2 = 0x80100120, out = 0x80100200,
                        stat = 0x80100300, buffer = 0x80110000, buffer2 = 0x80120000, cb = 0x80200000, cb2 = 0x80200040,
-                       detach_cb = 0x80200080;
+                       detach_cb = 0x80200080, uncached = 0x40000000u;
     const auto call = [&](const char* fn, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0, uint32_t e = 0) {
         cpu.r[3] = a, cpu.r[4] = b, cpu.r[5] = c, cpu.r[6] = d, cpu.r[7] = e;
         for (const auto& r : mkdd::card_replacements())
@@ -81,11 +88,28 @@ int main() {
           "a size that isn't whole sectors is refused outright; one past the card's room for lack of space");
     set(name2, "a name of thirty-three characters");
     check(call("CARDCreate", 0, name2, 8192, info) == -12, "a name over 32 characters is too long");
+    bool visible_at_completion = false;
+    mkdd::run_after(ms(1), [&](rt::Cpu&) {
+        // Schedule behind the create interrupt, before the waiting caller runs.
+        mkdd::run_after(next_deadline() - now, [&](rt::Cpu&) { visible_at_completion = fs::is_regular_file(save); });
+    });
     t = now;
     check(call("CARDCreate", 0, name, 0x6000, info) == 0 && now - t == ms(300), "creating writes the block map and the directory");
+    check(visible_at_completion, "other interrupt work sees the synchronous write committed before its caller resumes");
     check(rt::peek32(info) == 0 && rt::peek32(info + 4) == 0 && rt::peek32(info + 12) == 0x6000, "the new file is open: slot 0, file 0");
     check(free_bytes() == 248 * 8192 && free_files() == 126, "3 blocks and a directory entry are taken");
     check(call("CARDCreate", 0, name, 0x6000, info2) == -7, "a second file of the same name: exists");
+    {
+        set(name2, "Blocked");
+        const auto blocked = folder / "card-a" / "GM4E01-Blocked.gci";
+        fs::create_directory(tmp_of(blocked));
+        auto* const info_bytes = rt::guest_ptr(info2);
+        std::memset(info_bytes, 0xA5, 20);
+        check(call("CARDCreate", 0, name2, 8192, info2) == -5 && !fs::exists(blocked) &&
+                  std::all_of(info_bytes, info_bytes + 20, [](uint8_t b) { return b == 0xA5; }),
+              "a failed create leaves the caller's file info unchanged");
+        fs::remove(tmp_of(blocked));
+    }
     // ---- a host disk nearly full: a full card to the game (free blocks, INSSPACE), not an I/O error
     // partway through a save. Each block needs room twice on the disk while it's written, and a sector more.
     static uint64_t disk_bytes = 0;
@@ -114,6 +138,39 @@ int main() {
           "reads are whole 512-byte segments inside the file");
     check(call("CARDRead", info, buffer2, 0x400, 0x2200) == 0 && std::memcmp(rt::guest_ptr(buffer2), rt::guest_ptr(buffer + 0x200), 0x400) == 0,
           "what was written is read back");
+    {
+        const std::string intact = bytes(save);
+        fs::resize_file(save, 64 + 0x2200 + 0x100);  // the host file changed after the card was mounted
+        std::memset(rt::guest_ptr(buffer2), 0xCC, 0x400);
+        const uint32_t previous_offset = rt::peek32(info + 8);
+        const auto* const start = rt::guest_ptr(buffer2);
+        check(call("CARDRead", info, buffer2, 0x400, 0x2200) == -5 && rt::peek32(info + 8) == previous_offset &&
+                  std::all_of(start, start + 0x400, [](uint8_t b) { return b == 0xCC; }),
+              "a short read fails without making the guest see a partial record");
+        std::ofstream(save, std::ios::binary | std::ios::trunc).write(intact.data(), static_cast<std::streamsize>(intact.size()));
+    }
+    {
+        const uint32_t previous_offset = rt::peek32(info + 8);
+        std::memset(rt::guest_ptr(buffer2), 0xCC, 0x200);
+        callbacks.clear();
+        check(call("CARDReadAsync", info, buffer2, 0x200, 0, cb) == 0 && callbacks.empty() &&
+                  rt::peek32(info + 8) == previous_offset && *rt::guest_ptr(buffer2) == 0xCC,
+              "an asynchronous read leaves the buffer and offset alone until completion");
+        advance(cpu, ms(2));
+        check(callbacks.size() == 1 && callbacks[0].fn == cb && callbacks[0].a1 == 0 &&
+                  rt::peek32(info + 8) == 0x200 && *rt::guest_ptr(buffer2) == 0xFF,
+              "the read's successful completion publishes both data and offset");
+    }
+    check(call("CARDWrite", info, buffer | uncached, 0x2000, 0x2000) == 0,
+          "CARDWrite reads the transfer source through the uncached mirror");
+    std::memset(rt::guest_ptr(buffer2), 0xCC, 0x400);
+    check(call("CARDRead", info, buffer2 | uncached, 0x400, 0x2200) == 0 &&
+              std::memcmp(rt::guest_ptr(buffer2), rt::guest_ptr(buffer + 0x200), 0x400) == 0,
+          "CARDRead writes the transfer destination through the uncached mirror");
+    check(call("CARDRead", info, 0x817FFF00u, 0x200, 0) == -128 &&
+              call("CARDWrite", info, 0xC17FF000u, 0x2000, 0x2000) == -128 &&
+              rt::peek32(info + 8) == 0x2600,
+          "a transfer crossing the end of either MEM1 view fails without advancing the file offset");
     check(mkdd::save_backups(folder).empty(), "a new file's first contents leave nothing to keep");
 
     // ---- status: the banner, icons and comment
@@ -148,7 +205,19 @@ int main() {
           bytes(mkdd::save_backups(folder)[0].file) == before, "the first write after opening keeps the old file");
     check(call("CARDWrite", info, buffer, 0x2000, 0x4000) == 0 && call("CARDSetStatus", 0, 0, stat) == 0 &&
           mkdd::save_backups(folder).size() == 1, "the rest of that save adds nothing to the history");
-    check(mkdd::save_backups(folder)[0].label.starts_with("Card A: GM4E01-MarioKart Double Dash!! / "), "the history names the card and the file");
+    check(mkdd::save_backups(folder)[0].label.starts_with("Card A: MarioKart Double Dash!! / "), "the history names the card and the file");
+    {
+        // The copy a write goes through can't be made (its name taken by a folder: as a read-only or
+        // full disk): the write fails with an I/O error, and the save is as it was.
+        const std::string standing = bytes(save);
+        fs::create_directory(tmp_of(save));
+        std::memset(rt::guest_ptr(buffer), 0x44, 0x2000);
+        const uint32_t previous_offset = rt::peek32(info + 8);
+        check(call("CARDWrite", info, buffer, 0x2000, 0) == -5 && bytes(save) == standing && mkdd::save_backups(folder).size() == 1,
+              "a write whose copy can't be written fails, and the save stands");
+        check(rt::peek32(info + 8) == previous_offset, "a failed write does not advance the caller's offset");
+        fs::remove(tmp_of(save));
+    }
 
     // ---- safe writes
     const std::string good = bytes(save);
@@ -196,7 +265,7 @@ int main() {
     {
         const auto renamed = mkdd::save_backups(folder);
         check(renamed.size() == 2 && std::all_of(renamed.begin(), renamed.end(), [](const auto& b) {
-                  return b.label.starts_with("Card A: GM4E01-Other / ");
+                  return b.label.starts_with("Card A: Other / ");
               }) && bytes(renamed[0].file) == renamed_before,
               "the rename keeps the file as it was, and the save's history goes with it: a restore replaces it, not a copy beside it");
     }
@@ -262,6 +331,22 @@ int main() {
     check(call("CARDFreeBlocks", 1, out, out + 4) == -3 && call("CARDMount", 1, buffer, detach_cb) == 0 && call("CARDFastOpen", 1, 0, info2) == 0 &&
               call("CARDRead", info2, buffer2, 0x200, 0) == 0 && *rt::guest_ptr(buffer2) == 0xFF,
           "put back, the card must be mounted again; the file reads as before the write");
+    {
+        callbacks.clear();
+        uint8_t* const output = rt::guest_ptr(buffer2);
+        std::memset(output, 0xCC, 0x200);
+        const uint32_t previous_offset = rt::peek32(info2 + 8);
+        check(call("CARDReadAsync", info2, buffer2, 0x200, 0x200, cb) == 0,
+              "an asynchronous read of the inserted card starts");
+        fs::rename(folder / "card-b", folder / "card-b-out");
+        advance(cpu, ms(2));
+        check(callbacks.size() == 2 && callbacks[0].fn == cb && callbacks[0].a1 == 0xFFFFFFFDu &&
+                  callbacks[1].fn == detach_cb && rt::peek32(info2 + 8) == previous_offset &&
+                  std::all_of(output, output + 0x200, [](uint8_t value) { return value == 0xCC; }),
+              "pulling a card mid-read reports NOCARD without publishing data or advancing the offset");
+        fs::rename(folder / "card-b-out", folder / "card-b");
+        check(call("CARDMount", 1, buffer, detach_cb) == 0, "the card can mount again after an interrupted read");
+    }
 #if defined(_WIN32)
     _putenv_s("MKDD_CARD_PULL_AT", "1");
 #else
@@ -315,6 +400,124 @@ int main() {
           "a second file of the same name is left out, and the one under the game's own name is kept");
     check(call("CARDDelete", 0, name2) == 0 && call("CARDOpen", 0, name2, info) == -4 && fs::exists(folder / "card-a" / "Copied (download).gci"),
           "deleting the save deletes it once; the copy left out stays in the folder");
+
+    // ---- one save for every region (builds.hpp's card_game_codes): another region's release's
+    // file is this game's when the disc's own region has none; the disc's own is preferred.
+    {
+        const auto put = [&](const char* game, const char* file, const char* host, char fill) {
+            std::string save_file(64 + 8192, fill);
+            std::memset(save_file.data(), 0, 64);
+            std::memcpy(save_file.data(), game, 6);
+            std::memcpy(save_file.data() + 8, file, std::strlen(file));
+            save_file[0x34] = 4, save_file[0x39] = 1;
+            std::ofstream(folder / "card-a" / host, std::ios::binary) << save_file;
+        };
+        put("GM4P01", "Region", "GM4P01-Region.gci", '\x33');
+        put("GALE01", "Foreign", "GALE01-Foreign.gci", '\x55');
+        call("CARDUnmount", 0);
+        set(name2, "Region");
+        check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info) == 0 && call("CARDRead", info, buffer2, 0x200, 0) == 0 &&
+                  *rt::guest_ptr(buffer2) == 0x33,
+              "the European release's save opens on the USA release");
+        const uint32_t no = rt::peek32(info + 4);
+        check(call("CARDGetStatus", 0, no, stat) == 0 && std::memcmp(rt::guest_ptr(stat + 0x28), "GM4E01", 6) == 0,
+              "and reads as the running disc's own");
+        set(name2, "Foreign");
+        check(call("CARDOpen", 0, name2, info) == -4, "another game's file isn't this game's");
+        put("GM4E01", "Region", "GM4E01-Region.gci", '\x44');
+        call("CARDUnmount", 0);
+        set(name2, "Region");
+        check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info) == 0 && call("CARDRead", info, buffer2, 0x200, 0) == 0 &&
+                  *rt::guest_ptr(buffer2) == 0x44,
+              "with both regions' saves on the card, the disc's own region's is the one opened");
+        check(call("CARDDelete", 0, name2) == 0 && call("CARDOpen", 0, name2, info) == 0 && call("CARDRead", info, buffer2, 0x200, 0) == 0 &&
+                  *rt::guest_ptr(buffer2) == 0x33 && call("CARDDelete", 0, name2) == 0,
+              "deleting it leaves the other region's, deleted in turn");
+        set(name2, "Copied");
+    }
+
+    {
+        const auto put = [&](const fs::path& path, std::string_view label, uint8_t blocks, char fill, char padding = 0) {
+            std::string gci_image(64 + blocks * 8192, fill);
+            std::memset(gci_image.data(), 0, 64);
+            std::memcpy(gci_image.data(), "GM4E01", 6);
+            std::memcpy(gci_image.data() + 8, label.data(), label.size());
+            if (label.size() < 31) gci_image[9 + label.size()] = padding;  // byte after the terminator
+            gci_image[0x34] = 4;
+            gci_image[0x39] = blocks;
+            std::ofstream output(path, std::ios::binary);
+            output.write(gci_image.data(), static_cast<std::streamsize>(gci_image.size()));
+            output.close();
+            return output.good();
+        };
+        const fs::path padded = folder / "card-a" / "GM4E01-Loose.gci";
+        const fs::path duplicate = folder / "card-a" / "Loose archive.gci";
+        call("CARDUnmount", 0);
+        check(put(padded, "Loose", 1, '\x36', '\x7E'), "the fixture writes a GCI with a nonzero filename padding byte");
+        call("CARDMount", 0, buffer, 0);
+        set(name, "Loose");
+        check(call("CARDOpen", 0, name, info) == 0 && call("CARDRead", info, buffer2, 0x200, 0) == 0 &&
+                  *rt::guest_ptr(buffer2) == 0x36, "CARDOpen ignores bytes after the card filename terminator");
+        const auto before_duplicate = free_bytes();
+        call("CARDUnmount", 0);
+        check(put(duplicate, "Loose", 1, '\x72'), "the fixture writes a second copy with different filename padding");
+        call("CARDMount", 0, buffer, 0);
+        check(free_bytes() == before_duplicate, "copies of the same card filename occupy one entry despite different padding");
+
+        const fs::path replaced = folder / "card-a" / "Restored.gci";
+        call("CARDUnmount", 0);
+        check(put(replaced, "Before", 1, '\x42'), "the pre-restore GCI is written");
+        call("CARDMount", 0, buffer, 0);
+        set(name, "Before");
+        check(call("CARDOpen", 0, name, info) == 0, "the card opens the original file before restore");
+        const auto file_no = rt::peek32(info + 4);
+        const auto before_restore = free_bytes();
+        call("CARDUnmount", 0);
+        check(put(replaced, "After", 2, '\x61'), "the restored GCI is written at the same host path");
+        call("CARDMount", 0, buffer, 0);
+        check(free_bytes() == before_restore - 8192, "remounting an externally restored file refreshes its block count");
+        check(call("CARDOpen", 0, name, info) == -4, "remounting forgets the old card filename at the restored path");
+        set(name, "After");
+        check(call("CARDOpen", 0, name, info) == 0 && rt::peek32(info + 4) == file_no && rt::peek32(info + 12) == 16384 &&
+                  call("CARDRead", info, buffer2, 0x200, 8192) == 0 && *rt::guest_ptr(buffer2) == 0x61,
+              "the restored header and new data are visible with the same directory number");
+
+        check(call("CARDFastOpen", 0, file_no, info) == 0 && call("CARDFastOpen", 0, 126, info) == -4 &&
+                  rt::peek32(info) == 0xFFFFFFFFu, "a failed CARDFastOpen clears a previously open handle");
+        set(name, "Missing");
+        check(call("CARDFastOpen", 0, file_no, info) == 0 && call("CARDOpen", 0, name, info) == -4 &&
+                  rt::peek32(info) == 0xFFFFFFFFu, "a failed CARDOpen clears a previously open handle");
+        call("CARDUnmount", 0);
+        std::ofstream(replaced, std::ios::binary) << "truncated header";
+        call("CARDMount", 0, buffer, 0);
+        check(call("CARDFastOpen", 0, file_no, info) == -4 && fs::exists(replaced),
+              "a damaged replacement is left on disk and no longer presented as a valid card file");
+
+        const std::string max_name(32, 'X');
+        set(name, max_name.c_str());
+        check(call("CARDCreate", 0, name, 8192, info) == 0, "a full 32-byte card filename can be created");
+        set(name, (max_name + 'Y').c_str());
+        check(call("CARDOpen", 0, name, info) == -4, "a 33-byte lookup cannot open an existing 32-byte filename");
+        check(call("CARDDelete", 0, name) == -4, "a 33-byte delete cannot remove an existing 32-byte filename");
+        set(name, max_name.c_str());
+        check(call("CARDOpen", 0, name, info) == 0 && call("CARDDelete", 0, name) == 0,
+              "the exact 32-byte filename remains accessible after a longer lookup");
+    }
+
+#if !defined(_WIN32)
+    // ---- a card folder that can't be listed (its permissions changed, a network share's hiccup): the
+    // saves stay as last seen, rather than the card reading as empty and the game offering a new save.
+    // (Not as root, whom permissions don't stop.)
+    if (geteuid() != 0) {
+        call("CARDUnmount", 0);
+        check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info) == 0, "mounted again: the copy left out is now the save");
+        call("CARDUnmount", 0);
+        fs::permissions(folder / "card-a", fs::perms::none);
+        const bool mounted = call("CARDMount", 0, buffer, 0) == 0, opened = call("CARDOpen", 0, name2, info) == 0;
+        fs::permissions(folder / "card-a", fs::perms::owner_all);
+        check(mounted && opened, "a card folder that can't be listed keeps the saves it was last seen with");
+    }
+#endif
 
     fs::remove_all(folder);
     return failures ? 1 : 0;

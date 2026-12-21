@@ -11,11 +11,10 @@ as a disc image.
 
 Your disc image
 ---------------
-An image of your disc as it is: an .iso, .gcm or .ciso file. GameCube discs
-aren't encrypted, so nothing has to be extracted first. Dolphin's
-compressed formats aren't read: convert an .rvz, .wia or .gcz image in
-Dolphin first (Control-click the game in the list, Convert File, Format:
-ISO). An NKit image has to be converted back to a full one with NKit.
+An image of your disc as it is: an .iso, .gcm, .ciso, .gcz, .rvz or .wia
+file, read by this download itself (GameCube discs aren't encrypted, so
+nothing has to be extracted first, and nothing needs installing). WIA and RVZ also support bzip2 compression.
+Convert NKit images back to full images with NKit.
 
 
 Playing
@@ -36,9 +35,12 @@ Playing
    licence doesn't let it come with this download). If your Mac doesn't have
    it yet, the app says so: click "Install Apple's command line tools",
    follow Apple's installer (a few minutes), then click "Check again".
-4. Click "Choose your disc image" and pick the file above, or drag it onto
-   the window. It tells you straight away if it is the wrong game, another
-   region or another revision.
+4. Choose the disc image or the extracted folder containing sys/ and
+   files/, or drag it onto the window. The launcher checks the game and
+   release before building.
+   The European release (GM4P01, revision 0) is taken unchecked: it has
+   never been played here, so please report how it goes, with the SHA-256
+   the launcher shows for it.
 5. Wait for the first build: a few minutes. Your game files never leave your
    Mac.
 6. Click Play. The window hides while the game runs.

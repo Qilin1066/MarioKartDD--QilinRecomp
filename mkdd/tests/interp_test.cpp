@@ -4,13 +4,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 #include <thread>
 #include "hud.hpp"
 #include "interp.hpp"
 
-// Only the Blender is exercised: no game matrix-loader replacements are installed.
-namespace mkdd::mtxtag { bool installed() { return false; } }
+namespace mkdd::mtxtag {
+bool tagged_matrices = false;
+bool installed() { return tagged_matrices; }
+}  // namespace mkdd::mtxtag
 
 namespace {
 namespace gx = mkdd::gx;
@@ -18,6 +21,26 @@ namespace interp = mkdd::interp;
 int failures = 0;
 void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++failures; }
+}
+void pal_frame_pacing() {
+    constexpr double pal = 50.0, ntsc = 60000.0 / 1001.0;
+    constexpr uint64_t arrived = 100'000'000;
+    mkdd::mtxtag::tagged_matrices = true;
+    interp::set_frame_rate(mkdd::FrameRate::display, 60.0);
+    check(interp::between_frames(pal) && !interp::between_frames(ntsc),
+          "a 60 Hz screen can blend a 50 Hz PAL field while NTSC stays at its own cadence");
+    check(std::fabs(interp::phase(arrived, arrived + 17'000'000, pal) - 0.85) < 1e-9 &&
+              interp::phase(arrived, arrived + 20'000'000, pal) == 1.0,
+          "PAL interpolation runs for the full 20 ms field");
+    interp::set_frame_rate(mkdd::FrameRate::display, 100.0);
+    check(interp::phase(arrived, arrived + 12'000'000, pal) == 0.5,
+          "a 100 Hz display uses two even phases for a PAL field");
+    interp::set_frame_rate(mkdd::FrameRate::display, 50.0);
+    check(!interp::between_frames(pal), "a 50 Hz display shows each PAL frame as it arrives");
+    interp::set_frame_rate(mkdd::FrameRate::unlimited, 0.0);
+    check(interp::between_frames(pal), "unlimited interpolation can run without a known display rate");
+    interp::set_frame_rate(mkdd::FrameRate::original, 0.0);
+    mkdd::mtxtag::tagged_matrices = false;
 }
 void identity(float* m) {
     std::fill(m, m + 12, 0.0f);
@@ -174,6 +197,47 @@ void split_hud_boundary() {
     mkdd::hud::set_widening_source(nullptr);
 }
 
+void hud_copy_visibility() {
+    widening = 4.0f / 3;
+    mkdd::hud::set_widening_source([] { return widening; });
+    mkdd::hud::set_place(mkdd::hud::Place::edges);
+    const auto placed = [](int copy_y, bool filter_above, bool clamp_above, bool split) {
+        gx::Frame f;
+        add_hud(f, 80, 210, 150, split ? 270.0f : 240.0f, 0, split ? 240 : 480);
+        gx::Copy& copy = f.copies.emplace_back();
+        copy.src[0] = 80, copy.src[1] = copy_y, copy.src[2] = 80, copy.src[3] = 16;
+        copy.filter[0] = filter_above ? 16 : 0;
+        copy.clamp_top = clamp_above;
+        f.packets.push_back({gx::Packet::kCopy, 0});
+        mkdd::hud::place(f);
+        return f.draws[0].state != 0;
+    };
+    check(placed(246, false, false, true), "a copy overlapping only clipped HUD geometry does not suppress placement");
+    check(!placed(228, false, false, true), "a copy inside the HUD's visible bounds still suppresses placement");
+    check(!placed(240, true, false, false), "an unclamped texture filter can read the last visible HUD row");
+    check(placed(240, true, true, false), "a filter clamped to its rectangle cannot read the adjacent HUD row");
+    mkdd::hud::set_widening_source(nullptr);
+}
+
+void clipped_world_marker() {
+    widening = 4.0f / 3;
+    mkdd::hud::set_widening_source([] { return widening; });
+    mkdd::hud::set_follows_world([](const gx::Frame&, const gx::Draw&) { return true; });
+    mkdd::hud::set_place(mkdd::hud::Place::edges);
+    gx::Frame f;
+    add_hud(f, 540, 80, 650, 160);
+    auto& draw = f.draws[0];
+    draw.scissor[0] = 550, draw.scissor[1] = 60, draw.scissor[2] = 60, draw.scissor[3] = 120;
+    mkdd::hud::place(f);
+    const auto& placed = f.states[draw.state];
+    constexpr float center = 595;  // the center of the original mark, outside the crop's center
+    const float actual_center = placed.projection[0][0] * center + placed.projection[0][3];
+    check(draw.state != 0 && std::fabs(actual_center - (center / 320 - 1)) < 1e-5f,
+          "a clipped world marker stays over its original world position when squeezed");
+    mkdd::hud::set_follows_world(nullptr);
+    mkdd::hud::set_widening_source(nullptr);
+}
+
 void countdown_overlay() {
     widening = 4.0f / 3;
     mkdd::hud::set_widening_source([] { return widening; });
@@ -312,6 +376,58 @@ void changed_texgen() {
     }
 }
 
+void invalid_view_transform() {
+    const auto check_transform = [](unsigned index, float value, const char* what) {
+        gx::Frame prev, cur;
+        add_view(prev), add_view(cur);
+        prev.views[0].m[index] = value;
+        add_model(prev, 0, 0), add_model(cur, 0, 0.2f);
+        add_view(prev), add_view(cur);
+        add_model(prev, 1, 0), add_model(cur, 1, 0.2f);
+        interp::Blender b;
+        const bool paired = b.pair(prev, cur);
+        std::vector<gx::State> out(cur.states.size());
+        b.states(cur, 0.5f, out.data());
+        const gx::State clean = cur.states[0];
+        check(paired && b.counts().cuts == 1 && std::memcmp(&out[0], &clean, sizeof clean) == 0, what);
+        check(std::fabs(out[1].posmtx[0][3] - 0.1f) < 1e-5f, "a valid camera still blends beside a cut view");
+    };
+    check_transform(5, 2.0f, "a camera scaled along Y cuts cleanly");
+    check_transform(10, 0.5f, "a camera scaled along Z cuts cleanly");
+    check_transform(3, std::numeric_limits<float>::quiet_NaN(), "an invalid camera translation cannot contaminate a new frame");
+}
+
+void projection_signed_zero() {
+    gx::Frame prev, cur;
+    add_view(prev), add_view(cur);
+    cur.views[0].projection[0] = 2.4f;
+    add_model(prev, 0, 0), add_model(cur, 0, 0.2f);
+    gx::State state = cur.states[0];
+    state.projection[0][2] = -0.0f;
+    state.projection[1][2] = -0.0f;
+    cur.states.clear();
+    cur.states.push(state);
+    check(interp::scene_state(cur, 0), "signed zero in projection offsets still identifies the scene");
+    interp::Blender b;
+    check(b.pair(prev, cur), "the model load pairs across equivalent projection offsets");
+    b.states(cur, 0.5f, &state);
+    check(std::fabs(state.posmtx[0][3] - 0.1f) < 1e-5f && std::fabs(state.projection[0][0] - 2.2f) < 1e-5f,
+          "the model and field of view both interpolate when offsets differ only by zero sign");
+}
+
+void jump_with_new_projection() {
+    gx::Frame prev, cur;
+    add_view(prev), add_view(cur);
+    add_model(prev, 0, 0), add_model(cur, 0, 30);
+    prev.views[0].has_projection = false;
+    interp::Blender b;
+    const bool paired = b.pair(prev, cur);
+    gx::State state;
+    b.states(cur, 0.5f, &state);
+    check(paired && b.counts().jumped == 1 && state.posmtx[0][3] == 30.0f,
+          "the new view's depth still prevents blending a model jump when the older projection is missing");
+}
+
 float twice_wide() { return 2; }
 bool follows_world(const gx::Frame&, const gx::Draw&) { return true; }
 void callback_handoff() {
@@ -337,17 +453,62 @@ void callback_handoff() {
     mkdd::hud::set_widening_source(nullptr);
     mkdd::hud::set_follows_world(nullptr);
 }
+
+// The pose maths the Blender pairs matrices with (parts_of, slerp, matrix_of), through
+// interp::blend_matrix: a turning, scaled model keeps its size between frames (an element-wise
+// blend would shrink it by up to 29% at a quarter turn), a mirrored one stays mirrored, and a
+// sheared one, which has no rotation to turn, is blended element by element.
+void pose_maths() {
+    const auto close_to = [](const float* a, const float* b, float tolerance = 1e-4f) {
+        for (int i = 0; i < 12; ++i)
+            if (!(std::fabs(a[i] - b[i]) <= tolerance)) return false;
+        return true;
+    };
+    float a[12], b[12], out[12];
+    identity(a);
+    a[0] = a[5] = a[10] = 2.0f;                                              // scaled by 2
+    const float turned[12] = {0, -2, 0, 10, 2, 0, 0, 0, 0, 0, 2, 0};         // a quarter turn about z, and 10 along x
+    std::copy(turned, turned + 12, b);
+    interp::blend_matrix(a, b, 0.0f, out);
+    check(close_to(out, a), "blend_matrix: t 0 is the first matrix");
+    interp::blend_matrix(a, b, 1.0f, out);
+    check(close_to(out, b), "blend_matrix: t 1 is the second");
+    interp::blend_matrix(a, b, 0.5f, out);
+    const float r = 2.0f * std::sqrt(0.5f);
+    const float half[12] = {r, -r, 0, 5, r, r, 0, 0, 0, 0, 2, 0};
+    check(close_to(out, half), "blend_matrix: halfway is an eighth of a turn at the same scale, halfway along");
+    float mirrored[12];
+    identity(mirrored);
+    mirrored[10] = -1.0f;
+    mirrored[7] = 3.0f;
+    interp::blend_matrix(mirrored, mirrored, 0.5f, out);
+    check(close_to(out, mirrored), "blend_matrix: a mirrored matrix stays mirrored");
+    float sheared[12];
+    identity(sheared);
+    sheared[1] = 0.5f;  // x's axis leans into y's: no rotation describes it
+    interp::blend_matrix(sheared, b, 0.25f, out);
+    float linear[12];
+    for (int i = 0; i < 12; ++i) linear[i] = sheared[i] + (b[i] - sheared[i]) * 0.25f;
+    check(close_to(out, linear), "blend_matrix: a sheared matrix is blended element by element");
+}
 }  // namespace
 
 int main() {
+    pal_frame_pacing();
+    pose_maths();
     widened_interpolation();
     independent_views();
     split_hud_boundary();
+    hud_copy_visibility();
+    clipped_world_marker();
     countdown_overlay();
     texture_materials();
     recorded_shape();
     perspective_overlay();
     changed_texgen();
+    invalid_view_transform();
+    projection_signed_zero();
+    jump_with_new_projection();
     skipped_frames();
     callback_handoff();
     std::printf("interp_test: %d failures\n", failures);

@@ -3,6 +3,7 @@
 // assembles from the host's GcPad, rumble, and the wheel calls saying "none".
 #include <cstring>
 
+#include "builds.hpp"
 #include "boot.hpp"
 #include "input.hpp"
 #include "device_harness.hpp"
@@ -13,19 +14,24 @@ using namespace harness;
 namespace {
 mkdd::GcPad pads[4] = {};
 bool rumble[4] = {};
+bool pal50 = false;
 }
 namespace mkdd {
 GcPad gc_pad(int port) { return pads[port]; }
+GcPad consume_gc_pad(int port) { return gc_pad(port); }
 void gc_rumble(int port, bool on) { rumble[port] = on; }
 void pilot_frame() {}  // (pilot.hpp: no pilot here)
 bool pilot_pad(GcPad&) { return false; }
 void pilot_status(uint32_t) {}
+bool vi_pal50() { return pal50; }
 }
 
 int main() {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     rt::init({{}, {}});
     auto cpu = rt::new_cpu();
     constexpr uint32_t status = 0x80100000, steering = 0x80100100;
+    constexpr uint32_t uncached = 0x40000000u;
     const auto call = [&](const char* name, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
         cpu.r[3] = a, cpu.r[4] = b, cpu.r[5] = c;
         for (const auto& r : mkdd::pad_replacements())
@@ -35,15 +41,17 @@ int main() {
         return 0xDEADBEEFu;
     };
     const auto err = [&](uint32_t port) { return static_cast<int8_t>(*rt::guest_ptr(status + port * 12 + 10)); };
-    const auto read = [&] { std::memset(rt::guest_ptr(status), 0xAA, 48); return call("PADRead", status); };
+    const auto read = [&](uint32_t alias = 0) { std::memset(rt::guest_ptr(status), 0xAA, 48); return call("PADRead", status | alias); };
 
     pads[0] = {true, 0xFFFF, -128, 127, -37, 90, 0x7B, 0xFF};
     check(read() == 0 && err(0) == -1 && err(3) == -1, "before PADInit every port reads as no controller");
+    check(*rt::guest_ptr(status + 11) == 0xAA && *rt::guest_ptr(status + 47) == 0xAA,
+          "a disconnected port leaves the status padding unchanged");
     call("PADSetSpec", 5);
-    call("PADSetAnalogMode", 3);
     check(call("PADInit") == 1, "PADInit succeeds");
     check(read() == 0 && err(0) == -2 && err(1) == -2 && err(2) == -2 && err(3) == -2, "ports are not ready while they reset");
     check(rt::peek16(status) == 0 && *rt::guest_ptr(status + 2) == 0, "a port that isn't ready reads as zeros");
+    check(*rt::guest_ptr(status + 11) == 0xAA, "a resetting port leaves the status padding unchanged");
     advance(cpu, ms(1));
     check(read() == 0x80000000u && err(0) == 0 && err(1) == -2, "ports finish their resets one after the other");
     advance(cpu, ms(5));
@@ -54,8 +62,11 @@ int main() {
           static_cast<int8_t>(*rt::guest_ptr(status + 4)) == -37 && static_cast<int8_t>(*rt::guest_ptr(status + 5)) == 90,
           "sticks pass through signed");
     check(*rt::guest_ptr(status + 6) == 0x7B && *rt::guest_ptr(status + 7) == 0xFF && *rt::guest_ptr(status + 8) == 0 && *rt::guest_ptr(status + 9) == 0,
-          "analogue mode 3: triggers at eight bits, no pressure on A and B");
+          "default analogue mode 3 gives eight-bit triggers and zero pressure on A and B");
     check(*rt::guest_ptr(status + 11) == 0xAA, "a status is twelve bytes with one of padding, left alone");
+    check(read(uncached) == 0x80000000u && rt::peek16(status) == 0x1F7F && err(0) == 0 && err(1) == -1 &&
+              *rt::guest_ptr(status + 23) == 0xAA,
+          "PADRead writes connected and disconnected statuses through the uncached MEM1 mirror");
 
     call("PADControlMotor", 0, 1);
     check(rumble[0], "rumble starts on an enabled port");
@@ -110,13 +121,102 @@ int main() {
     std::memset(rt::guest_ptr(steering), 0, 16);
     check(static_cast<int32_t>(call("SIReadSteering", 1, steering)) == -1 && *rt::guest_ptr(steering + 8) == 0xFF && *rt::guest_ptr(steering) == 0,
           "reading a wheel gives the error and nothing else");
+    *rt::guest_ptr(steering + 8) = 0;
+    check(static_cast<int32_t>(call("SIReadSteering", 1, steering | uncached)) == -1 && *rt::guest_ptr(steering + 8) == 0xFF,
+          "the steering status error is written through the uncached MEM1 mirror");
     callbacks.clear();
     check(call("SISetSteeringSamplingCallback", 0x80200040u) == 0, "the sampling callback is set (none before)");
+    check(last_noted_deadline == now + mkdd::kTimerHz * 1001 / 120000,
+          "registering the first callback immediately publishes the SI sampling deadline");
     advance(cpu, ms(100));
     check(callbacks.size() >= 11 && callbacks.size() <= 13 && callbacks[0].fn == 0x80200040u, "it runs twice a field while a port is polled");
+    callbacks.clear();
+    const uint64_t unmask = now + ms(100);
+    while (now < unmask) {
+        now = std::min(unmask, next_deadline());
+        for (auto& source : sources) source.first();  // hardware runs while interrupt delivery is masked
+    }
+    check(callbacks.empty() && pending.size() == 1, "SI polling keeps a single pending interrupt while delivery is masked");
+    deliver(cpu);
+    check(callbacks.size() == 1 && callbacks[0].at == unmask, "restoring interrupt delivery runs the pending sample once");
+    advance(cpu, ms(25));
+    check(callbacks.size() >= 3 && callbacks.size() <= 4, "sampling resumes at the normal rate without a burst");
     check(call("SISetSteeringSamplingCallback", 0) == 0x80200040u, "and is returned when replaced");
     callbacks.clear();
     advance(cpu, ms(100));
     check(callbacks.empty(), "no sampling without a callback");
+
+    call("SISetSamplingRate", 2);
+    call("SISetSteeringSamplingCallback", 0x80200040u);
+    constexpr auto ntsc_period = mkdd::kTimerHz * 1001 / (60000 * 9);
+    check(next_deadline() == now + ntsc_period && last_noted_deadline == now + ntsc_period,
+          "the two-millisecond choice uses nine SI polls per NTSC field");
+    advance(cpu, ntsc_period * 9);
+    check(callbacks.size() == 9, "the changed rate drives actual steering callbacks");
+    callbacks.clear();
+
+    pal50 = true;
+    call("SIRefreshSamplingRate");
+    constexpr auto pal_period = mkdd::kTimerHz / (50 * 11);
+    check(next_deadline() == now + pal_period && last_noted_deadline == now + pal_period,
+          "refreshing for PAL keeps the requested rate and uses eleven polls per 50 Hz field");
+    advance(cpu, pal_period * 11);
+    check(callbacks.size() == 11, "PAL steering callbacks follow the PAL cadence");
+    callbacks.clear();
+
+    pal50 = false;
+    deliver(cpu);
+    check(next_deadline() == now + ntsc_period, "an active PAL to EuRGB60 mode change retimes sampling automatically");
+    call("SISetSamplingRate", UINT32_MAX);
+    check(next_deadline() == now + mkdd::kTimerHz * 1001 / 120000, "rates above eleven milliseconds use the last SDK setting");
+
+    call("PADSetAnalogMode", 4);
+    advance(cpu, ms(100));
+    check(callbacks.empty() && next_deadline() == UINT64_MAX, "sampling waits when all PAD ports are disabled");
+    call("PADReset", 0x80000000u);
+    advance(cpu, ms(1));
+    check(callbacks.empty() && last_noted_deadline == now + mkdd::kTimerHz * 1001 / 120000,
+          "the first reenabled port publishes a fresh poll instead of dispatching a stale one");
+    advance(cpu, mkdd::kTimerHz * 1001 / 120000);
+    check(callbacks.size() == 1 && callbacks[0].at == now, "the resumed callback arrives at the new deadline");
+
+    constexpr uint32_t replacement = 0x80200060u;
+    const uint64_t scheduled_poll = next_deadline();
+    callbacks.clear();
+    advance(cpu, (scheduled_poll - now) / 2);
+    check(call("SISetSteeringSamplingCallback", replacement) == 0x80200040u && next_deadline() == scheduled_poll,
+          "replacing the steering callback preserves the active poll deadline");
+    advance(cpu, scheduled_poll - now);
+    check(callbacks.size() == 1 && callbacks[0].fn == replacement && callbacks[0].at == scheduled_poll,
+          "the new callback runs at the original poll time");
+
+    const auto poll_while_masked = [&] {
+        now = next_deadline();
+        for (const auto& source : sources) source.first();
+    };
+    callbacks.clear();
+    poll_while_masked();
+    call("SISetSteeringSamplingCallback", 0);
+    call("SISetSteeringSamplingCallback", replacement);
+    deliver(cpu);
+    check(callbacks.empty(), "unregistering cancels an undelivered sample even if a callback is then reinstalled");
+    callbacks.clear();
+    advance(cpu, next_deadline() - now);
+    check(callbacks.size() == 1 && callbacks[0].fn == replacement, "a fresh sample still reaches the reinstalled callback");
+
+    callbacks.clear();
+    poll_while_masked();
+    call("SISetSteeringSamplingCallback", 0);
+    call("SISetSteeringSamplingCallback", replacement);
+    poll_while_masked();
+    check(pending.size() == 1, "a fresh poll can reuse the pending interrupt delivery");
+    deliver(cpu);
+    check(callbacks.size() == 1 && callbacks[0].fn == replacement, "the fresh poll survives the cancelled sample's queued delivery");
+
+    callbacks.clear();
+    poll_while_masked();
+    call("PADSetAnalogMode", 4);
+    deliver(cpu);
+    check(callbacks.empty(), "disabling the last port drops the pending steering sample");
     return failures ? 1 : 0;
 }

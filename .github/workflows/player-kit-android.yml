@@ -1,8 +1,9 @@
-name: Experimental Android download
+name: Legacy Android kit validation
+
+# Build and smoke-test the older PC-assisted Android kit on demand.
+# GitHub Actions stores the validation artifacts. Players can download
+# the on-device APK from the dedicated Android preview release.
 on:
-  push:
-    branches: ['**']
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       source_ref:
@@ -11,7 +12,7 @@ on:
         type: string
         default: ''
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: android-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -19,6 +20,8 @@ jobs:
   android:
     runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 60
+    outputs:
+      source_commit: ${{ steps.source.outputs.commit }}
     env:
       NDK_VERSION: 29.0.14206865
     steps:
@@ -26,7 +29,11 @@ jobs:
         with:
           ref: ${{ github.event.inputs.source_ref || github.sha }}
       - name: Report source revision
-        run: echo "SOURCE_COMMIT=$(git rev-parse HEAD)"
+        id: source
+        run: |
+          commit=$(git rev-parse --verify HEAD)
+          echo "SOURCE_COMMIT=$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -67,7 +74,7 @@ jobs:
           project_licenses "$PWD/android-licenses"
           cp "$ANDROID_HOME/ndk/$NDK_VERSION/NOTICE.toolchain" android-licenses/libc++-NOTICE.txt
           curl -fL https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o android-licenses/Gradle-LICENSE.txt
-          python3 tools/player-kit/package-android.py build-android --sdl build-android/_deps/sdl3-src \
+          python3 tools/player-kit/package-android.py build-android \
             --licenses android-licenses --output "$asset"
           python3 tools/tests/android_kit_test.py "$asset" \
             --readelf "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
@@ -89,27 +96,6 @@ jobs:
           name: android-arm64-experimental
           path: ${{ env.ASSET }}
           retention-days: 14
-      - name: Attach experimental kit to versioned release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Other platform workflows create the release; retry if concurrent.
-          for attempt in 1 2 3 4 5; do
-            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
-              gh release view "$GITHUB_REF_NAME" --json body --jq .body > android-release-notes.txt
-              if ! grep -Fq 'Experimental Android kit' android-release-notes.txt; then
-                printf '\n\n%s\n' 'Experimental Android kit: Android 13+, ARM64 and a Vulkan 1.3 GPU driver are required. Touch driving with auto-acceleration can be toggled in the launcher; Settings opens a touch-operated F1 menu. The maintainer has not tested a physical Android device. Build a personal APK from your own disc with the included README; no game code or playable APK is distributed. Thanks to JimmyMota for requesting Android support in #1.' >> android-release-notes.txt
-                gh release edit "$GITHUB_REF_NAME" --notes-file android-release-notes.txt
-              fi
-              exit 0
-            fi
-            sleep 20
-          done
-          gh release create "$GITHUB_REF_NAME" "$ASSET" --title "Double Dash $VERSION" \
-            --notes 'Experimental Android kit: Android 13+, ARM64 and a Vulkan 1.3 GPU driver are required. Touch driving with auto-acceleration can be toggled in the launcher; Settings opens a touch-operated F1 menu. No physical Android device has been tested by the maintainer. Build your personal APK from your own disc with the included README; no game code or playable APK is distributed. See README.md and CHANGELOG.md for all platforms.'
-
   windows-builder:
     needs: android
     runs-on: windows-2022
@@ -117,7 +103,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.source_ref || github.sha }}
+          ref: ${{ needs.android.outputs.source_commit }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -149,8 +135,14 @@ jobs:
         run: |
           $version = ((Select-String '^project\(MarioKartDDQilinRecomp VERSION ([0-9.]+)' CMakeLists.txt).Matches.Groups[1].Value)
           $asset = "MarioKartDD--QilinRecomp-$version-android-setup-windows-x64.zip"
-          $kit = (Get-ChildItem android-runtime -Filter '*-android-arm64.zip').FullName
-          python tools/player-kit/package-android-windows.py "$kit" --tools build-desktop/Release --builder 'Set up Double Dash for Android.exe' --output "$asset"
+          $kits = @(Get-ChildItem -LiteralPath android-runtime -Filter '*-android-arm64.zip' -File)
+          $expectedKit = "MarioKartDD--QilinRecomp-$version-android-arm64.zip"
+          if ($kits.Count -ne 1 -or $kits[0].Name -cne $expectedKit) { throw "Expected one Android runtime archive named $expectedKit." }
+          $reported = @(& ./build-desktop/Release/qilin.exe --version)
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($reported.Count -ne 1 -or $reported[0] -cne "qilin $version") { throw "The built qilin does not report version $version." }
+          Set-Content -LiteralPath build-desktop/Release/VERSION -Value $version -Encoding ascii
+          python tools/player-kit/package-android-windows.py $kits[0].FullName --tools build-desktop/Release --builder 'Set up Double Dash for Android.exe' --output "$asset"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "WINDOWS_ASSET=$asset" >> $env:GITHUB_ENV
       - uses: actions/upload-artifact@v4
@@ -159,11 +151,3 @@ jobs:
           name: android-windows-builder
           path: ${{ env.WINDOWS_ASSET }}
           retention-days: 14
-      - name: Attach Windows Android builder
-        if: startsWith(github.ref, 'refs/tags/v') && hashFiles('tools/player-kit/android-builder/build.ps1') != ''
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$env:GITHUB_REF_NAME" "$env:WINDOWS_ASSET" --clobber
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }

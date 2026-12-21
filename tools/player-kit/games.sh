@@ -6,8 +6,13 @@
 game=mkdd
 REPO="Qilin1066/MarioKartDD--QilinRecomp"
 TITLE="Double Dash"; PACKAGE="MarioKartDD--QilinRecomp"; EXE="Double Dash.exe"; BOOT="main.dol"
+# BUILD_TITLE and PRODUCT name the pinned build, which `qilin identify
+# --build` is asked for; it also takes the European release (GM4P01 revision
+# 0, by its main.dol's SHA-1: unchecked, builds.hpp), and step.2 lifts either
+# with its own plan (--plans kit/plans: GM4E01/plan.tsv, GM4P01/plan.tsv). The
+# game chooses its build from main.dol at start, so one kit serves both.
 BUILD_TITLE="Mario Kart: Double Dash!! (USA)"; PRODUCT="GM4E01"; DISC_VERSION="0"
-RELEASE="the USA release, disc GM4E01, revision 0"
+RELEASE="the USA release, disc GM4E01, revision 0 (the European release, GM4P01 revision 0, is taken too, unchecked)"
 STUDIO="Nintendo, GameCube, 2003"
 # The game's full name, for the READMEs' prose; TITLE (the launcher's "Play
 # Double Dash", the app, the menu entry) is the first downloads' "Play Double
@@ -15,21 +20,48 @@ STUDIO="Nintendo, GameCube, 2003"
 # then removes from an old folder (tidy.cpp).
 FULL_TITLE="Mario Kart: Double Dash!!"
 # Fills a template's @NAME@ places with the game's details.
-fill() {
-    sed -e "s|@GAME@|$game|g" -e "s|@FULL_TITLE@|$FULL_TITLE|g" -e "s|@TITLE@|$TITLE|g" -e "s|@PACKAGE@|$PACKAGE|g" -e "s|@EXE@|$EXE|g" \
-        -e "s|@BOOT@|$BOOT|g" -e "s|@BUILD_TITLE@|$BUILD_TITLE|g" -e "s|@RELEASE@|$RELEASE|g" -e "s|@STUDIO@|$STUDIO|g" "$1"
-}
+fill() (
+    export FILL_GAME="$game"
+    export FILL_FULL_TITLE="$FULL_TITLE"
+    export FILL_TITLE="$TITLE"
+    export FILL_PACKAGE="$PACKAGE"
+    export FILL_EXE="$EXE"
+    export FILL_BOOT="$BOOT"
+    export FILL_BUILD_TITLE="$BUILD_TITLE"
+    export FILL_RELEASE="$RELEASE"
+    export FILL_STUDIO="$STUDIO"
+    awk '
+        function subst(line,   out, i, rest, j, name) {
+            out = ""
+            while ((i = index(line, "@")) > 0) {
+                rest = substr(line, i + 1)
+                j = index(rest, "@")
+                if (j == 0) break
+                name = substr(rest, 1, j - 1)
+                if (name ~ /^[A-Z][A-Z0-9_]*$/ && ("FILL_" name) in ENVIRON) {
+                    out = out substr(line, 1, i - 1) ENVIRON["FILL_" name]
+                    line = substr(rest, j + 1)
+                } else {
+                    out = out substr(line, 1, i)
+                    line = rest
+                }
+            }
+            return out line
+        }
+        { print subst($0) }
+    ' "$1"
+)
 # Writes kit/game.txt, one name=value a line:
 #   write_game_txt <file> <exe> <compiler> [<compiler_args>]
 # with Windows line ends where GAME_TXT_CRLF=1. Every key is written, the
 # launcher's defaults too, so the file says the whole story: the game's
-# names, the data it builds from (a disc image file, which the game reads at
+# names, the data it builds from (a disc image or folder, which the game reads at
 # run time too; `build` is recomp/src/dol.cpp's known build's title, which
 # `qilin identify --build` checks), how it is recompiled (three steps, as
-# CMakeLists.txt's mkdd target: qilin-disc takes main.dol from the image,
-# qilin lifts it with the library plan into 32 files, and qilin-dsp lifts
+# CMakeLists.txt's mkdd target: qilin-disc takes main.dol from the disc,
+# qilin lifts it with its build's library plan into 32 files, and qilin-dsp lifts
 # the sound processor's microcode in it), what a compile needs, how the game
-# starts (mkdd <image>), and where releases are published (tags vX.Y.Z).
+# starts (mkdd <disc>), and where releases are published (tags vX.Y.Z).
 #
 # compile_memory_mb: measured, not guessed. The four largest of the 32
 # files qilin lift writes from the supported main.dol (lifted_014, 015, 030
@@ -44,18 +76,20 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\ndisc_version=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$DISC_VERSION" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=file\ninput_extensions=iso;gcm;ciso\ninput_noun=disc image\n'
-        printf 'input_hint=Choose your disc image: its .iso, .gcm or .ciso file. An .rvz or .wia image has to be converted first, in Dolphin (right-click the game, Convert File, ISO).\n'
+        printf 'input=either\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia\ninput_inside=sys/main.dol\ninput_noun=disc\n'
+        printf 'input_hint=Choose your GameCube disc image, its extracted folder, or sys/main.dol inside that folder.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={tool:qilin-disc} dol {input} main.dol\n'
-        printf 'step.2={qilin} lift main.dol -o {gen} --plan {kit}/plan.tsv --files 32\n'
+        printf 'step.2={qilin} lift main.dol -o {gen} --plans {kit}/plans --files 32\n'
         printf 'step.3={tool:qilin-dsp} lift main.dol -o {gen}/dsp_ucode.cpp\n'
         printf 'compile_memory_mb=2400\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
         # What the downloads before the launcher (Play Double Dash.bat and
         # kit/play.ps1, up to 0.1.6) left, and where play.ps1 remembered the
-        # disc: removed, and the disc taken over (launcher 2).
+        # disc: removed, and the disc taken over (launcher 2). Not
+        # work/built-with.txt: the launcher keeps its own record of the build
+        # there (build.cpp), and tidying it away rebuilt the game at every start.
         printf 'old_files=Play Double Dash.bat;kit/play.ps1;kit/ninja.exe;kit/kit.ninja;work/build.ninja;work/.ninja_log;work/.ninja_deps;'
-        printf 'work/built-with.txt;work/disc-folder.txt.tmp;work/dsp_ucode.new;work/mkdd.exe;Double Dash.exe.new;Double Dash.exe.previous\n'
+        printf 'work/disc-folder.txt.tmp;work/dsp_ucode.new;work/mkdd.exe;Double Dash.exe.new;Double Dash.exe.previous\n'
         printf 'old_input_file=work/disc-folder.txt\n'
         printf 'compiler=%s\n' "$3"
         if [ -n "${4:-}" ]; then printf 'compiler_args=%s\n' "$4"; fi

@@ -263,26 +263,9 @@ struct Copy {
     bool clamp_top, clamp_bottom;
 };
 
-// A texture decoded from guest memory, mip levels one after another.
-struct Texture {
-    int32_t id;
-    uint32_t width, height, levels;
-    std::vector<uint8_t> rgba;  // RGBA8
-    int8_t lod_shift = 0;  // a texture pack's replacement: its levels above the original's (texture.hpp), which the LOD range moves by
-};
-
-// kConvert: the EFB's pixel format changed between RGB8 and RGBA6 (BP 0x43), and the
-// console's EFB keeps its bits: the same 24 a pixel are then read as the other format
-// (8,8,8 as 6,6,6,6 or back). A game that draws in one format on top of what it drew in
-// the other, without clearing in between, sees that. index: 0 RGB8 to RGBA6, 1 back.
-struct Packet {
-    enum Kind : uint8_t { kDraw, kCopy, kConvert } kind;
-    uint32_t index;  // into draws or copies
-};
-
 // A vector's allocator that leaves new elements as they are instead of
-// zeroing them: a fight's frame holds 85,000 vertices (6.5 MB), each wholly
-// written by the decoder straight after resize() made room for it.
+// zeroing them. Vertices and textures are written wholly by their decoders
+// straight after resize() makes room for them.
 template <class T>
 struct Unfilled : std::allocator<T> {
     template <class U>
@@ -296,6 +279,23 @@ struct Unfilled : std::allocator<T> {
     void construct(U* p) { ::new (static_cast<void*>(p)) U; }
     template <class U, class A, class... More>
     void construct(U* p, A&& a, More&&... more) { ::new (static_cast<void*>(p)) U(std::forward<A>(a), std::forward<More>(more)...); }
+};
+
+// A texture decoded from guest memory, mip levels one after another.
+struct Texture {
+    int32_t id;
+    uint32_t width, height, levels;
+    std::vector<uint8_t, Unfilled<uint8_t>> rgba;  // RGBA8
+    int8_t lod_shift = 0;  // a texture pack's replacement: its levels above the original's (texture.hpp), which the LOD range moves by
+};
+
+// kConvert: the EFB's pixel format changed between RGB8 and RGBA6 (BP 0x43), and the
+// console's EFB keeps its bits: the same 24 a pixel are then read as the other format
+// (8,8,8 as 6,6,6,6 or back). A game that draws in one format on top of what it drew in
+// the other, without clearing in between, sees that. index: 0 RGB8 to RGBA6, 1 back.
+struct Packet {
+    enum Kind : uint8_t { kDraw, kCopy, kConvert } kind;
+    uint32_t index;  // into draws or copies
 };
 
 // A frame's states, kept as blocks of 256 bytes: a state shares each block whose bytes are the same as
@@ -361,7 +361,7 @@ private:
         alignas(16) uint8_t bytes[kBlock];
     };
     std::vector<Block, Unfilled<Block>> blocks_;  // (each written as it is made)
-    std::vector<uint32_t> index_;  // kBlocks a state
+    std::vector<uint32_t, Unfilled<uint32_t>> index_;  // kBlocks a state, all assigned by push
 };
 static_assert(States::kBlocks <= 32, "a block mask is 32 bits");
 

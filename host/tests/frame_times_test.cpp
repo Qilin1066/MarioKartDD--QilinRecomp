@@ -3,8 +3,11 @@
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/viewport.hpp"
 
 #include <cmath>
+#include <array>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -21,8 +24,46 @@ static void check(bool ok, const char* what) {
 static bool near(double a, double b) { return std::fabs(a - b) < 1e-3; }
 
 int main() {
+    {
+        using namespace qilin::host;
+        const auto centre = picture_viewport(8, 8, 0.55f, 0);
+        check(centre.x == 2 && centre.y == 0 && centre.w == 4 && centre.h == 8,
+              "the rounded picture is centered on whole pixels");
+        const auto scaled = picture_viewport(1920, 1080, 4.0f / 3, 240);
+        check(scaled.x == 320 && scaled.y == 60 && scaled.w == 1280 && scaled.h == 960,
+              "whole-number scale uses the largest console picture that fits");
+        const auto tiny = picture_viewport(1, 400, std::numeric_limits<float>::max(), UINT32_MAX);
+        check(tiny.w == 1 && tiny.h == 1 && tiny.y == 199, "a narrow target gets a nonempty bounded viewport");
+        const auto unknown = picture_aspect(std::numeric_limits<float>::quiet_NaN(), 400, 300);
+        check(near(unknown, 4.0 / 3) && picture_aspect(-1, 0, 0) == 1,
+              "an invalid picture aspect falls back to the source dimensions");
+        check(picture_size_fits(640, 480, 4096) && !picture_size_fits(0, 480, 4096) &&
+              !picture_size_fits(4097, 480, 4096), "uploads must fit the device and have pixels in both dimensions");
+        check(near(vblank_target_slack(1e9 / 60, 0), 3e6) &&
+                  near(vblank_target_slack(1e9 / 60, 1e6), 5e6),
+              "60 Hz vblank steering keeps its minimum and grows the lead with jitter");
+        check(near(vblank_target_slack(1e9 / 180, 0), 0.5e9 / 180) &&
+                  near(vblank_target_slack(1e9 / 480, 0), 0.5e9 / 480),
+              "high-refresh vblank steering never targets outside half a refresh, even with low jitter");
+        check(near(vblank_target_slack(1e9 / 240, 2e6), 0.5e9 / 240),
+              "a jittery high-refresh display still caps the target at half a refresh");
+        check(next_vblank(100, 400, 100) == 200, "a future vblank reference cannot return the current boundary");
+        check(next_vblank(101, 400, 100) == 200 && next_vblank(99, 400, 100) == 100,
+              "a future reference preserves the refresh phase on either side of a boundary");
+        constexpr auto maximum = std::numeric_limits<uint64_t>::max();
+        check(next_vblank(maximum - 1, maximum - 51, 10) == maximum,
+              "a scheduled vblank cannot wrap the clock");
+    }
+
     FrameTimes t;
     check(t.summary().frames == 0 && t.summary().fps == 0, "empty");
+    t.add(std::nan(""));
+    t.add(0);
+    t.add(-1);
+    t.add(std::numeric_limits<double>::denorm_min());
+    t.add(std::numeric_limits<double>::infinity());
+    t.add(std::numeric_limits<double>::max());
+    check(t.size() == 0, "invalid frame times cannot poison the summary");
 
     // 990 frames at 16 ms and 10 at 50 ms: the 1% low is exactly the 50 ms frames.
     for (int i = 0; i < 990; ++i) t.add(16.0);
@@ -34,11 +75,29 @@ int main() {
     check(near(s.low01_fps, 20.0), "0.1% low");
     check(near(s.worst_ms, 50.0), "worst");
 
-    // The window rolls: after 1200 more even frames the slow ones are gone.
-    for (size_t i = 0; i < FrameTimes::kWindow; ++i) t.add(10.0);
+    // Histories at both ends of the refresh-rate range cover the same playing time.
+    t.clear();
+    for (int i = 0; i < 800; ++i) t.add(32.0);
+    check(t.summary().frames == 625 && near(t.summary().fps, 31.25), "a slow run expires old samples at twenty seconds");
+    t.clear();
+    t.add(150.0);
+    for (int i = 0; i < 4999; ++i) t.add(4.0);
+    check(t.summary().frames == 5000 && near(t.summary().worst_ms, 150.0),
+          "a fast run keeps every sample ending in the last twenty seconds");
+    t.add(4.0);
     s = t.summary();
-    check(s.frames == FrameTimes::kWindow, "window size");
-    check(near(s.fps, 100.0) && near(s.low01_fps, 100.0) && near(s.worst_ms, 10.0), "rolled out");
+    check(s.frames == 5000 && near(s.fps, 250.0) && near(s.low01_fps, 250.0) && near(s.worst_ms, 4.0),
+          "the stall expires at the same twenty-second boundary at high refresh");
+    check(t.recent(3) == std::vector<float>(3, 4.0f), "recent reads the duration-trimmed ring");
+
+    t.clear();
+    for (size_t i = 0; i < FrameTimes::kWindow + 4; ++i) t.add(0.5);
+    check(t.summary().frames == FrameTimes::kWindow && near(t.summary().fps, 2000.0),
+          "unlimited rendering still has a fixed sample cap");
+    t.add(0.25);
+    t.add(0.75);
+    check(t.recent(8) == std::vector<float>{0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.25f, 0.75f},
+          "a recent range crossing the ring's end joins both spans in chronological order");
 
     // One bad frame in a few: the 0.1% low takes at least one frame.
     t.clear();
@@ -50,6 +109,12 @@ int main() {
     const auto r = t.recent(3);
     check(r.size() == 3 && r[0] == 10.0f && r[2] == 40.0f, "recent, oldest first");
     check(t.recent(100).size() == 10, "recent clamps");
+    std::array<float, 3> graph;
+    const auto graph_samples = t.recent(graph);
+    check(graph_samples.data() == graph.data() && graph_samples.size() == 3 && graph[0] == 10.0f && graph[2] == 40.0f,
+          "the graph fills caller-owned storage, oldest first");
+    t.clear();
+    check(t.recent(graph).empty(), "an empty timing window leaves the graph empty");
 
     // The sound queue's steering: on target plays at 1x; over plays faster,
     // under slower; never beyond 0.5%.
@@ -62,6 +127,28 @@ int main() {
     // The sound queue itself (frames of left and right; 40 aimed for, 80 the cap).
     {
         using qilin::host::AudioQueue;
+        AudioQueue restart(40, 80);
+        std::vector<int16_t> block(140, 7), result(240, -1);
+        bool missed = false;
+        restart.push(block.data(), 45);
+        check(restart.pull(result.data(), 60, missed) == 0 && !missed && restart.size() == 45,
+              "audio restarts only once it can fill a normal device request");
+        restart.push(block.data(), 15);
+        check(restart.pull(result.data(), 60, missed) == 60 && !missed && result[119] == 7,
+              "the next complete request plays without underrunning");
+        restart.clear();
+        restart.push(block.data(), 45);
+        check(restart.pull(result.data(), 120, missed) == 45 && missed,
+              "a request larger than the cap still plays the available frames");
+
+        AudioQueue wrap(4, 8);
+        const int16_t distinct[] = {1,-1,2,-2,3,-3,4,-4,5,-5,6,-6,7,-7,8,-8,9,-9,10,-10,11,-11,12,-12};
+        wrap.push(distinct, 8);
+        wrap.pull(result.data(), 6, missed);
+        wrap.push(distinct + 16, 4);
+        check(wrap.pull(result.data(), 6, missed) == 6 &&
+              std::equal(result.begin(), result.begin() + 12, distinct + 12),
+              "wrapped audio keeps both channels and FIFO order");
         AudioQueue q(40, 80);
         std::vector<int16_t> in(400), out(400);
         for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<int16_t>(i);

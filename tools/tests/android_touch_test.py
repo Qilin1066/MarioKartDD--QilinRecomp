@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the actual Android overlay's pointer model on a desktop JVM."""
+"""Run Android launcher and touch models, troubleshooting and save export on a desktop JVM."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -15,3 +15,18 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/TouchLayout.java'),
                     str(root/'tools/tests/android/TouchLayoutTest.java')],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.TouchLayoutTest'],check=True)
+    # The troubleshooting log's plain-Java part (AppLog.java is its Android side).
+    subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/Troubleshooting.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/NativeBuildTools.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/LauncherPresentation.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/GameBackInput.java'),
+                    str(root/'tools/tests/android/LauncherPresentationTest.java'),
+                    str(root/'tools/tests/android/TroubleshootingTest.java')],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.TroubleshootingTest'],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.LauncherPresentationTest'],check=True)
+    # Export saves' zip (SaveExport.java).
+    subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/SaveExport.java'),
+                    str(root/'tools/tests/android/SaveExportTest.java')],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.SaveExportTest'],check=True)

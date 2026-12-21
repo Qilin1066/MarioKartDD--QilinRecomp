@@ -49,6 +49,8 @@ public:
     // one in use.
     void request_scale(unsigned scale);
     unsigned scale() const;
+    // The scale last asked for: scale() is lower where the GPU can't make an EFB that large.
+    unsigned requested_scale() const;
     // The picture is shown `times` as wide as the game drew it for (1 to 3; enhance::widening()):
     // from the next frame drawn the EFB has enough whole columns for each of the console's that
     // the stretch doesn't blur it (scale x times, rounded up; width_scale() says how many).
@@ -76,6 +78,7 @@ public:
     // Added to the LOD bias of each texture with mipmaps (the game's own, 1/32 steps), -2 to 2:
     // below 0 sharper in the distance. 0, the game's alone. Waits for the GPU when it changes.
     void set_lod_bias(float bias);
+    void set_texture_filtering(unsigned level, float bias);
     // True colour: an EFB with alpha (six bits a channel on the console, dithered) keeps all
     // eight bits, with no dither. Off, the console's own colour depth. From the next frame.
     void set_true_color(bool on);
@@ -99,12 +102,6 @@ public:
     // frame buffer at `address` was drawn last, to be shown before that one's (TRANSFER_SRC_OPTIMAL,
     // as xfb()'s). Given once: null after, and when none was made.
     const qilin::host::Image* take_made(uint32_t address);
-    // What FSR 3 has done: frames with a scene, draws whose motion was drawn, history restarts,
-    // frames made between.
-    struct Fsr3Counts {
-        uint64_t frames = 0, motion_draws = 0, resets = 0, made = 0;
-    };
-    Fsr3Counts fsr3_counts() const;
     // Write the pipeline cache and the keys met since the last save, now (the
     // program is about to end without its destructors).
     void save_now();

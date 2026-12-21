@@ -19,6 +19,7 @@ public:
     void destroy();
     // FSR's passes are compute shaders: not on a device whose queue has none.
     bool fsr_available() const { return compute_; }
+    bool fsr_upscales(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h) const;
 
     struct Result {
         VkImageView view;
@@ -56,10 +57,12 @@ private:
     VkPipeline fsr_pipelines_[2] = {};
     VkDescriptorSet fsr_sets_[2] = {};
     Image fsr_images_[2];
+    uint32_t fsr_push_[2][20]{};
+    uint32_t fsr_source_w_ = 0, fsr_source_h_ = 0;
+    float fsr_sharpness_ = -1.0f;
     // The next record().
     bool smaa_ = false, fsr_ = false;
     uint32_t w_ = 0, h_ = 0;
-    float sharpness_ = 0.8f;
 };
 
 }  // namespace qilin::host

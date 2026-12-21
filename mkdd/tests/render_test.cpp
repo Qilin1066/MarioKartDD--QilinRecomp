@@ -11,14 +11,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <clocale>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -34,6 +37,8 @@
 #undef far
 #endif
 
+#include "builds.hpp"
+#include "qilin/rt/options.hpp"
 #include "gpu.hpp"
 #include "gx.hpp"
 #include "hud.hpp"
@@ -44,8 +49,11 @@
 #include "texture.hpp"
 #include "video.hpp"
 #include "qilin/host/display.hpp"
+#include "qilin/host/cache_file.hpp"
 #include "qilin/host/image.hpp"
+#include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace rt = qilin::rt;
@@ -58,11 +66,12 @@ namespace gx = mkdd::gx;
 // only have to exist; the draw-done and token events it queues go nowhere.
 namespace mkdd {
 uint64_t g_time = 0;                 // (--pe moves the clock on)
-std::vector<uint32_t> g_raised;      // the interrupts raised, in order (--pe)
+std::vector<uint32_t> g_raised, g_cleared;  // the interrupt line changes, in order (--pe)
 std::function<void()> g_poll_pe;     // gpu.cpp's timer source (--pe)
 uint64_t time_base() { return g_time; }
 void wake_idle() {}
 void raise_interrupt(uint32_t n) { g_raised.push_back(n); }
+void clear_interrupt(uint32_t n) { g_cleared.push_back(n); }
 void add_timer_source(std::function<void()> poll, std::function<uint64_t()>, bool) { g_poll_pe = std::move(poll); }
 void on_wpar_write(void (*)()) {}
 std::vector<MmioRange> g_mapped;  // (--mtxtag writes the FIFO's registers through these)
@@ -471,13 +480,13 @@ void sanity(Target& t, Gx& g) {
 void presented_phases() {
     using mkdd::FrameRate;
     namespace interp = mkdd::interp;
-    const double tick = 1e9 * 1.001 / 60.0;
+    constexpr double ntsc = 60000.0 / 1001.0, tick = 1e9 / ntsc;
     const uint64_t came = 5'000'000'000ull;
     // The phases of the pictures seen during one tick on a display at `hz`, the first `first_ms` after the frame came.
     const auto shown = [&](FrameRate rate, double hz, double first_ms) {
         interp::set_frame_rate(rate, hz);
         std::vector<double> out;
-        for (double at = first_ms * 1e6; at < tick; at += 1e9 / hz) out.push_back(interp::phase(came, came + uint64_t(at)));
+        for (double at = first_ms * 1e6; at < tick; at += 1e9 / hz) out.push_back(interp::phase(came, came + uint64_t(at), ntsc));
         return out;
     };
     const auto is = [](const std::vector<double>& got, std::initializer_list<double> want) {
@@ -507,13 +516,13 @@ void presented_phases() {
         check(rising && free_run.back() < 1.0, "unlimited: every picture further on than the last");
     }
     interp::set_frame_rate(FrameRate::display, 120.0);
-    check(interp::phase(came, came + uint64_t(tick) + 3'000'000) == 1.0 && interp::phase(came, came + 10 * uint64_t(tick)) == 1.0,
+    check(interp::phase(came, came + uint64_t(tick) + 3'000'000, ntsc) == 1.0 && interp::phase(came, came + 10 * uint64_t(tick), ntsc) == 1.0,
           "a tick after it came, and for as long as nothing newer comes (a load, a stall), the frame itself");
-    check(interp::phase(came, came - 1'000'000) == least, "a picture timed before the frame came is the frame before");
+    check(interp::phase(came, came - 1'000'000, ntsc) == least, "a picture timed before the frame came is the frame before");
     interp::set_frame_rate(FrameRate::display, 0.0);
-    check(std::fabs(interp::phase(came, came + uint64_t(tick / 4)) - 0.25) < 1e-3, "a display whose rate isn't known: the share of the tick");
+    check(std::fabs(interp::phase(came, came + uint64_t(tick / 4), ntsc) - 0.25) < 1e-3, "a display whose rate isn't known: the share of the tick");
     interp::set_frame_rate(FrameRate::original, 120.0);
-    check(!interp::between_frames(), "original: no pictures between");
+    check(!interp::between_frames(ntsc), "original: no pictures between");
 }
 
 void scale_change(Target& t, Gx& g) {
@@ -1337,11 +1346,19 @@ void indexed_matrices(Target& t, Stream& st) {
     st.cp(0x30, 3u | (30u << 6));                                 // position matrix at row 3
     stream_quad(st, 0, 100, 100, 200, -0.5f, 0xFFFFFFFFu);
     st.cp(0x30, 30u << 6);
+    // The same index written to XF's register 0x1018 instead: the CP's 0x30 as well, the last
+    // written of either counting (as Dolphin's XF state has it).
+    st.xf(0x1018, {3u | (30u << 6)});
+    stream_quad(st, 0, 300, 100, 400, -0.5f, 0xFFFFFFFFu);
+    st.cp(0x30, 30u << 6);
     st.end_frame();
     st.send();
     const auto px = t.shown();
     check(lit(px, 200, 100, 300, 200) == 10000 && lit(px, 0, 100, 200, 200) == 0,
           "a position matrix loaded by index from an array moves the quad: " + std::to_string(lit(px, 200, 100, 300, 200)) + " lit of 10000");
+    check(lit(px, 200, 300, 300, 400) == 10000 && lit(px, 0, 300, 200, 400) == 0,
+          "a position matrix index written to XF's 0x1018 picks the matrix as the CP's 0x30 does: " +
+              std::to_string(lit(px, 200, 300, 300, 400)) + " lit of 10000");
 }
 
 // GXSetZCompLoc: with Z compared before texturing a pixel the alpha test drops
@@ -1368,16 +1385,18 @@ void z_before_alpha_test(Target& t, Stream& st) {
 }
 
 // A texture's LOD bias (a fifth of this game's course textures have one): drawn one texel a
-// pixel, a bias of +1 takes the second level (black here; the first is white).
+// pixel, a bias of +1 takes the second level (black here; the first is white), not the third
+// (grey): the game's bias counted once, though both the sampler and the shader could give it.
 void lod_bias(Target& t, Stream& st) {
     constexpr uint32_t kMip = 0x00960000u;
     std::memset(guest(kMip), 0xFF, 256), std::memset(guest(kMip + 256), 0x00, 64);  // I8 16x16, then 8x8
+    std::memset(guest(kMip + 320), 0x80, 32);                                        // and 4x4 (one 8x4 tile)
     int got[2] = {};
     for (int biased = 0; biased < 2; ++biased) {
         stream_begin(st);
         st.texture(kMip, 16, 16, 1);
         st.bp(0x80, 1u | (1u << 2) | (1u << 5) | (biased ? 32u << 9 : 0u));  // repeat; the nearest level, nearest texel
-        st.bp(0x84, 16u << 8);                                            // levels 0 to 1
+        st.bp(0x84, 32u << 8);                                            // levels 0 to 2
         st.bp(0xC0, 8u | (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19));
         stream_quad(st, 0, 0, 320, 320, -0.5f, 0xFFFFFFFFu, true, 20.0f, 20.0f);
         st.end_frame();
@@ -1387,7 +1406,7 @@ void lod_bias(Target& t, Stream& st) {
         // level of detail there; one texel a pixel is just where a slip picks the next level.)
         got[biased] = at(t.shown(), 80, 240)[0];
     }
-    check(got[0] == 255 && got[1] == 0, "a LOD bias of +1 samples the next mip level: " + std::to_string(got[0]) + " without, " +
+    check(got[0] == 255 && got[1] == 0, "a LOD bias of +1 samples the next mip level (once): " + std::to_string(got[0]) + " without, " +
                                             std::to_string(got[1]) + " with");
 }
 
@@ -1551,9 +1570,9 @@ void replay_changes(Target& t, Stream& st, bool anisotropy) {
     if (anisotropy) {
         frame(1.0f, true), frame(1.2f, true);
         check(!t.between(0.5f).empty(), "replay is ready before changing filtering");
-        t.renderer.set_anisotropy(2);
+        t.renderer.set_texture_filtering(2, 0.25f);
         check(!t.renderer.held() && t.between(0.5f).empty(), "changing filtering discards descriptors using destroyed samplers");
-        t.renderer.set_anisotropy(1);
+        t.renderer.set_texture_filtering(1, 0.0f);
     }
 }
 
@@ -2175,17 +2194,26 @@ int pack_test() {
     check(gx::parse_pack_name(name_a, parsed) && parsed == a && gx::parse_pack_name(upper, parsed) && parsed == a &&
               gx::parse_pack_name(fixed, parsed) && parsed == i8,
           "packs: names read back (any case)");
+    const std::string previous_locale = std::setlocale(LC_CTYPE, nullptr);
+    if (std::setlocale(LC_CTYPE, "Turkish_Turkey.1254") || std::setlocale(LC_CTYPE, "tr_TR.ISO8859-9") ||
+        std::setlocale(LC_CTYPE, "tr_TR.UTF-8")) {
+        check(gx::parse_pack_name(fixed, parsed) && parsed == i8, "packs: ASCII filename case is independent of the Turkish host locale");
+        std::setlocale(LC_CTYPE, previous_locale.c_str());
+    }
     check(!gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16.jpg", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d3_I8_32x16.png", parsed) &&
               !gx::parse_pack_name("c4b1ffd06c9b3d39_I9_32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32y16.png", parsed) &&
               !gx::parse_pack_name("c4b1ffd06c9b3d39_C8_32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16_0000000000000000.png", parsed) &&
-              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16x.png", parsed) && !gx::parse_pack_name("notes.txt", parsed),
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_4294967297x16.png", parsed) &&
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x4294967297.png", parsed) &&
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_+32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16x.png", parsed) && !gx::parse_pack_name("notes.txt", parsed),
           "packs: other names aren't a texture's");
 
     // PNG files.
-    const fs::path root = fs::current_path() / "pack_test";
+    const fs::path root = fs::temp_directory_path() / ("mkdd-pack-test-" + std::to_string(std::random_device{}()));
     std::error_code ec;
-    fs::remove_all(root, ec);
+    if (!fs::create_directory(root, ec)) return 1;
     fs::create_directories(root / "load" / "folder", ec);
+    fs::create_directory(root / "moved", ec);
     std::vector<uint8_t> px(3 * 2 * 4);
     for (size_t i = 0; i < px.size(); ++i) px[i] = uint8_t(i * 37 + 1);
     std::string error;
@@ -2235,8 +2263,11 @@ int pack_test() {
         frame.clear();
         gx::textures_end_frame(frame);
     };
-    gx::set_texture_packs({}, root / "dump");
+    const auto prior_cwd = fs::current_path();
+    fs::current_path(root);
+    gx::set_texture_packs({}, "dump");
     end_frame();
+    fs::current_path(root / "moved");
     map_i8();
     const int32_t id_i8 = gx::texture_for(bp, 0, frame, w, h);
     const gx::Texture* t = texture(id_i8);
@@ -2248,6 +2279,7 @@ int pack_test() {
     const int32_t id_b = gx::texture_for(bp, 0, frame, w, h);
     check(id_a != id_b, "packs: the C4 texture under two palettes is two textures");
     end_frame();
+    fs::current_path(prior_cwd);
     map_i8();
     gx::texture_for(bp, 0, frame, w, h);  // (not decoded again: not dumped again)
     end_frame();
@@ -2448,43 +2480,291 @@ int pe_interrupts() {
         v.insert(v.end(), {0x61, uint8_t(r), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)});
     };
     std::vector<uint8_t> cmds;
+    const auto submit = [&] {
+        mkdd::decode_commands(cmds.data(), cmds.size());
+        mkdd::g_time += 1'000'000;  // past the GPU's latency
+        mkdd::g_poll_pe();
+        cmds.clear();
+    };
     bp(cmds, 0x48, 0x1111), bp(cmds, 0x48, 0x2222), bp(cmds, 0x45, 2), bp(cmds, 0x45, 2);
-    mkdd::decode_commands(cmds.data(), cmds.size());
-    mkdd::g_time += 1'000'000;  // (past the GPU's latency)
-    mkdd::g_poll_pe();
+    submit();
     check(mkdd::g_raised == std::vector<uint32_t>{18, 19}, "pe: two tokens and two draw-dones in one poll raise one token and one finish interrupt");
     check(read(kPeToken) == 0x2222 && (read(kPeCtrl) & 0xC) == 0xC, "pe: the token register holds the later token; both are pending");
     reg(kPeCtrl, 0x3 | 4);  // the token handler's acknowledgement
-    cmds.clear(), bp(cmds, 0x48, 0x3333), bp(cmds, 0x45, 2);
-    mkdd::decode_commands(cmds.data(), cmds.size());
-    mkdd::g_time += 1'000'000;
-    mkdd::g_poll_pe();
+    bp(cmds, 0x48, 0x3333), bp(cmds, 0x45, 2);
+    submit();
     check(mkdd::g_raised == std::vector<uint32_t>{18, 19, 18} && read(kPeToken) == 0x3333,
           "pe: after its acknowledgement a token raises again; the unacknowledged finish none");
+
+    reg(kPeCtrl, 0xF);
+    bp(cmds, 0x47, 0x1234), bp(cmds, 0xFE, 0), bp(cmds, 0x47, 0xDEAD);
+    submit();
+    check(read(kPeToken) == 0x1234, "pe: an explicit zero mask preserves the entire BP token value");
+    bp(cmds, 0x47, 0xABCD);
+    submit();
+    check(read(kPeToken) == 0xABCD, "pe: a zero BP mask is consumed by the next command");
+    bp(cmds, 0xFE, 0xFF), bp(cmds, 0x47, 0x55);
+    submit();
+    check(read(kPeToken) == 0xAB55, "pe: a token command uses the merged BP value");
+
+    mkdd::g_raised.clear();
+    bp(cmds, 0x45, 7);
+    submit();
+    check(mkdd::g_raised.empty() && (read(kPeCtrl) & 8) == 0, "pe: only draw-done code 2 posts a finish event");
+
+    reg(kPeCtrl, 0xC);  // acknowledge both and leave both sources disabled
+    mkdd::g_raised.clear();
+    bp(cmds, 0x48, 0x8765), bp(cmds, 0x45, 2);
+    submit();
+    check(mkdd::g_raised.empty() && (read(kPeCtrl) & 0xC) == 0xC, "pe: disabled sources still latch pending events");
+    reg(kPeCtrl, 3);
+    check(mkdd::g_raised == std::vector<uint32_t>{18, 19}, "pe: enabling pending sources raises both latched interrupts");
+    reg(kPeCtrl, 3);
+    check(mkdd::g_raised == std::vector<uint32_t>{18, 19}, "pe: enabling an already asserted interrupt does not post it twice");
+
+    mkdd::g_cleared.clear();
+    reg(kPeCtrl, 2);
+    check(mkdd::g_cleared == std::vector<uint32_t>{18} && (read(kPeCtrl) & 0xC) == 0xC,
+          "pe: disabling the token lowers its line but retains both pending status bits");
+    reg(kPeCtrl, 3);
+    check(mkdd::g_raised == std::vector<uint32_t>{18, 19, 18}, "pe: re-enabling a pending token raises its line again");
+    reg(kPeCtrl, 3 | 8);
+    check(mkdd::g_cleared == std::vector<uint32_t>{18, 19} && (read(kPeCtrl) & 0xC) == 4,
+          "pe: acknowledging finish lowers only the finish line");
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
+int vertex_array_test() {
+    gx::set_rendering(true);
+    constexpr uint32_t positions = 0x00740000, matrices = 0x00742000;
+    rt::poke32(0x80000000u + positions + 12, f2u(7));
+    rt::poke32(0x80000000u + positions + 0x10C, f2u(77));
+    rt::poke32(0x80000000u + matrices + 4, f2u(2));
+    rt::poke32(0x80000000u + matrices + 0x104, f2u(99));
+    Stream stream;
+    stream.setup();
+    stream.cp(0x50, 2u << 9), stream.cp(0x70, 1u | (4u << 1));  // indexed positions: xyz f32
+    stream.cp(0xA0, positions), stream.cp(0xB0, 0x10C);
+    stream.cp(0xAC, matrices), stream.cp(0xBC, 0x104);
+    stream.u8(0x20), stream.u32(1u << 16);  // index 1 in XF array A, one word at position-matrix address 0
+    stream.u8(0xB8), stream.u16(1), stream.u8(1);  // one point at position index 1
+    stream.end_frame();
+    stream.send();
+    auto frame = gx::next_frame(0);
+    if (!frame || frame->draws.empty()) {
+        check(false, "the indexed point produces a draw");
+        return 1;
+    }
+    const auto& draw = frame->draws[0];
+    const float x = draw.pipeline.small_vertices == gx::kLayoutTiny ? frame->tiny[draw.first_index].pos[0]
+                  : draw.pipeline.small_vertices == gx::kLayoutSmall ? frame->small[draw.first_index].pos[0]
+                                                                   : frame->vertices[draw.first_index].pos[0];
+    check(x == 7, "indexed vertices use only the low byte of the CP array stride");
+    check(frame->states[draw.state].posmtx[0][0] == 2, "indexed XF loads use only the low byte of the CP array stride");
+    gx::recycle_frame(std::move(frame));
+
+    constexpr uint32_t normals = gx::kMem1Size - 30;  // index 3's normal is the final three bytes of MEM1
+    rt::poke8(0x80000000u + normals + 27, 64);         // N[3].x
+    rt::poke8(0x80000000u + normals + 13, 32);         // T[1].y
+    rt::poke8(0x80000000u + normals + 26, 192);        // B[2].z
+    stream.cp(0x70, 1u | (4u << 1) | (1u << 9) | (1u << 10) | (1u << 31));
+    stream.cp(0xA1, normals), stream.cp(0xB1, 9);
+    for (unsigned how : {2u, 3u}) {
+        stream.cp(0x50, (1u << 9) | (how << 11));
+        stream.u8(0xB8), stream.u16(1);
+        stream.u32(f2u(0)), stream.u32(f2u(0)), stream.u32(f2u(0));
+        for (unsigned index : {3u, 1u, 2u}) {
+            if (how == 2) stream.u8(uint8_t(index));
+            else stream.u16(index);
+        }
+    }
+    stream.end_frame();
+    stream.send();
+    frame = gx::next_frame(0);
+    const auto correct_vectors = [](const gx::Vertex& v) {
+        return v.normal[0] == 1 && v.tangent[1] == 0.5f && v.binormal[2] == -1;
+    };
+    check(frame && frame->vertices.size() == 2 && std::ranges::all_of(frame->vertices, correct_vectors),
+          "8- and 16-bit NBT indices read individual vectors at the MEM1 boundary");
+    gx::set_rendering(false);
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
+int shader_journal_test(host::Gpu& gpu) {
+    namespace fs = std::filesystem;
+    const auto directory = fs::temp_directory_path() /
+        ("qilin-mkdd-journal-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(directory)) return 1;
+#ifdef _WIN32
+    if (_wputenv_s(L"MKDD_SAVE_DIR", directory.c_str()) != 0) return 1;
+#else
+    if (setenv("MKDD_SAVE_DIR", directory.c_str(), 1) != 0) return 1;
+#endif
+    if (host::user_folder() != directory) return 1;
+    std::string prefix("POPKEYS1");
+    const uint32_t key_size = sizeof(gx::PipelineKey), words = gx::kShapeWords;
+    prefix.append(reinterpret_cast<const char*>(&key_size), sizeof key_size);
+    prefix.append(reinterpret_cast<const char*>(&words), sizeof words);
+    gx::PipelineKey key{};
+    prefix.push_back(0);
+    prefix.append(reinterpret_cast<const char*>(&key), sizeof key);
+    const auto path = directory / "pipelines.keys";
+    check(host::cache_file::write(path, prefix + "\1"), "write a shader journal with a partial final record");
+    {
+        mkdd::Renderer renderer(gpu, 1, 1);
+        std::string repaired;
+        check(rt::read_file(path, repaired) && repaired == prefix, "warmup repairs the journal and preserves all valid records");
+    }
+    std::error_code ec;
+    fs::remove(path, ec);
+    check(fs::create_directory(path, ec), "place a directory where the shader journal normally lives");
+    {
+        mkdd::Renderer renderer(gpu, 1, 1);
+        check(fs::is_directory(path), "warmup leaves a non-file shader journal path alone");
+    }
+    fs::remove(path, ec);
+    fs::remove(directory / "pipelines.bin", ec);
+    fs::remove(directory, ec);
+    return g_failures ? 1 : 0;
+}
+
+// mkdd_render_test --cpu-copy-test: how long the game's read of a copy for the CPU waits
+// (texture.hpp's await_cpu_copy), without a GPU: a stand-in renderer hands the copy over late.
+// A renderer slower than a quarter of a second (a busy or slow machine) is still waited for, as
+// is one that keeps taking frames before the copy's; one that stands still is given up on.
+namespace cpu_copy {
+std::atomic<uint64_t> g_reached{0};
+struct BlockingWait {
+    std::promise<void> entered, release;
+    static bool run(void* opaque, uint64_t, uint64_t) {
+        auto& self = *static_cast<BlockingWait*>(opaque);
+        self.entered.set_value();
+        self.release.get_future().wait();
+        return true;
+    }
+};
+bool wait(void*, uint64_t ticket, uint64_t timeout_ns) {
+    const uint64_t until = gx::now_ns() + timeout_ns;
+    while (g_reached.load() < ticket)
+        if (gx::now_ns() >= until) return false;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return true;
+}
+}  // namespace cpu_copy
+int cpu_copy_test() {
+    constexpr uint32_t kTile = 0x00994000u;
+    gx::Frame frame;
+    gx::Copy& c = frame.copies.emplace_back();
+    c = {};
+    c.dest = kTile, c.to_memory = true, c.dest_width = c.dest_height = 1;
+    uint8_t pixel[64] = {0x11, 0x22, 0x33, 0x44};
+    gx::set_ticket_wait(cpu_copy::wait, nullptr);
+    // The renderer: `frames` frames taken `every` ms apart, then the copy handed over and drawn.
+    const auto run = [&](uint64_t ticket, int frames, int every) {
+        return std::thread([=, &pixel] {
+            for (int i = 0; i < frames; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(every));
+                gx::cpu_copies_progress();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(every));
+            gx::cpu_copy_submitted(kTile, ticket, pixel, 1, 1);
+            cpu_copy::g_reached.store(ticket);
+        });
+    };
+    const auto read = [&](const char* what, bool want, double at_least_ms, double at_most_ms) {
+        const uint64_t t0 = gx::now_ns();
+        const bool ok = gx::await_cpu_copy(kTile);
+        const double ms = double(gx::now_ns() - t0) / 1e6;
+        char got[64];
+        std::snprintf(got, sizeof got, " (%s after %.0f ms)", ok ? "read" : "given up", ms);
+        check(ok == want && ms >= at_least_ms && ms <= at_most_ms, what + std::string(got));
+    };
+    std::memset(guest(kTile), 0, 64);
+    gx::cpu_copies_queued(frame);
+    std::thread late = run(1, 0, 400);
+    read("a copy drawn 400 ms late is waited for", true, 300, 2000);
+    late.join();
+    check(guest(kTile)[0] == 0x44 && guest(kTile)[1] == 0x11, "... and is in memory");
+    gx::cpu_copies_queued(frame);
+    std::thread busy = run(2, 5, 300);
+    read("a renderer taking frames for 1.8 s before the copy's is waited for", true, 1500, 4000);
+    busy.join();
+    gx::cpu_copies_queued(frame);
+    read("a renderer that stands still is given up on after a second", false, 900, 2500);
+    gx::set_ticket_wait(nullptr, nullptr);  // (and what it never drew forgotten)
+    read("... and with no renderer, a read doesn't wait", true, 0, 50);
+
+    cpu_copy::BlockingWait wait;
+    auto entered = wait.entered.get_future();
+    gx::set_ticket_wait(cpu_copy::BlockingWait::run, &wait);
+    gx::cpu_copies_queued(frame);
+    gx::cpu_copy_submitted(kTile, 3, pixel, 1, 1);
+    bool read_completed = true;
+    std::thread reader([&] { read_completed = gx::await_cpu_copy(kTile); });
+    if (entered.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+        check(false, "the readback wait callback entered");
+        wait.release.set_value();
+        gx::set_ticket_wait(nullptr, nullptr);
+        reader.join();
+        return 1;
+    }
+    std::promise<void> detach_started, detached;
+    auto detach_done = detached.get_future();
+    std::thread teardown([&] {
+        detach_started.set_value();
+        gx::set_ticket_wait(nullptr, nullptr);
+        detached.set_value();
+    });
+    detach_started.get_future().wait();
+    check(detach_done.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
+          "renderer teardown waits for an in-flight callback to release its context");
+    wait.release.set_value();
+    reader.join();
+    teardown.join();
+    check(!read_completed, "a read canceled by renderer teardown reports failure");
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }
 
 int main(int argc, char** argv) {
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     if (argc >= 2 && std::strcmp(argv[1], "--pe") == 0) {  // (no GPU needed)
         rt::init({kNoFunctions, {}});
         return pe_interrupts();
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--vertex-array-test") == 0) {
+        rt::init({kNoFunctions, {}});
+        return vertex_array_test();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--cpu-copy-test") == 0) {  // (no GPU needed)
+        rt::init({kNoFunctions, {}});
+        return cpu_copy_test();
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--pack-test") == 0) {  // (no GPU needed)
         rt::init({kNoFunctions, {}});  // guest memory, for textures
         return pack_test();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) {
+        rt::init({kNoFunctions, {}});
+        return mtxtag_bytes();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--bench-dff") == 0) {
+        const auto times = argc == 4 ? rt::parse_integer<unsigned>(argv[3]) : std::optional<unsigned>(200);
+        if (argc < 3 || argc > 4 || !times || !*times || *times > UINT32_MAX - 5) {
+            std::fputs("usage: mkdd_render_test --bench-dff <file.dff> [positive count]\n", stderr);
+            return 2;
+        }
+        rt::init({kNoFunctions, {}});
+        return bench_dff(argv[2], *times);
     }
     if (!vulkan_13_device()) {
         std::puts("render_test: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
     }
     rt::init({kNoFunctions, {}});  // guest memory, for textures
-    if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) return mtxtag_bytes();
     if (argc >= 2 && std::strcmp(argv[1], "--pipe") == 0) return pipe_bytes(argc >= 3 && std::strcmp(argv[2], "bench") == 0);
-    if (argc >= 3 && std::strcmp(argv[1], "--bench-dff") == 0) {
-        gx::set_rendering(true);
-        return bench_dff(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
-    }
     if (argc >= 3 && std::strcmp(argv[1], "--bench-pipe") == 0) {  // gpu.hpp's bench_handover, the GPU thread running
         mkdd::init_gpu();
         const int code = mkdd::bench_handover(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
@@ -2497,8 +2777,42 @@ int main(int argc, char** argv) {
     std::printf("device: %s (logic ops %s, wide lines %s, large points %s)\n", gpu.name.c_str(), gpu.logic_op ? "yes" : "no",
                 gpu.wide_lines ? "yes" : "no", gpu.large_points ? "yes" : "no");
     gx::set_rendering(true);
+    if (argc >= 2 && std::strcmp(argv[1], "--shader-journal-test") == 0) {
+        const int result = shader_journal_test(gpu);
+        gpu.destroy();
+        return result;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--scaled-copy-test") == 0) {  // (a renderer at 2x of its own, in its own run)
         scaled_copy_filter(gpu);
+        gpu.destroy();
+        return g_failures ? 1 : 0;
+    }
+    const bool msaa_switch = argc >= 2 && std::strcmp(argv[1], "--msaa-switch-test") == 0;
+    const bool texture_upload = argc >= 2 && std::strcmp(argv[1], "--texture-upload-test") == 0;
+    if (msaa_switch || texture_upload) {
+        {
+            Target target(gpu);
+            Gx commands;
+            commands.setup();
+            if (msaa_switch) multisampling(target, commands);
+            else many_textures(target, commands);
+        }
+        gpu.destroy();
+        return g_failures ? 1 : 0;
+    }
+    const bool filtering = argc >= 2 && std::strcmp(argv[1], "--texture-filter-test") == 0;
+    const bool copy_readback = argc >= 2 && std::strcmp(argv[1], "--copy-readback-test") == 0;
+    if (filtering || copy_readback) {
+        {
+            Target target(gpu);
+            Stream commands;
+            if (filtering) replay_changes(target, commands, gpu.max_anisotropy >= 2.0f);
+            else {
+                depth_copies(target, commands);
+                empty_cpu_copy(target, commands);
+                cpu_frame_buffer(target, commands);
+            }
+        }
         gpu.destroy();
         return g_failures ? 1 : 0;
     }
@@ -2588,6 +2902,15 @@ int main(int argc, char** argv) {
         constant_alpha(t, st, "a second pass by stencil", 0x00C00000u);
         stream_begin(st), st.end_frame(), st.send();
         t.shown();
+    }
+    {
+        // As on a GPU whose images are 4096 pixels each way at most (a Pi 4's): 8x (528 x 8 = 4224
+        // lines) can't be made, so the renderer takes the largest that fits (7x is 4480 across).
+        host::Gpu small = gpu;
+        small.properties.limits.maxImageDimension2D = small.properties.limits.maxFramebufferWidth =
+            small.properties.limits.maxFramebufferHeight = 4096;
+        mkdd::Renderer renderer(small, 8, 1);
+        check(renderer.scale() == 6 && renderer.requested_scale() == 8, "an 8x EFB past the GPU's 4096 pixels is made at 6x");
     }
     gpu.destroy();
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

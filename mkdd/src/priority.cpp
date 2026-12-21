@@ -39,14 +39,24 @@ F from_dll(const wchar_t* dll, const char* name) {
 
 bool set_this_thread_priority(Priority p) {
 #if defined(_WIN32)
+    // A task belongs to the calling thread. Keep its handle for a later demotion
+    // and avoid registering the same thread again on a repeated high request.
+    thread_local HANDLE task = nullptr;
     if (p == Priority::high) {
-        using Av = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
-        static const Av av = from_dll<Av>(L"avrt.dll", "AvSetMmThreadCharacteristicsW");
-        DWORD task = 0;
-        if (av) av(L"Games", &task);  // without the scheduler service: no change
+        if (!task) {
+            using Join = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+            static const Join join = from_dll<Join>(L"avrt.dll", "AvSetMmThreadCharacteristicsW");
+            DWORD index = 0;
+            if (join) task = join(L"Games", &index);
+        }
+    } else if (task) {
+        using Revert = BOOL(WINAPI*)(HANDLE);
+        static const Revert revert = from_dll<Revert>(L"avrt.dll", "AvRevertMmThreadCharacteristics");
+        if (revert && revert(task)) task = nullptr;
     }
-    return SetThreadPriority(GetCurrentThread(),
-                             p == Priority::high ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_BELOW_NORMAL) != 0;
+    const bool changed = SetThreadPriority(GetCurrentThread(),
+                                           p == Priority::high ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_BELOW_NORMAL) != 0;
+    return changed && (p == Priority::high || task == nullptr);
 #elif defined(__APPLE__)
     return pthread_set_qos_class_self_np(p == Priority::high ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_UTILITY, 0) == 0;
 #else

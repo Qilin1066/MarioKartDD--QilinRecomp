@@ -3,7 +3,7 @@
 functions with no replacement, and into dropped code.
 
 A function in a "replace" range of the library plan runs only if mkdd/src
-provides it (a {0x8xxxxxxx, "name", fn} entry); otherwise the call stops the
+provides it (a replacement-table entry, by its place in builds.cpp); otherwise the call stops the
 game with an error naming it. This lists every such function that lifted code
 calls directly, with its callers, so they can be written before the game gets
 there. Calls through function pointers aren't in the call graph; with --dol,
@@ -24,22 +24,19 @@ Exit status 1 if any are missing.
 """
 import argparse
 import json
+import os
 import pathlib
-import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gcdol  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
-NAMES = {}
-
-
-def name(a):
-    return f"{a:08X} {NAMES[a]}" if a in NAMES else f"{a:08X}"
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cfg", help="qilin cfg --json output")
     ap.add_argument("--plan", default=str(ROOT / "data/GM4E01/plan.tsv"))
+    ap.add_argument("--build", choices=("GM4E01", "GM4P01"), help="native table build when the plan is outside its normal directory")
     ap.add_argument("--sources", default=str(ROOT / "mkdd/src"))
     ap.add_argument("--dol", help="main.dol: also check function pointers (addresses built by lifted code, data words)")
     ap.add_argument("--internal", action="append",
@@ -49,94 +46,60 @@ def main() -> int:
     ap.add_argument("--symbols", help="symbols.txt: print names with the addresses")
     args = ap.parse_args()
 
-    global NAMES
-    if args.symbols:
-        for line in open(args.symbols, encoding="utf-8"):
-            if not line.startswith("#") and line.strip():
-                p = line.split()
-                NAMES[int(p[0], 16)] = p[2]
+    names = {address: symbol for address, _, symbol, _, _, _ in gcdol.read_symbols(args.symbols)} if args.symbols else {}
 
-    plan = []
-    for line in open(args.plan):
-        if line.startswith("#") or not line.strip():
-            continue
-        start, end, kind, library = line.rstrip("\n").split("\t")
-        plan.append((int(start, 16), int(end, 16), kind, library))
+    def name(a):
+        return f"{a:08X} {names[a]}" if a in names else f"{a:08X}"
 
-    def decide(address):
-        best = None
-        for start, end, kind, library in plan:
-            if start <= address < end and (best is None or end - start < best[1] - best[0]):
-                best = (start, end, kind, library)
-        return (best[2], best[3]) if best else ("lift", "")
-
-    provided = set()
-    for source in pathlib.Path(args.sources).glob("*.cpp"):
-        provided.update(int(m, 16) for m in re.findall(r"\{0x(8[0-9A-Fa-f]{7})u?,\s*\"", source.read_text()))
-
+    plan = gcdol.Plan(args.plan)
+    provided = {a for a, _, _, _ in gcdol.native_tables([args.sources], plan=args.plan, build=args.build)}
+    with open(args.cfg, encoding="utf-8-sig") as cfg:
+        functions = gcdol.cfg_functions(json.load(cfg))
     missing = {}
-    for f in json.load(open(args.cfg))["functions"]:
-        caller = int(f["start"], 16)
-        if decide(caller)[0] != "lift":
+    for start, _, calls in functions:
+        if plan.decide(start)[0] not in gcdol.LIFTED_KINDS:
             continue
-        for callee in (int(c, 16) for c in f.get("calls", [])):
-            kind, library = decide(callee)
-            if (kind in ("replace", "wrap") and callee not in provided) or kind == "drop":
-                missing.setdefault(callee, (f"{kind}: {library}", set()))[1].add(caller)
+        for callee in calls:
+            kind, library = plan.decide(callee)
+            if (kind in gcdol.NATIVE_KINDS and callee not in provided) or kind == "drop":
+                missing.setdefault(callee, (f"{kind}: {library}", set()))[1].add(start)
 
     print(f"{len(provided)} replacements provided; {len(missing)} functions called by lifted code are dropped or have none")
     for callee, (library, callers) in sorted(missing.items()):
         print(f"  {name(callee)}  {library}: called from {', '.join(name(c) for c in sorted(callers))}")
-    pointed = check_pointers(args, decide, provided) if args.dol else {}
+    pointed = check_pointers(gcdol.Dol(args.dol), functions, plan, provided, args.internal, name) if args.dol else {}
     return 1 if missing or pointed else 0
 
 
-def check_pointers(args, decide, provided):
-    import bisect
-    import struct
-    dol = open(args.dol, "rb").read()
-    sections = []
-    for i in range(18):
-        offset, address, size = (struct.unpack_from(">I", dol, base + 4 * i)[0] for base in (0, 0x48, 0x90))
-        if size:
-            sections.append((address, size, offset, i < 7))
-    functions = sorted((int(f["start"], 16), int(f["end"], 16)) for f in json.load(open(args.cfg))["functions"])
-    starts = [s for s, _ in functions]
-    start_set = set(starts)
-
-    def owner(a):
-        i = bisect.bisect_right(starts, a) - 1
-        return functions[i][0] if i >= 0 and functions[i][0] <= a < functions[i][1] else None
-
-    def unanswered(v):
-        kind, library = decide(v)
-        return v in start_set and ((kind in ("replace", "wrap") and v not in provided) or kind == "drop")
+def check_pointers(dol, functions, plan, provided, internal, name):
+    unanswered = {}
+    for address, _, _ in functions:
+        kind, library = plan.decide(address)
+        if (kind in gcdol.NATIVE_KINDS and address not in provided) or kind == "drop":
+            unanswered[address] = kind, library
 
     found = {}
-    for address, size, offset, text in sections:
-        high = {}
-        for o in range(0, size - 3, 4):
-            a, w = address + o, struct.unpack_from(">I", dol, offset + o)[0]
-            if not text:
-                if unanswered(w) and not any(decide(w)[1].startswith(lib) for lib in args.internal) and "debugger stub" not in decide(w)[1]:
-                    found.setdefault(w, []).append(f"data {a:08X}")
-                continue
-            op = w >> 26
-            if op == 15 and (w >> 16) & 31 == 0:
-                high[(w >> 21) & 31] = ((w & 0xFFFF) << 16, a)
-            elif op in (14, 24):
-                ra = (w >> 16) & 31 if op == 14 else (w >> 21) & 31
-                imm = (w & 0xFFFF) - (0x10000 if op == 14 and w & 0x8000 else 0)
-                if ra in high and a - high[ra][1] <= 64:
-                    v = (high[ra][0] + imm) & 0xFFFFFFFF
-                    by = owner(a)
-                    if unanswered(v) and by is not None and decide(by)[0] == "lift":
-                        found.setdefault(v, []).append(f"code {a:08X}")
+    for address, word in dol.data_words():
+        if word in unanswered:
+            _, library = unanswered[word]
+            if not library.startswith(tuple(internal)) and "debugger stub" not in library:
+                found.setdefault(word, []).append(f"data {address:08X}")
+
+    for start, end, _ in functions:
+        if plan.decide(start)[0] not in gcdol.LIFTED_KINDS:
+            continue
+        for address, value in gcdol.built_addresses(dol, start, end):
+            if value in unanswered:
+                found.setdefault(value, []).append(f"code {address:08X}")
     print(f"{len(found)} functions lifted code or data points at are dropped or have no replacement")
     for v, where in sorted(found.items()):
-        print(f"  {name(v)}  {decide(v)[0]}: {decide(v)[1]}: {' '.join(where[:6])}")
+        kind, library = unanswered[v]
+        print(f"  {name(v)}  {kind}: {library}: {' '.join(where[:6])}")
     return found
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f"check_replacements: {error}")

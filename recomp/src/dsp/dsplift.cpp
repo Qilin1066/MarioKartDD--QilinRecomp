@@ -19,6 +19,7 @@
 // The instruction encodings are the publicly documented ones (the "GameCube
 // DSP User's Manual" kept with Dolphin); the table is this file's own.
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,8 +31,10 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
+#include "builds.hpp"
 #include "command_line.hpp"
 #include "dol.hpp"
 
@@ -855,7 +858,8 @@ struct Lifter {
 struct Known {
     uint32_t hash;
     const char* name;
-    uint32_t dol_address, bytes;
+    const char* place;  // its place in a build's description (builds.hpp)
+    uint32_t dol_address, bytes;  // dol_address: GM4E01's, for a main.dol no build describes
     std::vector<uint16_t> roots;  // targets of computed jumps
 };
 uint32_t ector_hash(const std::vector<uint8_t>& data) {
@@ -873,7 +877,7 @@ std::vector<Known> known() {
     // JR at 0x0042; 0x0073 is the same for command 3), the oscillators' at 0x0891 (CALLR at 0x088C),
     // the four answers to "frame done" whose addresses are data at 0x05FF (0x0617, 0x0618, 0x0658,
     // 0x065B), and the two places the last of those returns to (0x002D, 0x06C5).
-    Known jdsp{0x2FCDF1EC, "jaudio", 0x80343680, 0x1D20, {0x0067, 0x002D, 0x06C5, 0x0617, 0x0618, 0x0658, 0x065B, 0x0073}};
+    Known jdsp{0x2FCDF1EC, "jaudio", "jdsp", 0x80343680, 0x1D20, {0x0067, 0x002D, 0x06C5, 0x0617, 0x0618, 0x0658, 0x065B, 0x0073}};
     for (uint16_t a = 0x0075; a <= 0x0093; a += 2) jdsp.roots.push_back(a);
     for (uint16_t a = 0x0891; a <= 0x08AF; a += 2) jdsp.roots.push_back(a);
     k.push_back(std::move(jdsp));
@@ -899,23 +903,39 @@ std::string lift_one(const std::vector<uint16_t>& words, const std::vector<uint1
     return text;
 }
 
+uint16_t parse_word(std::string_view word, std::string_view where) {
+    const auto first = word.find_first_not_of(" \t\r\n");
+    const auto last = word.find_last_not_of(" \t\r\n");
+    if (first == std::string_view::npos) fail(std::string(where) + ": empty hexadecimal word");
+    auto digits = word.substr(first, last - first + 1);
+    if (digits.starts_with("0x") || digits.starts_with("0X")) digits.remove_prefix(2);
+    uint16_t value = 0;
+    const auto end = digits.data() + digits.size();
+    const auto [next, error] = std::from_chars(digits.data(), end, value, 16);
+    if (error != std::errc{} || next != end)
+        fail(std::string(where) + ": '" + std::string(word) + "' is not a 16-bit hexadecimal word");
+    return value;
+}
+
 std::vector<uint16_t> parse_words(const std::string& path) {
-    std::ifstream in(qilin::native_path(path));
+    std::ifstream in(qilin::native_path(path), std::ios::binary);
     if (!in) fail("can't read " + path);
     std::vector<uint16_t> words;
     std::string line;
     while (std::getline(in, line)) {
+        if (line.find('\0') != std::string::npos) fail(path + ": image contains a NUL byte");
         const auto cut = line.find(';');
         if (cut != std::string::npos) line.erase(cut);
         std::istringstream ls(line);
         std::string tok;
         while (ls >> tok) {
-            char* end = nullptr;
-            const unsigned long v = std::strtoul(tok.c_str(), &end, 16);
-            if (*end || v > 0xFFFF) fail(path + ": '" + tok + "' is not a 16-bit hexadecimal word");
-            words.push_back(static_cast<uint16_t>(v));
+            // Instruction RAM holds 0x1000 16-bit words.
+            if (words.size() == 0x1000) fail(path + ": image exceeds instruction RAM");
+            words.push_back(parse_word(tok, path));
         }
     }
+    if (!in.eof() || in.bad()) fail("can't finish reading " + path);
+    if (words.empty()) fail(path + ": image contains no words");
     return words;
 }
 
@@ -934,7 +954,8 @@ int main(int raw_argc, char** raw_argv) {
     } catch (const std::exception& e) {
         fail(e.what());
     }
-    std::string input, output, roots_text;
+    std::string input, output;
+    std::optional<std::string_view> roots_text;
     bool raw = false;
     if (argc < 2 || std::string_view(argv[1]) != "lift") {
         std::fprintf(stderr, "usage: qilin-dsp lift <main.dol> -o <out.cpp>\n"
@@ -943,13 +964,26 @@ int main(int raw_argc, char** raw_argv) {
     }
     for (int i = 2; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if ((a == "-o" || a == "--out") && i + 1 < argc) output = argv[++i];
-        else if (a == "--words" && i + 1 < argc) raw = true, input = argv[++i];
-        else if (a == "--roots" && i + 1 < argc) roots_text = argv[++i];
-        else if (input.empty()) input = argv[i];
-        else fail("unexpected argument " + std::string(a));
+        if (a == "-o" || a == "--out" || a == "--words" || a == "--roots") {
+            if (i + 1 == argc) fail("missing argument for " + std::string(a));
+            const std::string_view value = argv[++i];
+            if (a == "--words") {
+                if (!input.empty()) fail("more than one input image");
+                raw = true;
+                input = value;
+            } else if (a == "--roots") {
+                roots_text = value;
+            } else {
+                output = value;
+            }
+        } else if (input.empty()) {
+            input = a;
+        } else {
+            fail("unexpected argument " + std::string(a));
+        }
     }
     if (input.empty() || output.empty()) fail("an input and -o <out.cpp> are needed");
+    if (roots_text && !raw) fail("--roots requires --words");
 
     std::ostringstream out;
     out << "// Generated by qilin-dsp from the player's own files: the game's DSP microcode as C++.\n"
@@ -961,9 +995,15 @@ int main(int raw_argc, char** raw_argv) {
         std::vector<uint8_t> bytes;
         for (uint16_t w : words) bytes.push_back(static_cast<uint8_t>(w >> 8)), bytes.push_back(static_cast<uint8_t>(w));
         std::vector<uint16_t> roots;
-        std::istringstream rs(roots_text);
-        for (std::string tok; std::getline(rs, tok, ',');)
-            if (!tok.empty()) roots.push_back(static_cast<uint16_t>(std::strtoul(tok.c_str(), nullptr, 16)));
+        if (roots_text) {
+            auto remaining = *roots_text;
+            for (;;) {
+                const auto comma = remaining.find(',');
+                roots.push_back(parse_word(remaining.substr(0, comma), "--roots"));
+                if (comma == std::string_view::npos) break;
+                remaining.remove_prefix(comma + 1);
+            }
+        }
         std::string summary;
         out << lift_one(words, roots, input, "run_words", &summary) << "\n";
         char row[160];
@@ -974,7 +1014,9 @@ int main(int raw_argc, char** raw_argv) {
         auto dol = qilin::Dol::load(qilin::native_path(input));
         if (!dol) fail(dol.error());
         unsigned found = 0;
-        for (const Known& k : known()) {
+        const qilin::Build* build = qilin::build_for(*dol);
+        for (Known k : known()) {
+            if (build) k.dol_address = build->address(k.place);  // where this build has it
             if (!dol->mapped(k.dol_address, k.bytes)) continue;
             const auto image = dol->image().subspan(k.dol_address - dol->base(), k.bytes);
             const std::vector<uint8_t> bytes(image.begin(), image.end());
@@ -999,7 +1041,10 @@ int main(int raw_argc, char** raw_argv) {
 
     const std::string text = out.str();
     const std::filesystem::path path = qilin::native_path(output);
-    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    // (A folder that can't be made, its name taken by a file say, is a message, not an uncaught
+    // exception ending the program.)
+    if (std::error_code ec; path.has_parent_path() && !std::filesystem::create_directories(path.parent_path(), ec) && ec)
+        fail("can't make the folder for " + output + ": " + ec.message());
     {   // Leave an unchanged file alone, so nothing rebuilds for it.
         std::ifstream old(path, std::ios::binary);
         std::stringstream have;
@@ -1008,6 +1053,7 @@ int main(int raw_argc, char** raw_argv) {
     }
     std::ofstream f(path, std::ios::binary);
     f << text;
+    f.close();
     if (!f) fail("can't write " + output);
     return 0;
 }

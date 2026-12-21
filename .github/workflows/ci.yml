@@ -7,10 +7,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to a branch or pull request replaces the run before it (not on main: each of its commits is checked).
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
 concurrency:
-  group: ci-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
   build:
@@ -30,11 +31,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+      - name: Set up Java for Android JVM tests
+        if: runner.os == 'Windows'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
       # Nothing .gitignore names is in the repository: game data and build output can't be committed by a slip.
       - name: Check for tracked local data and build files
         shell: bash
         run: |
-          unexpected="$(git ls-files --cached --ignored --exclude-standard)"
+          unexpected="$(git -c core.ignorecase=true ls-files --cached --ignored --exclude-per-directory=.gitignore)"
           if [ -n "$unexpected" ]; then
             printf 'Ignored files are tracked:\n%s\n' "$unexpected"
             exit 1
@@ -98,6 +105,7 @@ jobs:
         run: |
           sudo apt-get install -y glslang-tools
           python3 tools/build_shaders.py --check
+          python3 tools/tests/shader_build_test.py
 
   # Every test with AddressSanitizer (and LeakSanitizer) and UndefinedBehaviorSanitizer: GCC 14,
   # the first report fails the run. Graphical tests draw with Mesa's lavapipe under Xvfb, as the

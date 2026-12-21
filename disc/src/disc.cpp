@@ -5,8 +5,10 @@
 #include <mutex>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
+#include "compressed_disc.hpp"
 #include "file.hpp"
 
 namespace qilin::disc {
@@ -62,8 +64,22 @@ struct CisoSource final : Source {
     Result<void> read(uint64_t offset, std::span<uint8_t> out) const override {
         while (!out.empty()) {
             const uint64_t block = offset / block_size, within = offset % block_size;
-            const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), block_size - within));
-            if (block < stored.size() && stored[block] != kAbsent) {
+            if (block >= stored.size()) {
+                zero(out);
+                return {};
+            }
+            // Adjacent present blocks are consecutive in the image file. Read the whole run at
+            // once, and fill runs of absent blocks in one operation.
+            const bool present = stored[block] != kAbsent;
+            uint64_t next = block + 1;
+            uint64_t run = block_size - within;
+            while (run < out.size() && next < stored.size() && (stored[next] != kAbsent) == present) {
+                run += block_size;
+                ++next;
+            }
+            if (!present && next == stored.size()) run = out.size();
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), run));
+            if (present) {
                 const uint64_t at = kCisoHeaderSize + uint64_t{stored[block]} * block_size + within;
                 if (auto r = file.read_at(at, out.first(n)); !r) return r;
             } else {
@@ -75,6 +91,25 @@ struct CisoSource final : Source {
         return {};
     }
     uint64_t extent() const override { return uint64_t{stored.size()} * block_size; }
+};
+
+// .gcz, .wia, .rvz: decompressed a chunk at a time (compressed_disc.hpp keeps
+// a few recent ones). Past the disc's size the image gives, zeros.
+struct CompressedSource final : Source {
+    CompressedSource(compressed::Image i, std::string n) : image(std::move(i)), name(std::move(n)) {}
+    compressed::Image image;
+    std::string name;  // for messages
+
+    Result<void> read(uint64_t offset, std::span<uint8_t> out) const override {
+        if (offset < image.disc_size()) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), image.disc_size() - offset));
+            if (auto r = image.read_disc(offset, out.first(n)); !r) return fail(name + ": " + r.error());
+            out = out.subspan(n);
+        }
+        zero(out);
+        return {};
+    }
+    uint64_t extent() const override { return image.disc_size(); }
 };
 
 // An extracted folder: each disc offset mapped to the file that covers it.
@@ -185,7 +220,7 @@ Result<uint32_t> dol_size(std::span<const uint8_t> header) {
         const uint32_t length = be32(header.data() + 0x90 + 4 * slot);
         if (length) size = std::max(size, uint64_t{be32(header.data() + 4 * slot)} + length);
     }
-    if (size < kDolHeaderSize) return fail("the DOL has no sections beyond its header");
+    if (size <= kDolHeaderSize) return fail("the DOL has no sections beyond its header");
     if (size > uint64_t{kMemorySize} + kDolHeaderSize)
         return fail("the DOL's sections end at " + hex(size) + ": more than the console's memory");
     return static_cast<uint32_t>(size);
@@ -204,11 +239,60 @@ std::string lower(std::string_view text) {
     return out;
 }
 
+namespace {
+
+// Index each folder once. Prefer its exact names, then accept a unique case-insensitive match.
+class FolderNames {
+public:
+    Result<fs::path> child(const fs::path& parent, std::string_view name) {
+        std::error_code ec;
+        auto [position, inserted] = index_.try_emplace(parent);
+        auto& entries = position->second;
+        if (inserted) {
+            for (fs::directory_iterator it(native_path(parent), ec), end; !ec && it != end; it.increment(ec)) {
+                const auto filename = it->path().filename();
+                const auto text = show(filename);
+                entries.exact.emplace(text, filename);
+                auto [entry, unique] = entries.folded.try_emplace(lower(text), filename);
+                if (!unique) entry->second.clear();
+            }
+            if (ec && ec != std::errc::no_such_file_or_directory)
+                return fail(show(parent) + ": cannot list this folder: " + ec.message());
+        }
+        if (const auto match = entries.exact.find(std::string(name)); match != entries.exact.end()) return parent / match->second;
+        const auto match = entries.folded.find(lower(name));
+        if (match == entries.folded.end()) return parent / name;
+        if (match->second.empty()) return fail(show(parent / name) + ": more than one file or folder matches this name ignoring case");
+        return parent / match->second;
+    }
+
+private:
+    struct Directory {
+        std::unordered_map<std::string, fs::path> exact;
+        std::unordered_map<std::string, fs::path> folded;
+    };
+    std::unordered_map<fs::path, Directory> index_;
+};
+
+}  // namespace
+
+Result<fs::path> extracted_boot_path(const fs::path& folder) {
+    FolderNames names;
+    auto sys = names.child(folder, "sys");
+    if (!sys) return fail(std::move(sys.error()));
+    return names.child(*sys, "boot.bin");
+}
+
 bool host_safe_name(std::string_view text) {
     if (text.empty() || text == "." || text == ".." || text.back() == ' ' || text.back() == '.') return false;
-    return std::ranges::none_of(text, [](char c) {
+    if (std::ranges::any_of(text, [](char c) {
         return c < 0x20 || c > 0x7E || std::string_view("/\\:*?\"<>|").contains(c);
-    });
+    })) return false;
+    std::string stem = lower(text.substr(0, text.find('.')));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") return false;
+    return !(stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+             stem.back() >= '1' && stem.back() <= '9');
 }
 
 std::string_view name(Format format) {
@@ -216,6 +300,9 @@ std::string_view name(Format format) {
     case Format::iso: return "iso";
     case Format::ciso: return "ciso";
     case Format::folder: return "folder";
+    case Format::gcz: return "gcz";
+    case Format::wia: return "wia";
+    case Format::rvz: return "rvz";
     }
     return "?";
 }
@@ -223,9 +310,11 @@ std::string_view name(Format format) {
 // ---------------------------------------------------------------- the FST
 
 Result<std::vector<Entry>> parse_fst(std::span<const uint8_t> fst) {
+    constexpr size_t kMaxPathBytes = 4096;
     if (fst.size() < kFstEntrySize)
         return fail("the file system table is " + std::to_string(fst.size()) + " bytes: shorter than its root entry");
     if (fst[0] != 1) return fail("the file system table's root entry is not a directory");
+    if (be32(fst.data() + 4) != 0) return fail("the file system table's root directory has a nonzero parent");
     const uint32_t count = be32(fst.data() + 8);
     if (count == 0 || uint64_t{count} * kFstEntrySize > fst.size())
         return fail("the file system table's root counts " + std::to_string(count) + " entries: its " +
@@ -247,13 +336,18 @@ Result<std::vector<Entry>> parse_fst(std::span<const uint8_t> fst) {
             return fail(which + ": its name is at " + hex(name_at) + ", outside the " + std::to_string(names.size()) +
                         " bytes of names");
         const char* text = reinterpret_cast<const char*>(names.data()) + name_at;
-        const void* terminator = std::memchr(text, 0, names.size() - name_at);
+        const auto available = names.size() - name_at;
+        const void* terminator = std::memchr(text, 0, std::min(available, kMaxPathBytes + 1));
+        if (!terminator && available > kMaxPathBytes)
+            return fail(which + ": its name exceeds the " + std::to_string(kMaxPathBytes) + "-byte path limit");
         if (!terminator) return fail(which + ": its name is not terminated within the table");
         Entry& e = entries[i];
         e.name.assign(text, static_cast<const char*>(terminator));
         if (e.name.empty()) return fail(which + " has an empty name");
         e.parent = within.back();
         const Entry& parent = entries[e.parent];
+        if (!parent.path.empty() && parent.path.size() + 1 + e.name.size() > kMaxPathBytes)
+            return fail(which + ": its full path exceeds the " + std::to_string(kMaxPathBytes) + "-byte path limit");
         e.path = parent.path.empty() ? e.name : parent.path + "/" + e.name;
         e.directory = raw[0] == 1;
         if (!e.directory) {
@@ -280,6 +374,7 @@ Result<std::vector<Entry>> parse_fst(std::span<const uint8_t> fst) {
 
 struct Disc::Impl {
     fs::path path;
+    std::vector<fs::path> input_files;
     Format format = Format::iso;
     Header header;
     uint64_t size = 0;
@@ -291,11 +386,15 @@ struct Disc::Impl {
     std::unordered_map<std::string, uint32_t> by_path;  // lower case
     std::unique_ptr<Source> source;
 
-    // After the FST's bytes and the source are in place.
-    Result<void> index() {
+    Result<void> read_table() {
         auto parsed = parse_fst(fst);
         if (!parsed) return fail(std::move(parsed.error()));
         entries = std::move(*parsed);
+        return {};
+    }
+
+    // After the file table and the source are in place.
+    void index() {
         size = std::max({kDiscSize, source->extent(), dol.end(), uint64_t{header.fst_offset} + fst.size(),
                          uint64_t{kApploaderOffset} + apploader.size()});
         for (uint32_t i = 0; i < entries.size(); ++i) {
@@ -306,7 +405,6 @@ struct Disc::Impl {
             file_bytes += e.size;
             size = std::max(size, uint64_t{e.offset} + e.size);
         }
-        return {};
     }
 };
 
@@ -317,7 +415,10 @@ struct Opener {
 
 Result<Disc> Opener::image(const fs::path& path) {
     const auto bad = [&](const std::string& message) { return fail(show(path) + ": " + message); };
-    auto opened = File::open(path);
+    std::error_code ec;
+    auto image_path = fs::absolute(path, ec);
+    if (ec) return bad("cannot resolve the image path: " + ec.message());
+    auto opened = File::open(image_path);
     if (!opened) return fail(std::move(opened.error()));
     const uint64_t length = opened->size();
     uint8_t magic[4] = {};
@@ -325,16 +426,27 @@ Result<Disc> Opener::image(const fs::path& path) {
         if (auto r = opened->read_at(0, magic); !r) return fail(std::move(r.error()));
     const auto is = [&](const char* text) { return std::memcmp(magic, text, 4) == 0; };
 
-    if (is("\x01\xC0\x0B\xB1"))
-        return bad("a GCZ image (compressed with zlib), which is not read here: convert it to ISO or CISO with Dolphin");
-    if (is("RVZ\x01") || is("WIA\x01"))
-        return bad("an RVZ/WIA image (compressed), which is not read here: convert it to ISO or CISO with Dolphin");
     if (is("WBFS")) return bad("a WBFS image, which holds Wii discs: only GameCube discs are read here");
 
     auto impl = std::make_unique<Disc::Impl>();
     impl->path = path;
+    impl->input_files.push_back(std::move(image_path));
     uint64_t limit = length;  // where the image's contents must end
-    if (is("CISO")) {
+    if (const auto compressed_format = compressed::detect(std::span(magic, length >= 4 ? 4 : 0))) {
+        // GCZ, WIA, RVZ: read through compressed_disc.hpp, from any thread.
+        const std::string kind(compressed::name(*compressed_format));
+        auto file = std::make_shared<const File>(std::move(*opened));
+        auto image = compressed::Image::open([file](uint64_t offset, std::span<uint8_t> out) { return file->read_at(offset, out).has_value(); },
+                                             length);
+        if (!image) return bad((kind == "RVZ" ? "an " : "a ") + kind + " image that can't be read: " + image.error());
+        if (image->disc_type() == compressed::DiscType::wii)
+            return bad((kind == "RVZ" ? "an " : "a ") + kind + " image of a Wii disc: only GameCube discs are read here");
+        limit = image->disc_size();
+        impl->format = *compressed_format == compressed::Format::gcz   ? Format::gcz
+                       : *compressed_format == compressed::Format::wia ? Format::wia
+                                                                       : Format::rvz;
+        impl->source = std::make_unique<CompressedSource>(std::move(*image), show(path));
+    } else if (is("CISO")) {
         if (length < kCisoHeaderSize)
             return bad("a CISO image of " + std::to_string(length) + " bytes: its block map is cut short (the header is " +
                        std::to_string(kCisoHeaderSize) + ")");
@@ -373,8 +485,12 @@ Result<Disc> Opener::image(const fs::path& path) {
                    hex(limit) + (impl->format == Format::iso ? ": is it cut short?" : ""));
     };
 
-    if (limit < kApploaderOffset + kApploaderHeaderSize)
+    if (limit < kApploaderOffset + kApploaderHeaderSize) {
+        // A compressed image's own size says nothing here: the disc it holds is what is too short.
+        if (impl->format == Format::gcz || impl->format == Format::wia || impl->format == Format::rvz)
+            return bad("the disc in this image is " + std::to_string(limit) + " bytes: too short for a disc's header");
         return bad(std::to_string(length) + " bytes: too short for a disc's header (not a disc image?)");
+    }
     impl->boot.resize(kBootSize);
     if (auto r = source.read(0, impl->boot); !r) return fail(std::move(r.error()));
     auto header = parse_header(impl->boot);
@@ -407,7 +523,8 @@ Result<Disc> Opener::image(const fs::path& path) {
         return bad("the file system table is " + std::to_string(h.fst_size) + " bytes: more than the console's memory");
     impl->fst.resize(h.fst_size);
     if (auto r = source.read(h.fst_offset, impl->fst); !r) return fail(std::move(r.error()));
-    if (auto r = impl->index(); !r) return bad(r.error());
+    if (auto r = impl->read_table(); !r) return bad(r.error());
+    impl->index();
     for (const Entry& e : impl->entries)
         if (!e.directory && uint64_t{e.offset} + e.size > limit) return outside("file " + e.path, e.offset, e.size);
     return Disc(std::move(impl));
@@ -416,25 +533,33 @@ Result<Disc> Opener::image(const fs::path& path) {
 Result<Disc> Opener::folder(const fs::path& path) {
     const auto bad = [&](const std::string& message) { return fail(show(path) + ": " + message); };
     std::error_code ec;
-    if (!fs::is_directory(path / "sys", ec))
+    // Folder segments may first be opened long after this call.
+    const fs::path absolute = fs::absolute(path, ec);
+    if (ec) return bad("cannot resolve the folder's path: " + ec.message());
+    FolderNames names;
+    auto sys = names.child(absolute, "sys");
+    if (!sys) return fail(std::move(sys.error()));
+    if (!fs::is_directory(native_path(*sys), ec))
         return bad("not an extracted disc: it has no sys folder (expected sys/boot.bin, bi2.bin, apploader.img, "
                    "main.dol, fst.bin and files/)");
+    auto impl = std::make_unique<Disc::Impl>();
+    impl->path = path;
+    impl->format = Format::folder;
     // A whole small file; `size` if it must be exactly that long.
     const auto load = [&](const char* leaf, uint64_t size) -> Result<std::vector<uint8_t>> {
-        const fs::path file = path / "sys" / leaf;
-        auto opened = File::open(file);
+        const auto file = names.child(*sys, leaf);
+        if (!file) return fail(file.error());
+        impl->input_files.push_back(*file);
+        auto opened = File::open(*file);
         if (!opened) return fail(std::move(opened.error()));
         if (size ? opened->size() != size : opened->size() > kMemorySize)
-            return fail(show(file) + ": is " + std::to_string(opened->size()) + " bytes, not " +
+            return fail(show(*file) + ": is " + std::to_string(opened->size()) + " bytes, not " +
                         (size ? std::to_string(size) : "at most " + std::to_string(kMemorySize)));
         std::vector<uint8_t> bytes(static_cast<size_t>(opened->size()));
         if (auto r = opened->read_at(0, bytes); !r) return fail(std::move(r.error()));
         return bytes;
     };
 
-    auto impl = std::make_unique<Disc::Impl>();
-    impl->path = path;
-    impl->format = Format::folder;
     auto boot = load("boot.bin", kBootSize);
     if (!boot) return fail(std::move(boot.error()));
     impl->boot = std::move(*boot);
@@ -468,7 +593,10 @@ Result<Disc> Opener::folder(const fs::path& path) {
         return fail(fst_name + ": is " + std::to_string(impl->fst.size()) + " bytes, not the " + std::to_string(h.fst_size) +
                     " boot.bin gives the file system table");
 
-    const fs::path dol_file = path / "sys" / "main.dol";
+    auto dol_path = names.child(*sys, "main.dol");
+    if (!dol_path) return fail(std::move(dol_path.error()));
+    const fs::path& dol_file = *dol_path;
+    impl->input_files.push_back(dol_file);
     {
         auto dol = File::open(dol_file);
         if (!dol) return fail(std::move(dol.error()));
@@ -492,27 +620,52 @@ Result<Disc> Opener::folder(const fs::path& path) {
     source->segments.push_back(Segment{h.dol_offset, impl->dol.size, nullptr, dol_file, "sys/main.dol"});
     source->segments.push_back(Segment{h.fst_offset, impl->fst.size(), &impl->fst, {}, "sys/fst.bin"});
 
-    auto parsed = parse_fst(impl->fst);
-    if (!parsed) return fail(fst_name + ": " + parsed.error());
-    std::vector<fs::path> folders{path / "files"};  // by depth: the directory being walked
-    std::vector<uint32_t> ends{static_cast<uint32_t>(parsed->size())};
-    for (uint32_t i = 1; i < parsed->size(); ++i) {
-        const Entry& e = (*parsed)[i];
+    if (auto table = impl->read_table(); !table) return fail(fst_name + ": " + table.error());
+    auto files = names.child(absolute, "files");
+    if (!files) return fail(std::move(files.error()));
+    const auto file_root_status = fs::status(native_path(*files), ec);
+    if (ec && file_root_status.type() != fs::file_type::not_found)
+        return fail(show(*files) + ": cannot inspect the extracted files directory: " + ec.message());
+    if (!fs::is_directory(file_root_status)) {
+        auto root = names.child(absolute, "root");
+        if (!root) return fail(std::move(root.error()));
+        const auto legacy_status = fs::status(native_path(*root), ec);
+        if (ec && legacy_status.type() != fs::file_type::not_found)
+            return fail(show(*root) + ": cannot inspect the extracted root directory: " + ec.message());
+        if (fs::is_directory(legacy_status)) files = std::move(root);
+        else if (fs::exists(file_root_status)) return fail(show(*files) + ": expected an extracted files directory");
+        else if (fs::exists(legacy_status)) return fail(show(*root) + ": expected an extracted root directory");
+        else if (impl->entries.size() > 1) return bad("there is no extracted files or root directory");
+    }
+    std::vector<fs::path> folders{*files};  // by depth: the directory being walked
+    std::vector<uint32_t> ends{static_cast<uint32_t>(impl->entries.size())};
+    std::unordered_set<fs::path> used;
+    for (uint32_t i = 1; i < impl->entries.size(); ++i) {
+        const Entry& e = impl->entries[i];
         while (ends.back() == i) ends.pop_back(), folders.pop_back();
         if (!host_safe_name(e.name))
             return fail(fst_name + ": entry " + std::to_string(i) + " is named \"" + e.name +
                         "\", which cannot be a file's name on every system: such a disc is read from its image only");
-        fs::path file = folders.back() / e.name;
+        auto resolved = names.child(folders.back(), e.name);
+        if (!resolved) return fail(std::move(resolved.error()));
+        fs::path file = std::move(*resolved);
+        if (!used.insert(file).second)
+            return fail(show(file) + ": two disc entries resolve to the same extracted path");
         if (e.directory) {
+            const auto status = fs::status(native_path(file), ec);
+            if (ec && status.type() != fs::file_type::not_found) return fail(show(file) + ": cannot inspect directory: " + ec.message());
+            if (fs::exists(status) && !fs::is_directory(status))
+                return fail(show(file) + ": the file system table lists this path as a directory");
             folders.push_back(std::move(file));
             ends.push_back(e.end);
             continue;
         }
-        const uint64_t size = fs::file_size(file, ec);
+        const uint64_t size = fs::file_size(native_path(file), ec);
         if (ec) return fail(show(file) + ": missing or unreadable (" + ec.message() + "), though the file system table lists it");
         if (size != e.size)
             return fail(show(file) + ": is " + std::to_string(size) + " bytes, not the " + std::to_string(e.size) +
                         " the file system table gives it");
+        impl->input_files.push_back(file);
         if (e.size) source->segments.push_back(Segment{e.offset, e.size, nullptr, std::move(file), "files/" + e.path});
     }
     std::erase_if(source->segments, [](const Segment& s) { return s.size == 0; });
@@ -526,14 +679,18 @@ Result<Disc> Opener::folder(const fs::path& path) {
     }
     source->slots.resize(source->segments.size());
     impl->source = std::move(source);
-    if (auto r = impl->index(); !r) return fail(fst_name + ": " + r.error());
+    impl->index();
     return Disc(std::move(impl));
 }
 
 Result<Disc> Disc::open(const fs::path& path) {
+    if (!valid_path(path)) return fail("invalid disc path");
     std::error_code ec;
-    const fs::file_status status = fs::status(path, ec);
-    if (!fs::exists(status)) return fail(show(path) + ": no such file or folder");
+    const fs::file_status status = fs::status(native_path(path), ec);
+    if (status.type() == fs::file_type::not_found) return fail(show(path) + ": no such file or folder");
+    // There, perhaps, but not to be looked at (a folder without permission, a drive that doesn't
+    // answer): the system's reason, not "no such file", which would send the player looking for it.
+    if (!fs::exists(status)) return fail(show(path) + ": can't be looked at: " + (ec ? ec.message() : std::string("an unknown error")));
     return fs::is_directory(status) ? Opener::folder(path) : Opener::image(path);
 }
 
@@ -544,6 +701,14 @@ Disc::~Disc() = default;
 
 Format Disc::format() const { return impl_->format; }
 const fs::path& Disc::path() const { return impl_->path; }
+bool Disc::has_input_path(const fs::path& file) const {
+    std::error_code ec;
+    if (fs::symlink_status(file, ec).type() == fs::file_type::not_found) return false;
+    return std::ranges::any_of(impl_->input_files, [&](const auto& input) {
+        const auto original = native_path(input);
+        return file == original || fs::equivalent(file, original, ec);
+    });
+}
 const Header& Disc::header() const { return impl_->header; }
 uint64_t Disc::size() const { return impl_->size; }
 std::span<const uint8_t> Disc::boot_bin() const { return impl_->boot; }
@@ -573,6 +738,7 @@ Result<void> Disc::read(uint64_t offset, std::span<uint8_t> out) const {
     if (offset > impl_->size || out.size() > impl_->size - offset)
         return fail(show(impl_->path) + ": a read of " + std::to_string(out.size()) + " bytes at " + hex(offset) +
                     " runs past the end of the disc (" + hex(impl_->size) + ")");
+    if (out.empty()) return {};
     return impl_->source->read(offset, out);
 }
 

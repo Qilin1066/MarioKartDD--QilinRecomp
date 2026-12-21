@@ -1,10 +1,14 @@
 // The settings file (mkdd/src/settings.cpp): what it writes reads back
 // the same, edits are read, and mistakes are reported with their line.
+#include <array>
 #include <chrono>
+#include <clocale>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -12,10 +16,13 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "settings.hpp"
 #include "qilin/host/pad.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace {
 
@@ -25,9 +32,10 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++g_failures;
 }
+void check(bool ok, const std::string& what) { check(ok, what.c_str()); }
 
 bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
-    if (a.preset != b.preset || a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
+    if ( a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
         a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
@@ -62,11 +70,61 @@ bool error_has(const std::string& text, const char* part) { return error_of(text
 }  // namespace
 
 int main() {
+    {
+        mkdd::Settings display;
+        display.scale = 3;
+        display.anisotropy = 8;
+        display.scaling = qilin::host::Scaling::stretch;
+        const std::string saved = mkdd::settings_text(display);
+        mkdd::set_original_display(display, true);
+        check(display.scaling == qilin::host::Scaling::fit, "Original keeps the console picture's shape");
+        check(display.scale == 1 && display.anisotropy == 1, "Original uses native resolution and filtering");
+        check(mkdd::settings_text(display) == saved, "Original does not change the saved picture settings");
+        mkdd::set_original_display(display, false);
+        check(display.scaling == qilin::host::Scaling::stretch, "leaving Original restores stretch scaling");
+        check(display.scale == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
+    }
     test_cross_game_settings();
+    {
+        std::vector<std::string> errors;
+        const auto settings = mkdd::parse_settings_keeping_going("[display]\nvsync = invalid\nvsync = false\nvsync = true\n", errors);
+        check(!settings.vsync && errors.size() == 2 && errors.back().find("set twice") != std::string::npos,
+              "settings recovery keeps the first valid declaration of a key");
+        errors.clear();
+        const auto recovered = mkdd::parse_settings_keeping_going("[old]\nfuture = \"unterminated\n  [display]\nvsync = false\n", errors);
+        check(!recovered.vsync && errors.size() == 1, "recovery skips unknown section contents until the next header");
+    }
     using mkdd::Binding;
     namespace host = qilin::host;
     const mkdd::Settings d = mkdd::default_settings();
 
+    {
+        // The face buttons by their letters (pad.hpp, face_buttons): south, east, west, north.
+        using L = host::FaceLabel;
+        using Faces = std::array<uint32_t, 4>;
+        const Faces positional{host::kPadA, host::kPadB, host::kPadX, host::kPadY};
+        check(host::face_buttons({L::a, L::b, L::x, L::y}) == positional, "faces: an Xbox pad goes by position");
+        const Faces nintendo = host::face_buttons({L::b, L::a, L::y, L::x});
+        check(nintendo == Faces{host::kPadX, host::kPadA, host::kPadY, host::kPadB},
+              "faces: a Switch pad's letters are the GameCube's (its A east, B south, X north, Y west)");
+        check(host::face_buttons({L::a, L::x, L::b, L::y}) == positional,
+              "faces: a GameCube-style pad (A X B Y) is by position already");
+        check(host::face_buttons({L::other, L::other, L::other, L::other}) == positional &&
+                  host::face_buttons({L::unknown, L::unknown, L::unknown, L::unknown}) == positional &&
+                  host::face_buttons({L::a, L::b, L::unknown, L::y}) == positional,
+              "faces: a PlayStation pad, or one SDL can't say, goes by position");
+        check(host::face_buttons({L::a, L::a, L::x, L::y}) == positional, "faces: a letter twice goes by position");
+        // The defaults on a Switch pad: the buttons marked A, B, X, Y play the GameCube's.
+        const auto default_face = [&](mkdd::Control c) -> int {
+            for (const Binding& b : d.players[0].controls[c])
+                for (std::size_t i = 0; i < nintendo.size(); ++i)
+                    if (b.kind == Binding::kPad && b.pad == nintendo[i]) return static_cast<int>(i);
+            return -1;
+        };
+        check(default_face(mkdd::kCtlA) == 1 && default_face(mkdd::kCtlB) == 0 && default_face(mkdd::kCtlX) == 3 &&
+                  default_face(mkdd::kCtlY) == 2,
+              "faces: the defaults put A on a Switch pad's A (east), B on its B (south), X on X, Y on Y");
+    }
     {
         mkdd::Settings s;
         std::string e;
@@ -107,7 +165,12 @@ int main() {
         check(d.language == 0 && d.sound == 1 && d.progressive && !d.eu_rgb60, "the console's defaults: English, stereo, progressive");
         check(d.component_cable, "a component cable by default (the game offers progressive scan)");
         check(d.reset.empty(), "the reset button isn't bound by default");
-        check(d.frame_rate == mkdd::FrameRate::display && d.aspect_w == 0 && d.hud == mkdd::Hud::edges && d.low_latency && !d.smaa && !d.fsr,
+#if defined(QILIN_ANDROID)
+        check(d.frame_rate == mkdd::FrameRate::original, "Android defaults to the game's frame rate");
+#else
+        check(d.frame_rate == mkdd::FrameRate::display, "desktop defaults to display-rate presentation");
+#endif
+        check(d.aspect_w == 0 && d.hud == mkdd::Hud::edges && d.low_latency && !d.smaa && !d.fsr,
               "the display's defaults");
     }
     {
@@ -138,6 +201,9 @@ int main() {
     check(error_of("[player1]\njab = pad:A\n").rfind("line 2: 'jab' isn't one of a GameCube controller's controls", 0) == 0,
           "an unknown control is reported with its line");
     check(error_of("[player1]\na = pad:Q\n").rfind("line 2: 'Q' isn't a pad input", 0) == 0, "an unknown pad input");
+    check(error_of("[player1]\na = pad:Q\n").find("(Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3 LSUp LSDown LSLeft "
+                                                    "LSRight RSUp RSDown RSLeft RSRight)") != std::string::npos,
+          "and every pad input the file takes is named");
     check(error_of("[player1]\na = Z\n").rfind("line 2: 'Z' isn't an input", 0) == 0, "an input without its kind");
     check(error_of("[player1]\na = wheel:3\n").rfind("line 2: 'wheel' isn't a kind of input", 0) == 0, "an unknown kind of input");
     check(error_has("[player1]\na = key:\n", "needs a key's name"), "a key without a name");
@@ -178,9 +244,9 @@ int main() {
     check(error_has("[player2]\nrumble = maybe\n", "rumble is true or false"), "a boolean that isn't");
 
     // [display]
-    check(error_of("[display]\nrender_resolution = 9\n").rfind("line 2: render_resolution is a whole number from 1 to 8", 0) == 0,
+    check(error_of("[display]\nrender_resolution = 9\n").rfind("line 2: render_resolution is auto or a whole number from 1 to 8", 0) == 0,
           "a resolution out of range");
-    check(error_has("[display]\nrender_resolution = 2x\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
+    check(error_has("[display]\nrender_resolution = x2\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
               error_has("[display]\nrender_resolution =\n", "whole number") && error_has("[display]\nrender_resolution = 99999\n", "whole number"),
           "a resolution that isn't a number");
     {
@@ -189,9 +255,14 @@ int main() {
         check(mkdd::parse_settings("[display]\nrender_resolution = auto\nmatch_refresh = false\nvariable_refresh = true\n", s, e) &&
                   s.scale == 0 && !s.match_refresh && s.variable_refresh,
               "auto resolution and the refresh switches");
+#if defined(QILIN_ANDROID)
+        check(mkdd::render_scale(s, 720) == 1 && mkdd::render_scale(s, 1080) == 1 && mkdd::render_scale(s, 0) == 1,
+              "Android auto renders at the original resolution at any display size");
+#else
         check(mkdd::render_scale(s, 480) == 1 && mkdd::render_scale(s, 481) == 2 && mkdd::render_scale(s, 1080) == 3 &&
                   mkdd::render_scale(s, 2160) == 5 && mkdd::render_scale(s, 9000) == 8 && mkdd::render_scale(s, 0) == 3,
               "auto: the smallest multiple of 480 lines that fills the window, 1 to 8");
+#endif
         s.scale = 4;
         check(mkdd::render_scale(s, 480) == 4, "a set resolution is itself");
     }
@@ -216,7 +287,7 @@ int main() {
         mkdd::Settings s;
         std::string e;
         const bool ok = mkdd::parse_settings("[display]\npreset = desktop\nanisotropy = 4\n", s, e);
-        check(ok && s.scale == 0 && s.anisotropy == 4 && s.preset == "desktop", "a preset, then a key that overrides it");
+        check(ok && s.scale == 0 && s.anisotropy == 4, "a preset, then a key that overrides it");
         check(s.msaa == 4 && mkdd::Settings{}.msaa == 1, "multisampling: off by default, 4x in the desktop preset");
         {
             mkdd::Settings m;
@@ -228,7 +299,7 @@ int main() {
             m.msaa = 8;
             check(mkdd::parse_settings(mkdd::settings_text(m), back, e) && back.msaa == 8, "msaa = 8 read back from the file written");
             check(error_has("[display]\nmsaa = 3\n", "msaa is off, 2, 4 or 8") && error_has("[display]\nmsaa = 16\n", "msaa is off, 2, 4 or 8") &&
-                      error_has("[display]\nmsaa = 0\n", "msaa is off, 2, 4 or 8") && error_has("[display]\nmsaa = 4x\n", "msaa is off, 2, 4 or 8"),
+                      error_has("[display]\nmsaa = 0\n", "msaa is off, 2, 4 or 8") && error_has("[display]\nmsaa = x4\n", "msaa is off, 2, 4 or 8"),
                   "msaa that isn't off or a power of two up to 8");
             mkdd::Settings kept;
             mkdd::parse_settings("[display]\nmsaa = 16\n", kept, e);
@@ -318,6 +389,19 @@ int main() {
     check(error_has("[display]\ninternal_scale = 2\n", "[display] has no 'internal_scale'"), "a key that isn't one is named");
     check(error_has("[display]\nvsync = true\nVSYNC = false\n", "set twice"), "duplicate scalar settings rejected");
     check(error_of("\xEF\xBB\xBF[display]\nrender_resolution = AUTO\n").empty(), "BOM and case-insensitive auto");
+    {
+        const std::string previous = std::setlocale(LC_CTYPE, nullptr);
+        for (const char* locale : {"Turkish_Turkey.1254", "tr_TR.ISO8859-9", "tr_TR.UTF-8"}) {
+            if (!std::setlocale(LC_CTYPE, locale)) continue;
+            mkdd::Settings turkish;
+            std::string why;
+            check(mkdd::parse_settings("[DISPLAY]\nHUD = MIDDLE\n[CONSOLE]\nLANGUAGE = ITALIAN\n", turkish, why) &&
+                      turkish.hud == mkdd::Hud::middle && turkish.language == 4,
+                  "ASCII settings grammar is independent of the Turkish host locale");
+            break;
+        }
+        std::setlocale(LC_CTYPE, previous.c_str());
+    }
 
     // [sound]
     {
@@ -385,10 +469,33 @@ int main() {
                   mkdd::settings_text(s).find("\ntexture_lod_bias = -0.75\n") != std::string::npos,
               "texture_lod_bias reads in quarters, and reads back as written");
         check(mkdd::parse_settings("[display]\ntexture_lod_bias = 2\n", s, e) && s.lod_bias == 8, "a whole number of levels");
-        for (const char* bad : {"0.3", "2.25", "-3", "x", "nan", ""})
-            check(error_has(std::string("[display]\ntexture_lod_bias = ") + bad + "\n", "in quarters"), "a LOD bias out of range or between quarters");
+        for (const char* bad : {"0.3", "2.25", "-3", "x", "nan", "", "inf", "0x0.4", "1e0", "-", ".", "0.5.5", "1 2", "0.250000000000000000001"})
+            check(error_has(std::string("[display]\ntexture_lod_bias = ") + bad + "\n", "in quarters"), std::string("a LOD bias out of range, between quarters or not a decimal: ") + bad);
+        for (const auto& [given, quarters] : std::initializer_list<std::pair<const char*, int>>{
+                 {"+0.25", 1}, {".75", 3}, {"-1.50", -6}, {"0,5", 2}, {"-0", 0}, {"2.000", 8}, {"-2", -8}})
+            check(mkdd::parse_settings(std::string("[display]\ntexture_lod_bias = ") + given + "\n", s, e) && s.lod_bias == quarters,
+                  std::string("texture_lod_bias = ") + given);
+        // In a locale whose decimal point is a comma (the C library's, set by a library or a
+        // launcher), the file is still written and read with a point.
+        for (const char* name : {"de_DE.UTF-8", "de_DE.utf8", "German_Germany.1252", "fr_FR.UTF-8"}) {
+            if (!std::setlocale(LC_NUMERIC, name)) continue;
+            s = d, s.lod_bias = -3;
+            check(mkdd::settings_text(s).find("\ntexture_lod_bias = -0.75\n") != std::string::npos &&
+                      mkdd::parse_settings(mkdd::settings_text(s), back, e) && back.lod_bias == -3,
+                  std::string("texture_lod_bias written and read with a point in locale ") + name);
+            std::setlocale(LC_NUMERIC, "C");
+            break;
+        }
     }
-    check(error_has("[console]\nlanguage = german\n", "language is english"), "a language not on the disc");
+    check(error_has("[console]\nlanguage = dutch\n", "language is english, german"), "a language no release of the game has");
+    {
+        mkdd::Settings s, back;
+        std::string e;
+        check(mkdd::parse_settings("[console]\nlanguage = Italian\npal60 = true\n", s, e) && s.language == 4 && s.eu_rgb60 &&
+                  mkdd::parse_settings(mkdd::settings_text(s), back, e) && back.language == 4 && back.eu_rgb60 &&
+                  mkdd::settings_text(s).find("\nlanguage = italian\n") != std::string::npos,
+              "the European disc's languages and its 60 Hz read, and read back as written");
+    }
     check(error_has("[console]\nlanguage = 1\n", "language is english"), "nor a number for one");
     check(error_has("[console]\nsound = surround\n", "sound is mono or stereo"), "the console's sound is mono or stereo");
     check(error_has("[console]\nprogressive = 480p\n", "progressive is true or false"), "progressive scan is a switch");
@@ -428,11 +535,11 @@ int main() {
     check(error_has("[display]\nfullscreen\n", "expected name = value"), "a line that isn't a setting");
     {
         mkdd::Settings s = d;
-        s.preset = "desktop", s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = mkdd::Hud::stretched;
+        s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = mkdd::Hud::stretched;
         s.hud_placement = mkdd::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
         s.fsr3 = mkdd::Fsr3::balanced, s.fsr3_frame_generation = true;
-        s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.msaa = 8, s.true_color = false, s.vsync = false;
+        s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.draw_distance = 16, s.msaa = 8, s.true_color = false, s.vsync = false;
         s.frame_rate = mkdd::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;
@@ -451,7 +558,7 @@ int main() {
         s.players[3].controls[mkdd::kCtlCUp] = {{Binding::kMouse, 0, {}}, {Binding::kPad, host::kPadRSDown, {}}, {Binding::kKey, 0, "#"}};
         s.players[3].controller = "guid:n:23#:0", s.gpu = " #GPU";
         s.players[2].controls[mkdd::kCtlStart].clear();
-        s.sound = 0, s.progressive = false, s.component_cable = false;
+        s.sound = 0, s.progressive = false, s.component_cable = false, s.eu_rgb60 = true, s.language = 1;
         s.reset = {{Binding::kKey, 0, "Right Ctrl"}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kMouse, 0, {}}};
         mkdd::Settings back;
         std::string e;
@@ -472,7 +579,7 @@ int main() {
         const auto written = keys(mkdd::settings_text(s)), defaults = keys(mkdd::settings_text(d));
         std::string unchanged;
         for (const auto& [key, value] : defaults)
-            if (key != "[console]language" && (!written.contains(key) || written.at(key) == value)) unchanged += " " + key;  // (english alone)
+            if (!written.contains(key) || written.at(key) == value) unchanged += " " + key;
         check(!defaults.empty() && unchanged.empty(), ("every key of the file is in that check (unchanged:" + unchanged + ")").c_str());
         check(mkdd::settings_text(back) == mkdd::settings_text(s), "and every one is written back as it was read");
     }
@@ -485,6 +592,19 @@ int main() {
               "white space other than a space at a name's ends reads back");
     }
     {
+        using qilin::rt::parse_finite_real;
+        using qilin::rt::parse_integer;
+        check(parse_integer<int>(" +8\t") == 8 && parse_integer<int>("-10") == -10 &&
+                  !parse_integer<int>("8frames") && !parse_integer<int>("99999999999999999999"),
+              "runtime integers require a complete value within their type's range");
+        check(parse_integer<uint32_t>("4294967295") == UINT32_MAX &&
+                  !parse_integer<uint32_t>("4294967296") && !parse_integer<uint32_t>("-1"),
+              "runtime unsigned indices preserve the maximum and reject overflow and negative values");
+        check(parse_finite_real(" 59.94 ") == 59.94 && !parse_finite_real("nan") &&
+                  !parse_finite_real("inf") && !parse_finite_real("60Hz") && !parse_finite_real("1e999"),
+              "runtime timing overrides accept only complete, finite values");
+    }
+    {
         // The data folder's file: written with the defaults, then kept.
         // (Named outside the code page, as a Japanese or accented user name makes
         // %LOCALAPPDATA%; this test has no UTF-8 manifest.)
@@ -492,14 +612,83 @@ int main() {
         dir += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
+        {
+            std::string bytes = "old";
+            check(!qilin::rt::read_file(dir, bytes) && bytes == "old",
+                  "a read failure preserves the output string");
+            const auto test_file = dir / "read-test";
+            { std::ofstream(test_file, std::ios::binary); }
+            check(qilin::rt::read_file(test_file, bytes) && bytes.empty(), "an empty file reads successfully");
+            const std::string input = std::string(8192, 'x') + '\0' + "after the first blocks";
+            { std::ofstream(test_file, std::ios::binary) << input; }
+            check(qilin::rt::read_file(test_file, bytes) && bytes == input,
+                  "reading past full blocks preserves all binary content");
+        }
+        {
+            std::array<uint8_t, 36> rgba{};
+            rgba[16] = 0x11;
+            rgba[17] = 0x22;
+            rgba[18] = 0x33;
+            rgba[19] = 0x44;
+            const auto image = dir / u8"capture_画像.ppm";
+            std::string ppm;
+            check(qilin::rt::write_ppm(image, rgba, 3, 3, 1, 1) && qilin::rt::read_file(image, ppm) &&
+                      ppm == "P6\n1 1\n255\n\x11\x22\x33",
+                  "PPM output writes the centered RGB pixels to a Unicode path");
+            check(!qilin::rt::write_ppm(image, {}, 3, 3, 1, 1) &&
+                      !qilin::rt::write_ppm(image, rgba, 3, 3, 4, 1) && qilin::rt::read_file(image, ppm) &&
+                      ppm == "P6\n1 1\n255\n\x11\x22\x33",
+                  "invalid readbacks and crops leave existing captures intact");
+            check(!qilin::rt::write_ppm(dir, rgba, 3, 3, 1, 1) && std::filesystem::is_directory(dir),
+                  "a failed PPM replacement is reported to the caller");
+#if defined(_WIN32)
+            std::filesystem::path long_root(std::wstring(L"\\\\?\\") + std::filesystem::absolute(dir).make_preferred().native());
+            long_root /= L"capture-output";
+            std::filesystem::path dump = long_root;
+            for (int part = 0; part < 3; ++part) dump /= std::wstring(180, L'\u753b');
+            std::filesystem::create_directories(dump);
+            const bool env_set = _wputenv_s(L"QILIN_PPM_TEST_DIR", dump.c_str()) == 0;
+            const auto from_environment = qilin::rt::environment_path("QILIN_PPM_TEST_DIR");
+            check(env_set && from_environment == dump &&
+                      qilin::rt::write_ppm(from_environment / "frame00001.ppm", rgba, 3, 3, 1, 1) &&
+                      std::filesystem::exists(dump / "frame00001.ppm"),
+                  "offscreen captures preserve long Unicode environment paths");
+            _wputenv_s(L"QILIN_PPM_TEST_DIR", L"");
+            std::filesystem::remove_all(long_root);
+#endif
+        }
         const mkdd::Settings s = mkdd::load_settings(dir);
         check(same(s, d) && std::filesystem::exists(dir / "mkdd.ini"), "a missing mkdd.ini is written with the defaults");
         mkdd::Settings changed = s;
         changed.look = host::Look::crt;
         changed.players[1].controls[mkdd::kCtlA] = {{Binding::kKey, 0, "Q"}};
         const mkdd::Settings again = mkdd::save_settings(dir, changed) ? mkdd::load_settings(dir) : s;
+#if defined(_WIN32)
+        {
+            const auto deep = dir / std::string(135, 'a') / std::string(135, 'b');
+            std::filesystem::create_directories(qilin::rt::storage_path(deep));
+            check(mkdd::save_settings(deep, changed) && same(mkdd::load_settings(deep), changed),
+                  "settings can be saved and loaded at a long Windows path");
+            const std::string invalid = "[sound]\nvolume = 33\nlatency = broken\n";
+            check(qilin::rt::write_file_atomically(mkdd::settings_file(deep), invalid), "a damaged long-path settings fixture is written");
+            const mkdd::Settings repaired = mkdd::load_settings(deep);
+            std::string old;
+            check(repaired.save_allowed && repaired.volume == 33 && repaired.sound_latency_ms == d.sound_latency_ms &&
+                      qilin::rt::read_file(deep / "mkdd.ini.bad", old) && old == invalid &&
+                      same(mkdd::load_settings(deep), repaired),
+                  "repair keeps the original and good settings at a long path");
+            std::filesystem::remove_all(qilin::rt::storage_path(deep));
+        }
+#endif
         check(again.look == host::Look::crt && same(again, changed), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "mkdd.ini.tmp"), "the temporary file is gone");
+        {
+            const auto old_temporary = dir / "mkdd.ini.tmp";
+            std::filesystem::create_directory(old_temporary);
+            check(mkdd::save_settings(dir, changed) && std::filesystem::is_directory(old_temporary),
+                  "saving uses a fresh temporary without consuming an existing .tmp path");
+            std::filesystem::remove(old_temporary);
+        }
         {
             // mkdd.ini held for a moment while it's replaced (a virus scanner or the search indexer reading
             // it, as they do a file just written; the C runtime's open doesn't share deletion, as theirs
@@ -523,6 +712,16 @@ int main() {
         const mkdd::Settings unwritable = mkdd::load_settings(dir / "not-a-folder");
         check(same(unwritable, d), "a folder that can't be written: the defaults, without stopping");
         check(!mkdd::save_settings(dir / "not-a-folder", changed), "and saving there says it failed");
+        {
+            std::string why;
+            check(!mkdd::save_settings(dir / "not-a-folder", changed, &why) && !why.empty(), "and why, for the log");
+            mkdd::Settings off = changed;
+            off.save_allowed = false;
+            why.clear();
+            check(!mkdd::save_settings(dir, off, &why) && why.find("saving is off") != std::string::npos,
+                  "a run that mustn't write the file over says so, not a write error");
+            check(mkdd::save_settings(dir, changed, &why) && why.empty(), "saving successfully clears an earlier error");
+        }
         // A file with mistakes: the game starts, the good lines kept, the bad ones at their defaults.
         const std::string broken = "[display]\nlook = crt\nvsync = maybe\nanisotropy = 3\n[nonsense]\nvolume = 3\n[sound]\nvolume = 40\n"
                                    "[player1]\na = key:Q, pad:Nope\nb = key:W\n[player2]\ncontroller = same\n[player3]\ncontroller = same\n";
@@ -548,6 +747,78 @@ int main() {
               }(),
               "and mkdd.ini is written back clean");
         std::filesystem::remove_all(dir);
+    }
+    {
+        // Lines ended by CR alone (old Mac endings) or a mix: each its own line, numbered as such.
+        mkdd::Settings cr;
+        std::string cr_error;
+        check(mkdd::parse_settings("[display]\rvsync = false\r\n[sound]\rvolume = 40\r", cr, cr_error) && !cr.vsync && cr.volume == 40,
+              "a settings file with CR line endings reads");
+        check(error_of("[display]\rvsync = false\rvsync = maybe\r").find("line 3") != std::string::npos,
+              "... and its errors name the line: " + error_of("[display]\rvsync = false\rvsync = maybe\r"));
+        // A file saved as UTF-16 (Notepad's "Unicode", PowerShell 5's Out-File) reads as the same text in UTF-8.
+        const std::string text = "[display]\nvsync = false\ngpu = \xC3\x89" "cran \xF0\x9F\x8E\xAE\n[sound]\nvolume = 40\n";
+        const auto utf16 = [&](bool little) {
+            std::string out = little ? std::string("\xFF\xFE") : std::string("\xFE\xFF");
+            const auto unit = [&](uint32_t u) {
+                out += char(little ? u & 0xFF : u >> 8), out += char(little ? u >> 8 : u & 0xFF);
+            };
+            for (size_t i = 0; i < text.size();) {  // (the UTF-8 above decoded: one, two and four bytes)
+                const auto b = static_cast<unsigned char>(text[i]);
+                uint32_t cp = b;
+                size_t n = 1;
+                if (b >= 0xF0) cp = b & 0x07u, n = 4;
+                else if (b >= 0xE0) cp = b & 0x0Fu, n = 3;
+                else if (b >= 0xC0) cp = b & 0x1Fu, n = 2;
+                for (size_t k = 1; k < n; ++k) cp = cp << 6 | (static_cast<unsigned char>(text[i + k]) & 0x3Fu);
+                i += n;
+                if (cp >= 0x10000) unit(0xD800 + ((cp - 0x10000) >> 10)), unit(0xDC00 + ((cp - 0x10000) & 0x3FF));
+                else unit(cp);
+            }
+            return out;
+        };
+        for (bool little : {true, false}) {
+            mkdd::Settings s;
+            std::string e;
+            check(mkdd::parse_settings(utf16(little), s, e) && !s.vsync && s.volume == 40 && s.gpu == "\xC3\x89" "cran \xF0\x9F\x8E\xAE",
+                  little ? "a settings file saved as UTF-16 (little-endian, with its mark) reads" : "and as UTF-16 big-endian");
+        }
+        std::string odd = utf16(true);
+        odd += 'x';  // half a character at the end
+        std::vector<std::string> errors;
+        const mkdd::Settings kept = mkdd::parse_settings_keeping_going(odd, errors);
+        check(!kept.vsync && kept.volume == 40 && errors.size() == 1, "a UTF-16 file cut in half a character keeps the lines before it");
+
+        std::string malformed = utf16(true);
+        const auto gpu_value = malformed.find(std::string("c\0r\0a\0n\0", 8));
+        check(gpu_value != std::string::npos, "the UTF-16 fixture contains its expected GPU name");
+        if (gpu_value != std::string::npos) {
+            malformed.replace(gpu_value, 2, "\0\xD8", 2);
+            const mkdd::Settings recovered = mkdd::parse_settings_keeping_going(malformed, errors);
+            check(recovered.gpu.empty() && !recovered.vsync && recovered.volume == 40 && errors.size() == 1 &&
+                      errors[0].starts_with("line 3:"),
+                  "malformed UTF-16 within a device name rejects only the affected line");
+            malformed.replace(gpu_value, 2, "\xFD\xFF", 2);
+            const mkdd::Settings replacement = mkdd::parse_settings_keeping_going(malformed, errors);
+            check(errors.empty() && replacement.gpu.find("\xEF\xBF\xBD") != std::string::npos,
+                  "an explicit Unicode replacement character remains a valid part of the device name");
+        }
+    }
+    {
+        // Values written as the menu and the README show them: a percent sign, an x, ms.
+        mkdd::Settings s;
+        std::string e;
+        check(mkdd::parse_settings("[display]\nrender_resolution = 4x\nmsaa = 8x\nanisotropy = 16x\nsharpness = 30%\nscanlines = 40 %\n"
+                                   "hud_inset_x = 5%\n[sound]\nvolume = 80%\nlatency = 40 ms\n[controls]\nstick_deadzone = 12%\n"
+                                   "rumble_strength = 70%\n",
+                                   s, e) &&
+                  s.scale == 4 && s.msaa == 8 && s.anisotropy == 16 && s.sharpness == 30 && s.scanlines == 40 && s.hud_inset_x == 5 &&
+                  s.volume == 80 && s.sound_latency_ms == 40 && s.stick_deadzone == 12 && s.rumble_strength == 70,
+              "settings: 4x, 8x, 16x, 80% and 40 ms read as the numbers");
+        check(error_has("[sound]\nlatency = 40%\n", "latency is a whole number") && error_has("[sound]\nvolume = 80x\n", "volume is a whole number") &&
+                  error_has("[display]\nrender_resolution = 9x\n", "render_resolution is auto") && error_has("[display]\nmsaa = x\n", "msaa is") &&
+                  error_has("[sound]\nvolume = %\n", "volume is a whole number"),
+              "settings: only a setting's own unit is taken, and a unit alone is still a mistake");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

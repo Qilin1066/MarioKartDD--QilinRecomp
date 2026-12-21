@@ -3,19 +3,31 @@
 // a stack overflow, which needs the handler's own stack (prepare_crash_stack).
 // And the log file's size: it stops taking lines at 64 MiB, but a crash's report is still written.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <new>
 #include <random>
 #include <string>
 #include <thread>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace {
+bool g_fail_allocations = false;
 volatile bool g_stop = false;
 volatile int g_sum = 0;
 volatile int* volatile g_nowhere = nullptr;
@@ -35,10 +47,18 @@ int deeper(int n) {
 }
 }  // namespace
 
+void* operator new(std::size_t size) {
+    if (g_fail_allocations) throw std::bad_alloc();
+    if (void* data = std::malloc(size ? size : 1)) return data;
+    throw std::bad_alloc();
+}
+void operator delete(void* data) noexcept { std::free(data); }
+void operator delete(void* data, std::size_t) noexcept { std::free(data); }
+
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|log\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|log|out-of-memory|fatal-out-of-memory\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) {
@@ -79,7 +99,35 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
     rt::install_crash_handler();
-    rt::set_build("the test's build 1.2.3");  // (named in the report)
+    rt::set_build("the test's build 1.2.3");  // (named in the report, the platform after it)
+    if (std::strcmp(argv[1], "fatal-out-of-memory") == 0) {
+        rt::set_log_path(std::string(1600, 'p').c_str());
+        const std::string operation(1600, 'x');
+        g_fail_allocations = true;
+        rt::fatal(nullptr, "memory exhausted while preparing this game buffer: %s", operation.c_str());
+    }
+#if defined(_WIN32)
+    if (std::strcmp(argv[1], "execute-fault") == 0) {
+        const ULONG_PTR detail[] = {EXCEPTION_EXECUTE_FAULT, 0x10000};
+        RaiseException(EXCEPTION_ACCESS_VIOLATION, EXCEPTION_NONCONTINUABLE, 2, detail);
+        return 1;
+    }
+    if (std::strcmp(argv[1], "in-page-fault") == 0) {
+        const ULONG_PTR detail[] = {EXCEPTION_READ_FAULT, 0x10000, 0xC000009C};
+        RaiseException(EXCEPTION_IN_PAGE_ERROR, EXCEPTION_NONCONTINUABLE, 3, detail);
+        return 1;
+    }
+#endif
+    if (std::strcmp(argv[1], "out-of-memory") == 0) {
+        rt::set_thread_role("the out-of-memory test");
+        rt::set_log_path(std::string(1500, 'p').c_str());  // exceed the formatter's normal stack buffer
+        try {
+            throw std::bad_alloc();
+        } catch (...) {
+            g_fail_allocations = true;
+            std::terminate();
+        }
+    }
     const bool overflow = std::strcmp(argv[1], "overflow") == 0;
     std::thread([overflow] {
         rt::set_thread_role("the test's thread");

@@ -1,0 +1,83 @@
+package io.github.qilin1066.mkdd;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.IBinder;
+
+// While the launcher copies a disc or builds a game (minutes), the app runs this foreground service
+// with a notification saying what it is doing: an app with one is not ended in the background as an
+// idle one is, so the work goes on when the player switches app or the screen turns off. Before it, the
+// work ran on a plain thread that Android could end with the app, a build lost halfway.
+// Everything here runs on the main thread (LauncherActivity's start, progress and finished).
+public final class WorkService extends Service {
+    private static final String CHANNEL = "work";
+    private static final int NOTIFICATION = 1;
+    private static WorkService running;
+    private static boolean wanted;
+    private static String text = "";
+
+    private NotificationManager manager;
+    private Notification.Builder builder;
+
+    // From a screen the player is using (a foreground service can't be started from the background).
+    static void start(Context c, String what) {
+        wanted = true;
+        text = what;
+        if (running != null) { running.show(); return; }
+        try {
+            c.startForegroundService(new Intent(c, WorkService.class));
+        } catch (RuntimeException e) {
+            // Refused (the app in the background already): the work goes on without it, as it did before.
+            android.util.Log.w("QilinWork", "Cannot start the foreground service", e);
+            wanted = false;
+        }
+    }
+    static void progress(String what) {
+        if (what.equals(text)) return;
+        text = what;
+        if (running != null) running.show();
+    }
+    static void stop() {
+        wanted = false;
+        if (running != null) running.end();
+        // (Not started yet: onStartCommand ends it at once, after the startForeground Android requires.)
+    }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        running = this;
+        manager = getSystemService(NotificationManager.class);
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Copying and building", NotificationManager.IMPORTANCE_LOW));
+        Intent open = new Intent(this, LauncherActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        builder = new Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE));
+        startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        if (!wanted) end();
+        return START_NOT_STICKY;
+    }
+    private Notification notification() {
+        return builder.setContentText(text.isEmpty() ? "Working…" : text).build();
+    }
+    private void show() { manager.notify(NOTIFICATION, notification()); }
+    private void end() {
+        if (running == this) running = null;
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+    // Android 15 limits a data-sync service's time (hours, far past a build): ended when told.
+    @Override public void onTimeout(int startId, int type) { end(); }
+    @Override public void onDestroy() {
+        if (running == this) running = null;
+        super.onDestroy();
+    }
+    @Override public IBinder onBind(Intent intent) { return null; }
+}

@@ -40,6 +40,7 @@ import sys
 import tempfile
 
 BASE = 0x80004000
+TOOL_TIMEOUT = 120
 
 # Reviewed differences between qilin and binutils 2.42's `broadway` set.
 # Each rule is as narrow as the case it explains, so anything else still
@@ -117,10 +118,14 @@ def known_difference(word, ours, theirs):
 
 
 def find_objdump():
-    for name in [os.environ.get("OBJDUMP"), "powerpc-linux-gnu-objdump", "powerpc-eabi-objdump",
-                 "powerpc64-linux-gnu-objdump"]:
-        if name and shutil.which(name):
-            return shutil.which(name)
+    override = os.environ.get("OBJDUMP")
+    if override:
+        if path := shutil.which(override):
+            return path
+        sys.exit(f"verify_decoder: OBJDUMP is not an executable: {override}")
+    for name in ("powerpc-linux-gnu-objdump", "powerpc-eabi-objdump", "powerpc64-linux-gnu-objdump"):
+        if path := shutil.which(name):
+            return path
     sys.exit("verify_decoder: no PowerPC objdump found (apt install binutils-powerpc-linux-gnu, "
              "or set OBJDUMP to devkitPPC's powerpc-eabi-objdump)")
 
@@ -130,40 +135,103 @@ def normalise(text):
     parts = text.split(None, 1)
     if not parts:
         return ""
-    return parts[0] if len(parts) == 1 else parts[0] + " " + parts[1].replace(" ", "")
+    return parts[0] if len(parts) == 1 else parts[0] + " " + "".join(parts[1].split())
+
+
+def run_tool(command, label, *, check=True):
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=TOOL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"verify_decoder: {label} timed out after {TOOL_TIMEOUT:g} seconds")
+    except OSError as error:
+        sys.exit(f"verify_decoder: cannot start {label}: {error}")
+    if check and result.returncode:
+        diagnostic = result.stderr.strip() or result.stdout.strip()
+        detail = ": " + diagnostic[:2000] if diagnostic else ""
+        sys.exit(f"verify_decoder: {label} exited with status {result.returncode}{detail}")
+    return result
 
 
 def run_objdump(objdump, words, base):
+    if not words:
+        return []
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
         f.write(b"".join(struct.pack(">I", w) for w in words))
         path = f.name
     try:
-        out = subprocess.run([objdump, "-D", "-z", "-b", "binary", "-m", "powerpc:750", "-EB",
-                              "-M", "broadway,raw", f"--adjust-vma={base:#x}", path],
-                             check=True, capture_output=True, text=True).stdout
+        out = run_tool([objdump, "-D", "-z", "-b", "binary", "-m", "powerpc:750", "-EB",
+                        "-M", "broadway,raw", f"--adjust-vma={base:#x}", path], "objdump").stdout
     finally:
         os.unlink(path)
     result = {}
     for line in out.splitlines():
         cols = line.split("\t")
-        if len(cols) < 3 or not cols[0].strip().endswith(":"):
+        if len(cols) < 3 or not re.fullmatch(r"[0-9a-fA-F]+:", cols[0].strip()):
             continue
-        result[int(cols[0].strip()[:-1], 16)] = normalise(cols[2])
+        addr = int(cols[0].strip()[:-1], 16)
+        if addr < base or (addr - base) % 4 or addr >= base + len(words) * 4:
+            sys.exit(f"verify_decoder: objdump returned an unexpected address {addr:#x}")
+        if addr in result:
+            sys.exit(f"verify_decoder: objdump repeated address {addr:#x}")
+        encoding = "".join(cols[1].split())
+        if not re.fullmatch(r"[0-9a-fA-F]{8}", encoding) or int(encoding, 16) != words[(addr - base) // 4]:
+            sys.exit(f"verify_decoder: objdump reported a different word at {addr:#x}")
+        text = normalise(" ".join(cols[2:]))
+        if not text:
+            sys.exit(f"verify_decoder: objdump omitted disassembly at {addr:#x}")
+        result[addr] = text
+    for i in range(len(words)):
+        addr = base + 4 * i
+        if addr not in result:
+            sys.exit(f"verify_decoder: objdump omitted address {addr:#x}")
     return [result[base + 4 * i] for i in range(len(words))]
 
 
 def run_qilin(qilin, words, base):
+    if not words:
+        return []
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
         f.write(b"".join(struct.pack(">I", w) for w in words))
         path = f.name
     try:
-        out = subprocess.run([qilin, "disasm", path, "--base", hex(base)], check=True, capture_output=True,
-                             text=True).stdout
+        out = run_tool([qilin, "disasm", path, "--base", hex(base)], "qilin disasm").stdout
     finally:
         os.unlink(path)
-    lines = out.splitlines()
-    assert len(lines) == len(words)
-    return [normalise(line.split(" ", 2)[2]) for line in lines]
+    items = parse_qilin_rows(out)
+    if len(items) != len(words):
+        sys.exit(f"verify_decoder: qilin disassembled {len(items)} of {len(words)} requested instructions")
+    for i, (addr, word, _) in enumerate(items):
+        expected = base + i * 4
+        if addr != expected or word != words[i]:
+            sys.exit(f"verify_decoder: qilin disassembly does not match the input at {expected:#x}")
+    return [text for _, _, text in items]
+
+
+def parse_qilin_rows(out):
+    items = []
+    seen = set()
+    for lineno, line in enumerate(out.splitlines(), 1):
+        try:
+            addr_s, word_s, text = line.split(None, 2)
+            addr, word, text = int(addr_s, 16), int(word_s, 16), normalise(text)
+            if not text or not 0 <= addr <= 0xFFFFFFFF or addr % 4 or not 0 <= word <= 0xFFFFFFFF:
+                raise ValueError("invalid instruction")
+        except ValueError:
+            sys.exit(f"verify_decoder: malformed qilin instruction output on line {lineno}: {line!r}")
+        if addr in seen:
+            sys.exit(f"verify_decoder: qilin repeated instruction address {addr:#x}")
+        seen.add(addr)
+        items.append((addr, word, text))
+    return items
+
+
+def read_dol_insns(qilin, dol):
+    out = run_tool([qilin, "insns", dol], "qilin insns").stdout
+    items = parse_qilin_rows(out)
+    if not items:
+        sys.exit(f"verify_decoder: qilin produced no instructions for {dol}")
+    return items
 
 
 def compare(words, ours, theirs, base, report):
@@ -206,25 +274,40 @@ def llvm_text(addr, text):
 
 def assemble(assembler, lines):
     """The words the assembler makes of `lines` (one instruction each), and the lines it refused."""
+    if not lines:
+        return {}, {}
     refused = {}
     with tempfile.TemporaryDirectory() as tmp:
         src, obj, raw = (os.path.join(tmp, n) for n in ("words.s", "words.o", "words.bin"))
         while True:
             kept = [i for i in range(len(lines)) if i not in refused]
-            with open(src, "w") as f:
+            if not kept:
+                return {}, refused
+            if os.path.exists(obj):
+                os.unlink(obj)
+            with open(src, "w", encoding="utf-8") as f:
                 f.write(".text\n" + "".join(lines[i] + "\n" for i in kept))
-            r = subprocess.run(assembler + ["cc", "-target", "powerpc-linux-gnu", "-mcpu=750", "-c", src, "-o", obj],
-                               capture_output=True, text=True)
+            r = run_tool(assembler + ["cc", "-target", "powerpc-linux-gnu", "-mcpu=750", "-c", src, "-o", obj],
+                         "LLVM assembler", check=False)
             if r.returncode == 0:
                 break
             bad = {}
             for m in re.finditer(r"words\.s:(\d+):\d+: error: (.*)", r.stderr):
-                bad.setdefault(kept[int(m.group(1)) - 2], m.group(2))
+                index = int(m.group(1)) - 2  # .text is before the first instruction
+                if not 0 <= index < len(kept):
+                    sys.exit("verify_decoder: the assembler failed outside the instruction list:\n" + r.stderr[:2000])
+                bad.setdefault(kept[index], m.group(2))
             if not bad:
                 sys.exit("verify_decoder: the assembler failed:\n" + r.stderr[:2000])
             refused.update(bad)
-        subprocess.run(assembler + ["objcopy", "-O", "binary", "--only-section=.text", obj, raw], check=True)
-        data = open(raw, "rb").read()
+        if not os.path.isfile(obj):
+            sys.exit("verify_decoder: the assembler reported success without writing an object file")
+        run_tool(assembler + ["objcopy", "-O", "binary", "--only-section=.text", obj, raw], "LLVM objcopy")
+        try:
+            with open(raw, "rb") as binary:
+                data = binary.read()
+        except OSError as error:
+            sys.exit(f"verify_decoder: cannot read the assembler's binary output: {error}")
     if len(data) != 4 * len(kept):
         sys.exit(f"verify_decoder: the assembler made {len(data)} bytes of {len(kept)} instructions")
     return {i: struct.unpack_from(">I", data, 4 * k)[0] for k, i in enumerate(kept)}, refused
@@ -242,6 +325,9 @@ def roundtrip(assembler, items):
                 unknown[text.split()[0]] += 1
             distinct[word] = (addr, text, line)
     todo = [(w, a, t, l) for w, (a, t, l) in distinct.items() if l is not None]
+    if not todo:
+        print("verify_decoder: no instructions can be checked by LLVM's assembler", file=sys.stderr)
+        return 1
     words, refused = assemble(assembler, [l for _, _, _, l in todo])
     # LLVM assembles mftb as the mfspr of the same number (what later ISAs made of it): one bit
     # of the extended opcode apart, with every operand field the same.
@@ -310,29 +396,31 @@ def main():
     ap.add_argument("--assembler", help='with --dol: round-trip through LLVM\'s assembler instead of objdump; the command '
                     'that takes "cc" and "objcopy" (zig, or "python -m ziglang")')
     args = ap.parse_args()
-    if args.assembler:
+    if args.show < 0:
+        ap.error("--show must be nonnegative")
+    if args.sweep and (min(args.per_xo, args.per_primary) < 0 or args.per_xo == args.per_primary == 0):
+        ap.error("sweep counts must be nonnegative and at least one must be positive")
+    if args.assembler is not None:
         if not args.dol:
-            sys.exit("verify_decoder: --assembler goes with --dol")
-        out = subprocess.run([os.path.abspath(args.qilin), "insns", args.dol], check=True, capture_output=True, text=True).stdout
-        items = []
-        for line in out.splitlines():
-            addr_s, word_s, text = line.split(" ", 2)
-            items.append((int(addr_s, 16), int(word_s, 16), normalise(text)))
-        return roundtrip(shlex.split(args.assembler), items)
+            ap.error("--assembler goes with --dol")
+        try:
+            assembler = shlex.split(args.assembler)
+        except ValueError as error:
+            ap.error(f"invalid --assembler command: {error}")
+        if not assembler:
+            ap.error("--assembler requires a command")
+        return roundtrip(assembler, read_dol_insns(args.qilin, args.dol))
     objdump = find_objdump()
     report = collections.Counter()
     unexplained = []
 
     if args.dol:
-        out = subprocess.run([args.qilin, "insns", args.dol], check=True, capture_output=True, text=True).stdout
         by_section = collections.defaultdict(list)  # contiguous runs of words
         prev = None
-        for line in out.splitlines():
-            addr_s, word_s, text = line.split(" ", 2)
-            addr = int(addr_s, 16)
+        for addr, word, text in read_dol_insns(args.qilin, args.dol):
             if prev is None or addr != prev + 4:
                 start = addr
-            by_section[start].append((int(word_s, 16), normalise(text)))
+            by_section[start].append((word, text))
             prev = addr
         for start, items in by_section.items():
             words = [w for w, _ in items]
@@ -351,7 +439,6 @@ def main():
         ours = run_qilin(args.qilin, neighbours, BASE)
         theirs = run_objdump(objdump, neighbours, BASE)
         unexplained += compare(neighbours, ours, theirs, BASE, report)
-        words += neighbours
 
     total = sum(report.values()) + len(unexplained)
     print(f"{total} words: {report['agree_valid']} valid and identical, "

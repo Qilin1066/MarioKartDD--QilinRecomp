@@ -33,7 +33,7 @@ void load_position_matrix(qilin::rt::Cpu& c, uint32_t matrix, uint32_t xf_addres
 // The same tag for the tests, which write their own bytes: for the XF load that starts
 // `stream_offset` bytes into everything given to decode_commands so far.
 void tag_matrix_at(uint64_t stream_offset, uint32_t tag, const float view[12], uint32_t id = 0, uint8_t context = 0);
-// The context (gx.hpp's kContext...) the matrices loaded from now on carry; returns the one before.
+// Sets the calling guest thread's drawing context (gx.hpp's kContext...) and returns its previous value.
 uint8_t set_matrix_context(uint8_t context);
 // The guest's thread: everything it has sent to the pipe so far is decoded and recorded on
 // return (the GPU thread is waited for; a frame those commands ended is queued). For a read

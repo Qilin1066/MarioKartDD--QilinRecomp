@@ -1,16 +1,16 @@
 #include "settings.hpp"
+#include "qilin/host/settings_storage.hpp"
 
+#include <sstream>
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <initializer_list>
 #include <set>
 #include <span>
-#include <sstream>
 #include <system_error>
+#include <utility>
 
 #include "qilin/host/pad.hpp"
 #include "qilin/path.hpp"
@@ -45,17 +45,28 @@ constexpr PadName kPadNames[] = {
     {"RSUp", "Right stick up", host::kPadRSUp},       {"RSDown", "Right stick down", host::kPadRSDown},
     {"RSLeft", "Right stick left", host::kPadRSLeft}, {"RSRight", "Right stick right", host::kPadRSRight},
 };
-constexpr const char* kPadList =
-    "Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3 LSUp LSDown LSLeft LSRight RSUp RSDown RSLeft RSRight";
+// The pad inputs' names, for a message: from the table, so an input added there is named here too.
+std::string pad_list() {
+    std::string out;
+    for (const PadName& p : kPadNames) out += (out.empty() ? "" : " ") + std::string(p.name);
+    return out;
+}
+
+constexpr bool settings_space(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v';
+}
+
+constexpr bool settings_digit(char ch) { return ch >= '0' && ch <= '9'; }
 
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
-    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    while (a < b && settings_space(s[a])) ++a;
+    while (b > a && settings_space(s[b - 1])) --b;
     return s.substr(a, b - a);
 }
 std::string lower(std::string s) {
-    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (char& ch : s)
+        if (ch >= 'A' && ch <= 'Z') ch = char(ch + ('a' - 'A'));
     return s;
 }
 
@@ -97,7 +108,7 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
                 b = {Binding::kPad, p.bit, {}};
                 return true;
             }
-        why = "'" + name + "' isn't a pad input (" + kPadList + ")";
+        why = "'" + name + "' isn't a pad input (" + pad_list() + ")";
         return false;
     }
     if (kind == "key") {
@@ -143,10 +154,32 @@ const char* scaling_name(host::Scaling s) {
 }
 // In their enumerations' order.
 // A LOD bias in quarters as the file writes it: "0", "-0.5", "1.25".
+// Without the C library's locale (where a comma is the decimal point, %g wrote "-0,5" and strtod
+// stopped at the "."): always a point.
 std::string lod_text(int quarters) {
-    char text[16];
-    std::snprintf(text, sizeof text, "%g", quarters / 4.0);
-    return text;
+    static constexpr const char* kFractions[] = {"", ".25", ".5", ".75"};
+    const int whole = std::abs(quarters) / 4, part = std::abs(quarters) % 4;
+    return (quarters < 0 ? "-" : "") + std::to_string(whole) + kFractions[part];
+}
+// "-0.5", "1", "+0.25", ".75" (a comma taken for the point too, as such players write it) to
+// quarters; false for anything else, or what isn't a whole number of quarters.
+bool lod_quarters(const std::string& v, int& out) {
+    size_t at = 0;
+    const bool negative = at < v.size() && v[at] == '-';
+    if (at < v.size() && (v[at] == '-' || v[at] == '+')) ++at;
+    long long whole = 0;
+    size_t digits = 0;
+    for (; at < v.size() && v[at] >= '0' && v[at] <= '9' && whole < 1000; ++at, ++digits) whole = whole * 10 + (v[at] - '0');
+    long long fraction = 0, scale = 1;  // fraction / scale, to eighteen places at most
+    if (at < v.size() && (v[at] == '.' || v[at] == ',')) {
+        for (++at; at < v.size() && v[at] >= '0' && v[at] <= '9'; ++at, ++digits)
+            if (scale < 1'000'000'000'000'000'000LL) fraction = fraction * 10 + (v[at] - '0'), scale *= 10;
+            else if (v[at] != '0') return false;
+    }
+    if (digits == 0 || at != v.size() || whole >= 1000 || fraction * 4 % scale != 0) return false;
+    const long long q = whole * 4 + fraction * 4 / scale;
+    out = int(negative ? -q : q);
+    return true;
 }
 constexpr const char* kFrameRates[] = {"original", "display", "unlimited"};
 constexpr const char* kFsr3Modes[] = {"off", "native", "quality", "balanced", "performance"};
@@ -194,7 +227,9 @@ std::string binding_label(const Binding& b) {
 // The pad by where its buttons are, not by their letters: the GameCube's A is
 // the large button under the thumb (an Xbox pad's A), B below and to its left
 // (X), X to its right (B), Y above (Y); Z is a shoulder button, L and R the
-// triggers. The keyboard plays the first port.
+// triggers. A pad lettered like a Nintendo one (a Switch Pro controller, Joy-Cons) goes by its
+// letters instead, so its A, B, X and Y play the GameCube's (pad.hpp, face_buttons). The keyboard
+// plays the first port.
 void default_controls(Settings& s, unsigned player) {
     auto& c = s.players[player].controls;
     const bool keys = player == 0;
@@ -227,11 +262,58 @@ void default_controls(Settings& s, unsigned player) {
 
 Settings default_settings() {
     Settings s;
+#if defined(QILIN_ANDROID)
+    s.frame_rate = FrameRate::original;
+#endif
     for (unsigned p = 0; p < kPlayers; ++p) default_controls(s, p);
     return s;
 }
 
-bool apply_preset(Settings& s, const std::string& name) {
+void set_original_display(Settings& s, bool original) {
+    if (original == bool(s.enhanced_display)) return;
+    if (original) {
+        s.enhanced_display = std::make_shared<Settings>(s);
+        if (s.scaling == host::Scaling::stretch) s.scaling = host::Scaling::fit;
+        s.anisotropy = 1;
+        s.smaa = false;
+        s.fsr = false;
+        s.smooth = false;
+        s.look = qilin::host::Look::plain;
+        s.scale = 1;
+        s.msaa = 1;
+        s.fsr3 = Fsr3::off;
+        s.fsr3_frame_generation = false;
+        s.true_color = false;
+        s.lod_bias = 0;
+        s.frame_rate = FrameRate::original;
+        s.texture_load = false;
+        s.aspect_w = 4;
+        s.aspect_h = 3;
+        s.hud_placement = Settings{}.hud_placement;
+        return;
+    }
+    const auto enhanced = std::move(s.enhanced_display);
+    s.scaling = enhanced->scaling;
+    s.anisotropy = enhanced->anisotropy;
+    s.smaa = enhanced->smaa;
+    s.fsr = enhanced->fsr;
+    s.smooth = enhanced->smooth;
+    s.look = enhanced->look;
+    s.scale = enhanced->scale;
+    s.msaa = enhanced->msaa;
+    s.fsr3 = enhanced->fsr3;
+    s.fsr3_frame_generation = enhanced->fsr3_frame_generation;
+    s.true_color = enhanced->true_color;
+    s.lod_bias = enhanced->lod_bias;
+    s.frame_rate = enhanced->frame_rate;
+    s.texture_load = enhanced->texture_load;
+    s.aspect_w = enhanced->aspect_w;
+    s.aspect_h = enhanced->aspect_h;
+    s.hud_placement = enhanced->hud_placement;
+}
+
+// Expand preset keys from older settings files.
+static bool read_legacy_preset(Settings& s, const std::string& name) {
     if (name == "original" || name == "low-end") {  // the console's picture: 1x, its filtering (a Pi 4 does exactly this)
         s.scale = 1, s.anisotropy = 1, s.msaa = 1, s.vsync = true, s.smaa = false, s.fsr = false;
         s.true_color = name == "low-end";  // original: the console's 18-bit colour and its dither; low-end: 24 bits (no cost)
@@ -241,7 +323,6 @@ bool apply_preset(Settings& s, const std::string& name) {
     } else {
         return false;
     }
-    s.preset = name;
     return true;
 }
 
@@ -276,9 +357,15 @@ void hud_insets(const Settings& s, float& across, float& down) {
 
 unsigned render_scale(const Settings& s, int height_pixels) {
     if (s.scale) return s.scale < 8 ? s.scale : 8;
+#if defined(QILIN_ANDROID)
+    // The phone's display resolution says little about what its GPU can render at 60 Hz.
+    (void)height_pixels;
+    return 1;
+#else
     if (height_pixels <= 0) return 3;
     const int k = height_pixels / 480 + (height_pixels % 480 != 0);
     return unsigned(k < 1 ? 1 : k > 8 ? 8 : k);
+#endif
 }
 
 float fsr3_ratio(Fsr3 mode) {
@@ -298,19 +385,71 @@ Fsr3 fsr3_in_effect(const Settings& s, unsigned scale) { return scale >= fsr3_mi
 
 namespace {
 
+// A file saved as UTF-16 with its byte-order mark (Notepad's "Unicode" and "Unicode big endian",
+// PowerShell 5's Out-File) as UTF-8; anything else as it is. Read as bytes, every line of such a
+// file had a NUL in it and went back to its default. Mark an incomplete UTF-16
+// unit with a NUL so it cannot turn into part of a valid setting value.
+std::string utf8_from_utf16(const std::string& text) {
+    if (text.size() < 2) return text;
+    const auto b0 = static_cast<unsigned char>(text[0]), b1 = static_cast<unsigned char>(text[1]);
+    const bool le = b0 == 0xFF && b1 == 0xFE, be = b0 == 0xFE && b1 == 0xFF;
+    if (!le && !be) return text;
+    std::string out;
+    out.reserve(text.size());
+    const auto put = [&](uint32_t cp) {
+        if (cp < 0x80) {
+            out += static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            out += static_cast<char>(0xC0 | cp >> 6), out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += static_cast<char>(0xE0 | cp >> 12), out += static_cast<char>(0x80 | (cp >> 6 & 0x3F)), out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | cp >> 18), out += static_cast<char>(0x80 | (cp >> 12 & 0x3F));
+            out += static_cast<char>(0x80 | (cp >> 6 & 0x3F)), out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    };
+    const auto unit = [&](size_t at) {
+        const auto lo = static_cast<unsigned char>(text[at + (le ? 0 : 1)]), hi = static_cast<unsigned char>(text[at + (le ? 1 : 0)]);
+        return static_cast<uint32_t>(hi << 8 | lo);
+    };
+    size_t at = 2;
+    for (; at + 1 < text.size(); at += 2) {
+        const uint32_t u = unit(at);
+        if (u >= 0xD800 && u < 0xDC00 && at + 3 < text.size()) {
+            if (const uint32_t next = unit(at + 2); next >= 0xDC00 && next < 0xE000) {
+                put(0x10000 + ((u - 0xD800) << 10) + (next - 0xDC00));
+                at += 2;
+                continue;
+            }
+        }
+        put(u >= 0xD800 && u < 0xE000 ? 0 : u);
+    }
+    if (at < text.size()) put(0);
+    return out;
+}
+
 // Every line; a bad one stops it, or with keep_going is said and skipped (the rest still read).
-bool parse_lines(const std::string& text, Settings& out, std::vector<std::string>& errors, bool keep_going) {
+bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>& errors, bool keep_going) {
     Settings s = default_settings();
+    // Lines end with LF, CRLF, or CR alone (an editor's old Mac endings): with CR alone the whole
+    // file was one line, its first error stopping it and every setting at its default.
+    std::string text;
+    text.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i)
+        if (raw[i] != '\r') text += raw[i];
+        else if (i + 1 >= raw.size() || raw[i + 1] != '\n') text += '\n';
     std::istringstream in(text);
     std::string line, section;
     std::set<std::string> seen;
     for (int n = 1; std::getline(in, line); ++n) {
+        if (section == "?" && !trim(line).starts_with('[')) continue;
+        auto new_key = seen.end();
       const auto one = [&]() -> bool {
         const auto fail = [&](const std::string& why) {
             errors.push_back("line " + std::to_string(n) + ": " + why);
             return false;
         };
-        if (line.find('\0') != std::string::npos) return fail("a setting contains a NUL character");
+        if (line.find('\0') != std::string::npos) return fail("a setting contains a NUL character or malformed UTF-16");
         if (n == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
         // A # starts a comment, except inside a value written in double quotes (a display or a
         // sound device can be called "Speakers #2"); there, "" is a quote.
@@ -348,8 +487,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (eq == std::string::npos) return fail("expected name = value");
         const std::string name = lower(trim(line.substr(0, eq)));
         if (section.empty()) return fail("'" + name + "' comes before any [section]");
-        if (section == "?") return true;  // under a section that isn't one (said once, at its line)
-        if (!seen.insert(section + "." + name).second) return fail("'" + name + "' is set twice");
+        const auto [key, inserted] = seen.insert(section + "." + name);
+        if (!inserted) return fail("'" + name + "' is set twice");
+        new_key = key;
         const std::string v = lower(value);
         bool ok = true;
         const auto boolean = [&](bool& to) {
@@ -358,10 +498,14 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             else ok = false;
             return ok ? true : fail(name + " is true or false");
         };
-        const auto number = [&](unsigned& to, unsigned lo, unsigned hi) {
+        // A whole number; `unit`, if given, may follow it, as the menu and the README write it
+        // ("volume = 80%", "anisotropy = 16x", "latency = 40 ms"), so a value copied from there reads.
+        const auto number = [&](unsigned& to, unsigned lo, unsigned hi, const char* unit = nullptr) {
+            std::string digits = v;
+            if (unit && digits.ends_with(unit)) digits = trim(digits.substr(0, digits.size() - std::char_traits<char>::length(unit)));
             unsigned x = 0;
-            ok = !v.empty() && v.size() <= 4;
-            for (char ch : v) ok = ok && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + unsigned(ch - '0');
+            ok = !digits.empty() && digits.size() <= 4;
+            for (char ch : digits) ok = ok && settings_digit(ch), x = x * 10 + unsigned(ch - '0');
             if (!ok || x < lo || x > hi) return fail(name + " is a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
             to = x;
             return true;
@@ -381,7 +525,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (section == "display") {
             unsigned pick = 0;
             if (name == "preset") {
-                if (!apply_preset(s, v)) return fail("the presets are original, low-end and desktop");
+                if (!read_legacy_preset(s, v)) return fail("the presets are original, low-end and desktop");
             } else if (name == "fullscreen") {
                 if (!boolean(s.fullscreen)) return false;
             } else if (name == "monitor") {
@@ -396,7 +540,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                     bool good = colon != std::string::npos && colon >= 1 && colon <= 4 && v.size() >= colon + 2 && v.size() <= colon + 5;
                     for (size_t i = 0; good && i < v.size(); ++i) {
                         if (i == colon) continue;
-                        good = std::isdigit(static_cast<unsigned char>(v[i])) != 0;
+                        good = settings_digit(v[i]);
                         unsigned& part = i < colon ? w : h;
                         if (good) part = part * 10 + unsigned(v[i] - '0');
                     }
@@ -411,9 +555,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!choice(kHudPlacements, pick)) return false;
                 s.hud_placement = HudPlacement(pick);
             } else if (name == "hud_inset_x") {
-                if (!number(s.hud_inset_x, 0, kHudInsetMost)) return false;
+                if (!number(s.hud_inset_x, 0, kHudInsetMost, "%")) return false;
             } else if (name == "hud_inset_y") {
-                if (!number(s.hud_inset_y, 0, kHudInsetMost)) return false;
+                if (!number(s.hud_inset_y, 0, kHudInsetMost, "%")) return false;
             } else if (name == "scaling") {
                 if (v == "integer") s.scaling = host::Scaling::integer;
                 else if (v == "fit") s.scaling = host::Scaling::fit;
@@ -426,7 +570,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "fsr") {
                 if (!boolean(s.fsr)) return false;
             } else if (name == "sharpness") {
-                if (!number(s.sharpness, 0, 100)) return false;
+                if (!number(s.sharpness, 0, 100, "%")) return false;
             } else if (name == "fsr3") {
                 if (!choice(kFsr3Modes, pick)) return false;
                 s.fsr3 = Fsr3(pick);
@@ -437,28 +581,37 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 else if (v == "crt") s.look = host::Look::crt;
                 else return fail("look is plain or crt");
             } else if (name == "scanlines") {
-                if (!number(s.scanlines, 0, 100)) return false;
+                if (!number(s.scanlines, 0, 100, "%")) return false;
             } else if (name == "mask") {
-                if (!number(s.mask, 0, 100)) return false;
+                if (!number(s.mask, 0, 100, "%")) return false;
             } else if (name == "render_resolution") {
-                if (v == "auto" || v == "0") s.scale = 0;
-                else if (!number(s.scale, 1, 8)) return false;
+                // (Said here, not by number(): the message names auto, the default this file is written with.)
+                // ("4x", as the menu shows it, reads as 4.)
+                const std::string given = v.size() > 1 && v.back() == 'x' ? trim(v.substr(0, v.size() - 1)) : v;
+                const size_t digit = given.find_first_not_of('0');
+                if (given == "auto" || (!given.empty() && digit == std::string::npos)) s.scale = 0;
+                else if (digit == given.size() - 1 && given.size() <= 4 && given[digit] >= '1' && given[digit] <= '8') s.scale = unsigned(given[digit] - '0');
+                else return fail("render_resolution is auto or a whole number from 1 to 8");
             } else if (name == "anisotropy") {
                 unsigned a = 0;
-                if (!number(a, 1, 16)) return false;
+                if (!number(a, 1, 16, "x")) return false;
                 if (a & (a - 1)) return fail("anisotropy is 1, 2, 4, 8 or 16");
                 s.anisotropy = a;
             } else if (name == "msaa") {
-                if (v == "off" || v == "1") s.msaa = 1;
-                else if (v == "2" || v == "4" || v == "8") s.msaa = unsigned(v[0] - '0');
+                const std::string given = v.size() > 1 && v.back() == 'x' ? trim(v.substr(0, v.size() - 1)) : v;  // ("4x", as the menu shows it)
+                if (given == "off" || given == "1") s.msaa = 1;
+                else if (given == "2" || given == "4" || given == "8") s.msaa = unsigned(given[0] - '0');
                 else return fail("msaa is off, 2, 4 or 8");
+            } else if (name == "draw_distance") {
+                unsigned distance = 0;
+                if (!number(distance, 1, 16, "x")) return false;
+                if (distance & (distance - 1)) return fail("draw_distance is 1, 2, 4, 8 or 16");
+                s.draw_distance = distance;
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
-                char* end = nullptr;
-                const double q = std::strtod(v.c_str(), &end) * 4.0;
-                if (v.empty() || end != v.c_str() + v.size() || !(q >= -8.0 && q <= 8.0) || q != std::floor(q))
-                    return fail("texture_lod_bias is -2 to 2, in quarters (-0.5, 0, 0.25, 1)");
-                s.lod_bias = int(q);
+                int q = 0;
+                if (!lod_quarters(v, q) || q < -8 || q > 8) return fail("texture_lod_bias is -2 to 2, in quarters (-0.5, 0, 0.25, 1)");
+                s.lod_bias = q;
             } else if (name == "true_color") {
                 if (!boolean(s.true_color)) return false;
             } else if (name == "vsync") {
@@ -484,9 +637,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.texture_load)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
+                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask "
-                            "render_resolution anisotropy msaa texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay "
+                            "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay "
                             "match_refresh variable_refresh texture_dump texture_load)");
             }
             return true;
@@ -494,7 +647,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (section == "sound") {
             unsigned pick = 0;
             if (name == "volume") {
-                if (!number(s.volume, 0, 100)) return false;
+                if (!number(s.volume, 0, 100, "%")) return false;
             } else if (name == "mute_unfocused") {
                 if (!boolean(s.mute_unfocused)) return false;
             } else if (name == "output") {
@@ -503,7 +656,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "device") {
                 s.sound_device = value;
             } else if (name == "latency") {
-                if (!number(s.sound_latency_ms, host::AudioOut::kLeastLatencyMs, host::AudioOut::kMostLatencyMs)) return false;
+                if (!number(s.sound_latency_ms, host::AudioOut::kLeastLatencyMs, host::AudioOut::kMostLatencyMs, "ms")) return false;
             } else {
                 return fail("[sound] has no '" + name + "' (volume mute_unfocused output device latency)");
             }
@@ -511,8 +664,12 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         }
         if (section == "console") {
             if (name == "language") {
-                if (v != "english") return fail("language is english (the only one on the USA disc)");
-                s.language = 0;
+                // SRAM's codes (OS_LANG_*). Dutch (5) is a GameCube language too, but no release of this game has it.
+                static constexpr const char* kLanguages[] = {"english", "german", "french", "spanish", "italian"};
+                unsigned code = 0;
+                while (code < 5 && v != kLanguages[code]) ++code;
+                if (code == 5) return fail("language is english, german, french, spanish or italian (the European disc's; the USA disc has english only)");
+                s.language = code;
             } else if (name == "sound") {
                 if (v == "mono") s.sound = 0;
                 else if (v == "stereo") s.sound = 1;
@@ -521,20 +678,22 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.progressive)) return false;
             } else if (name == "component_cable") {
                 if (!boolean(s.component_cable)) return false;
+            } else if (name == "pal60") {
+                if (!boolean(s.eu_rgb60)) return false;
             } else {
-                return fail("[console] has no '" + name + "' (language sound progressive component_cable)");
+                return fail("[console] has no '" + name + "' (language sound progressive component_cable pal60)");
             }
             return true;
         }
         if (section == "controls") {
             if (name == "stick_deadzone") {
-                if (!number(s.stick_deadzone, 0, 50)) return false;
+                if (!number(s.stick_deadzone, 0, 50, "%")) return false;
             } else if (name == "stick_threshold") {
-                if (!number(s.stick_threshold, 5, 95)) return false;
+                if (!number(s.stick_threshold, 5, 95, "%")) return false;
             } else if (name == "trigger_threshold") {
-                if (!number(s.trigger_threshold, 5, 95)) return false;
+                if (!number(s.trigger_threshold, 5, 95, "%")) return false;
             } else if (name == "rumble_strength") {
-                if (!number(s.rumble_strength, 0, 100)) return false;
+                if (!number(s.rumble_strength, 0, 100, "%")) return false;
             } else if (name == "reset") {
                 std::string why;
                 if (!parse_bindings(value, s.reset, why)) return fail(why);
@@ -566,8 +725,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
       };
         if (!one()) {
             if (!keep_going) return false;
+            if (new_key != seen.end()) seen.erase(new_key);  // a failed value does not block a valid later line
             // (A section that isn't one: what follows it belongs to none, until the next.)
-            if (!line.empty() && line.front() == '[') section = "?";
+            if (trim(line).starts_with('[')) section = "?";
         }
     }
     for (unsigned a = 0; a < kPlayers; ++a)
@@ -588,7 +748,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
 bool parse_settings(const std::string& text, Settings& out, std::string& error) {
     std::vector<std::string> errors;
     Settings s;
-    if (!parse_lines(text, s, errors, false)) {
+    if (!parse_lines(utf8_from_utf16(text), s, errors, false)) {
         error = errors.empty() ? std::string("unreadable") : errors.front();
         return false;
     }
@@ -600,19 +760,25 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
 Settings parse_settings_keeping_going(const std::string& text, std::vector<std::string>& errors) {
     errors.clear();
     Settings s;
-    parse_lines(text, s, errors, true);
+    parse_lines(utf8_from_utf16(text), s, errors, true);
     return s;
 }
 
+constexpr const char* kLanguageNames[] = {"english", "german", "french", "spanish", "italian"};  // SRAM's codes 0-4
+
 std::string settings_text(const Settings& s) {
+    if (s.enhanced_display) {
+        Settings saved = s;
+        set_original_display(saved, false);
+        return settings_text(saved);
+    }
     const auto b = [](bool v) { return v ? "true" : "false"; };
     // A value as the file holds it: in quotes where it has a # (else a comment), opens with a
     // quote, or begins or ends with white space (a tab too), which reading would trim. A line
     // break can't be kept in a line: a name with one (from a driver) is written with spaces.
     const auto q = [](std::string v) {
         std::replace_if(v.begin(), v.end(), [](char ch) { return ch == '\n' || ch == '\r'; }, ' ');
-        const auto space = [](char ch) { return std::isspace(static_cast<unsigned char>(ch)) != 0; };
-        if (v.find('#') == std::string::npos && (v.empty() || (v.front() != '"' && !space(v.front()) && !space(v.back())))) return v;
+        if (v.find('#') == std::string::npos && (v.empty() || (v.front() != '"' && !settings_space(v.front()) && !settings_space(v.back())))) return v;
         std::string out = "\"";
         for (char ch : v) out += ch == '"' ? std::string("\"\"") : std::string(1, ch);
         return out + "\"";
@@ -624,11 +790,8 @@ std::string settings_text(const Settings& s) {
         "# quotes (device = \"Speakers #2\"), and a quote inside those twice.\n"
         "\n"
         "[display]\n"
-        "# A preset sets the enhancements below it: original (the console's picture), low-end (a Raspberry Pi\n"
-        "# 4-class board), desktop (the window's resolution, 16x anisotropic filtering). Keys after it override it.\n"
-        "preset = " + s.preset + "\n"
         "# Borderless full screen (F11 or Alt+Enter switch it), and on which display (its name; empty: the main one).\n"
-        "fullscreen = " + b(s.fullscreen) + "\n"
+        "fullscreen = " + std::string(b(s.fullscreen)) + "\n"
         "monitor = " + q(s.monitor) + "\n"
         "# The picture's shape, width:height: 4:3 is the original; a wider one (16:10, 16:9, 21:9, 32:9, any up to\n"
         "# 4:1) shows more at the sides; auto is the screen's own. hud: where the game's HUD goes on a wider\n"
@@ -663,10 +826,9 @@ std::string settings_text(const Settings& s) {
         "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"
         "scanlines = " + std::to_string(s.scanlines) + "\n"
         "mask = " + std::to_string(s.mask) + "\n"
-        "# The resolution the game is drawn at, as a multiple of the GameCube's 640x480: 1 to 8, or auto (the\n"
-        "# smallest that fills the window line for line, following the window's size). Higher is sharper and\n"
-        "# needs a faster GPU: the work grows with the square (8x is 64 times 1x's pixels). MKDD_SCALE in the\n"
-        "# environment overrides it.\n"
+        "# Internal resolution as a multiple of the GameCube's 640x480: 1 to 8, or auto. Auto uses 1x on\n"
+        "# Android and follows the window's height elsewhere. Higher is sharper and needs a faster GPU:\n"
+        "# 8x is 64 times 1x's pixels. MKDD_SCALE in the environment overrides it.\n"
         "render_resolution = " + (s.scale ? std::to_string(s.scale) : std::string("auto")) + "\n"
         "# Texture filtering at an angle: 1 (the console's), 2, 4, 8 or 16.\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
@@ -676,6 +838,8 @@ std::string settings_text(const Settings& s) {
         "# Texture LOD bias, added to each mipmapped texture's own: -2 to 2 in quarters (0, the game's; below 0,\n"
         "# sharper in the distance and maybe shimmering; above, blurrier).\n"
         "texture_lod_bias = " + lod_text(s.lod_bias) + "\n"
+        "# Race draw distance multiplier: 1 (original), 2, 4, 8 or 16.\n"
+        "draw_distance = " + std::to_string(s.draw_distance) + "\n"
         "# Colour depth: true, 24-bit colour (smooth gradients); false, the console's 18 bits with its dither\n"
         "# pattern where the game draws that way.\n"
         "true_color = " + b(s.true_color) + "\n"
@@ -743,7 +907,8 @@ std::string settings_text(const Settings& s) {
         "# Each of the GameCube controller's controls takes a list of inputs, separated by commas; an empty\n"
         "# list leaves it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<input>   the port's controller, by an Xbox pad's names: A B X Y (by position: bottom, right,\n"
-        "#                 left, top) Start Back Guide LB RB LT RT L3 R3, the D-pad Up Down Left Right, the left\n"
+        "#                 left, top; on a Switch pad A B X Y are its own A X B Y, so its letters play the\n"
+        "#                 GameCube's) Start Back Guide LB RB LT RT L3 R3, the D-pad Up Down Left Right, the left\n"
         "#                 stick LSUp LSDown LSLeft LSRight and the right stick RSUp RSDown RSLeft RSRight\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
         "#                 Tab, Left Shift, Right Ctrl, F2 ... (not Escape, F1, F3, F9 or F11: the program's)\n"
@@ -767,8 +932,9 @@ std::string settings_text(const Settings& s) {
     t += "\n"
          "[console]\n"
          "# What the game reads as the GameCube's own settings, from the next start.\n"
-         "# language: english (the only one on the USA disc).\n"
-         "language = english\n"
+         "# language: english, german, french, spanish or italian: the European disc's five; the USA disc has\n"
+         "# english only, and reads any other as english.\n"
+         "language = " + std::string(kLanguageNames[s.language < 5 ? s.language : 0]) + "\n"
          "# sound: mono or stereo (the game's own sound options add Surround).\n"
          "sound = " + std::string(s.sound == 0 ? "mono" : "stereo") + "\n"
          "# progressive: true, progressive scan (480p), set at start-up without the game's question (hold B\n"
@@ -777,46 +943,35 @@ std::string settings_text(const Settings& s) {
          "progressive = " + b(s.progressive) + "\n"
          "# component_cable: whether the console has a component cable (its hardware, not a saved setting). The\n"
          "# game asks about progressive scan only with one; without one it stays interlaced.\n"
-         "component_cable = " + b(s.component_cable) + "\n";
+         "component_cable = " + b(s.component_cable) + "\n"
+         "# pal60: the European disc only: true, 60 Hz (EuRGB60), set at start-up without the game's question\n"
+         "# (hold B then to be asked); false, 50 Hz, as a PAL television shows. The game saves the answer here.\n"
+         "pal60 = " + b(s.eu_rgb60) + "\n";
     return t;
 }
 
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "mkdd.ini"; }
 
-bool save_settings(const std::filesystem::path& folder, const Settings& s) {
-    const std::filesystem::path file = settings_file(folder);
-    std::filesystem::path tmp = file;
-    tmp += ".tmp";  // (not through string(): a name outside the code page would throw there without the manifest)
-    // Flush and close before replacement; either failure leaves the old file intact.
-    FILE* out = qilin::rt::open_file(tmp, "wb");
-    if (!out) return false;
-    const std::string text = settings_text(s);
-    bool ok = std::fwrite(text.data(), 1, text.size(), out) == text.size();
-    ok = qilin::rt::sync_file(out) && ok;
-    ok = std::fclose(out) == 0 && ok;
+bool save_settings(const std::filesystem::path& folder, const Settings& s, std::string* why) {
+    const auto fail = [why](std::string reason) {
+        if (why) *why = std::move(reason);
+        return false;
+    };
+    if (!s.save_allowed)
+        return fail("saving is off this run, so the file as it was at the start isn't lost (the log's first settings lines say why)");
+    const auto text = settings_text(s);
+    if (text.size() > qilin::settings_io::max_settings_bytes) return fail("the settings are larger than a settings file may be");
     std::error_code ec;
-    if (ok) {
-        qilin::rt::rename_file(tmp, file, ec);
-        ok = !ec;
-    }
-    if (!ok) std::filesystem::remove(tmp, ec);
-    return ok;
+    if (!qilin::rt::write_file_atomically(settings_file(folder), text, &ec)) return fail(ec ? ec.message() : "an unknown error");
+    if (why) why->clear();
+    return true;
 }
 
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
     std::string text;
-    bool read = false;
-    {
-        std::ifstream in(file, std::ios::binary);
-        if (in) {
-            std::stringstream buf;
-            buf << in.rdbuf();
-            text = buf.str();
-            read = !in.bad() && !buf.bad();
-        }
-    }
-    if (read) {
+    bool missing = false;
+    if (qilin::settings_io::read_text(file, text, missing)) {
         Settings s;
         std::string error;
         if (parse_settings(text, s, error)) {
@@ -828,30 +983,36 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         // kept beside it as mkdd.ini.bad.
         std::vector<std::string> errors;
         s = parse_settings_keeping_going(text, errors);
-        std::filesystem::path bad = file;
-        bad += ".bad";
-        std::error_code ec;
-        std::filesystem::copy_file(file, bad, std::filesystem::copy_options::overwrite_existing, ec);
+        const auto bad = qilin::settings_io::keep_bad_copy(file, text);
+        const bool backed_up = !bad.empty();
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), e.c_str());
-        const bool kept = !ec && save_settings(folder, s);
+        s.save_allowed = backed_up;
+        const bool kept = save_settings(folder, s);
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", qilin::utf8_path(file).c_str(),
-                       kept ? " (the file as it was is mkdd.ini.bad; the rest is kept)" : "");
+                       kept ? " (the original is kept beside it; the rest is kept)" : "");
         if (problems) {
             problems->push_back("mkdd.ini: " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
-                                " didn't read and went back to the default" + (kept ? " (the old file is mkdd.ini.bad)" : "") + ":");
+                                " didn't read and went back to the default" + (backed_up ? " (the old file is " + qilin::utf8_path(bad.filename()) + ")" : "") + ":");
+            if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
             for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
             if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
+            if (!s.save_allowed) problems->push_back("  Settings changes won't be saved this run.");
         }
         return s;
     }
-    std::error_code read_ec;
-    if (std::filesystem::exists(file, read_ec) || read_ec)
-        qilin::rt::fatal(nullptr, "cannot read %s (the existing settings have been kept)", qilin::utf8_path(file).c_str());
+    if (!missing) {
+        Settings s = default_settings();
+        s.save_allowed = false;
+        qilin::rt::log("settings: cannot read %s; using defaults and preserving the file", qilin::utf8_path(file).c_str());
+        if (problems)
+            problems->push_back(qilin::utf8_path(file.filename()) + " can't be read: playing with defaults, and changes won't be saved");
+        return s;
+    }
     const Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
-    if (!save_settings(folder, s))
-        qilin::rt::log("settings: %s can't be written (a read-only or full folder?): playing with the defaults, and changes "
-                       "made in the menu won't be kept", qilin::utf8_path(file).c_str());
+    if (std::string why; !save_settings(folder, s, &why))
+        qilin::rt::log("settings: %s can't be written (%s): playing with the defaults, and changes made in the menu won't be kept",
+                       qilin::utf8_path(file).c_str(), why.c_str());
     else
         qilin::rt::log("settings: wrote the defaults to %s", qilin::utf8_path(file).c_str());
     return s;

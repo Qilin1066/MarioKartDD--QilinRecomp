@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,9 @@
 #endif
 #include <windows.h>
 #endif
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 namespace qilin::rt {
 namespace {
@@ -31,7 +35,8 @@ std::atomic<std::FILE*> g_log_file{nullptr};
 thread_local Cpu* tl_cpu = nullptr;
 thread_local const char* tl_role = nullptr;  // set_thread_role
 std::string g_log_path;
-std::atomic<const char*> g_build{nullptr};  // set_build
+std::atomic<const char*> g_build{nullptr};  // set_build: g_build_text, once written
+char g_build_text[256];
 // The log file stops taking ordinary lines at 64 MiB (said there once), so that a message repeated
 // without end can't fill the disk; a fatal error or a crash is still written (tl_last_words).
 constexpr uint64_t kLogMost = uint64_t{64} << 20;
@@ -47,13 +52,24 @@ void vemit(const char* format, va_list args) {
     std::string big;
     const char* text = small;
     if (n >= static_cast<int>(sizeof small)) {
-        big.resize(static_cast<size_t>(n) + 1);
-        std::vsnprintf(big.data(), big.size(), format, again);
-        text = big.c_str();
+        try {
+            big.resize(static_cast<size_t>(n) + 1);
+            std::vsnprintf(big.data(), big.size(), format, again);
+            text = big.c_str();
+        } catch (const std::bad_alloc&) {
+            constexpr char tail[] = " ...[truncated]\n";
+            std::memcpy(small + sizeof small - sizeof tail, tail, sizeof tail);
+        }
     }
     va_end(again);
     if (n < 0) text = format;
     std::fputs(text, stderr);
+#if defined(__ANDROID__)
+    // An app's stderr goes nowhere on Android: the log's lines go to logcat as well, which the
+    // app's troubleshooting log takes, so what was said before mkdd.log opened (or where it can't
+    // be written) and the last words of a crash are still there. (liblog: the app links it.)
+    __android_log_write(tl_last_words ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, "mkdd", text);
+#endif
     if (std::FILE* f = g_log_file.load(std::memory_order_acquire)) {
         const uint64_t length = std::strlen(text), before = g_log_bytes.fetch_add(length, std::memory_order_relaxed);
         if (before + length <= kLogMost || tl_last_words) std::fputs(text, f);
@@ -101,9 +117,10 @@ void vreport(Cpu* c, const char* format, va_list args);
 // 0xCC000000-0xCC008FFF) go to the MMIO handlers; anything else stops the
 // runtime.
 uint8_t* slow_ptr(Cpu& c, uint32_t a, unsigned size) {
-    if (a >= 0xC0000000u && a + size <= 0xC0000000u + kMem1Size)
+    const uint64_t end = uint64_t{a} + size;
+    if (a >= 0xC0000000u && end <= 0xC0000000u + kMem1Size)
         return c.mem + (a - 0x40000000u);
-    if (a >= kLockedCache && a + size <= kLockedCache + kLockedCacheSize) return c.mem + a;
+    if (a >= kLockedCache && end <= kLockedCache + kLockedCacheSize) return c.mem + a;
     return nullptr;
 }
 bool is_hardware(uint32_t a) { return a >= 0xCC000000u && a < 0xCC009000u; }
@@ -183,6 +200,8 @@ void vreport(Cpu* c, const char* format, va_list args) {
 
 }  // namespace
 
+uint8_t* detail::guest_memory_base = nullptr;
+
 void init(const Program& program) {
     if (g) fatal(nullptr, "init called twice");
     g = new State;
@@ -194,6 +213,7 @@ void init(const Program& program) {
         fatal(nullptr, "cannot commit the guest's MEM1 and locked cache");
     for (size_t i = 1; i < program.functions.size(); ++i)
         if (program.functions[i - 1].address >= program.functions[i].address) fatal(nullptr, "function table isn't sorted");
+    detail::guest_memory_base = g->memory.base();
 }
 
 void provide(std::span<const Provided> replacements) {
@@ -221,12 +241,12 @@ void set_mmio(MmioRead read, MmioWrite write) {
 
 Cpu new_cpu() {
     Cpu c;
-    c.mem = g->memory.base();
+    c.mem = detail::guest_memory_base;
     c.hooks = &kHooks;
     return c;
 }
 
-uint8_t* guest_base() { return g->memory.base(); }
+uint8_t* guest_base() { return detail::guest_memory_base; }
 
 // Indirect calls (virtual functions, callbacks) go through a direct-mapped
 // cache of recent targets in front of the binary search over every function:
@@ -270,7 +290,11 @@ void set_log_file(std::FILE* file) {
 void set_thread_cpu(Cpu* c) { tl_cpu = c; }
 Cpu* thread_cpu() { return tl_cpu; }
 void set_log_path(const char* path) { g_log_path = path ? path : ""; }
-void set_build(const char* text) { g_build.store(text, std::memory_order_release); }
+void set_build(const char* text) {
+    std::snprintf(g_build_text, sizeof g_build_text, "%s (%s)", text, platform());
+    g_build.store(g_build_text, std::memory_order_release);
+}
+const char* build() { return g_build.load(std::memory_order_acquire); }
 
 void set_thread_role(const char* role) {
     tl_role = role;
@@ -287,7 +311,8 @@ void set_thread_role(const char* role) {
 
 void report_crash(const char* what) {
     tl_last_words = true;
-    emit("mkdd: crashed: %s\n", what);
+    // Keep crash messages below the formatter's stack buffer, even after an allocation failure.
+    emit("mkdd: crashed: %.900s\n", what);
     if (tl_cpu && g) {
         emit("  the guest's thread here:\n");
         backtrace(*tl_cpu);
@@ -295,7 +320,7 @@ void report_crash(const char* what) {
         emit("  (not on a guest thread: on %s)\n", tl_role ? tl_role : "a host thread of its own");
     }
     if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
-    if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
+    if (!g_log_path.empty()) emit("  this is in the log: %.900s\n", g_log_path.c_str());
     flush_all();
 }
 
@@ -311,13 +336,19 @@ void fatal(Cpu* c, const char* format, ...) {
     va_start(args, format);
     const auto show = g_show_fatal.load(std::memory_order_acquire);
     char text[1024] = "";
-    if (show) {
+    {
         va_list again;
         va_copy(again, args);
-        std::vsnprintf(text, sizeof text, format, again);
+        if (std::vsnprintf(text, sizeof text, format, again) < 0)
+            std::snprintf(text, sizeof text, "%s", format);
         va_end(again);
     }
-    vreport(c, format, args);
+    try {
+        vreport(c, format, args);
+    } catch (const std::bad_alloc&) {
+        emit("mkdd: %.1000s\n", text);
+        if (c) backtrace(*c);
+    }
     va_end(args);
     if (!c && tl_role) emit("  (on %s)\n", tl_role);
     if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);

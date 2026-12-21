@@ -21,51 +21,47 @@ until it's written again or a call clobbers r0, r3-r12): enough for compiler-mad
 not a data-flow analysis. A reference it reports is real; it can miss ones made through pointers.
 """
 import argparse
+import ast
 import bisect
+from functools import cached_property
+import math
+import operator
 import re
 import struct
 import sys
 
-SDA = 0x803D1420   # r13, set by __init_registers (80003324..80003338)
-SDA2 = 0x803D45A0  # r2
+import gcdol
 
-LINE = re.compile(r'^([0-9a-f]{8}) ([0-9a-f]{8}) (\S+)\s*(.*)$')
+LINE = re.compile(r'^([0-9a-fA-F]{8})\s+([0-9a-fA-F]{8})\s+(\S+)\s*(.*)$')
 MEM = re.compile(r'^(?:[rf]?\d+),\s*(-?\d+)\(r?(\d+)\)$')
+CALLS = {'bl', 'bla', 'bcl', 'bcla', 'bctrl', 'bcctrl', 'blrl', 'bclrl'}
+VOLATILE = (0, *range(3, 13))
+MEM_UPDATE = {'lwzu', 'lbzu', 'lhzu', 'lhau', 'stwu', 'stbu', 'sthu', 'lfsu', 'lfdu', 'stfsu', 'stfdu', 'psq_lu', 'psq_stu'}
+INTEGER_LOAD = {'lwz', 'lwzu', 'lbz', 'lbzu', 'lhz', 'lhzu', 'lha', 'lhau'}
 
 
-class Dol:
-    def __init__(self, path):
-        self.data = open(path, 'rb').read()
-        self.sections = []  # (address, size, file offset, is_text)
-        for i in range(18):
-            off, addr, size = (struct.unpack_from('>I', self.data, base + i * 4)[0] for base in (0, 0x48, 0x90))
-            if size:
-                self.sections.append((addr, size, off, i < 7))
-
+class Dol(gcdol.Dol):
     def read(self, addr, n=4):
-        for a, size, off, _ in self.sections:
-            if a <= addr and addr + n <= a + size:
-                return self.data[off + addr - a:off + addr - a + n]
-        return None  # BSS: zero until the game writes it
+        return self.bytes(addr, n)
 
-    def data_words(self):
-        for a, size, off, text in self.sections:
-            if not text:
-                for i in range(0, size - 3, 4):
-                    yield a + i, self.data[off + i:off + i + 4]
+    @cached_property
+    def bases(self):
+        _, r2, r13 = gcdol.small_data_bases(self)
+        return {2: r2, 13: r13}
 
 
 class Symbols:
     def __init__(self, path):
         self.list = []
         if path:
-            for line in open(path, encoding='utf-8', errors='replace'):
-                p = line.split()
-                if len(p) >= 3 and not line.startswith('#'):
-                    try:
-                        self.list.append((int(p[0], 16), int(p[1], 16), p[2]))
-                    except ValueError:
-                        pass
+            with open(path, encoding='utf-8-sig') as file:
+                for number, line in enumerate(file, 1):
+                    if not line.strip() or line.lstrip().startswith('#'):
+                        continue
+                    p = line.split()
+                    if len(p) < 3 or any(not gcdol.HEX_WORD.fullmatch(value) for value in p[:2]):
+                        raise ValueError(f"{path}:{number}: expected a symbol address, size and name")
+                    self.list.append((int(p[0], 16), int(p[1], 16), p[2]))
         self.list.sort()
         self.starts = [s[0] for s in self.list]
         self.by_name = {}
@@ -92,66 +88,74 @@ class Symbols:
 
 def listing(path):
     out = []
-    for line in open(path, encoding='ascii', errors='replace'):
-        m = LINE.match(line.rstrip())
-        if m:
-            out.append((int(m.group(1), 16), m.group(3), m.group(4)))
-    return out
+    seen = set()
+    with open(path, encoding='utf-8-sig') as file:
+        for number, line in enumerate(file, 1):
+            if not line.strip():
+                continue
+            if not (m := LINE.fullmatch(line.rstrip())):
+                raise ValueError(f"{path}:{number}: malformed instruction")
+            address = int(m[1], 16)
+            if address % 4 or address in seen:
+                raise ValueError(f"{path}:{number}: unaligned or duplicate instruction address {address:08X}")
+            out.append((address, m[3], m[4]))
+            seen.add(address)
+    if not out:
+        raise ValueError(f"{path}: no instructions")
+    return sorted(out)
 
 
-def s16(v):
-    v &= 0xFFFF
-    return v - 0x10000 if v & 0x8000 else v
+def fresh_register_scope(address, previous, symbols):
+    symbol = symbols.at(address)
+    return previous is None or address != previous + 4 or (symbol is not None and symbol[0] == address)
 
 
-def effective(insns, syms):
+def effective(insns, syms, bases):
     """Yields (index, address the instruction forms or accesses, kind) by linear tracking."""
     reg = {}
+    previous = None
     for i, (addr, op, args) in enumerate(insns):
-        s = syms.at(addr)
-        if s and s[0] == addr:
-            reg = {}
+        if fresh_register_scope(addr, previous, syms):
+            reg = dict(bases)
+        previous = addr
         a = [x.strip() for x in args.split(',')] if args else []
-        if op in ('bl', 'bctrl', 'bcctrl', 'blrl', 'bclrl'):
-            for r in (0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+        if op in CALLS:
+            for r in VOLATILE:
                 reg.pop(r, None)
+            continue
+        if op in ('b', 'ba', 'blr', 'bctr'):
+            reg = dict(bases)
             continue
         m = MEM.match(args)
         if m:  # load or store with a displacement
             d, base = int(m.group(1)), int(m.group(2))
-            ea = None
-            if base == 13:
-                ea = SDA + d
-            elif base == 2:
-                ea = SDA2 + d
-            elif base in reg:
-                ea = (reg[base] + d) & 0xFFFFFFFF
-            if ea is not None:
+            pointer = 0 if base == 0 else reg.get(base)
+            if pointer is not None:
+                ea = (pointer + d) & 0xFFFFFFFF
                 yield i, ea, op
-            if op in ('lwz', 'lhz', 'lha', 'lbz', 'lmw', 'lwzu', 'lhzu', 'lbzu'):
-                t = a[0].lstrip('r')
-                if t.isdigit():
-                    reg.pop(int(t), None)
+                if op in MEM_UPDATE:
+                    reg[base] = ea
+            elif op in MEM_UPDATE:
+                reg.pop(base, None)
+            if op in INTEGER_LOAD:
+                reg.pop(int(a[0].lstrip('r')), None)
+            elif op == 'lmw':
+                for r in range(int(a[0].lstrip('r')), 32):
+                    reg.pop(r, None)
             continue
         try:
             if op == 'addis' and len(a) == 3:
                 t, b, imm = int(a[0].lstrip('r')), int(a[1].lstrip('r')), int(a[2], 0)
-                if b == 0:
-                    reg[t] = (imm << 16) & 0xFFFFFFFF
-                elif b in reg:
-                    reg[t] = (reg[b] + (imm << 16)) & 0xFFFFFFFF
+                pointer = 0 if b == 0 else reg.get(b)
+                if pointer is not None:
+                    reg[t] = (pointer + (imm << 16)) & 0xFFFFFFFF
                 else:
                     reg.pop(t, None)
             elif op == 'addi' and len(a) == 3:
                 t, b, imm = int(a[0].lstrip('r')), int(a[1].lstrip('r')), int(a[2], 0)
-                if b == 13:
-                    reg[t] = SDA + imm
-                elif b == 2:
-                    reg[t] = SDA2 + imm
-                elif b == 0:
-                    reg[t] = imm & 0xFFFFFFFF
-                elif b in reg:
-                    reg[t] = (reg[b] + imm) & 0xFFFFFFFF
+                pointer = 0 if b == 0 else reg.get(b)
+                if pointer is not None:
+                    reg[t] = (pointer + imm) & 0xFFFFFFFF
                 else:
                     reg.pop(t, None)
                 if t in reg and reg[t] >= 0x80000000:
@@ -183,7 +187,7 @@ def show(insns, syms, i, note=''):
 
 def cmd_fn(dol, insns, syms, targets):
     starts = [x[0] for x in insns]
-    notes = {i: (ea, kind) for i, ea, kind in effective(insns, syms)}
+    notes = {i: (ea, kind) for i, ea, kind in effective(insns, syms, dol.bases)}
     for t in targets:
         if '-' in t and t not in syms.by_name:
             lo, hi = (int(x, 16) for x in t.split('-'))
@@ -197,8 +201,8 @@ def cmd_fn(dol, insns, syms, targets):
             if s and s[0] == addr:
                 print('; %s' % s[2])
             note = ''
-            if op == 'bl':
-                note = '  ; ' + syms.name(int(args, 0))
+            if (target := direct_call(op, args)) is not None:
+                note = '  ; ' + syms.name(target)
             elif i in notes:
                 ea, kind = notes[i]
                 note = '  ; %08X' % ea
@@ -210,15 +214,27 @@ def cmd_fn(dol, insns, syms, targets):
             print('%08X  %-7s %s%s' % (addr, op, args, note))
 
 
+def direct_call(op, operands):
+    if op in {'bl', 'bla', 'bcl', 'bcla'}:
+        target = operands.rsplit(',', 1)[-1].strip()
+        if target.lower().startswith('0x'):
+            return int(target, 16)
+    return None
+
+
 def cmd_callers(dol, insns, syms, targets):
     for t in targets:
         want = syms.resolve(t)
         print('; calls to %s (%08X)' % (syms.name(want), want))
         n = 0
         for i, (addr, op, args) in enumerate(insns):
-            if op in ('bl', 'b') and args.startswith('0x') and int(args, 16) == want:
-                if op == 'b' and syms.at(addr) and syms.at(addr)[0] <= want < syms.at(addr)[0] + syms.at(addr)[1]:
+            target = direct_call(op, args)
+            if op in ('b', 'ba') and args.lower().startswith('0x'):
+                symbol = syms.at(addr)
+                target = int(args, 16)
+                if symbol and symbol[0] <= target < symbol[0] + symbol[1]:
                     continue
+            if target == want:
                 show(insns, syms, i)
                 n += 1
         print('; %d' % n)
@@ -229,49 +245,80 @@ def cmd_refs(dol, insns, syms, targets):
     for t in targets:
         lo, _, hi = t.partition('-')
         lo = int(lo, 16)
-        ranges.append((lo, int(hi, 16) if hi else lo + 4))
-    for i, ea, kind in effective(insns, syms):
-        for lo, hi in ranges:
-            if lo <= ea < hi:
-                show(insns, syms, i, '  ; %s %08X' % (kind, ea))
+        end = int(hi, 16) if hi else min(lo + 4, 1 << 32)
+        if not 0 <= lo < end <= 1 << 32:
+            raise ValueError(f"invalid reference range: {t}")
+        ranges.append((lo, end))
+    for i, ea, kind in effective(insns, syms, dol.bases):
+        if any(lo <= ea < hi for lo, hi in ranges):
+            show(insns, syms, i, '  ; %s %08X' % (kind, ea))
+
+
+def finite_number(text):
+    arithmetic = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+                  ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+    def number(node):
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            value = float(node.value)
+        elif isinstance(node, ast.UnaryOp) and type(node.op) in arithmetic:
+            value = arithmetic[type(node.op)](number(node.operand))
+        elif isinstance(node, ast.BinOp) and type(node.op) in arithmetic:
+            value = arithmetic[type(node.op)](number(node.left), number(node.right))
+        else:
+            raise ValueError("expected a finite number or numeric arithmetic")
+        if not math.isfinite(value):
+            raise ValueError("expected a finite number")
+        return value
+
+    if len(text) > 128:
+        raise ValueError("numeric expression is too long")
+    try:
+        return number(ast.parse(text.strip(), mode='eval').body)
+    except (SyntaxError, ArithmeticError) as error:
+        raise ValueError(f"invalid numeric expression {text!r}") from error
 
 
 def cmd_floats(dol, insns, syms, targets):
     wanted = []
     for t in targets:
-        v, _, tol = t.partition('~')
-        v = float(eval(v, {'__builtins__': {}}))  # so 608/448 can be written as such
-        wanted.append((v, float(tol) if tol else abs(v) * 2e-7))
+        v, separator, tol = t.partition('~')
+        value = finite_number(v)
+        tolerance = finite_number(tol) if separator else abs(value) * 2e-7
+        if tolerance < 0:
+            raise ValueError("float tolerance must be nonnegative")
+        wanted.append((value, tolerance))
     found = {}
-    for addr, raw in dol.data_words():
-        f = struct.unpack('>f', raw)[0]
-        for v, tol in wanted:
-            if abs(f - v) <= tol:
-                found[addr] = ('float', f)
+    for addr, word in dol.data_words():
+        f = struct.unpack('>f', word.to_bytes(4, 'big'))[0]
+        if any(abs(f - value) <= tolerance for value, tolerance in wanted):
+            found.setdefault(addr, []).append(('float', f))
         if addr % 8 == 0:
             raw8 = dol.read(addr, 8)
             if raw8:
                 d = struct.unpack('>d', raw8)[0]
-                for v, tol in wanted:
-                    if abs(d - v) <= tol and d != 0:
-                        found[addr] = ('double', d)
+                if any(abs(d - value) <= tolerance for value, tolerance in wanted):
+                    found.setdefault(addr, []).append(('double', d))
     refs = {}
-    for i, ea, kind in effective(insns, syms):
+    for i, ea, kind in effective(insns, syms, dol.bases):
         if ea in found:
             refs.setdefault(ea, []).append(i)
     for addr in sorted(found):
-        kind, v = found[addr]
-        print('; %08X %s %.9g: %d reference(s)' % (addr, kind, v, len(refs.get(addr, []))))
+        for kind, value in found[addr]:
+            print('; %08X %s %.9g: %d reference(s)' % (addr, kind, value, len(refs.get(addr, []))))
         for i in refs.get(addr, []):
             show(insns, syms, i)
 
 
 def cmd_words(dol, insns, syms, targets):
     addr, n = int(targets[0], 16), int(targets[1])
+    if not 0 <= addr < addr + 4 * n <= 1 << 32:
+        raise ValueError("word range is empty or outside the 32-bit address space")
     for a in range(addr, addr + 4 * n, 4):
         raw = dol.read(a)
         if raw is None:
-            print('%08X  (not in the file: BSS)' % a)
+            in_bss = dol.bss <= a and a + 4 <= dol.bss + dol.bss_size
+            print('%08X  (%s)' % (a, 'not in the file: BSS' if in_bss else 'not mapped'))
         else:
             print('%08X  %s  %-14.8g %d' % (a, raw.hex(), struct.unpack('>f', raw)[0], struct.unpack('>i', raw)[0]))
 
@@ -279,34 +326,57 @@ def cmd_words(dol, insns, syms, targets):
 def cmd_field(dol, insns, syms, targets):
     offset, base = int(targets[0], 0), int(targets[1], 16)
     holders = {}  # register -> index it was loaded at
+    previous = None
     for i, (addr, op, args) in enumerate(insns):
+        if fresh_register_scope(addr, previous, syms) or op in ('b', 'ba', 'blr', 'bctr'):
+            holders.clear()
+        previous = addr
+        if op in CALLS:
+            for volatile in VOLATILE:
+                holders.pop(volatile, None)
+            continue
+        first = args.split(',', 1)[0].strip()
+        register = int(first[1:]) if re.fullmatch(r'r\d+', first) else None
         m = MEM.match(args)
         if not m:
+            if register is not None and not op.startswith(('st', 'cmp', 'b', 'mt')):
+                holders.pop(register, None)
             continue
         d, b = int(m.group(1)), int(m.group(2))
-        t = args.split(',')[0].strip()
-        ea = SDA + d if b == 13 else SDA2 + d if b == 2 else None
-        if op == 'lwz' and ea == base:
-            holders[int(t[1:])] = i
+        pointer = dol.bases.get(b)
+        if op == 'lwz' and register is not None and pointer is not None and pointer + d == base:
+            holders[register] = i
             continue
         if b in holders and i - holders[b] <= 12 and d == offset:
             show(insns, syms, i)
-        if op.startswith('l') and t[0] == 'r' and int(t[1:]) in holders:
-            del holders[int(t[1:])]
+        if register is not None and op in INTEGER_LOAD:
+            holders.pop(register, None)
+        elif register is not None and op == 'lmw':
+            for r in range(register, 32):
+                holders.pop(r, None)
+        if op in MEM_UPDATE:
+            holders.pop(b, None)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--dol', required=True)
-    p.add_argument('--insns', required=True)
+    p.add_argument('--insns')
     p.add_argument('--symbols')
     p.add_argument('command', choices=['fn', 'callers', 'refs', 'floats', 'words', 'field'])
     p.add_argument('targets', nargs='+')
     a = p.parse_args()
+    if a.command != 'words' and not a.insns:
+        p.error("--insns is required for this command")
+    if a.command in ('field', 'words') and len(a.targets) != 2:
+        p.error(f"{a.command} requires exactly two arguments")
     dol, syms = Dol(a.dol), Symbols(a.symbols)
     insns = listing(a.insns) if a.command != 'words' else []
     globals()['cmd_' + a.command](dol, insns, syms, a.targets)
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as error:
+        sys.exit(f"enhance_scan: {error}")

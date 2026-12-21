@@ -1,6 +1,7 @@
 #include "qilin/host/analog.hpp"
 #include <cstdio>
 #include <cmath>
+#include <limits>
 #include <utility>
 int main() {
     using namespace qilin::host;
@@ -16,6 +17,18 @@ int main() {
     check(!axis_pressed(15500, 50, false), "jitter cannot press it again");
     check(axis_pressed(32768, 95, false), "negative stick endpoint (negated INT16_MIN)");
     check(!axis_pressed(0, 5, true), "centre always releases");
+    check(!axis_pressed(300, 5, true) && axis_pressed(1000, 5, true) && !axis_pressed(1000, 5, false),
+          "the lowest threshold releases neutral drift while retaining hysteresis");
+    check(sampled_trigger(300, 5000, 5) == 5000,
+          "a quick low-threshold trigger press is retained after returning to neutral drift");
+    check(sampled_trigger(200, 25000, 50) == 25000,
+          "a quick trigger pull remains visible when it returns to a nonzero idle value");
+    check(sampled_trigger(15500, 25000, 50) == 15500,
+          "a trigger above the release threshold keeps its current pressure");
+    check(sampled_trigger(200, 10000, 50) == 200,
+          "a subthreshold peak does not replace a nonzero analogue sample");
+    check(sampled_trigger(0, 10000, 50) == 10000,
+          "a completed partial pull remains visible at exact rest");
     const auto stick = [](float x, float y, unsigned zone) {
         stick_deadzone(x, y, zone);
         return std::pair<float, float>(x, y);
@@ -34,5 +47,12 @@ int main() {
     }
     check(near(stick(0.4f, 0.0f, 0).first, 0.4f), "no dead zone: the stick as it is");
     check(std::isfinite(stick(1.0f, 0.0f, 100).first) && std::isfinite(stick(0.0f, 0.0f, 0).first), "an invalid dead zone, or the centre, cannot divide by zero");
+    const float huge = std::numeric_limits<float>::max();
+    const auto large = stick(huge, -huge, 20);
+    check(near(large.first, 0.70710678f) && near(large.second, -0.70710678f), "oversized finite vectors keep direction");
+    const auto nan = stick(std::numeric_limits<float>::quiet_NaN(), 1.0f, 20);
+    const auto inf = stick(1.0f, std::numeric_limits<float>::infinity(), 20);
+    check(nan == std::pair<float, float>(0.0f, 0.0f) && inf == std::pair<float, float>(0.0f, 0.0f),
+          "nonfinite controller samples return to centre");
     return failures ? 1 : 0;
 }

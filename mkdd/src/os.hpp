@@ -70,10 +70,14 @@ uint64_t steady_ns_at(uint64_t time_base_value);
 // Whether a component cable is plugged in: the console's hardware, apart from
 // SRAM's progressive flag (the settings' [console] component_cable). VIGetDTVStatus.
 inline std::atomic<bool> g_component_cable{true};
-// SRAM settings the game itself changed (OSSetSoundMode, OSSetProgressiveMode):
-// 0 or 1 once it has, -1 otherwise. The main loop takes them (exchange with
-// -1) and writes them to the settings file, as the console keeps them in SRAM.
-inline std::atomic<int> g_game_set_stereo{-1}, g_game_set_progressive{-1};
+// SRAM settings the game itself changed (OSSetSoundMode, OSSetProgressiveMode,
+// PAL's OSSetEuRgb60Mode): 0 or 1 once it has, -1 otherwise. The main loop takes
+// them (exchange with -1) and writes them to the settings file, as the console
+// keeps them in SRAM.
+inline std::atomic<int> g_game_set_stereo{-1}, g_game_set_progressive{-1}, g_game_set_eurgb60{-1};
+// SRAM's EuRGB60 flag as the game sees it now (a PAL console's 60 Hz): vi.cpp
+// answers the PAL game's "60 Hz?" with it.
+bool sram_eurgb60();
 // The console's reset switch, held or not: the host sets it; the game reads
 // it through OSGetResetSwitchState.
 inline std::atomic<bool> g_reset_button{false};
@@ -111,6 +115,15 @@ bool has_pending_interrupts();
 // The back edge of a lifted poll loop (rt::set_idle): deliver what's due, or
 // sleep until the next timed event (a millisecond at most).
 void poll_loop(qilin::rt::Cpu& c);
+// For the watchdog's report of a game that stands still (any thread): the next poll loop that
+// runs with interrupts off (where the retrace's own report can't come) logs the guest's threads.
+void request_masked_poll_report();
+// What a reset (OSResetSystem) lets finish first, up to 10 s of the game's time: the memory
+// card's call under way (card.cpp: a write is committed when its time is up), as the SDK's own
+// card reset function has it. Null: nothing.
+// (Inline: card.cpp is linked without os.cpp in its test, os.cpp without card.cpp in its own.)
+inline bool (*g_reset_waits_for)() = nullptr;
+inline void set_reset_waits_for(bool (*busy)()) { g_reset_waits_for = busy; }
 // The back edge of any other lifted loop, when rt::g_poll_due is set
 // (rt::set_poll): a safe point like the others, so a loop that calls nothing
 // (a file being decompressed, a movie frame decoded) can't hold the sound's
@@ -134,8 +147,10 @@ bool in_interrupt();                   // inside an interrupt's work
 // Raise OS interrupt `n` (__OS_INTERRUPT_*, listed in os.cpp: 5 audio DMA,
 // 6 ARAM, 7 DSP, 9-16 EXI, 17 CP, 18 PE token, 19 PE finish, 20 SI ...): its
 // registered handler runs as an interrupt, if unmasked; a masked one is held
-// until the OS unmasks it.
+// until the OS unmasks it or the device clears the line.
 void raise_interrupt(uint32_t n);
+// Deassert a device interrupt, including a delivery already queued or masked.
+void clear_interrupt(uint32_t n);
 // Inside an interrupt's work: run OS interrupt `n`'s handler now. False if
 // the OS has it masked (nothing ran). For level-triggered sources (the DSP).
 bool call_interrupt_handler(qilin::rt::Cpu& c, uint32_t n);

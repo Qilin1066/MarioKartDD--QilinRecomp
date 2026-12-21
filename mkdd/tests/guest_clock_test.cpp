@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -44,8 +45,8 @@ int main() {
         host += 10 * ms;
         // The menu's pause: the clock stands still, then goes on from there.
         const int64_t paused_at = c.read_at(host);
-        check(c.freeze(host), "freeze");
-        check(!c.freeze(host + ms), "a second freeze doesn't take over");
+        check(c.freeze_at(host), "freeze");
+        check(!c.freeze_at(host + ms), "a second freeze doesn't take over");
         check(c.read_at(host + 30 * s) == paused_at, "frozen: the clock stands still for 30 s of host time");
         host += 60 * s;
         c.thaw(host);
@@ -56,10 +57,18 @@ int main() {
     {
         // A freeze long after the last read (the menu opened just after a stop) closes the gap too.
         GuestClock c;
+        g_gaps = g_gap_ns = 0;
+        c.on_gap = [](int64_t ns) { ++g_gaps; g_gap_ns += ns; };
         c.read_at(10 * ms);
-        c.freeze(10 * s);
-        check(c.read_at(11 * s) <= 10 * ms + 2 * GuestClock::kNote, "a freeze after a stop leaves the stop out");
+        check(c.freeze_at(10 * s), "freeze captures the gap before the pause");
+        const int64_t paused_at = 10 * ms + 2 * GuestClock::kNote;
+        check(c.read_at(11 * s) == paused_at, "a freeze after a stop leaves the stop out");
+        check(g_gaps == 1 && g_gap_ns == 10 * s - paused_at && c.left_out_ns() == g_gap_ns,
+              "a gap discovered on freeze is announced with its exact length");
+        check(!c.freeze_at(11 * s), "a second freeze does not take over after a gap");
         c.thaw(12 * s);
+        check(c.read_at(12 * s + ms) == paused_at + ms && g_gaps == 1,
+              "thaw resumes without reporting the gap again");
     }
     {
         // Several threads reading one host clock that jumps: each sees a clock that never goes back,
@@ -68,8 +77,10 @@ int main() {
         g_gaps = 0;
         c.on_gap = [](int64_t) { ++g_gaps; };
         // In steps: the host's clock moves, then every reader reads (racing the others) and says so
-        // before the next. Nobody spins without yielding, so a runner with fewer cores than threads
-        // (CI's) takes as long as one with many: a test of the reads, not of the scheduler.
+        // before the next. Every wait blocks (atomic wait/notify) instead of spinning: spinners that
+        // yield still hold their cores, and on a runner with fewer free cores than threads (CI's, or
+        // a computer busy with builds) each of the 600 steps waited for time slices, over the test's
+        // timeout. Woken waiters run at once, so this tests the reads, not the scheduler.
         constexpr int kReaders = 4;
         std::atomic<int64_t> host{0};
         std::atomic<int> stage{0};
@@ -80,11 +91,8 @@ int main() {
             readers.emplace_back([&, t] {
                 int64_t last = 0;
                 for (int seen = 0; seen >= 0;) {
+                    stage.wait(seen, std::memory_order_acquire);
                     const int now = stage.load(std::memory_order_acquire);
-                    if (now == seen) {
-                        std::this_thread::yield();
-                        continue;
-                    }
                     for (int k = 0; k < 4; ++k) {  // a few reads a step, the others reading meanwhile
                         const int64_t g = c.read([&] { return host.load(std::memory_order_relaxed); });
                         if (g < last) backwards.store(true);
@@ -92,15 +100,17 @@ int main() {
                     }
                     seen = now;
                     done[t].store(now, std::memory_order_release);
+                    done[t].notify_one();
                 }
             });
         int at = 0;
         const auto step = [&](int64_t by, bool last_step = false) {
             host.fetch_add(by);
             stage.store(last_step ? -1 : ++at, std::memory_order_release);
+            stage.notify_all();
             if (last_step) return;
             for (auto& d : done)
-                while (d.load(std::memory_order_acquire) != at) std::this_thread::yield();
+                for (int now; (now = d.load(std::memory_order_acquire)) != at;) d.wait(now, std::memory_order_acquire);
         };
         for (int i = 0; i < 300; ++i) step(10'000);  // 10 us steps
         step(100 * s);                              // once 100 s
@@ -110,6 +120,56 @@ int main() {
         check(!backwards.load(), "four threads: no reading goes backwards");
         std::printf("(gaps %lld, %.3f s left out)\n", static_cast<long long>(g_gaps), double(c.left_out_ns()) / 1e9);
         check(g_gaps == 1 && c.left_out_ns() > 99 * s, "the jump is left out once");
+    }
+    {
+        GuestClock c;
+        c.read_at(10 * ms);
+        const int64_t observed = c.read([&] {
+            c.freeze_at(10 * ms);
+            return 10 * ms + GuestClock::kNote / 2;
+        });
+        check(observed == 10 * ms, "a clock read interrupted by freeze observes the frozen time");
+    }
+    {
+        GuestClock c;
+        c.read_at(10 * ms);
+        const int64_t observed = c.read([&] {
+            c.freeze_at(10 * ms);
+            c.thaw(510 * ms);
+            return 515 * ms;
+        });
+        check(observed == 15 * ms && c.read_at(516 * ms) == 16 * ms,
+              "a clock read spanning a pause uses the resumed clock");
+    }
+    {
+        GuestClock c;
+        c.read_at(10 * ms);
+        const int64_t sample = 9 * ms;
+        c.freeze_at(sample);
+        check(c.read_at(11 * ms) == 10 * ms, "a delayed pause request cannot rewind a published sample");
+        c.thaw(12 * ms);
+        check(c.read_at(13 * ms) == 11 * ms, "a delayed pause still resumes from the frozen time");
+    }
+    {
+        GuestClock c;
+        c.read_at(10 * ms);
+        std::promise<void> freeze_sampled;
+        auto sampled = freeze_sampled.get_future();
+        std::promise<int64_t> reader_result;
+        auto result = reader_result.get_future();
+        std::thread reader([&] {
+            sampled.wait();
+            reader_result.set_value(c.read_at(10 * ms + GuestClock::kNote / 2));
+        });
+        const bool paused = c.freeze([&]() noexcept {
+            freeze_sampled.set_value();
+            // Hold the sampled pause until the reader attempts to return.
+            result.wait_for(std::chrono::milliseconds(100));
+            return 10 * ms;
+        });
+        reader.join();
+        check(paused && result.get() == 10 * ms && c.read_at(20 * ms) == 10 * ms,
+              "a submillisecond read during freeze publication observes the same paused time");
     }
     std::printf(g_failures ? "%d FAILED\n" : "all passed\n", g_failures);
     return g_failures ? 1 : 0;

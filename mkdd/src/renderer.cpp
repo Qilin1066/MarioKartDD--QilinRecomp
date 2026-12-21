@@ -31,10 +31,13 @@
 #include "fsr3/fsr3_upscale.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,7 +46,9 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <span>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -159,6 +164,9 @@ struct Slot {
     // first needed, kept for the frames after); `more_used`: those this frame has drawn from.
     std::vector<VkDescriptorPool> more_descriptors;
     size_t more_used = 0;
+    struct CopyDescriptor { VkDescriptorImageInfo image; VkDescriptorSet set; };
+    std::array<CopyDescriptor, 4> copy_descriptors;
+    size_t copies_bound = 0;
     std::vector<Spare> garbage;  // images this frame stopped using: spare once its fence has passed
 };
 
@@ -170,15 +178,23 @@ struct SamplerKey {
 constexpr VkPrimitiveTopology kTopologyLists[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
                                                    VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
 
+struct TextureBinding {
+    VkImageView view;
+    VkSampler sampler;
+    bool operator==(const TextureBinding&) const = default;
+};
 // A draw's eight (view, sampler) pairs: its texture descriptor set's key.
 struct TextureSetKey {
-    std::array<uint64_t, 16> v;
+    std::array<TextureBinding, 8> bindings;
     bool operator==(const TextureSetKey&) const = default;
 };
 struct TextureSetHash {
     size_t operator()(const TextureSetKey& k) const {
         uint64_t h = 1469598103934665603ull;  // FNV-1a over the words
-        for (uint64_t w : k.v) h = (h ^ w) * 1099511628211ull;
+        for (const TextureBinding& binding : k.bindings) {
+            h = (h ^ reinterpret_cast<uint64_t>(binding.view)) * 1099511628211ull;
+            h = (h ^ reinterpret_cast<uint64_t>(binding.sampler)) * 1099511628211ull;
+        }
         return size_t(h ^ (h >> 32));
     }
 };
@@ -281,6 +297,24 @@ struct Renderer::Impl {
     // stay exact. Lines' widths and points' sizes go by `scale`.
     unsigned xscale;
     float widening = 1.0f;
+    unsigned asked_scale = 0;  // the last scale asked for (request_scale; 0: the first), for fitting's log
+    // The EFB's columns at `to` times the console's lines (request_widening).
+    unsigned columns(unsigned to) const { return std::max(to, unsigned(std::ceil(float(to) * widening - 0.01f))); }
+    // The largest scale, `to` at most, whose EFB the device can make and draw into: a Raspberry Pi's
+    // GPU takes 4096 pixels each way and many phones' 8192, past which 8x (4224 lines), or a wide
+    // picture's columns (3x at 21:9 is 640 x 6 = 3840 across, 8x at 16:9 is 7680), made no image
+    // (vkCreateImage: the game stopped with a Vulkan error when the setting was raised).
+    unsigned fitting(unsigned to) {
+        const VkPhysicalDeviceLimits& l = gpu.properties.limits;
+        const uint32_t most_w = std::min(l.maxImageDimension2D, l.maxFramebufferWidth);
+        const uint32_t most_h = std::min(l.maxImageDimension2D, l.maxFramebufferHeight);
+        unsigned fit = to;
+        while (fit > 1 && (uint64_t{kEfbWidth} * columns(fit) > most_w || uint64_t{kEfbHeight} * fit > most_h)) --fit;
+        if (fit < to && asked_scale != to)
+            rt::log("render: %ux is larger than this GPU's images (%u x %u at most): %ux", to, most_w, most_h, fit);
+        asked_scale = to;
+        return fit;
+    }
     // MKDD_PROBE: the captured frame's texture copies, read back as they're made.
     struct CopyDump {
         Buffer buf;
@@ -351,6 +385,7 @@ struct Renderer::Impl {
     // a byte for a byte. (Outside the EFB's rendering; `s`: the slot whose descriptors it takes.)
     void fill_samples(VkCommandBuffer cmd, Slot& s) {
         if (!efb_ms.image) return;
+        s.copies_bound = 0;  // this one-time pass follows an EFB recreation
         barrier(cmd);
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = efb_ms.view;
@@ -791,9 +826,9 @@ struct Renderer::Impl {
     // The alpha test for each sample (build_gx), early tests or not: the ubershader's, and specialised
     // to 1-4 TEV stages (more: the ubershader's, specialised by its constants).
     static constexpr unsigned kCoverStages = 4;
-    VkShaderModule gx_frag_cover, gx_frag_cover_early, gx_frag_cover_stages[kCoverStages], gx_frag_cover_stages_early[kCoverStages];
+    VkShaderModule gx_frag_cover{}, gx_frag_cover_early{}, gx_frag_cover_stages[kCoverStages]{}, gx_frag_cover_stages_early[kCoverStages]{};
     // The plain modules with centroid inputs (with_centroid), for multisampled draws: the same four kinds.
-    VkShaderModule gx_frag_ms, gx_frag_depth_ms, gx_frag_stages_ms[16], gx_frag_early_ms, gx_frag_stages_early_ms[16];
+    VkShaderModule gx_frag_ms{}, gx_frag_depth_ms{}, gx_frag_stages_ms[16]{}, gx_frag_early_ms{}, gx_frag_stages_early_ms[16]{};
     VkDescriptorSetLayout states_layout, textures_layout, copy_set_layout;
     VkPipelineLayout gx_layout, clear_layout, copy_layout;
     std::map<PipelineKey, VkPipeline> pipelines;  // the ubershader's (main thread)
@@ -840,6 +875,9 @@ struct Renderer::Impl {
     std::set<SpecKey> promoted;                                     // already sent to spec_urgent (main thread)
     std::vector<std::pair<SpecKey, VkPipeline>> spec_done;          // compiled, not yet taken
     std::vector<std::pair<PipelineKey, VkPipeline>> uber_done;      // the same, the ubershader's
+    decltype(spec_done) spec_taken;
+    decltype(uber_done) uber_taken;
+    std::atomic<bool> pipeline_results{false};
     std::set<PipelineKey> uber_requested;                           // queued or built (main thread)
     bool spec_quit = false;
     std::vector<std::thread> spec_workers;
@@ -866,14 +904,22 @@ struct Renderer::Impl {
     VkDeviceSize vertices_at(uint8_t layout) const { return layout == gx::kLayoutTiny ? tiny_at : layout == gx::kLayoutSmall ? small_at : 0; }
     double spec_ms = 0;      // time the worker spent compiling (under spec_lock)
     uint64_t spec_count = 0;
+    double taken_spec_ms = 0;
+    uint64_t taken_spec_count = 0;
     std::map<unsigned, VkPipeline> clear_pipelines;  // colour mask | depth write << 4 | samples << 8
     std::map<uint32_t, VkPipeline> copy_pipelines;   // by the samples a pixel they draw into
     std::map<SamplerKey, VkSampler> samplers;
-    VkSampler unused_sampler = VK_NULL_HANDLE;  // for texture slots a draw doesn't use (one of samplers)
+    struct SamplerChoice { gx::Sampler raw{}; VkSampler handle = VK_NULL_HANDLE; };
+    std::array<SamplerChoice, 32> sampler_choices;
+    struct TextureDescriptor { VkDescriptorSet set = VK_NULL_HANDLE; uint64_t frame = 0; };
+    std::unordered_map<TextureSetKey, TextureDescriptor, TextureSetHash> texture_sets;
+    uint64_t texture_set_frame = 0;
     VkSampler efb_sampler = VK_NULL_HANDLE, efb_depth_sampler = VK_NULL_HANDLE;  // linear for colour, nearest for depth
 
     std::unordered_map<int32_t, Spare> textures;  // by id, with the usage they were made for
     std::vector<Spare> spares;
+    uint64_t next_spare_expiry = UINT64_MAX;
+    std::vector<VkImageMemoryBarrier2> upload_barriers;
     std::map<uint32_t, Image> xfbs;  // by guest address
     // The picture the display shows (Renderer::set_shown): never handed out again or destroyed
     // as a spare, since the display draws it again under the menu and for a capture.
@@ -938,44 +984,50 @@ struct Renderer::Impl {
         // ~75 EFB copies a frame, each replacing last frame's image; capping
         // below that destroyed images every frame only to make them again.
         const size_t cap = std::max(kMaxSpares, 2 * s.garbage.size());
-        for (Spare& g : s.garbage) {
-            g.since = frames;
-            spares.push_back(g);
+        if (!s.garbage.empty()) {
+            next_spare_expiry = std::min(next_spare_expiry, frames + kSpareFrames + 1);
+            for (Spare& g : s.garbage) {
+                g.since = frames;
+                spares.push_back(g);
+            }
+            s.garbage.clear();
         }
-        s.garbage.clear();
-        std::erase_if(spares, [this](Spare& sp) {
-            if (frames - sp.since <= kSpareFrames || sp.image.image == shown) return false;
-            sp.image.destroy(gpu);
-            return true;
-        });
-        while (spares.size() > cap) {  // the oldest first
-            const auto age = [this](const Spare& sp) { return sp.image.image == shown ? UINT64_MAX : sp.since; };  // (the shown one stays)
-            auto oldest = std::min_element(spares.begin(), spares.end(), [&](const Spare& a, const Spare& b) { return age(a) < age(b); });
-            oldest->image.destroy(gpu);
-            *oldest = spares.back();
-            spares.pop_back();
+        if (frames >= next_spare_expiry) {
+            next_spare_expiry = UINT64_MAX;
+            std::erase_if(spares, [this](Spare& sp) {
+                const uint64_t expiry = sp.since + kSpareFrames + 1;
+                if (frames < expiry || sp.image.image == shown) {
+                    next_spare_expiry = std::min(next_spare_expiry, std::max(expiry, frames + 1));
+                    return false;
+                }
+                sp.image.destroy(gpu);
+                return true;
+            });
+        }
+        if (spares.size() > cap) {
+            const auto age = [this](const Spare& sp) { return sp.image.image == shown ? UINT64_MAX : sp.since; };
+            const auto keep = spares.end() - static_cast<std::ptrdiff_t>(cap);
+            std::nth_element(spares.begin(), keep, spares.end(), [&](const Spare& a, const Spare& b) { return age(a) < age(b); });
+            for (auto it = spares.begin(); it != keep; ++it) it->image.destroy(gpu);
+            spares.erase(spares.begin(), keep);
         }
     }
 
     explicit Impl(host::Gpu& g, unsigned s) : gpu(g), scale(s), xscale(s) {}
     unsigned wanted_scale = 0;  // Renderer::request_scale: applied by the next render (0: none)
 
-    void set_anisotropy(unsigned level) {
-        const float a = std::clamp(float(level), 1.0f, gpu.max_anisotropy);
-        if (a == anisotropy) return;
-        vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
-        discard_held();  // replay descriptor sets still name the old samplers
-        for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
-        samplers.clear();
-        anisotropy = a;
-    }
-    void set_lod_bias(float bias) {
+    void set_texture_filtering(float level, float bias) {
+        const float a = std::clamp(level, 1.0f, gpu.max_anisotropy);
         const float b = std::clamp(bias, -2.0f, 2.0f);
-        if (b == lod_bias) return;
-        vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
-        discard_held();  // replay descriptor sets still name the old samplers
-        for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
-        samplers.clear();
+        if (a == anisotropy && b == lod_bias) return;
+        if (!samplers.empty()) {
+            vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
+            discard_held();  // replay descriptor sets still name the old samplers
+            sampler_choices.fill({});
+            for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
+            samplers.clear();
+        }
+        anisotropy = a;
         lod_bias = b;
     }
 
@@ -984,12 +1036,11 @@ struct Renderer::Impl {
     // An EFB depth image, and with a stencil its view of both aspects for drawing into (the
     // image's own view, of the depth alone, is the one copies sample).
     // `n` samples: a multisampled one's (drawn into, cleared; never sampled). Either is cleared
-    // whole with vkCmdClearDepthStencilImage (made, rescaled): a transfer destination.
+    // whole with vkCmdClearDepthStencilImage. FSR 3 and the probe also copy from the resolved image.
     Image make_depth(uint32_t w, uint32_t h, VkImageView& both, uint32_t n = 1) {
-        Image im = n > 1 ? Image::create(gpu, w, h, depth_format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1,
-                                         VkSampleCountFlagBits(n))
-                         : Image::create(gpu, w, h, depth_format,
-                                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        constexpr VkImageUsageFlags attachment = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const VkImageUsageFlags usage = n > 1 ? attachment : attachment | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        Image im = Image::create(gpu, w, h, depth_format, usage, 1, VkSampleCountFlagBits(n));
         both = VK_NULL_HANDLE;
         if (stencil) {
             VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -1007,6 +1058,42 @@ struct Renderer::Impl {
         im.destroy(gpu);
     }
     VkImageAspectFlags depth_aspects() const { return VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VkImageAspectFlags{VK_IMAGE_ASPECT_STENCIL_BIT} : VkImageAspectFlags{0}); }
+
+    static constexpr struct {
+        const uint32_t* code;
+        size_t bytes;
+    } kStages[16] = {{kGxFragStages1, sizeof kGxFragStages1}, {kGxFragStages2, sizeof kGxFragStages2}, {kGxFragStages3, sizeof kGxFragStages3}, {kGxFragStages4, sizeof kGxFragStages4}, {kGxFragStages5, sizeof kGxFragStages5}, {kGxFragStages6, sizeof kGxFragStages6}, {kGxFragStages7, sizeof kGxFragStages7}, {kGxFragStages8, sizeof kGxFragStages8}, {kGxFragStages9, sizeof kGxFragStages9}, {kGxFragStages10, sizeof kGxFragStages10}, {kGxFragStages11, sizeof kGxFragStages11}, {kGxFragStages12, sizeof kGxFragStages12}, {kGxFragStages13, sizeof kGxFragStages13}, {kGxFragStages14, sizeof kGxFragStages14}, {kGxFragStages15, sizeof kGxFragStages15}, {kGxFragStages16, sizeof kGxFragStages16}};
+
+    // The embedded SPIR-V is already in the form needed by the plain shader.
+    VkShaderModule tev_module(const uint32_t* code, size_t bytes, bool early_tests, bool centroid = false) {
+        if (!early_tests && !dual && !centroid) return module(gpu.device, code, bytes);
+        std::vector<uint32_t> spv = early_tests ? with_early_tests(code, bytes) : std::vector<uint32_t>(code, code + bytes / 4);
+        if (dual) spv = with_second_output(std::move(spv));
+        if (centroid) spv = with_centroid(std::move(spv));
+        return module(gpu.device, spv.data(), spv.size() * sizeof(uint32_t));
+    }
+
+    void make_msaa_modules() {
+        if (gx_frag_ms) return;
+        gx_frag_ms = tev_module(kGxFrag, sizeof kGxFrag, false, true);
+        gx_frag_depth_ms = tev_module(kGxFragDepth, sizeof kGxFragDepth, false, true);
+        gx_frag_early_ms = tev_module(kGxFrag, sizeof kGxFrag, true, true);
+        for (unsigned i = 0; i < 16; ++i) {
+            gx_frag_stages_ms[i] = tev_module(kStages[i].code, kStages[i].bytes, false, true);
+            gx_frag_stages_early_ms[i] = tev_module(kStages[i].code, kStages[i].bytes, true, true);
+        }
+        gx_frag_cover = tev_module(kGxFragCoverage, sizeof kGxFragCoverage, false, true);
+        gx_frag_cover_early = tev_module(kGxFragCoverage, sizeof kGxFragCoverage, true, true);
+        static constexpr struct {
+            const uint32_t* code;
+            size_t bytes;
+        } kCover[kCoverStages] = {{kGxFragCoverStages1, sizeof kGxFragCoverStages1}, {kGxFragCoverStages2, sizeof kGxFragCoverStages2},
+                                  {kGxFragCoverStages3, sizeof kGxFragCoverStages3}, {kGxFragCoverStages4, sizeof kGxFragCoverStages4}};
+        for (unsigned i = 0; i < kCoverStages; ++i) {
+            gx_frag_cover_stages[i] = tev_module(kCover[i].code, kCover[i].bytes, false, true);
+            gx_frag_cover_stages_early[i] = tev_module(kCover[i].code, kCover[i].bytes, true, true);
+        }
+    }
 
     void create() {
         dual = gpu.dual_src_blend && !std::getenv("MKDD_NO_DUAL_SOURCE");
@@ -1051,6 +1138,7 @@ struct Renderer::Impl {
             samples = wanted_samples = supported_samples(wanted_samples);
             if (samples > 1) rt::log("render: %ux multisampling (the device has up to %ux)", samples, max_samples);
         }
+        scale = xscale = fitting(scale);
         efb = Image::create(gpu, kEfbWidth * xscale, kEfbHeight * scale, kColor, kEfbUsage);
         efb_depth = make_depth(efb.width, efb.height, efb_depth_rt);
         make_samples(efb_ms, efb_depth_ms, efb_depth_ms_rt);
@@ -1087,41 +1175,14 @@ struct Renderer::Impl {
             s.descriptors = descriptor_pool();
         }
         gx_vert = module(gpu.device, kGxVert, sizeof kGxVert);
-        // The TEV's modules: with dual-source blending, their second output is the blend's second source.
-        // `centroid`: for multisampled draws (with_centroid); the cover modules are only ever that.
-        const auto tev = [&](const uint32_t* code, size_t bytes, bool early_tests, bool centroid = false) {
-            std::vector<uint32_t> spv = early_tests ? with_early_tests(code, bytes) : std::vector<uint32_t>(code, code + bytes / 4);
-            if (dual) spv = with_second_output(std::move(spv));
-            if (centroid) spv = with_centroid(std::move(spv));
-            return module(gpu.device, spv.data(), spv.size() * 4);
-        };
-        gx_frag = tev(kGxFrag, sizeof kGxFrag, false);
-        gx_frag_depth = tev(kGxFragDepth, sizeof kGxFragDepth, false);
-        static constexpr struct {
-            const uint32_t* code;
-            size_t bytes;
-        } kStages[16] = {{kGxFragStages1, sizeof kGxFragStages1}, {kGxFragStages2, sizeof kGxFragStages2}, {kGxFragStages3, sizeof kGxFragStages3}, {kGxFragStages4, sizeof kGxFragStages4}, {kGxFragStages5, sizeof kGxFragStages5}, {kGxFragStages6, sizeof kGxFragStages6}, {kGxFragStages7, sizeof kGxFragStages7}, {kGxFragStages8, sizeof kGxFragStages8}, {kGxFragStages9, sizeof kGxFragStages9}, {kGxFragStages10, sizeof kGxFragStages10}, {kGxFragStages11, sizeof kGxFragStages11}, {kGxFragStages12, sizeof kGxFragStages12}, {kGxFragStages13, sizeof kGxFragStages13}, {kGxFragStages14, sizeof kGxFragStages14}, {kGxFragStages15, sizeof kGxFragStages15}, {kGxFragStages16, sizeof kGxFragStages16}};
-        for (unsigned i = 0; i < 16; ++i) gx_frag_stages[i] = tev(kStages[i].code, kStages[i].bytes, false);
-        gx_frag_early = tev(kGxFrag, sizeof kGxFrag, true);
-        for (unsigned i = 0; i < 16; ++i) gx_frag_stages_early[i] = tev(kStages[i].code, kStages[i].bytes, true);
-        gx_frag_ms = tev(kGxFrag, sizeof kGxFrag, false, true);
-        gx_frag_depth_ms = tev(kGxFragDepth, sizeof kGxFragDepth, false, true);
-        gx_frag_early_ms = tev(kGxFrag, sizeof kGxFrag, true, true);
+        gx_frag = tev_module(kGxFrag, sizeof kGxFrag, false);
+        gx_frag_depth = tev_module(kGxFragDepth, sizeof kGxFragDepth, false);
+        gx_frag_early = tev_module(kGxFrag, sizeof kGxFrag, true);
         for (unsigned i = 0; i < 16; ++i) {
-            gx_frag_stages_ms[i] = tev(kStages[i].code, kStages[i].bytes, false, true);
-            gx_frag_stages_early_ms[i] = tev(kStages[i].code, kStages[i].bytes, true, true);
+            gx_frag_stages[i] = tev_module(kStages[i].code, kStages[i].bytes, false);
+            gx_frag_stages_early[i] = tev_module(kStages[i].code, kStages[i].bytes, true);
         }
-        gx_frag_cover = tev(kGxFragCoverage, sizeof kGxFragCoverage, false, true);
-        gx_frag_cover_early = tev(kGxFragCoverage, sizeof kGxFragCoverage, true, true);
-        static constexpr struct {
-            const uint32_t* code;
-            size_t bytes;
-        } kCover[kCoverStages] = {{kGxFragCoverStages1, sizeof kGxFragCoverStages1}, {kGxFragCoverStages2, sizeof kGxFragCoverStages2},
-                                  {kGxFragCoverStages3, sizeof kGxFragCoverStages3}, {kGxFragCoverStages4, sizeof kGxFragCoverStages4}};
-        for (unsigned i = 0; i < kCoverStages; ++i) {
-            gx_frag_cover_stages[i] = tev(kCover[i].code, kCover[i].bytes, false, true);
-            gx_frag_cover_stages_early[i] = tev(kCover[i].code, kCover[i].bytes, true, true);
-        }
+        if (samples > 1) make_msaa_modules();
         fs_vert = module(gpu.device, kFullscreenVert, sizeof kFullscreenVert);
         clear_frag = module(gpu.device, kClearFrag, sizeof kClearFrag);
         copy_frag = module(gpu.device, kCopyFrag, sizeof kCopyFrag);
@@ -1205,6 +1266,29 @@ struct Renderer::Impl {
         check(vkQueueSubmit2(gpu.queue, 1, &si, fence), "vkQueueSubmit2");
     }
 
+    template<class V>
+    static constexpr std::array<VkVertexInputAttributeDescription, 15> vertex_attributes() {
+        constexpr uint32_t uvs = uint32_t(std::extent_v<decltype(V::uv)>);
+        std::array<VkVertexInputAttributeDescription, 15> attrs{{
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(V, pos)},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(V, normal)},
+            {2, 1, VK_FORMAT_R32G32B32_SFLOAT, 0},  // compact layouts read missing attributes from binding 1
+            {3, 1, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(V, color0)},
+            {5, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(V, color1)},
+        }};
+        if constexpr (std::is_same_v<V, gx::Vertex>) {
+            attrs[2] = {2, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(V, tangent)};
+            attrs[3] = {3, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(V, binormal)};
+        }
+        for (uint32_t i = 0; i < uvs; ++i)
+            attrs[6 + i] = {6 + i, 0, VK_FORMAT_R32G32_SFLOAT, uint32_t(offsetof(V, uv) + 8 * i)};
+        for (uint32_t i = uvs; i < 8; ++i)
+            attrs[6 + i] = {6 + i, 1, VK_FORMAT_R32G32_SFLOAT, 0};
+        attrs[14] = {14, 0, VK_FORMAT_R32G32B32_UINT, offsetof(V, matrices)};
+        return attrs;
+    }
+
     VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout, bool vertices, VkPrimitiveTopology topology,
                              const VkPipelineColorBlendAttachmentState& blend, bool depth, bool depth_dynamic, int logic_op = -1,
                              bool line_width_dynamic = false, const VkSpecializationInfo* fs_constants = nullptr,
@@ -1215,37 +1299,14 @@ struct Renderer::Impl {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", fs_constants}};
         VkVertexInputBindingDescription binds[2] = {{0, sizeof(gx::Vertex), VK_VERTEX_INPUT_RATE_VERTEX},
                                                     {1, 0, VK_VERTEX_INPUT_RATE_VERTEX}};  // binding 1: zeros, stride 0
-        std::vector<VkVertexInputAttributeDescription> attrs = {
-            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gx::Vertex, pos)},
-            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gx::Vertex, normal)},
-            {2, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gx::Vertex, tangent)},
-            {3, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(gx::Vertex, binormal)},
-            {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(gx::Vertex, color0)},
-            {5, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(gx::Vertex, color1)},
-        };
-        for (uint32_t i = 0; i < 8; ++i)
-            attrs.push_back({6 + i, 0, VK_FORMAT_R32G32_SFLOAT, uint32_t(offsetof(gx::Vertex, uv) + 8 * i)});
-        attrs.push_back({14, 0, VK_FORMAT_R32G32B32_UINT, offsetof(gx::Vertex, matrices)});
-        // gx::SmallVertex and gx::TinyVertex: what they lack reads zeros.
-        const auto compact = [&]<class V>(const V*) {
-            constexpr uint32_t uvs = uint32_t(std::extent_v<decltype(V::uv)>);
-            binds[0].stride = sizeof(V);
-            attrs = {
-                {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(V, pos)},
-                {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(V, normal)},
-                {2, 1, VK_FORMAT_R32G32B32_SFLOAT, 0},
-                {3, 1, VK_FORMAT_R32G32B32_SFLOAT, 0},
-                {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(V, color0)},
-                {5, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(V, color1)},
-            };
-            for (uint32_t i = 0; i < uvs; ++i) attrs.push_back({6 + i, 0, VK_FORMAT_R32G32_SFLOAT, uint32_t(offsetof(V, uv) + 8 * i)});
-            for (uint32_t i = uvs; i < 8; ++i) attrs.push_back({6 + i, 1, VK_FORMAT_R32G32_SFLOAT, 0});
-            attrs.push_back({14, 0, VK_FORMAT_R32G32B32_UINT, offsetof(V, matrices)});
-        };
-        if (vertex_layout == gx::kLayoutSmall) compact(static_cast<const gx::SmallVertex*>(nullptr));
-        else if (vertex_layout == gx::kLayoutTiny) compact(static_cast<const gx::TinyVertex*>(nullptr));
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         if (vertices) {
+            static constexpr auto full = vertex_attributes<gx::Vertex>();
+            static constexpr auto small = vertex_attributes<gx::SmallVertex>();
+            static constexpr auto tiny = vertex_attributes<gx::TinyVertex>();
+            const auto& attrs = vertex_layout == gx::kLayoutSmall ? small : vertex_layout == gx::kLayoutTiny ? tiny : full;
+            if (vertex_layout == gx::kLayoutSmall) binds[0].stride = sizeof(gx::SmallVertex);
+            else if (vertex_layout == gx::kLayoutTiny) binds[0].stride = sizeof(gx::TinyVertex);
             vi.vertexBindingDescriptionCount = vertex_layout != gx::kLayoutFull ? 2 : 1;
             vi.pVertexBindingDescriptions = binds;
             vi.vertexAttributeDescriptionCount = uint32_t(attrs.size());
@@ -1273,28 +1334,35 @@ struct Renderer::Impl {
             cb.logicOpEnable = VK_TRUE;
             cb.logicOp = VkLogicOp(logic_op);  // GX numbers its logic ops as Vulkan does
         }
-        std::vector<VkDynamicState> dyn = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-        if (line_width_dynamic) dyn.push_back(VK_DYNAMIC_STATE_LINE_WIDTH);
+        VkDynamicState dyn[18] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        uint32_t dynamic_count = 2;
+        if (line_width_dynamic) dyn[dynamic_count++] = VK_DYNAMIC_STATE_LINE_WIDTH;
         if (blend_dynamic) {
-            dyn.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
-            dyn.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT);
-            dyn.push_back(VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT);
+            dyn[dynamic_count++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT;
+            dyn[dynamic_count++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
+            dyn[dynamic_count++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
             if (gpu.dynamic_logic) {
-                dyn.push_back(VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT);
-                dyn.push_back(VK_DYNAMIC_STATE_LOGIC_OP_EXT);
+                dyn[dynamic_count++] = VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT;
+                dyn[dynamic_count++] = VK_DYNAMIC_STATE_LOGIC_OP_EXT;
             }
         }
         if (depth_dynamic) {  // the GX pipelines
-            dyn.insert(dyn.end(), {VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
-                                   VK_DYNAMIC_STATE_DEPTH_COMPARE_OP});
-            dyn.push_back(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY);  // list or strip (Vulkan 1.3: within the class)
-            if (stencil)  // (set_stencil: the constant alpha's marks)
-                dyn.insert(dyn.end(), {VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-                                       VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK});
+            dyn[dynamic_count++] = VK_DYNAMIC_STATE_CULL_MODE;
+            dyn[dynamic_count++] = VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE;
+            dyn[dynamic_count++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE;
+            dyn[dynamic_count++] = VK_DYNAMIC_STATE_DEPTH_COMPARE_OP;
+            dyn[dynamic_count++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;  // list or strip within its class
+            if (stencil) {  // (set_stencil: the constant alpha's marks)
+                dyn[dynamic_count++] = VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE;
+                dyn[dynamic_count++] = VK_DYNAMIC_STATE_STENCIL_OP;
+                dyn[dynamic_count++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
+                dyn[dynamic_count++] = VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK;
+                dyn[dynamic_count++] = VK_DYNAMIC_STATE_STENCIL_WRITE_MASK;
+            }
         }
         VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dy.dynamicStateCount = uint32_t(dyn.size());
-        dy.pDynamicStates = dyn.data();
+        dy.dynamicStateCount = dynamic_count;
+        dy.pDynamicStates = dyn;
         VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         ri.colorAttachmentCount = 1;
         ri.pColorAttachmentFormats = &color_format;
@@ -1444,8 +1512,9 @@ struct Renderer::Impl {
             keys_new.insert(keys_new.end(), wb, wb + sizeof w);
         }
     }
-    // Queue every remembered pipeline (records after the header).
-    void queue_remembered(const uint8_t* p, size_t n, std::deque<Job>& uber, std::deque<Job>& spec) {
+    // Queue the valid prefix and return how much of the journal was complete.
+    size_t queue_remembered(const uint8_t* p, size_t n, std::deque<Job>& uber, std::deque<Job>& spec) {
+        const size_t total = n;
         const size_t one = 1 + sizeof(gx::PipelineKey);
         while (n >= one) {
             const uint8_t kind = p[0];
@@ -1458,7 +1527,7 @@ struct Renderer::Impl {
             if (k.topology >= 3 || k.blend > 1 || !known(k.src) || !known(k.dst) || !known(k.src_alpha) || !known(k.dst_alpha) ||
                 k.op > VK_BLEND_OP_MAX || k.op_alpha > VK_BLEND_OP_MAX || k.write_mask > 15 || k.logic > 16 || k.depth_out > 2 ||
                 k.small_vertices > gx::kLayoutTiny || k.no_clip > 1)
-                return;
+                break;
             k = base_key(k);
             const auto src1 = [](uint8_t factor) { return factor >= VK_BLEND_FACTOR_SRC1_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; };
             if (!dual && (src1(k.src) || src1(k.dst))) k.src = k.dst = VK_BLEND_FACTOR_ONE;  // (remembered on a GPU with dual-source blending: not buildable here)
@@ -1472,9 +1541,10 @@ struct Renderer::Impl {
                 if (k.depth_out != 1 && requested.insert(key).second) spec.push_back({false, key});
                 p += one + sizeof w, n -= one + sizeof w;
             } else {
-                return;  // damaged: keep what was read
+                break;
             }
         }
+        return total - n;
     }
     static bool keys_header_ok(const uint8_t* p, size_t n) {
         uint32_t key_size, words;
@@ -1492,21 +1562,33 @@ struct Renderer::Impl {
         std::deque<Job> uber, spec;
         if (keys_header_ok(kPipelineSeed, sizeof kPipelineSeed))
             queue_remembered(kPipelineSeed + kKeysHeader, sizeof kPipelineSeed - kKeysHeader, uber, spec);
-        std::vector<uint8_t> file;
-        if (FILE* f = rt::open_file(keys_path, "rb")) {
-            uint8_t buf[65536];
-            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
-            std::fclose(f);
-        }
-        if (keys_header_ok(file.data(), file.size())) {
-            queue_remembered(file.data() + kKeysHeader, file.size() - kKeysHeader, uber, spec);
-        } else {  // none yet, or from another build: start it again
-            std::error_code ec;
-            std::filesystem::remove(keys_path, ec);
-            keys_new.assign(kKeysMagic, kKeysMagic + sizeof kKeysMagic);
+        std::string file;
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(keys_path, ec);
+        const bool missing = ec == std::errc::no_such_file_or_directory ||
+                             (!ec && status.type() == std::filesystem::file_type::not_found);
+        const bool read = !ec && rt::read_file(keys_path, file);
+        const auto* data = reinterpret_cast<const uint8_t*>(file.data());
+        if (read && keys_header_ok(data, file.size())) {
+            const size_t valid = kKeysHeader + queue_remembered(data + kKeysHeader, file.size() - kKeysHeader, uber, spec);
+            if (valid != file.size() && !host::cache_file::write(keys_path, std::string_view(file).substr(0, valid))) {
+                rt::log("pipelines: cannot remove a damaged shader journal tail; new keys will not be saved");
+                keys_path.clear();
+            }
+        } else if (missing || read) {
+            std::string header(kKeysMagic, sizeof kKeysMagic);
             const uint32_t key_size = sizeof(gx::PipelineKey), words = gx::kShapeWords;
-            keys_new.insert(keys_new.end(), reinterpret_cast<const uint8_t*>(&key_size), reinterpret_cast<const uint8_t*>(&key_size) + 4);
-            keys_new.insert(keys_new.end(), reinterpret_cast<const uint8_t*>(&words), reinterpret_cast<const uint8_t*>(&words) + 4);
+            header.append(reinterpret_cast<const char*>(&key_size), sizeof key_size);
+            header.append(reinterpret_cast<const char*>(&words), sizeof words);
+            if (missing) {
+                keys_new.assign(header.begin(), header.end());
+            } else if (!host::cache_file::write(keys_path, header)) {
+                rt::log("pipelines: cannot replace an incompatible shader journal; new keys will not be saved");
+                keys_path.clear();
+            }
+        } else {
+            rt::log("pipelines: cannot read the shader journal; new keys will not be saved");
+            keys_path.clear();
         }
         if (gpu.dynamic_blend) {
             // Blend states are set per draw: the few pipelines left (each
@@ -1546,32 +1628,33 @@ struct Renderer::Impl {
 
     // The pipeline for a draw: specialised if ready, else the ubershader's
     // while a worker compiles it.
-    // The last draw's answer, reused while nothing new was made: most draws
-    // share their neighbour's pipeline, and the maps compare whole keys.
-    struct LastPipeline {
+    // Reuse recent pipeline choices while the maps are unchanged. Adjacent
+    // draws and draws that revisit a material skip the ordered-map lookups.
+    struct PipelineChoice {
         gx::PipelineKey raw{};
         uint32_t shape = ~0u;
         uint64_t version = ~0ull;
         VkPipeline p = VK_NULL_HANDLE;
         bool specialized = false;
-    } last_pipeline;
+        bool prefer_specialization = false;
+    };
+    std::array<PipelineChoice, 64> pipeline_choices;
     uint64_t pipelines_version = 0;  // bumped whenever a pipeline is added to either map
 
     VkPipeline gx_pipeline(const gx::PipelineKey& raw, uint32_t shape) {
-        LastPipeline& lp = last_pipeline;
-        if (lp.version == pipelines_version && lp.shape == shape && std::memcmp(&lp.raw, &raw, sizeof raw) == 0 &&
-            specialize_on == lp_specialize_on) {
+        const uint32_t index = shape ^ (uint32_t(raw.src) << 2) ^ raw.dst ^ (uint32_t(raw.write_mask) << 3) ^ raw.depth_out;
+        PipelineChoice& choice = pipeline_choices[index % pipeline_choices.size()];
+        if (choice.version == pipelines_version && choice.shape == shape && choice.prefer_specialization == specialize_on &&
+            std::memcmp(&choice.raw, &raw, sizeof raw) == 0) {
             ++draws_total;
-            if (lp.specialized) ++draws_specialized;
-            return lp.p;
+            if (choice.specialized) ++draws_specialized;
+            return choice.p;
         }
         const uint64_t specialized_before = draws_specialized;
         VkPipeline p = gx_pipeline_lookup(raw, shape);
-        lp = {raw, shape, pipelines_version, p, draws_specialized != specialized_before};
-        lp_specialize_on = specialize_on;
+        choice = {raw, shape, pipelines_version, p, draws_specialized != specialized_before, specialize_on};
         return p;
     }
-    bool lp_specialize_on = true;
 
     VkPipeline gx_pipeline_lookup(const gx::PipelineKey& raw, uint32_t shape) {
         ++draws_total;
@@ -1656,21 +1739,31 @@ struct Renderer::Impl {
                 spec_ms += ms;
                 ++spec_count;
             }
+            pipeline_results.store(true, std::memory_order_release);
         }
     }
 
-    // Main thread: take what the workers finished.
+    // Main thread: take what the workers finished. The map updates and Vulkan
+    // calls run after releasing the lock that the compiler threads also take.
     void take_done() {
-        std::lock_guard lock(spec_lock);
-        if (!spec_done.empty() || !uber_done.empty()) ++pipelines_version;
-        for (auto& [k, p] : spec_done) specialized[k] = p;
-        spec_done.clear();
-        for (auto& [k, p] : uber_done) {
+        if (!pipeline_results.load(std::memory_order_acquire)) return;
+        {
+            std::lock_guard lock(spec_lock);
+            spec_taken.swap(spec_done);
+            uber_taken.swap(uber_done);
+            taken_spec_ms = spec_ms;
+            taken_spec_count = spec_count;
+            pipeline_results.store(false, std::memory_order_relaxed);
+        }
+        if (!spec_taken.empty() || !uber_taken.empty()) ++pipelines_version;
+        for (auto& [k, p] : spec_taken) specialized[k] = p;
+        spec_taken.clear();
+        for (auto& [k, p] : uber_taken) {
             VkPipeline& mine = pipelines[k];
             if (mine) vkDestroyPipeline(gpu.device, p, nullptr);  // the drawing thread got there first
             else mine = p;
         }
-        uber_done.clear();
+        uber_taken.clear();
     }
 
     // Main thread, each frame: take what the workers finished; now and then
@@ -1692,7 +1785,7 @@ struct Renderer::Impl {
         if (frames % 600 == 0 && draws_total)
             rt::log("pipelines: %llu specialised (%.0f ms each to compile), %llu compiling; %.0f%% of draws specialised (last 600 frames); "
                     "%llu compiled on the drawing thread (%.0f ms in all)",
-                    static_cast<unsigned long long>(specialized.size()), spec_count ? spec_ms / double(spec_count) : 0.0,
+                    static_cast<unsigned long long>(specialized.size()), taken_spec_count ? taken_spec_ms / double(taken_spec_count) : 0.0,
                     static_cast<unsigned long long>(requested.size() - specialized.size()),
                     100.0 * double(draws_specialized) / double(draws_total), static_cast<unsigned long long>(stalls), stall_ms);
         if (frames % 600 == 0) draws_specialized = draws_total = 0;
@@ -1736,7 +1829,8 @@ struct Renderer::Impl {
         if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0)
             return {keys_written, false};
         std::vector<char> data(size);
-        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data()) != VK_SUCCESS)
+        const VkResult result = vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data());
+        if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || size == 0 || size > data.size())
             return {keys_written, false};
         return {keys_written, host::cache_file::write(cache_path, {data.data(), size})};
     }
@@ -1805,9 +1899,23 @@ struct Renderer::Impl {
         return p;
     }
 
-    VkSampler sampler(const gx::Sampler& s) {
+    VkSampler sampler(const gx::Sampler& raw) {
+        const unsigned index = raw.wrap_s * 5u ^ raw.wrap_t * 11u ^ raw.mip * 3u ^ uint8_t(raw.lod_bias) ^ raw.max_lod;
+        SamplerChoice& recent = sampler_choices[index % sampler_choices.size()];
+        if (recent.handle && recent.raw == raw) return recent.handle;
+
+        gx::Sampler s = raw;
+        s.mip = std::min<uint8_t>(s.mip, 2);
+        s.wrap_s = std::min<uint8_t>(s.wrap_s, 2);
+        s.wrap_t = std::min<uint8_t>(s.wrap_t, 2);
+        if (!s.mip) s.min_lod = s.max_lod = 0, s.lod_bias = 0;
+        else s.min_lod = std::min(s.min_lod, s.max_lod);
+        if (gpu.max_anisotropy <= 1.0f || float(1u << s.max_aniso) <= anisotropy) s.max_aniso = 0;
         auto& v = samplers[{s}];
-        if (v) return v;
+        if (v) {
+            recent = {raw, v};
+            return v;
+        }
         static constexpr VkSamplerAddressMode kWrap[3] = {VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
                                                           VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT};
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -1836,6 +1944,7 @@ struct Renderer::Impl {
             if (s.mip) sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
         }
         check(vkCreateSampler(gpu.device, &sci, nullptr, &v), "vkCreateSampler");
+        recent = {raw, v};
         return v;
     }
 
@@ -1961,7 +2070,8 @@ struct Renderer::Impl {
         return b;
     }
 
-    static void barrier(VkCommandBuffer cmd) {  // everything before, before everything after
+    // Everything before, before everything after, with any layout updates needed at the same boundary.
+    static void barrier(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> images = {}) {
         VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -1970,36 +2080,57 @@ struct Renderer::Impl {
         VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         d.memoryBarrierCount = 1;
         d.pMemoryBarriers = &mb;
+        d.imageMemoryBarrierCount = static_cast<uint32_t>(images.size());
+        d.pImageMemoryBarriers = images.data();
         vkCmdPipelineBarrier2(cmd, &d);
     }
 
-    void upload(VkCommandBuffer cmd, Slot& s, std::vector<gx::Texture>& list) {
+    std::span<const VkImageMemoryBarrier2> upload(VkCommandBuffer cmd, Slot& s, const std::vector<gx::Texture>& list) {
         VkDeviceSize total = 0;
-        for (auto& t : list) total += t.rgba.size();
-        if (!total) return;
+        for (const auto& t : list) total += t.rgba.size();
+        if (!total) return {};
         ensure(s.staging, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        upload_barriers.clear();
+        upload_barriers.reserve(list.size());
         VkDeviceSize at = 0;
-        for (auto& t : list) {
+        for (const auto& t : list) {
             std::memcpy(static_cast<uint8_t*>(s.staging.mapped) + at, t.rgba.data(), t.rgba.size());
-            Image im = obtain(t.width, t.height, t.levels, kUploaded);
-            host::transition(cmd, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            std::vector<VkBufferImageCopy> regions;
+            at += t.rgba.size();
+            const Image im = obtain(t.width, t.height, t.levels, kUploaded);
+            upload_barriers.push_back(host::image_barrier(im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+            const Spare fresh{im, kUploaded, 0, t.lod_shift};
+            const auto [it, inserted] = textures.try_emplace(t.id, fresh);
+            if (!inserted) {
+                s.garbage.push_back(it->second);
+                it->second = fresh;
+            }
+        }
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.imageMemoryBarrierCount = static_cast<uint32_t>(upload_barriers.size());
+        dep.pImageMemoryBarriers = upload_barriers.data();
+        vkCmdPipelineBarrier2(cmd, &dep);
+
+        // The mip chain has at most one level per bit in the dimensions.
+        std::array<VkBufferImageCopy, sizeof(uint32_t) * 8> regions;
+        at = 0;
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& t = list[i];
+            VkImageMemoryBarrier2& b = upload_barriers[i];
             VkDeviceSize off = at;
             for (uint32_t l = 0, w = t.width, h = t.height; l < t.levels; ++l, w = std::max(1u, w / 2), h = std::max(1u, h / 2)) {
-                VkBufferImageCopy r{};
+                VkBufferImageCopy& r = regions[l];
+                r = {};
                 r.bufferOffset = off;
                 r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
                 r.imageExtent = {w, h, 1};
-                regions.push_back(r);
                 off += VkDeviceSize(w) * h * 4;
             }
-            vkCmdCopyBufferToImage(cmd, s.staging.buffer, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(regions.size()), regions.data());
-            host::transition(cmd, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            vkCmdCopyBufferToImage(cmd, s.staging.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t.levels, regions.data());
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             at += t.rgba.size();
-            auto old = textures.find(t.id);
-            if (old != textures.end()) s.garbage.push_back(old->second);
-            textures[t.id] = {im, kUploaded, 0, t.lod_shift};
         }
+        return upload_barriers;
     }
 
     VkDescriptorPool descriptor_pool() const {
@@ -2017,6 +2148,7 @@ struct Renderer::Impl {
         check(vkResetDescriptorPool(gpu.device, s.descriptors, 0), "vkResetDescriptorPool");
         for (size_t i = 0; i < s.more_used; ++i) check(vkResetDescriptorPool(gpu.device, s.more_descriptors[i], 0), "vkResetDescriptorPool");
         s.more_used = 0;
+        s.copies_bound = 0;
     }
 
     VkDescriptorSet allocate(Slot& s, VkDescriptorSetLayout layout) {
@@ -2086,13 +2218,25 @@ struct Renderer::Impl {
                                           nullptr, gx::kLayoutFull, false, false, n);
         }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline);
-        VkDescriptorSet set = allocate(s, copy_set_layout);
-        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        wr.dstSet = set;
-        wr.descriptorCount = 1;
-        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        wr.pImageInfo = &ii;
-        vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        for (size_t i = 0; i < std::min(s.copies_bound, s.copy_descriptors.size()); ++i) {
+            const auto& cached = s.copy_descriptors[i];
+            if (cached.image.imageView == ii.imageView && cached.image.sampler == ii.sampler &&
+                cached.image.imageLayout == ii.imageLayout) {
+                set = cached.set;
+                break;
+            }
+        }
+        if (!set) {
+            set = allocate(s, copy_set_layout);
+            VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wr.dstSet = set;
+            wr.descriptorCount = 1;
+            wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr.pImageInfo = &ii;
+            vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
+            s.copy_descriptors[s.copies_bound++ % s.copy_descriptors.size()] = {ii, set};
+        }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout, 0, 1, &set, 0, nullptr);
     }
 
@@ -2102,7 +2246,6 @@ struct Renderer::Impl {
     void copy(VkCommandBuffer cmd, Slot& s, const gx::Copy& c, Image* picture = nullptr, VkImageView from = VK_NULL_HANDLE) {
         if (picture && !c.to_xfb) return clear_after(cmd, c);
         vkCmdEndRendering(cmd);
-        barrier(cmd);
         const uint32_t w = std::max(1u, c.dest_width * xscale), h = std::max(1u, c.dest_height * scale);
         Image* target;
         if (c.to_xfb) {
@@ -2114,12 +2257,17 @@ struct Renderer::Impl {
             }
             target = &x;
         } else {
-            auto old = textures.find(c.texture);
-            if (old != textures.end()) s.garbage.push_back(old->second);
-            textures[c.texture] = {obtain(w, h, 1, kCopied), kCopied, 0};
-            target = &textures[c.texture].image;
+            const Spare fresh{obtain(w, h, 1, kCopied), kCopied, 0};
+            const auto [it, inserted] = textures.try_emplace(c.texture, fresh);
+            if (!inserted) {
+                s.garbage.push_back(it->second);
+                it->second = fresh;
+            }
+            target = &it->second.image;
         }
-        host::transition(cmd, target->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        const VkImageMemoryBarrier2 prepare_target = host::image_barrier(target->image, VK_IMAGE_LAYOUT_UNDEFINED,
+                                                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        barrier(cmd, {&prepare_target, 1});  // the copy also samples the EFB just drawn
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = target->view;
         color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -2162,9 +2310,16 @@ struct Renderer::Impl {
         vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
-        host::transition(cmd, target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                         c.to_xfb ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        if (copy_dumps && !c.to_xfb) {  // MKDD_PROBE: this copy's texture, as the draws after it sample it
+        const VkImageLayout final_layout = c.to_xfb ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        const bool dump_copy = copy_dumps && !c.to_xfb;
+        const bool cpu_read = c.to_memory && !c.to_xfb;
+        if (dump_copy || cpu_read) {
+            host::transition(cmd, target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
+        } else {
+            const VkImageMemoryBarrier2 finish_target = host::image_barrier(target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
+            barrier(cmd, {&finish_target, 1});
+        }
+        if (dump_copy) {  // MKDD_PROBE: this copy's texture, as the draws after it sample it
             CopyDump dmp{Buffer::host_visible(gpu, VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT), w, h, c.format};
             host::transition(cmd, target->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             VkBufferImageCopy r{};
@@ -2174,8 +2329,8 @@ struct Renderer::Impl {
             host::transition(cmd, target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             copy_dumps->push_back(std::move(dmp));
         }
-        if (c.to_memory && !c.to_xfb) read_back(cmd, s, c, *target);
-        barrier(cmd);
+        if (cpu_read) read_back(cmd, s, c, *target);
+        if (dump_copy || cpu_read) barrier(cmd);
         begin_efb(cmd);
         if (!from) clear_after(cmd, c);
     }
@@ -2250,14 +2405,22 @@ struct Renderer::Impl {
         }
         VkBufferImageCopy regions[16];
         uint32_t n = 0;
-        for (uint32_t y = 0; y < c.dest_height; ++y)
-            for (uint32_t x = 0; x < c.dest_width; ++x) {
-                VkBufferImageCopy& r = regions[n++] = {};
-                r.bufferOffset = at + 4 * (y * 4 + x);
-                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                r.imageOffset = {int32_t(x * xscale + xscale / 2), int32_t(y * scale + scale / 2), 0};
-                r.imageExtent = {1, 1, 1};
-            }
+        if (xscale == 1 && scale == 1) {
+            VkBufferImageCopy& r = regions[n++] = {};
+            r.bufferOffset = at;
+            r.bufferRowLength = 4;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {c.dest_width, c.dest_height, 1};
+        } else {
+            for (uint32_t y = 0; y < c.dest_height; ++y)
+                for (uint32_t x = 0; x < c.dest_width; ++x) {
+                    VkBufferImageCopy& r = regions[n++] = {};
+                    r.bufferOffset = at + 4 * (y * 4 + x);
+                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    r.imageOffset = {int32_t(x * xscale + xscale / 2), int32_t(y * scale + scale / 2), 0};
+                    r.imageExtent = {1, 1, 1};
+                }
+        }
         host::transition(cmd, target.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.readback.buffer, n, regions);
         host::transition(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -2358,6 +2521,14 @@ struct Renderer::Impl {
     // after packet i), with the draw's blend, depth, TEV and texture state.
     void report_probe(const gx::Frame& f, const uint8_t* data, size_t count) {
         const auto at = [&](size_t i) { return data + i * 8; };
+        const auto depth = [&](const uint8_t* sample) {
+            uint32_t bits;
+            std::memcpy(&bits, sample + 4, sizeof bits);
+            // A buffer copy of the depth aspect of D24S8 has the same layout as X8_D24.
+            if (depth_format == VK_FORMAT_X8_D24_UNORM_PACK32 || depth_format == VK_FORMAT_D24_UNORM_S8_UINT)
+                return float(bits & 0xFFFFFFu) / 16777215.0f;
+            return std::bit_cast<float>(bits);
+        };
         for (size_t i = 0; i < f.copies.size(); ++i) {
             const gx::Copy& c = f.copies[i];
             rt::log("copy %llu: %s src %d,%d %dx%d -> %ux%u format %X%s gamma %.1f filter %u/%u/%u%s%s%s%s texture %d at %08X", static_cast<unsigned long long>(i),
@@ -2367,9 +2538,8 @@ struct Renderer::Impl {
         }
         for (size_t i = 0; i + 1 <= count && i < f.packets.size(); ++i) {
             const uint8_t *a = at(i), *b = at(i + 1);
-            if (std::memcmp(a, b, 8) == 0) continue;
-            float za, zb;
-            std::memcpy(&za, a + 4, 4), std::memcpy(&zb, b + 4, 4);
+            const float za = depth(a), zb = depth(b);
+            if (std::memcmp(a, b, 4) == 0 && za == zb) continue;
             const gx::Packet& pk = f.packets[i];
             if (pk.kind == gx::Packet::kConvert) {
                 rt::log("probe #%llu the pixel format, %s: rgba %u,%u,%u,%u -> %u,%u,%u,%u", static_cast<unsigned long long>(i),
@@ -2422,10 +2592,10 @@ struct Renderer::Impl {
     // is carried over, filtered (from the samples resolved, into every new sample); the depth is
     // cleared to the far plane.
     void apply_scale() {
-        const unsigned to = wanted_scale ? wanted_scale : scale;
+        const unsigned to = fitting(wanted_scale ? wanted_scale : asked_scale ? asked_scale : scale);
         wanted_scale = 0;
         // Across: enough whole columns for the widened picture (16:9 on the game's 4:3 is 1.33 times: 2 at 1x, 3 at 2x).
-        const unsigned to_x = std::max(to, unsigned(std::ceil(float(to) * widening - 0.01f)));
+        const unsigned to_x = columns(to);
         if (to == scale && to_x == xscale && wanted_samples == samples) return;
         vkDeviceWaitIdle(gpu.device);
         poll_readbacks();  // (made at the old scale: finished with it)
@@ -2468,7 +2638,10 @@ struct Renderer::Impl {
         destroy_depth(old_depth, old_depth_rt);
         destroy_samples(old_ms, old_depth_ms, old_depth_ms_rt);
         if (efb_other.image) efb_other.destroy(gpu);
-        if (new_samples) requeue_pipelines();
+        if (new_samples) {
+            if (samples > 1) make_msaa_modules();
+            requeue_pipelines();
+        }
     }
     // The pipelines for a new number of samples (apply_scale, the GPU idle): every one asked for so far
     // made again as at start-up, the ubershader's now and the specialised ones by the workers. Those
@@ -2560,8 +2733,7 @@ struct Renderer::Impl {
             vkCmdResetQueryPool(cmd, timestamps, slot * 2, 2);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestamps, slot * 2);
         }
-        upload(cmd, s, f.textures);
-        barrier(cmd);
+        barrier(cmd, upload(cmd, s, f.textures));
 
         VkDescriptorSet states_set = allocate(s, states_layout);
         VkDescriptorBufferInfo bufi{s.states.buffer, 0, VK_WHOLE_SIZE};
@@ -2608,8 +2780,15 @@ struct Renderer::Impl {
         VkPipeline bound = VK_NULL_HANDLE;
         gx::PipelineKey blend_key{};  // the blend state last set (dynamic blend)
         bool blend_set = false;
-        unused_sampler = sampler(gx::Sampler{});  // (samplers are remade when the anisotropy changes)
-        std::unordered_map<TextureSetKey, VkDescriptorSet, TextureSetHash> texture_sets;
+        const VkSampler unused_sampler = sampler(gx::Sampler{});
+        // Reuse nodes for common bindings. Descriptor handles are always from
+        // this frame's pool, and old bindings are discarded when the map grows.
+        if (++texture_set_frame == 0) {
+            texture_sets.clear();
+            texture_set_frame = 1;
+        } else if (texture_sets.size() > 2048) {
+            texture_sets.clear();
+        }
         VkDescriptorSet bound_textures = VK_NULL_HANDLE;
         // What the last draw set, so a draw that changes nothing records
         // nothing (most draws share their neighbours' textures and state).
@@ -2723,7 +2902,6 @@ struct Renderer::Impl {
             if (!same_valid || std::memcmp(d.textures, last_textures, sizeof last_textures) != 0 ||
                 std::memcmp(d.samplers, last_samplers, sizeof last_samplers) != 0) {
                 TextureSetKey key;
-                VkDescriptorImageInfo infos[8];
                 for (int m = 0; m < 8; ++m) {
                     VkImageView view = white.view;
                     VkSampler smp = unused_sampler;
@@ -2735,23 +2913,24 @@ struct Renderer::Impl {
                             sm.min_lod = uint8_t(std::clamp(sm.min_lod + 16 * shift, 0, 255)), sm.max_lod = uint8_t(std::clamp(sm.max_lod + 16 * shift, 0, 255));
                         smp = sampler(sm);
                     }
-                    infos[m] = {smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                    key.v[2 * m] = reinterpret_cast<uint64_t>(view);
-                    key.v[2 * m + 1] = reinterpret_cast<uint64_t>(smp);
+                    key.bindings[m] = {view, smp};
                 }
-                VkDescriptorSet& ts = texture_sets[key];
-                if (!ts) {
-                    ts = allocate(s, textures_layout);
+                TextureDescriptor& binding = texture_sets[key];
+                if (binding.frame != texture_set_frame) {
+                    binding = {allocate(s, textures_layout), texture_set_frame};
+                    VkDescriptorImageInfo infos[8];
+                    for (size_t m = 0; m < key.bindings.size(); ++m)
+                        infos[m] = {key.bindings[m].sampler, key.bindings[m].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                    w.dstSet = ts;
+                    w.dstSet = binding.set;
                     w.descriptorCount = 8;
                     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                     w.pImageInfo = infos;
                     vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
                 }
-                if (ts != bound_textures) {
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 1, 1, &ts, 0, nullptr);
-                    bound_textures = ts;
+                if (binding.set != bound_textures) {
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 1, 1, &binding.set, 0, nullptr);
+                    bound_textures = binding.set;
                 }
                 std::memcpy(last_textures, d.textures, sizeof last_textures);
                 std::memcpy(last_samplers, d.samplers, sizeof last_samplers);
@@ -3170,13 +3349,15 @@ void Renderer::set_specialization(bool on) { impl_->specialize_on = on; }
 Renderer::Renderer(host::Gpu& gpu, unsigned scale, unsigned anisotropy, unsigned msaa) : impl_(std::make_unique<Impl>(gpu, scale)) {
     impl_->wanted_samples = msaa;  // (create keeps what the device has of it)
     impl_->create();
-    impl_->set_anisotropy(anisotropy);
+    impl_->set_texture_filtering(float(anisotropy), 0.0f);
 }
-void Renderer::set_anisotropy(unsigned level) { impl_->set_anisotropy(level); }
-void Renderer::set_lod_bias(float bias) { impl_->set_lod_bias(bias); }
+void Renderer::set_anisotropy(unsigned level) { set_texture_filtering(level, impl_->lod_bias); }
+void Renderer::set_lod_bias(float bias) { impl_->set_texture_filtering(impl_->anisotropy, bias); }
+void Renderer::set_texture_filtering(unsigned level, float bias) { impl_->set_texture_filtering(float(level), bias); }
 void Renderer::set_shown(const host::Image* image) { impl_->shown = image ? image->image : VK_NULL_HANDLE; }
 void Renderer::request_scale(unsigned scale) { impl_->wanted_scale = std::clamp(scale, 1u, 8u); }
 unsigned Renderer::scale() const { return impl_->scale; }
+unsigned Renderer::requested_scale() const { return impl_->wanted_scale ? impl_->wanted_scale : impl_->asked_scale ? impl_->asked_scale : impl_->scale; }
 void Renderer::request_widening(float times) { impl_->widening = std::clamp(times, 1.0f, 3.0f); }
 unsigned Renderer::width_scale() const { return impl_->xscale; }
 void Renderer::set_true_color(bool on) { impl_->true_color = on; }
@@ -3231,9 +3412,6 @@ const host::Image* Renderer::take_made(uint32_t address) {
     if (!impl_->made_for || impl_->made_for != (address & 0x1FFFFFFFu) || !impl_->made_picture.image) return nullptr;
     impl_->made_for = 0;
     return &impl_->made_picture;
-}
-Renderer::Fsr3Counts Renderer::fsr3_counts() const {
-    return {impl_->scene.frames, impl_->scene.motion_draws, impl_->scene.resets, impl_->fg_made};
 }
 const host::Image* Renderer::xfb(uint32_t address) const {
     const auto it = impl_->xfbs.find(address & 0x1FFFFFFFu);

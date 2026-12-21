@@ -57,13 +57,20 @@ inline std::string_view trim(std::string_view s) {
     return s;
 }
 
+// A capped byte tail may start inside a UTF-8 character.
+inline std::string_view align_utf8_tail(std::string_view text, bool truncated) {
+    if (truncated)
+        while (!text.empty() && (static_cast<unsigned char>(text.front()) & 0xC0) == 0x80) text.remove_prefix(1);
+    return text;
+}
+
 // `name=value` (or `name = value`) lines; lines starting with '#' and lines
 // without '=' are skipped. A later line with the same name wins.
 inline std::map<std::string, std::string, std::less<>> parse_settings(std::string_view text) {
     std::map<std::string, std::string, std::less<>> out;
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);  // a UTF-8 byte-order mark
     while (!text.empty()) {
-        const std::size_t nl = text.find('\n');
+        const std::size_t nl = text.find_first_of("\r\n");
         std::string_view line = text.substr(0, nl);
         text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
         line = trim(line);
@@ -226,6 +233,55 @@ inline std::string list_extensions(const std::vector<std::string>& extensions) {
         out += "." + extensions[i];
     }
     return out;
+}
+
+// A freedesktop.org desktop entry's string value (Name=, Path=, Icon=): its
+// escapes for line separators, backslashes and spaces at either end.
+inline std::string desktop_entry_value(std::string_view text) {
+    std::string out;
+    const auto first = text.find_first_not_of(' '), last = text.find_last_not_of(' ');
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c == ' ' && (i < first || i > last)) out += "\\s";
+        else out += c;
+    }
+    return out;
+}
+
+// One argument of a desktop entry's Exec key: in double quotes, with `"`, `` ` ``,
+// `$` and `\` escaped inside them, then the value's own escapes over that (so a
+// path's backslash is four), and `%` doubled (a lone one is a field code:
+// "100% games" would be refused or expanded).
+inline std::string desktop_exec_argument(std::string_view arg) {
+    std::string quoted = "\"";
+    for (const char c : arg) {
+        if (c == '"' || c == '`' || c == '$' || c == '\\') quoted += '\\';
+        quoted += c;
+    }
+    quoted += '"';
+    std::string out;
+    for (const char c : desktop_entry_value(quoted)) {
+        if (c == '%') out += '%';
+        out += c;
+    }
+    return out;
+}
+
+// A shortcut's file name from a title ("Toy Commander.lnk"): what Windows
+// can't have in a name (`:` `?` `/` and the rest) becomes '-', trailing dots
+// and spaces go; a title that leaves nothing usable is `fallback`.
+inline std::string shortcut_file_name(std::string_view title, std::string_view fallback = "QilinRecomp") {
+    std::string out;
+    for (const char c : title) {
+        const auto u = static_cast<unsigned char>(c);
+        out += u < 32 || std::string_view("<>:\"/\\|?*").find(c) != std::string_view::npos ? '-' : c;
+    }
+    while (!out.empty() && (out.back() == '.' || out.back() == ' ')) out.pop_back();
+    return portable_plain_name(out) ? out : std::string(fallback);
 }
 
 // "disc" as "Disc".

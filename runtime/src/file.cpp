@@ -1,11 +1,18 @@
 #include "qilin/rt/file.hpp"
 
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX  // MinGW defines it already
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <process.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -14,17 +21,22 @@
 namespace qilin::rt {
 
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
+    if (!valid_file_path(from) || !valid_file_path(to)) {
+        ec = std::make_error_code(std::errc::invalid_argument);
+        return;
+    }
 #if defined(_WIN32)
     ec.clear();
+    const auto source = storage_path(from), destination = storage_path(to);
     // A replacement fails for a moment with ACCESS_DENIED or SHARING_VIOLATION while the file it
     // replaces is held: by a virus scanner or the search indexer reading the save just written, a
     // sync client, or another program's rename to the same name. Tried again for up to a second, as
     // cache_file's, not for a folder or a read-only file in its place, which no wait undoes. (One such
     // moment failed the save.)
     for (int tries = 0;; ++tries) {
-        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+        if (MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
         const DWORD error = GetLastError();
-        const DWORD attributes = GetFileAttributesW(to.c_str());
+        const DWORD attributes = GetFileAttributesW(destination.c_str());
         if (tries == 100 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
             (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)))) {
             ec.assign(static_cast<int>(error), std::system_category());
@@ -43,6 +55,148 @@ void rename_file(const std::filesystem::path& from, const std::filesystem::path&
         close(fd);
     }
 #endif
+}
+
+std::filesystem::path open_frame_dump(const std::filesystem::path& path, std::error_code& ec) {
+    namespace fs = std::filesystem;
+    if (!valid_file_path(path)) {
+        ec = std::make_error_code(std::errc::invalid_argument);
+        return {};
+    }
+    // The caller stores this directory and writes frames over successive polls.
+    const auto root = fs::absolute(path, ec);
+    if (ec) return {};
+    const auto on_disk = storage_path(root);
+    fs::create_directories(on_disk, ec);
+    if (ec) return {};
+    const auto open_index = [&](const fs::path& folder) {
+        std::FILE* index = open_file(folder / "frames.csv", "wbx");
+        if (!index) {
+            ec = std::error_code(errno ? errno : EIO, std::generic_category());
+            return false;
+        }
+        const bool header = std::fputs("file,vi_retrace\n", index) >= 0 && std::fflush(index) == 0;
+        const bool closed = std::fclose(index) == 0;
+        if (!header || !closed) ec = std::make_error_code(std::errc::io_error);
+        return header && closed;
+    };
+    // An empty root keeps the traditional layout. Reserve its index exclusively, since
+    // two runs can observe the directory before either has produced its first file.
+    if (fs::is_empty(on_disk, ec)) {
+        if (open_index(root)) return root;
+        if (ec != std::errc::file_exists) return {};
+    } else if (ec) {
+        return {};
+    }
+    for (uint64_t run = 2; run != 0; ++run) {
+        const auto folder = root / ("run-" + std::to_string(run));
+        if (fs::create_directory(storage_path(folder), ec)) return open_index(folder) ? folder : fs::path{};
+        if (ec && ec != std::errc::file_exists) return {};
+    }
+    ec = std::make_error_code(std::errc::file_exists);
+    return {};
+}
+
+std::filesystem::path environment_path(const char* name) {
+#if defined(_WIN32)
+    const std::wstring wide_name(name, name + std::char_traits<char>::length(name));
+    if (const wchar_t* value = _wgetenv(wide_name.c_str())) return std::filesystem::path(value);
+#else
+    if (const char* value = std::getenv(name)) return std::filesystem::path(value);
+#endif
+    return {};
+}
+
+bool write_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
+               uint32_t source_width, uint32_t source_height, uint32_t width, uint32_t height) {
+    if (!width || !height || width > source_width || height > source_height) return false;
+    if (source_width > rgba.size() / 4 / source_height || rgba.size() != size_t{source_width} * source_height * 4)
+        return false;
+
+    std::string image = "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
+    const size_t header = image.size();
+    image.resize(header + size_t{width} * height * 3);
+    char* target = image.data() + header;
+    const uint32_t left = (source_width - width) / 2, top = (source_height - height) / 2;
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* row = rgba.data() + (size_t{top + y} * source_width + left) * 4;
+        for (uint32_t x = 0; x < width; ++x) {
+            std::memcpy(target, row + size_t{x} * 4, 3);
+            target += 3;
+        }
+    }
+    return write_file_atomically(path, image);
+}
+
+bool read_file(const std::filesystem::path& path, std::string& bytes) {
+    const auto close_file = [](std::FILE* file) { std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(close_file)> in(open_file(path, "rb"), close_file);
+    if (!in) return false;
+    std::string text;
+    char buffer[4096];
+    std::size_t count = 0;
+    do {
+        count = std::fread(buffer, 1, sizeof buffer, in.get());
+        text.append(buffer, count);
+    } while (count == sizeof buffer);
+    if (std::ferror(in.get()) || !std::feof(in.get())) return false;
+    if (std::fclose(in.release()) != 0) return false;
+    bytes.swap(text);
+    return true;
+}
+
+bool write_file_atomically(const std::filesystem::path& path, std::string_view bytes,
+                           std::error_code* error) {
+    return write_stream_atomically(path, [bytes](std::FILE* out) {
+        return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+    }, error);
+}
+
+bool write_stream_atomically(const std::filesystem::path& path, const std::function<bool(std::FILE*)>& write,
+                             std::error_code* error) {
+    const auto finish = [error](std::error_code ec) {
+        if (error) *error = ec;
+        return !ec;
+    };
+    if (!valid_file_path(path) || !write) return finish(std::make_error_code(std::errc::invalid_argument));
+    std::error_code ec;
+    auto destination = std::filesystem::absolute(path, ec);
+    if (ec) return finish(ec);
+    static std::atomic<unsigned> serial{0};
+#if defined(_WIN32)
+    const auto pid = _getpid();
+    destination = storage_path(destination);
+#else
+    const auto pid = getpid();
+#endif
+    std::filesystem::path tmp;
+    std::FILE* out = nullptr;
+    for (int attempt = 0; attempt < 32 && !out; ++attempt) {
+        tmp = destination.parent_path() /
+              (".qilin.tmp.write." + std::to_string(pid) + "." +
+               std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
+        out = open_file(tmp, "wbx");
+        if (!out && errno != EEXIST) break;
+    }
+    if (!out) return finish(std::error_code(errno ? errno : EIO, std::generic_category()));
+    const auto remove_temporary = [&] {
+        std::error_code ignored;
+        std::filesystem::remove(storage_path(tmp), ignored);
+    };
+    errno = 0;
+    try {
+        if (!write(out) || !sync_file(out))
+            ec = std::error_code(errno ? errno : EIO, std::generic_category());
+    } catch (...) {
+        std::fclose(out);
+        remove_temporary();
+        throw;
+    }
+    errno = 0;
+    if (std::fclose(out) != 0 && !ec) ec = std::error_code(errno ? errno : EIO, std::generic_category());
+    if (!ec) rename_file(tmp, destination, ec);
+    if (ec) remove_temporary();
+    return finish(ec);
 }
 
 }  // namespace qilin::rt

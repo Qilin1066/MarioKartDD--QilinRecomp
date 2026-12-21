@@ -26,7 +26,8 @@ int32_t texture_for(const uint32_t* bp, unsigned map, Frame& frame, uint32_t& wi
 // writes that memory.
 int32_t texture_from_copy(uint32_t address, uint32_t width, uint32_t height, uint32_t format, Frame& frame);
 
-// Once per frame: forget what hasn't been used for a while (ten seconds), and past kCacheEntries
+// Once per frame: forget what hasn't been used for a while (ten seconds; an EFB copy only once its
+// memory has changed as well, as it can't be made again), and past kCacheEntries
 // textures or kCacheBytes of them decoded, what was used least recently. Without that bound a
 // palette changed every frame (a fade) makes a texture a frame, each kept ten seconds: 600 of them,
 // gigabytes for a large one, and an image (one memory allocation) each, where some drivers allow
@@ -54,11 +55,15 @@ void cpu_copy_submitted(uint32_t dest, uint64_t ticket, const uint8_t* rgba, uin
 // The renderer: the GPU has passed `ticket`: those copies go to guest memory now.
 void cpu_copies_reached(uint64_t ticket);
 // How a waiting thread waits for the GPU to pass a ticket (the renderer's timeline
-// semaphore; true if it did within the time); null: no renderer.
+// semaphore; true if it did within the time). Passing null cancels pending reads
+// and waits for any active callback before the caller destroys its context.
 using TicketWait = bool (*)(void* context, uint64_t ticket, uint64_t timeout_ns);
 void set_ticket_wait(TicketWait wait, void* context);
+// The renderer: it took a frame to draw (a step on its way to the copies a game's thread waits for).
+void cpu_copies_progress();
 // The game's thread: every copy to `dest` handed to the renderer is in guest memory on
-// return (false: not within a quarter of a second, logged; or nothing renders).
+// return (false, logged: the renderer stood still for a second before reaching it, or it took
+// more than 5 s in all; or nothing renders).
 bool await_cpu_copy(uint32_t dest);
 // Waits that found a copy not yet in memory, and their time in all (for the log).
 void cpu_copy_waits(uint64_t& waits, uint64_t& ns);

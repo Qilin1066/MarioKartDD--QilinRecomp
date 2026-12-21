@@ -5,7 +5,9 @@
 #include <system_error>
 #include <iterator>
 
+#include "sha1.hpp"
 #include "sha256.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace qilin {
 
@@ -43,11 +45,16 @@ const KnownBuild* known_build(std::string_view sha256_hex) {
 std::span<const KnownBuild> known_builds() { return kKnownBuilds; }
 
 std::expected<Dol, std::string> Dol::load(const std::filesystem::path& path) {
+    if (!rt::valid_file_path(path)) return fail("invalid DOL path");
     const auto native = path.u8string();
     const std::string shown(native.begin(), native.end());
+    const auto readable = rt::storage_path(path);
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) return fail("not a regular DOL file: " + shown);
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!std::filesystem::is_regular_file(readable, ec)) {
+        if (ec) return fail("cannot inspect " + shown + ": " + ec.message());
+        return fail("not a regular DOL file: " + shown);
+    }
+    std::ifstream f(readable, std::ios::binary | std::ios::ate);
     if (!f) return fail("cannot open " + shown);
     const std::streamoff size = f.tellg();
     if (size < 0) return fail("cannot measure " + shown);
@@ -85,6 +92,14 @@ std::expected<Dol, std::string> Dol::parse(std::span<const uint8_t> file) {
         dol.sections.push_back(s);
     }
     if (dol.sections.empty()) return fail("not a DOL: no sections");
+    auto file_sections = dol.sections;
+    std::ranges::sort(file_sections, {}, &DolSection::offset);
+    for (size_t i = 1; i < file_sections.size(); ++i) {
+        const auto& previous = file_sections[i - 1];
+        const auto& next = file_sections[i];
+        if (next.offset < previous.offset + previous.size)
+            return fail(previous.name() + " and " + next.name() + " overlap in the file");
+    }
     std::ranges::sort(dol.sections, {}, &DolSection::address);
     for (size_t i = 1; i < dol.sections.size(); ++i)
         if (dol.sections[i].address < dol.sections[i - 1].end())
@@ -97,6 +112,9 @@ std::expected<Dol, std::string> Dol::parse(std::span<const uint8_t> file) {
                          uint64_t(dol.bss_address) + dol.bss_size > uint64_t(kMem1Base) + kMem1Size))
         return fail("BSS (" + hex32(dol.bss_address) + ", " + std::to_string(dol.bss_size) + " bytes) lies outside MEM1");
 
+    const DolSection* entry = dol.text_section_at(dol.entry);
+    if (!entry || dol.entry % 4) return fail("the entry point " + hex32(dol.entry) + " is not an instruction in a text section");
+
     uint32_t lo = dol.sections.front().address, hi = 0;
     for (const DolSection& s : dol.sections) hi = std::max(hi, s.end());
     if (dol.bss_size) {
@@ -108,10 +126,8 @@ std::expected<Dol, std::string> Dol::parse(std::span<const uint8_t> file) {
     for (const DolSection& s : dol.sections)
         std::copy_n(file.begin() + s.offset, s.size, dol.image_.begin() + (s.address - lo));
 
-    const DolSection* entry = dol.text_section_at(dol.entry);
-    if (!entry || dol.entry % 4) return fail("the entry point " + hex32(dol.entry) + " is not an instruction in a text section");
-
     dol.sha256 = sha256_hex(file);
+    dol.sha1 = sha1_hex(file);
     return dol;
 }
 

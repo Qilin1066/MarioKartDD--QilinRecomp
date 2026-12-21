@@ -118,6 +118,23 @@ int identify(const fs::path& input, const std::string& build) {
                     is.c_str(), is.c_str(), build.c_str());
         return 3;
     }
+    if (text == "identify trailing") {
+        std::printf("{\"ok\":true,\"title\":\"Wrong\"}\nfinished\n");
+        return 0;
+    }
+    if (text == "identify invalid field") {
+        std::printf("{\"ok\":true,\"title\":12}\n");
+        return 0;
+    }
+    if (text == "identify invalid exit") {
+        std::printf("{\"ok\":true,\"title\":\"Unverified\"}\n");
+        return 3;
+    }
+    if (text == "identify oversized") {
+        std::string padding((1 << 20) + 1, ' ');
+        std::printf("%s{\"ok\":true}\n", padding.c_str());
+        return 0;
+    }
     if (text.starts_with("right")) {
         std::printf("{\"ok\": true, \"title\": \"Fixture (World)\", \"id\": \"T-0\", \"version\": \"1.000\", "
                     "\"message\": \"This is Fixture (World), T-0 version 1.000: the right one.\"}\n");
@@ -137,6 +154,8 @@ int identify(const fs::path& input, const std::string& build) {
     return 2;
 }
 
+void write_synthetic_disc(const fs::path& data, bool whole);
+
 // Stands in for Dolphin's DolphinTool: `extract -i <image> -o <out> -p DATA
 // -q` makes <out>/DATA, a synthetic disc of two files (no game data), from
 // what the image file says: "wiiimage" whole, "short" one file missing
@@ -148,7 +167,18 @@ int extract(const fs::path& image, const fs::path& out) {
         std::fprintf(stderr, "Error: Unable to open disc image\n");
         return 1;
     }
-    const fs::path data = out / "DATA";
+    write_synthetic_disc(out / "DATA", text.starts_with("wiiimage"));
+    if (text == "wiiimage mutate") {
+        const auto time = fs::last_write_time(image);
+        std::ofstream(image, std::ios::binary | std::ios::trunc) << "wiiimage change";
+        fs::last_write_time(image, time);
+    }
+    return 0;
+}
+
+// The synthetic disc both extractors make: sys (boot.bin naming FXTE01,
+// main.dol, fst.bin), files/a.bin and (`whole`) files/d/b.bin.
+void write_synthetic_disc(const fs::path& data, bool whole) {
     fs::create_directories(data / "sys");
     fs::create_directories(data / "files" / "d");
     std::ofstream(data / "sys" / "boot.bin", std::ios::binary) << "FXTE01 synthetic";
@@ -159,8 +189,7 @@ int extract(const fs::path& image, const fs::path& out) {
                                  0, 'a', '.', 'b', 'i', 'n', 0, 'd', 0, 'b', '.', 'b', 'i', 'n', 0};
     std::ofstream(data / "sys" / "fst.bin", std::ios::binary).write(reinterpret_cast<const char*>(fst), sizeof fst);
     std::ofstream(data / "files" / "a.bin", std::ios::binary) << "abc";
-    if (text.starts_with("wiiimage")) std::ofstream(data / "files" / "d" / "b.bin", std::ios::binary) << "bbbbb";
-    return 0;
+    if (whole) std::ofstream(data / "files" / "d" / "b.bin", std::ios::binary) << "bbbbb";
 }
 
 // Stands in for the kit's own extractor (extract_disc_images): `extract
@@ -168,7 +197,18 @@ int extract(const fs::path& image, const fs::path& out) {
 // "right", default.xbe) from an image saying "xboximage"; anything else is
 // an error.
 int kit_extract(const fs::path& image, const fs::path& out) {
-    if (!read_all(image).starts_with("xboximage")) {
+    const std::string text = read_all(image);
+    // native_images: "nativeimage" read as the synthetic disc, "wiiimage"
+    // (encrypted) declined with exit 4, for DolphinTool.
+    if (text.starts_with("nativeimage")) {
+        write_synthetic_disc(out, true);
+        return 0;
+    }
+    if (text.starts_with("wiiimage")) {
+        std::fprintf(stderr, "stub: an encrypted Wii disc image: Dolphin's disc tool reads it\n");
+        return 4;
+    }
+    if (!text.starts_with("xboximage")) {
         std::fprintf(stderr, "stub: not a disc image\n");
         return 1;
     }
@@ -210,6 +250,10 @@ int library(const fs::path& folder) {
             while (!game.empty() && (game.back() == '\n' || game.back() == '\r')) game.pop_back();
             const std::u8string path = fs::absolute(entry.path()).generic_u8string();
             found.emplace_back(game, std::string(path.begin(), path.end()));
+            if (entry.path().stem() == "duplicate") {
+                const auto alias = (fs::absolute(folder) / "." / entry.path().filename()).generic_u8string();
+                found.emplace_back(game, std::string(alias.begin(), alias.end()));
+            }
         }
     std::sort(found.begin(), found.end());
     std::string out = "{\"message\": \"Found " + std::to_string(found.size()) + ".\", \"discs\": [";
@@ -251,6 +295,10 @@ int main(int argc, char** argv) {
     if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");
     if (n == 7 && args[1] == "lift" && args[3] == "--out" && args[5] == "--files") {
         if (!fs::exists(native(args[2]))) return 7;
+        if (std::getenv("QILIN_STUB_MUTATE_LIFT_INPUT")) {
+            std::ofstream changed(native(args[2]), std::ios::binary | std::ios::app);
+            if (!(changed << " changed during lift")) return 7;
+        }
         const fs::path dir = native(args[4]);
         fs::create_directories(dir);
         lifted(dir / "fixture.cpp", "// fixture\n");
@@ -287,9 +335,18 @@ int main(int argc, char** argv) {
         if (compile) {
             fs::create_directories(target.parent_path());
             std::ofstream object(target, std::ios::binary);
+            if (std::getenv("QILIN_STUB_EMPTY_COMPILE")) return 0;
+            if (std::getenv("QILIN_STUB_DISK_FULL")) {  // as clang says it when the drive fills up mid-build
+                std::fprintf(stderr, "error: unable to open output file '%s': 'No space left on device'\n", output.c_str());
+                return 1;
+            }
             std::ifstream header(kit_folder() / "include" / "stub.hpp", std::ios::binary);
             object << header.rdbuf();
             return object ? 0 : 3;
+        }
+        if (std::getenv("QILIN_STUB_EMPTY_LINK")) {
+            std::ofstream empty(target, std::ios::binary);
+            return 0;
         }
         fs::copy_file(native(self), target, fs::copy_options::overwrite_existing);
         std::error_code runnable;

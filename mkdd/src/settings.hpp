@@ -3,14 +3,16 @@
 // [player1] to [player4] and [console] sections, written with every key and
 // its comments the first time the game runs. The settings menu (F1 or Esc in
 // the game) changes them and saves them back; the file can be edited by hand
-// too. A preset sets the enhancements' defaults and any key after it
-// overrides one. A line that can't be read stops the program, naming the
-// line, rather than being ignored.
+// too. A line that can't be read isn't silently ignored: it goes back to its
+// default, is named in the log and on screen, and the file as it was is kept
+// beside it as mkdd.ini.bad (load_settings). A file that can't be read at all
+// leaves the defaults in play, and the menu's changes aren't saved over it.
 //
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -82,7 +84,7 @@ inline constexpr unsigned kHudInsetMost = 25;  // percent of the picture's width
 
 struct Settings {
     // [display]
-    std::string preset = "original";  // original, low-end, desktop
+    std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     bool fullscreen = false;          // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     std::string monitor;              // the display's name (empty: the main one)
     // The picture's shape, width:height: 4:3 the original, wider ones show more
@@ -108,8 +110,9 @@ struct Settings {
     unsigned scale = 0;               // render_resolution: 1-8x the console's 640x480; 0: auto (follows the window's size, main.cpp)
     unsigned anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     unsigned msaa = 1;                // multisampling, samples a pixel: 1 (off, the console's), 2, 4 or 8
+    unsigned draw_distance = 1;     // race camera visibility multiplier
     int lod_bias = 0;                 // texture_lod_bias in quarters (-8 to 8: -2 to +2), added to each mipmapped texture's own
-    bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (the "original" preset)
+    bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (Original comparison)
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     FrameRate frame_rate = FrameRate::display;
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
@@ -137,19 +140,25 @@ struct Settings {
     // [console]: what the game reads as the GameCube's own settings (its SRAM). The os layer
     // answers OSGetLanguage, OSGetSoundMode, OSGetProgressiveMode and OSGetEuRgb60Mode from these;
     // component_cable is the console's hardware, not SRAM (VIGetDTVStatus).
-    unsigned language = 0;            // OS_LANG_*: 0 English, the only one the USA disc has (files/MRAM_Locale/English)
+    // OS_LANG_*: 0 English (the only one the USA disc has, files/MRAM_Locale/English), 1 German,
+    // 2 French, 3 Spanish, 4 Italian (the European disc's five). One file for every release: a
+    // language the disc hasn't reads as its own default, English (os.cpp's set_console).
+    unsigned language = 0;
     unsigned sound = 1;               // OSGetSoundMode: 0 mono, 1 stereo
     bool progressive = true;          // OSGetProgressiveMode: 480p rather than 480i (the game saves its own choice here)
     bool component_cable = true;      // VIGetDTVStatus: the game offers progressive scan only with one
-    bool eu_rgb60 = false;            // OSGetEuRgb60Mode: PAL consoles only; never set for this disc, and not in the file
+    bool eu_rgb60 = false;            // OSGetEuRgb60Mode ("pal60"): the European disc's 60 Hz (EuRGB60) rather than 50; the game saves its own choice here
+
+    // Session state, never written to the INI. A failed recovery must not
+    // let a later menu save or autosave discard the original file.
+    bool save_allowed = true;
 };
 
 Settings default_settings();
 // One player's controls back to the defaults (docs/runtime.md): the pad's for
 // every player, the keyboard's for the first.
 void default_controls(Settings& s, unsigned player);
-// Sets a preset's enhancements (and its name); false for an unknown one.
-bool apply_preset(Settings& s, const std::string& name);
+void set_original_display(Settings& s, bool original);
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);
 // The shape asked for: width over height, or `screen` (the screen's own, at
@@ -185,11 +194,13 @@ std::string settings_text(const Settings& s);
 // missing. Lines that don't read are left at their defaults: the file as it
 // was is copied to mkdd.ini.bad, the rest written back, and what was wrong
 // added to `problems` (for the screen) and the log. A file that can't be
-// read at all stops the program, so that it isn't overwritten.
+// read at all leaves the defaults in play and is not written over this run
+// (save_allowed false), so that it isn't lost.
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems = nullptr);
 // Write it back (through a temporary file, so a failure leaves the old one);
-// false if it can't be written.
-bool save_settings(const std::filesystem::path& folder, const Settings& s);
+// false if it isn't written, with the reason in `why` if given (the system's,
+// or that saving is off this run).
+bool save_settings(const std::filesystem::path& folder, const Settings& s, std::string* why = nullptr);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 
 }  // namespace mkdd

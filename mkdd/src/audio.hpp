@@ -4,8 +4,11 @@
 // unchanged.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <span>
 
 #include "qilin/rt/system.hpp"
 
@@ -17,6 +20,8 @@ void init_audio();
 // The OS's interrupt mask changed: set the DSP control register's enables
 // for interrupts 5, 6 and 7 (AI DMA, ARAM, DSP) to match, as the OS does.
 void dsp_interrupt_enables(uint32_t os_mask);
+// The OS's mask for IRQ 8 is reflected in the AI streaming control register.
+void ai_interrupt_enable(bool enabled);
 
 // Where the audio DMA's samples go: interleaved left, right, host byte
 // order, at `rate` Hz. Called on a guest thread. Without a sink, sound is
@@ -40,6 +45,28 @@ const AudioStats& audio_stats();
 // (or its replacement) fills it. Zeroed at start; valid for the program's life.
 inline constexpr size_t kAramSize = 16u << 20;
 uint8_t* aram_base();
+
+// The 26-bit DMA address and count registers are aligned to 32 bytes.
+inline constexpr uint32_t kAramDmaMask = 0x03FFFFE0u;
+
+// ARAM transfers take 246 cycles of the 486 MHz CPU per 32-byte block.
+inline constexpr uint64_t aram_dma_ticks(uint32_t bytes, uint64_t timer_hz) {
+    return uint64_t{bytes / 32} * 246 * timer_hz / 486000000u;
+}
+
+// Both the native AR API and the DSP registers use the same physical ARAM.
+inline void copy_aram_dma(std::span<uint8_t> main, uint32_t aram_address, bool from_aram) {
+    if (main.empty()) return;
+    auto* const aram = aram_base();
+    size_t offset = aram_address % kAramSize;
+    while (!main.empty()) {
+        const size_t bytes = std::min(main.size(), kAramSize - offset);
+        if (from_aram) std::memcpy(main.data(), aram + offset, bytes);
+        else std::memcpy(aram + offset, main.data(), bytes);
+        main = main.subspan(bytes);
+        offset = 0;
+    }
+}
 
 namespace dsp {
 // Guest memory at a physical address (the segment bits are ignored).

@@ -209,7 +209,7 @@ It is off by default because it only pays when a core is free. With one free, th
 - **The ROM's loader**: `8071FEED` when the DSP first runs after a reset; the `80F3xxxx` parameters; the image is hashed and the lifted program with that hash started. An image that was not lifted into the build is fatal, with its hash. The stub `__OSInitAudioSystem` uploads through ARAM is not run; its answer (`80544348` and the init-code bit) is given, as in the base.
 - **ARAM**: 16 MB, `aram_base()` / `kAramSize` in `audio.hpp`. Addresses wrap at 16 MB (no expansion).
 - **The audio DMA** is the sound's clock, at the rate the game sets in the AI's control register (32 or 48 kHz): when a buffer has played, it is handed to the sink (`set_audio_sink`), the next is latched and the AI DMA interrupt raised; JAudio answers with the next buffer and the next `DsyncFrame`.
-- **AI registers** (`0xCC006C00`): control, volume, the sample counter (counted from the time base); the sample-counter interrupt is fatal if enabled (JAudio does not use disc streaming).
+- **AI registers** (`0xCC006C00`): control, volume, the sample counter (counted from the time base); the sample-counter interrupt is fatal if enabled (JAudio does not use disc streaming). While the game reads the running counter, its next step is a timer deadline: the SDK's AI initialisation (`__AI_SRC_INIT`, interrupts off) times one step after a rate change in a poll loop and tries again until it took the right 20.8 us, so the loop must wake at the step itself, not at whatever deadline comes next (without it the game could stand still after the Nintendo logo for as long as the host's wake-ups missed).
 
 ## Tests
 

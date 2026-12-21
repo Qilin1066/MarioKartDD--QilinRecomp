@@ -14,20 +14,27 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "builds.hpp"
 #include "audio.hpp"
 #include "boot.hpp"
 #include "os.hpp"
 #include "threads.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace rt = qilin::rt;
 using rt::Cpu;
 
 namespace mkdd {
 void dsp_interrupt_enables(uint32_t) {}  // no DSP here
+unsigned ai_mask_updates = 0;
+bool ai_enabled = false;
+void ai_interrupt_enable(bool enabled) { ++ai_mask_updates; ai_enabled = enabled; }
 }  // namespace mkdd
 
 namespace {
@@ -36,7 +43,8 @@ namespace {
 constexpr uint32_t kCreateThread = 0x800EB780u, kResumeThread = 0x800EBCA8u, kSuspendThread = 0x800EBF30u,
                    kCancelThread = 0x800EBA4Cu, kYieldThread = 0x800EB744u, kExitThread = 0x800EB968u,
                    kDetachThread = 0x800EBC08u, kIsThreadTerminated = 0x800EB184u, kSleepThread = 0x800EC0A0u,
-                   kWakeupThread = 0x800EC18Cu, kDisableScheduler = 0x800EB1B8u, kEnableScheduler = 0x800EB1F8u,
+                   kWakeupThread = 0x800EC18Cu, kInitThreadQueue = 0x800EB168u,
+                   kDisableScheduler = 0x800EB1B8u, kEnableScheduler = 0x800EB1F8u,
                    kGetCurrentThread = 0x800EB178u, kInitMutex = 0x800E9680u, kLockMutex = 0x800E96B8u,
                    kUnlockMutex = 0x800E9794u, kInitMessageQueue = 0x800E9000u, kSendMessage = 0x800E9060u,
                    kReceiveMessage = 0x800E9128u, kJamMessage = 0x800E9204u, kCreateAlarm = 0x800E641Cu,
@@ -47,6 +55,8 @@ constexpr uint32_t kCreateThread = 0x800EB780u, kResumeThread = 0x800EBCA8u, kSu
                    kOSInit = 0x800E5B8Cu, kEXIInit = 0x800C4B00u, kSIInit = 0x800EEFF4u, kDVDInit = 0x800ABE14u,
                    kInitAudioSystem = 0x800E6DD0u, kRegisterResetFunction = 0x800E9C28u;
 constexpr uint32_t kSetPeriodicAlarm = 0x800E66E4u, kCancelAlarm = 0x800E6760u;
+constexpr uint32_t kLCStoreBlocks = 0x800E730Cu, kLCStoreData = 0x800E7330u;
+constexpr uint32_t kLockSramEx = 0x800EA708u, kUnlockSramEx = 0x800EAAC4u, kGetGbsMode = 0x800EAE60u, kSetGbsMode = 0x800EAED0u;
 
 // Guest memory the tests use (MEM1, clear of the addresses the OS fixes).
 constexpr uint32_t kThreadC = 0x80100800u, kStackC = 0x80128000u;
@@ -103,12 +113,22 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTa
                    kFnChainWaiter = 0x800040E0u, kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u,
                    kFnLoopingHandler = 0x80004110u, kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u;
 constexpr uint32_t kFnPeriodic = 0x80004140u, kFnWakeQuietly = 0x80004150u, kFnWhichAlarm = 0x80004160u;
+constexpr uint32_t kFnCancelSelf = 0x80004170u, kFnResumeCaller = 0x80004180u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
 void lifted_loop(Cpu& c, int ms) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
     while (std::chrono::steady_clock::now() < end)
+        if (rt::poll_due()) c.hooks->poll(c);
+}
+// The same loop until the log holds `awaited` (a thread an alarm readied has run at a safe point).
+// A fixed 100 ms window failed when this thread or the poll clock got no core for that long (a
+// computer busy with builds); 30 s only bounds a hang. The order of the notes is still checked.
+void lifted_loop_until(Cpu& c, const std::string& awaited) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto seen = [&] { return std::find(g_log.begin(), g_log.end(), awaited) != g_log.end(); };
+    while (!seen() && std::chrono::steady_clock::now() < end)
         if (rt::poll_due()) c.hooks->poll(c);
 }
 
@@ -197,7 +217,7 @@ void fn_interrupt(Cpu& c) {  // an interrupt handler: (interrupt, context)
     note("interrupt " + std::to_string(c.r[3]) + (mkdd::interrupts_enabled() ? " on" : " off"));
 }
 void fn_which_alarm(Cpu& c) {  // an alarm handler that says which alarm fired
-    note(c.r[3] == kAlarm ? "alarm A" : "alarm B");
+    note(c.r[3] == kAlarm ? "alarm A" : c.r[3] == (kAlarm | 0x40000000u) ? "uncached alarm A" : "alarm B");
 }
 void fn_nothing(Cpu&) {}
 void fn_resume_a(Cpu& c) {  // an alarm handler that readies thread A
@@ -210,12 +230,14 @@ void fn_looping_handler(Cpu& c) {  // one that readies A, then loops: nothing ma
 }
 // A reset function (OSRegisterResetFunction): on its first call it readies a
 // thread above main's and loops; none may run while the reset functions do.
+unsigned g_ready_reset_calls = 0, g_final_reset_calls = 0;
 void fn_reset(Cpu& c) {
     if (!c.r[3]) {
+        ++g_ready_reset_calls;
         create(c, kThreadA, kFnRanInReset, 0, kStackA, 8);
         os(c, kResumeThread, kThreadA);
         lifted_loop(c, 5);
-    }
+    } else ++g_final_reset_calls;
     c.r[3] = 1;
 }
 void fn_ran_in_reset(Cpu&) {
@@ -231,6 +253,17 @@ void fn_chain(Cpu& c) {
     os(c, kUnlockMutex, kMutex + 0x40);
 }
 void fn_chain_waiter(Cpu& c) { os(c, kLockMutex, kMutex + 0x40); os(c, kUnlockMutex, kMutex + 0x40); }
+
+void fn_cancel_self(Cpu& c) {
+    note("self-cancel");
+    os(c, kCancelThread, os(c, kGetCurrentThread));
+    note("cancel returned");
+}
+
+void fn_resume_caller(Cpu& c) {
+    note("resumer");
+    os(c, kResumeThread, c.r[3]);
+}
 
 // What qilin lift generates for a replaced function: a stub in the function
 // table that hands the call to the runtime's registry.
@@ -264,6 +297,8 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnPeriodic, fn_periodic},
     {kFnWakeQuietly, fn_wake_quietly},
     {kFnWhichAlarm, fn_which_alarm},
+    {kFnCancelSelf, fn_cancel_self},
+    {kFnResumeCaller, fn_resume_caller},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
@@ -272,6 +307,8 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     STUB(kSetAlarm),
     STUB(kSetPeriodicAlarm),
     STUB(kCancelAlarm),
+    STUB(kLCStoreBlocks),
+    STUB(kLCStoreData),
     STUB(kDisableInterrupts),
     STUB(kRestoreInterrupts),
     STUB(kSetInterruptHandler),
@@ -288,6 +325,10 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     STUB(kRegisterResetFunction),
     STUB(kLockSram),
     STUB(kUnlockSram),
+    STUB(kLockSramEx),
+    STUB(kUnlockSramEx),
+    STUB(kGetGbsMode),
+    STUB(kSetGbsMode),
     STUB(kGetSoundMode),
     STUB(kSetSoundMode),
     STUB(kGetCurrentThread),
@@ -303,6 +344,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     STUB(kSuspendThread),
     STUB(kSleepThread),
     STUB(kWakeupThread),
+    STUB(kInitThreadQueue),
     STUB(kGetTime),
     STUB(kTicksToCalendarTime),
     {kSIInit, fn_nothing},
@@ -347,6 +389,55 @@ void test_message_queue(Cpu& c) {
            {"1", "1", "0", "r1", "1", "r9", "r2", "0"});
 }
 
+void test_message_queue_aliases(Cpu& c) {
+    constexpr uint32_t uncached = 0x40000000u;
+    const uint32_t queue = kQueue | uncached, storage = kQueueArray | uncached, out = kOut | uncached;
+
+    os(c, kInitMessageQueue, queue, storage, 2);
+    note(rt::peek32(kQueue + 0x10) == storage ? "uncached storage" : "wrong storage pointer");
+    note(std::to_string(os(c, kSendMessage, kQueue, 1)));
+    note(std::to_string(os(c, kJamMessage, queue, 9)));
+    os(c, kReceiveMessage, kQueue, out);
+    note(std::to_string(rt::peek32(kOut)));
+    os(c, kReceiveMessage, queue, kOut);
+    note(std::to_string(rt::peek32(kOut)));
+    expect("message queues accept uncached descriptors, storage and outputs",
+           {"uncached storage", "1", "1", "9", "1"});
+
+    create(c, kThreadA, kFnLowSender, 0, kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    note("main");
+    os(c, kReceiveMessage, queue, out, 1);  // the sender uses the same queue through its cached view
+    note("got " + std::to_string(rt::peek32(kOut)));
+    join(c, kThreadA);
+    note("joined");
+    expect("cached and uncached message calls wake the same blocked receiver",
+           {"main", "low", "got 7", "low-done", "joined"});
+}
+
+void test_thread_queue_aliases(Cpu& c) {
+    const uint32_t alias = kSleepQueue | 0x40000000u;
+    rt::poke32(kSleepQueue, 0xFFFFFFFFu);
+    rt::poke32(kSleepQueue + 4, 0xFFFFFFFFu);
+    os(c, kInitThreadQueue, alias);
+    note(rt::peek32(kSleepQueue) == 0 && rt::peek32(kSleepQueue + 4) == 0 ? "initialized" : "not initialized");
+    create(c, kThreadA, kFnWake, 0, kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    os(c, kSleepThread, alias);
+    join(c, kThreadA);
+    note("resumed");
+    expect("an uncached thread queue can initialize and sleep, then wake via its cached view",
+           {"initialized", "alarm-wakes", "resumed"});
+
+    mkdd::post_interrupt([](Cpu& cc) {
+        os(cc, kWakeupThread, alias);
+        note("uncached wake");
+    });
+    os(c, kSleepThread, kSleepQueue);
+    note("resumed");
+    expect("an uncached interrupt wake also finds a cached thread queue", {"uncached wake", "resumed"});
+}
+
 void test_mutex(Cpu& c) {
     os(c, kInitMutex, kMutex);
     os(c, kLockMutex, kMutex);
@@ -360,6 +451,23 @@ void test_mutex(Cpu& c) {
     join(c, kThreadA);
     expect("a mutex blocks its taker until the owner's last unlock, recursion included",
            {"taker", "main-holds count=1", "taker-has-mutex", "taker-done", "main-done owner=0"});
+}
+
+void test_mutex_aliases(Cpu& c) {
+    const uint32_t alias = kMutex | 0x40000000u, owner = os(c, kGetCurrentThread);
+    os(c, kInitMutex, alias);
+    os(c, kLockMutex, alias);
+    os(c, kLockMutex, kMutex);
+    create(c, kThreadA, kFnMutexTaker, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);
+    note(rt::peek32(owner + 0x2D0) == 8 ? "priority lent" : "missing priority donation");
+    os(c, kUnlockMutex, kMutex);
+    note(rt::peek32(kMutex + 0xC) == 1 ? "still locked" : "wrong recursion count");
+    os(c, kUnlockMutex, alias);
+    join(c, kThreadA);
+    note(rt::peek32(owner + 0x2D0) == 16 && rt::peek32(kMutex + 8) == 0 ? "released" : "still owned");
+    expect("the same mutex shares recursion, waiters and priority donation through both memory views",
+           {"taker", "priority lent", "still locked", "taker-has-mutex", "taker-done", "released"});
 }
 
 void test_priority_inheritance(Cpu& c) {
@@ -555,6 +663,85 @@ void test_donation_withdrawal(Cpu& c) {
            {"base-donation 12", "chain-donation 8", "suspended 12", "resumed 8", "cancelled 12", "restored 16"});
 }
 
+void test_thread_results(Cpu& c) {
+    create(c, kThreadA, kFnCancelSelf, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);
+    note(std::to_string(join(c, kThreadA)));
+    expect("cancelling the running thread preserves its cancellation result", {"self-cancel", "4294967295"});
+
+    create(c, kThreadA, kFnHigh, 4, kStackA, 8, true);
+    os(c, kResumeThread, kThreadA);
+    note(std::to_string(rt::peek16(kThreadA + 0x2C8)) + ":" + std::to_string(rt::peek32(kThreadA + 0x2D8)));
+    expect("a detached thread finishes without storing a join result", {"high 4", "0:4294967295"});
+}
+
+void test_deferred_reschedule(Cpu& c) {
+    const auto ready_while_disabled = [&] {
+        create(c, kThreadA, kFnHigh, 1, kStackA, 8);
+        os(c, kDisableScheduler);
+        os(c, kResumeThread, kThreadA);
+        os(c, kEnableScheduler);
+    };
+
+    ready_while_disabled();
+    os(c, kWakeupThread, kSleepQueue);
+    note("wake-returned");
+    join(c, kThreadA);
+    expect("waking an empty queue still checks for a deferred switch", {"high 1", "wake-returned"});
+
+    ready_while_disabled();
+    note("resume " + std::to_string(os(c, kResumeThread, kThreadA)));
+    os(c, kYieldThread);
+    join(c, kThreadA);
+    expect("resuming a nonsuspended thread leaves scheduling deferred", {"resume 0", "high 1"});
+
+    create(c, kThreadB, kFnNothing, 0, kStackB, 20);
+    ready_while_disabled();
+    note("suspend " + std::to_string(os(c, kSuspendThread, kThreadB)));
+    os(c, kYieldThread);
+    join(c, kThreadA);
+    expect("an additional suspend leaves scheduling deferred", {"suspend 1", "high 1"});
+
+    ready_while_disabled();
+    note("resume " + std::to_string(os(c, kResumeThread, kThreadB)));
+    os(c, kYieldThread);
+    join(c, kThreadA);
+    os(c, kCancelThread, kThreadB);
+    expect("resuming one of several suspends leaves scheduling deferred", {"resume 2", "high 1"});
+}
+
+void test_interrupt_thread_calls(Cpu& c) {
+    create(c, kThreadA, kFnHigh, 2, kStackA, 8);
+    mkdd::post_interrupt([](Cpu& cc) {
+        os(cc, kResumeThread, kThreadA);
+        os(cc, kYieldThread);
+        note("handler-returned");
+    });
+    os(c, kYieldThread);
+    join(c, kThreadA);
+    expect("a yield inside an interrupt does not switch before the handler returns", {"handler-returned", "high 2"});
+
+    create(c, kThreadA, kFnResumeCaller, os(c, kGetCurrentThread), kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    mkdd::post_interrupt([](Cpu& cc) {
+        os(cc, kSuspendThread, os(cc, kGetCurrentThread));
+        note("handler-returned");
+    });
+    os(c, kYieldThread);
+    join(c, kThreadA);
+    expect("self-suspension inside an interrupt defers the switch to the resuming thread", {"handler-returned", "resumer"});
+
+    create(c, kThreadA, kFnWake, 0, kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    mkdd::post_interrupt([](Cpu& cc) {
+        os(cc, kSleepThread, kSleepQueue);
+        note("handler-returned");
+    });
+    os(c, kYieldThread);
+    join(c, kThreadA);
+    expect("sleep inside an interrupt defers the switch to the waking thread", {"handler-returned", "alarm-wakes"});
+}
+
 // Alarms due together (no safe point came between their times) fire in the order of their times,
 // as the OS's alarm queue has them, whatever their addresses.
 void test_alarm_order(Cpu& c) {
@@ -639,6 +826,49 @@ void test_periodic_now(Cpu& c) {
     expect("a periodic alarm started now first fires now", {"at the start"});
 }
 
+void test_alarm_aliases(Cpu& c) {
+    const uint32_t alias = kAlarm | 0x40000000u;
+    const uint32_t was = os(c, kDisableInterrupts);
+    os(c, kCreateAlarm, alias);
+    os(c, kSetAlarm, alias, 0, 0, 1, kFnWhichAlarm);
+    mkdd::poll_loop(c);
+    os(c, kCancelAlarm, kAlarm);
+    os(c, kRestoreInterrupts, was);
+    note(rt::peek32(kAlarm) == 0 ? "cancelled" : "still armed");
+    expect("cancelling an uncached alarm through its cached view removes its pending firing", {"cancelled"});
+
+    const uint64_t start = mkdd::time_base() + mkdd::kTimerHz / 500;
+    os(c, kSetPeriodicAlarm, alias, 0, static_cast<uint32_t>(start >> 32), static_cast<uint32_t>(start),
+       0, static_cast<uint32_t>(mkdd::kTimerHz / 20), kFnWhichAlarm);
+    const uint64_t stored = uint64_t{rt::peek32(kAlarm + 0x20)} << 32 | rt::peek32(kAlarm + 0x24);
+    note(stored == start ? "start recorded" : "wrong start");
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    mkdd::deliver_interrupts(c);
+    os(c, kCancelAlarm, alias);
+    expect("a periodic alarm writes through the uncached mirror and passes its scheduled address to the handler",
+           {"start recorded", "uncached alarm A"});
+}
+
+void test_signed_alarms(Cpu& c) {
+    const uint64_t period = mkdd::kTimerHz;
+    const uint64_t start = uint64_t{0} - period / 2;
+    os(c, kCreateAlarm, kAlarm);
+    const uint64_t before = mkdd::time_base();
+    os(c, kSetPeriodicAlarm, kAlarm, 0, static_cast<uint32_t>(start >> 32), static_cast<uint32_t>(start),
+       0, static_cast<uint32_t>(period), kFnPeriodic);
+    const uint64_t after = mkdd::time_base();
+    const uint64_t fire = uint64_t{rt::peek32(kAlarm + 8)} << 32 | rt::peek32(kAlarm + 12);
+    note(fire > before && fire <= after + period && (fire - start) % period == 0 ? "in phase" : "wrong deadline");
+    os(c, kCancelAlarm, kAlarm);
+
+    os(c, kCreateAlarm, kAlarm);
+    os(c, kSetAlarm, kAlarm, 0, 0x80000000u, 0, kFnPeriodic);
+    mkdd::deliver_interrupts(c);
+    note(rt::peek32(kAlarm) == 0 ? "one-shot due" : "one-shot still armed");
+    os(c, kCancelAlarm, kAlarm);
+    expect("signed alarm times handle dates before the epoch", {"in phase", "one-shot due"});
+}
+
 // A periodic alarm whose firing waits (interrupts off) while more periods pass fires once when
 // they're back on, its next time after then: the OS's DecrementerExceptionCallback takes it off
 // the queue and reinserts it (InsertAlarm) only when its interrupt is taken.
@@ -655,13 +885,18 @@ void test_periodic_backlog(Cpu& c) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
     while (std::chrono::steady_clock::now() < until) mkdd::poll_loop(c);  // periods pass; delivery waits
     note(g_periodic == 0 ? "held" : "ran with interrupts off");
+    rt::call(c, kGetTime);  // just before the firing: it comes no earlier than this
+    const uint64_t restored = uint64_t{c.r[3]} << 32 | c.r[4];
     os(c, kRestoreInterrupts, was);  // the firing arrives here
     const int fired = g_periodic;
     rt::call(c, kGetTime);
     const uint64_t now = uint64_t{c.r[3]} << 32 | c.r[4];
     const uint64_t next = uint64_t{rt::peek32(kAlarm + 8)} << 32 | rt::peek32(kAlarm + 12);
     note("fired " + std::to_string(fired));
-    note(next > now - period && (next - start) % period == 0 ? "next after then" : "next behind");
+    // Its next time is the first period after the firing: after `restored`, and no more than a period
+    // after `now`. (next > now - period alone failed whenever this thread lost its core for a period
+    // between the firing and reading the time, as on a computer busy with builds.)
+    note(next > restored && next <= now + period && (next - start) % period == 0 ? "next after then" : "next behind");
     os(c, kCancelAlarm, kAlarm);
     expect("a periodic alarm held by interrupts off fires once, then goes on from then",
            {"held", "fired 1", "next after then"});
@@ -685,6 +920,40 @@ void test_interrupts(Cpu& c) {
     os(c, kRestoreInterrupts, 1);
     note(os(c, kMaskInterrupts, 0x80000000u >> 7) & (0x80000000u >> 7) ? "still-masked" : "unmasked");
     expect("interrupts wait for the CPU's enable and the OS's mask", {"raised", "interrupt 19 off", "masked", "mask-was-right", "interrupt 7 off", "unmasked"});
+
+    constexpr uint32_t ai_mask = 0x80000000u >> 8;
+    const unsigned before = mkdd::ai_mask_updates;
+    os(c, kUnmaskInterrupts, ai_mask);
+    note(mkdd::ai_enabled && mkdd::ai_mask_updates == before + 1 ? "AI enabled" : "enable missing");
+    os(c, kMaskInterrupts, 0x80000000u >> 19);
+    note(mkdd::ai_enabled && mkdd::ai_mask_updates == before + 1 ? "AI unchanged" : "unrelated update");
+    os(c, kMaskInterrupts, ai_mask);
+    note(!mkdd::ai_enabled && mkdd::ai_mask_updates == before + 2 ? "AI disabled" : "disable missing");
+    expect("the OS synchronizes the AI device enable only when the effective IRQ 8 mask changes", {"AI enabled", "AI unchanged", "AI disabled"});
+
+    constexpr uint32_t finish_mask = 0x80000000u >> 19, other_mask = 0x80000000u >> 7;
+    os(c, kUnmaskInterrupts, finish_mask);
+    const uint32_t enabled = os(c, kDisableInterrupts);
+    mkdd::raise_interrupt(19);
+    mkdd::clear_interrupt(19);
+    os(c, kRestoreInterrupts, enabled);
+    expect("a device can lower an interrupt before the CPU dispatches it", {});
+
+    mkdd::raise_interrupt(7);
+    os(c, kRestoreInterrupts, 1);  // the OS holds this masked line
+    mkdd::clear_interrupt(7);
+    os(c, kUnmaskInterrupts, other_mask);
+    os(c, kRestoreInterrupts, 1);
+    expect("lowering an OS-masked interrupt prevents a stale dispatch when it is unmasked", {});
+
+    mkdd::raise_interrupt(19);
+    mkdd::clear_interrupt(19);
+    mkdd::raise_interrupt(19);
+    mkdd::raise_interrupt(7);
+    os(c, kRestoreInterrupts, 1);
+    expect("a cleared line can assert again without duplicating or suppressing other interrupts",
+           {"interrupt 19 off", "interrupt 7 off"});
+    os(c, kMaskInterrupts, finish_mask | other_mask);
 }
 
 // Safe points in lifted loops (poll_point, with the poll clock): an alarm
@@ -700,7 +969,7 @@ void test_safe_points(Cpu& c) {
     create(c, kThreadA, kFnHigh, 7, kStackA, 8);
     alarm_in(3 * ms, kFnResumeA);
     note("looping");
-    lifted_loop(c, 100);
+    lifted_loop_until(c, "high 7");
     note("loop-done");
     join(c, kThreadA);
     expect("a loop's back edge is a safe point: an alarm's thread runs inside it", {"looping", "high 7", "loop-done"});
@@ -718,7 +987,7 @@ void test_safe_points(Cpu& c) {
     create(c, kThreadA, kFnHigh, 9, kStackA, 8);
     alarm_in(3 * ms, kFnLoopingHandler);
     note("looping");
-    lifted_loop(c, 100);
+    lifted_loop_until(c, "high 9");
     note("loop-done");
     join(c, kThreadA);
     expect("a handler's loop switches nothing: the thread it readied runs after it",
@@ -740,12 +1009,75 @@ void test_sram(Cpu& c) {
     os(c, kUnlockSram, 0);
     note(mkdd::interrupts_enabled() ? "on" : "off");
     expect("SRAM: the sound mode, the lock, the checksum", {"1", "0", "off", "locked", "checksum", "on"});
+
+    mkdd::g_game_set_stereo.store(-1);
+    mkdd::g_game_set_progressive.store(-1);
+    const uint32_t scratch = os(c, kLockSram);
+    rt::poke8(scratch + 0x13, 0x84);
+    os(c, kUnlockSram, 0);
+    note(mkdd::g_game_set_stereo.load() == -1 && mkdd::g_game_set_progressive.load() == -1 ? "staged" : "published early");
+    os(c, kLockSram);
+    os(c, kUnlockSram, 1);
+    note(mkdd::g_game_set_stereo.load() == 1 && mkdd::g_game_set_progressive.load() == 1 ? "committed" : "not published");
+    expect("a raw SRAM commit publishes stereo and progressive changes to host settings", {"staged", "committed"});
+
+    os(c, kSetGbsMode, 0x0100);
+    note(std::to_string(os(c, kGetGbsMode)));
+    os(c, kSetGbsMode, 0x5200);
+    note(std::to_string(os(c, kGetGbsMode)));
+    os(c, kSetGbsMode, 0x00C0);
+    note(std::to_string(os(c, kGetGbsMode)));
+    expect("the Game Boy Player mode keeps valid settings and normalizes both reserved patterns", {"256", "0", "0"});
+
+    const uint32_t extra = os(c, kLockSramEx);
+    rt::poke16(extra + 0x28, 0x52C0);
+    os(c, kUnlockSramEx, 1);
+    note(std::to_string(os(c, kGetGbsMode)));
+    expect("committing extended SRAM also normalizes a reserved Game Boy Player mode", {"0"});
+}
+
+int test_pal_sram() {
+    const auto& pal = *qilin::build_named("GM4P01");
+    qilin::set_running_build(pal);
+    std::vector<rt::FunctionEntry> init_calls;
+    for (const char* place : {"EXIInit", "SIInit", "DVDInit", "__OSInitAudioSystem"})
+        init_calls.push_back({pal.address(place), fn_nothing});
+    std::ranges::sort(init_calls, {}, &rt::FunctionEntry::address);
+    rt::init({init_calls, {}});
+    auto cpu = rt::new_cpu();
+    rt::poke32(0x800000F4u, kBi2);
+    mkdd::set_console(0, true, false, true);
+    const auto native = [&](const char* place, uint32_t value = 0) {
+        cpu.r[3] = value;
+        for (const auto& entry : mkdd::os_replacements())
+            if (entry.address == pal.address(place)) {
+                entry.fn(cpu);
+                return cpu.r[3];
+            }
+        rt::fatal(&cpu, "PAL SRAM fixture lacks %s", place);
+    };
+    native("OSInit");
+    const uint32_t sram = native("__OSLockSram");
+    note(std::to_string(rt::read8(cpu, sram + 0x13) & 3));
+    expect("a PAL console starts with the PAL video standard in SRAM", {"1"});
+    note((rt::read8(cpu, sram + 0x11) & 0x40) && !(rt::read8(cpu, sram + 0x13) & 0x40) ? "NTD" : "wrong byte");
+    native("__OSUnlockSram");
+    expect("PAL60 is initialized in the NTD byte", {"NTD"});
+
+    native("OSSetEuRgb60Mode", 0);
+    note(native("OSGetEuRgb60Mode") == 0 && mkdd::g_game_set_eurgb60.exchange(-1) == 0 && !mkdd::sram_eurgb60() ? "settings updated" : "old mode");
+    native("__OSLockSram");
+    rt::poke8(sram + 0x11, 0x40);
+    native("__OSUnlockSram", 1);
+    note(native("OSGetEuRgb60Mode") == 1 && mkdd::g_game_set_eurgb60.load() == 1 && mkdd::sram_eurgb60() ? "raw commit published" : "old mode");
+    expect("PAL60 accessors and raw SRAM commits update the host mode from NTD", {"settings updated", "raw commit published"});
+    return g_failures ? 1 : 0;
 }
 
 // OSTicksToCalendarTime and OSGetTime: dates from the time base, which
 // counts from 1 January 2000 local time as on the console.
-std::string calendar(Cpu& c, int64_t ticks) {
-    c.r[3] = static_cast<uint32_t>(uint64_t(ticks) >> 32), c.r[4] = static_cast<uint32_t>(ticks), c.r[5] = kCalendar;
+std::string calendar(Cpu& c, int64_t ticks, uint32_t output = kCalendar) {
+    c.r[3] = static_cast<uint32_t>(uint64_t(ticks) >> 32), c.r[4] = static_cast<uint32_t>(ticks), c.r[5] = output;
     rt::call(c, kTicksToCalendarTime);
     char out[96];
     const auto f = [](unsigned i) { return static_cast<int>(rt::peek32(kCalendar + 4 * i)); };
@@ -764,6 +1096,10 @@ void test_calendar(Cpu& c) {
     expect("OSTicksToCalendarTime: dates, weekdays, leap days, before 2000",
            {"2000-01-01 00:00:00.000000 wday 6 yday 0", "1999-12-31 23:59:59.000000 wday 5 yday 364",
             "2024-02-29 13:45:30.250128 wday 4 yday 59", "2026-11-19 00:00:00.000000 wday 4 yday 322"});
+
+    note(calendar(c, -s / 4, kCalendar | 0x40000000u));
+    expect("OSTicksToCalendarTime writes its full result through the uncached mirror",
+           {"1999-12-31 23:59:59.750000 wday 5 yday 364"});
 
     // The time base is the PC's local date and time. Sampling may cross a
     // second (including midnight); the epoch also starts at a whole second.
@@ -801,9 +1137,26 @@ void test_memory_map(Cpu& c) {
     expect("the locked cache and the uncached mirror are plain memory", {"11223344 BEEF 5A 22", "CAFEF00D 01020304 0304"});
 }
 
+void test_locked_cache_dma(Cpu& c) {
+    constexpr uint32_t cache = 0xE0002000u, ram = 0x80150000u;
+    rt::write32(c, cache, 0x6F123ABC);
+    rt::write32(c, cache + 32, 0x98765432);
+    rt::write32(c, cache + 4092, 0xAABBCCDD);
+    os(c, kLCStoreBlocks, ram, cache, 0);
+    note(rt::peek32(ram + 4092) == 0xAABBCCDD ? "128 blocks" : "truncated");
+    os(c, kLCStoreBlocks, (ram + 0x1000) | 0x40000000u, cache, 1);
+    note(rt::peek32(ram + 0x1000) == 0x6F123ABC ? "uncached destination" : "missing uncached copy");
+    const uint32_t count = os(c, kLCStoreData, (ram + 0x1040) & 0x3FFFFFFFu, cache, 33);
+    note(count == 1 && rt::peek32(ram + 0x1060) == 0x98765432 ? "rounded physical copy" : "incorrect rounded copy");
+    note(os(c, kLCStoreData, 0, 0, 0) == 0 ? "zero length" : "unexpected DMA");
+    expect("locked cache stores resolve MEM1 aliases", {"128 blocks", "uncached destination", "rounded physical copy", "zero length"});
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--pal-sram") == 0) return test_pal_sram();
+    qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     mkdd::set_command_line(argc, argv);
     // Every OS function the tests call is a replacement in the real build.
     static std::vector<rt::ReplacedEntry> replaced;
@@ -823,7 +1176,7 @@ int main(int argc, char** argv) {
     mkdd::init_threads(main_cpu);
     // OSInit, with the little of low memory it reads: an empty BI2.
     rt::poke32(0x800000F4u, kBi2);
-    mkdd::set_console(0, true, false);
+    mkdd::set_console(0, true, false, false);
     Cpu& c = main_cpu;
     rt::call(c, kOSInit);
 
@@ -832,24 +1185,80 @@ int main(int argc, char** argv) {
     // Each is a ctest of its own (CMakeLists.txt): the first must exit cleanly,
     // the second must come back and pass.
     if (const char* mode = std::getenv("THREADS_TEST_LEAVE")) {
+        if (std::strcmp(mode, "poweroff") == 0) {
+            rt::poke32(kResetInfo, kFnReset), rt::poke32(kResetInfo + 4, 127);
+            os(c, kRegisterResetFunction, kResetInfo);
+            os(c, kRegisterResetFunction, kResetInfo);
+            mkdd::g_before_exit = [] {
+                if (g_ready_reset_calls != 1 || g_final_reset_calls != 1) {
+                    std::printf("FAIL shutdown callback counts: %u ready, %u final\n", g_ready_reset_calls, g_final_reset_calls);
+                    return;
+                }
+                std::puts("shutdown ran each reset phase once and finalized the process");
+            };
+            os(c, kResetSystem, 2, 0, 0);
+            return 1;
+        }
         if (std::strcmp(mode, "shutdown") == 0) {
             rt::poke32(kResetInfo, kFnReset), rt::poke32(kResetInfo + 4, 127);
             os(c, kRegisterResetFunction, kResetInfo);
             os(c, kResetSystem, 1, 0, 1);
         }
         if (std::strcmp(mode, "restart") == 0) {
+            namespace fs = std::filesystem;
+            const auto launch = fs::current_path();
+            const auto changed = fs::temp_directory_path() / ("qilin-reset-test-" + std::to_string(std::random_device{}()));
+            if (!fs::create_directory(changed)) return 1;
 #if defined(_WIN32)
-            _putenv("THREADS_TEST_LEAVE=restarted");
+            if (_putenv("THREADS_TEST_LEAVE=restarted") != 0 ||
+                _wputenv_s(L"THREADS_TEST_LAUNCH_DIR", launch.c_str()) != 0 ||
+                _wputenv_s(L"THREADS_TEST_CHANGED_DIR", changed.c_str()) != 0) return 1;
 #else
-            setenv("THREADS_TEST_LEAVE", "restarted", 1);
+            if (setenv("THREADS_TEST_LEAVE", "restarted", 1) != 0 ||
+                setenv("THREADS_TEST_LAUNCH_DIR", launch.c_str(), 1) != 0 ||
+                setenv("THREADS_TEST_CHANGED_DIR", changed.c_str(), 1) != 0) return 1;
 #endif
+            fs::current_path(changed);
+            // A memory card write under way (card.cpp's busy card) for 300 ms of the game's time:
+            // the reset lets it finish before restarting (it cut the save short).
+            static uint64_t card_done_at = 0;
+            static bool waited = false;
+            card_done_at = mkdd::time_base() + mkdd::kTimerHz * 3 / 10;
+            mkdd::set_reset_waits_for([] {
+                if (mkdd::time_base() < card_done_at) return true;
+                waited = true;
+                return false;
+            });
+            mkdd::g_before_restart = [] {
+                std::printf("%s the reset waited for the memory card's write\n", waited ? "ok  " : "FAIL");
+                std::fflush(stdout);
+            };
             os(c, kResetSystem, 0, 0, 0);
         }
-        if (std::strcmp(mode, "restarted") == 0) std::printf("ok   OSResetSystem started the program again\n");
+        if (std::strcmp(mode, "restarted") == 0) {
+            namespace fs = std::filesystem;
+            const auto launch = rt::environment_path("THREADS_TEST_LAUNCH_DIR");
+            const auto changed = rt::environment_path("THREADS_TEST_CHANGED_DIR");
+            std::error_code ec;
+            const bool anchored = !launch.empty() && fs::equivalent(fs::current_path(), launch, ec);
+            if (!launch.empty() && changed.parent_path() == fs::temp_directory_path() &&
+                changed.filename().string().starts_with("qilin-reset-test-")) {
+                fs::current_path(launch, ec);
+                fs::remove(changed, ec);
+            }
+            if (!anchored) {
+                std::printf("FAIL OSResetSystem did not preserve the launch directory\n");
+                ++g_failures;
+            }
+            std::printf("ok   OSResetSystem started the program again\n");
+        }
     }
     test_preemption(c);
     test_message_queue(c);
+    test_message_queue_aliases(c);
+    test_thread_queue_aliases(c);
     test_mutex(c);
+    test_mutex_aliases(c);
     test_priority_inheritance(c);
     test_yield_and_suspend(c);
     test_exit(c);
@@ -858,16 +1267,22 @@ int main(int argc, char** argv) {
     test_scheduler_off_self(c);
     test_cancellation(c);
     test_donation_withdrawal(c);
+    test_thread_results(c);
+    test_deferred_reschedule(c);
+    test_interrupt_thread_calls(c);
     test_alarm_and_sleep(c);
     test_alarm_order(c);
     test_periodic_alarm(c);
     test_periodic_now(c);
+    test_alarm_aliases(c);
+    test_signed_alarms(c);
     test_periodic_backlog(c);
     test_interrupts(c);
     test_safe_points(c);
     test_sram(c);
     test_calendar(c);
     test_memory_map(c);
+    test_locked_cache_dma(c);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(nullptr);
     std::_Exit(g_failures ? 1 : 0);  // other guest threads are parked on host threads

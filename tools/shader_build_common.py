@@ -1,0 +1,280 @@
+"""Checks and publication shared by the Qilin host shader build scripts."""
+import argparse
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import tempfile
+import sys
+import urllib.request
+
+_ARRAY = re.compile(r"inline constexpr uint32_t (\w+)\[\] = \{([^}]*)\};")
+_WORDS = re.compile(r"(?:\s*0x[0-9a-fA-F]{8}\s*,)+\s*")
+_EXECUTION_MODELS = {"vert": 0, "tesc": 1, "tese": 2, "geom": 3, "frag": 4, "comp": 5}
+
+
+def shader_stage(source, extra):
+    stage = pathlib.Path(source).suffix.removeprefix(".")
+    for option, value in zip(extra, extra[1:]):
+        if option == "-S":
+            stage = value
+    return stage
+
+
+def checked_words(words, label, stage=None):
+    if len(words) <= 5 or words[0] != 0x07230203 or words[3] == 0 or words[4] != 0:
+        raise ValueError(f"{label}: invalid SPIR-V header")
+    if not 0x00010000 <= words[1] <= 0x00010600 or words[1] & 0xFF:
+        raise ValueError(f"{label}: unsupported SPIR-V version 0x{words[1]:08x}")
+    model = _EXECUTION_MODELS.get(stage)
+    has_entry = False
+    offset = 5
+    while offset < len(words):
+        count = words[offset] >> 16
+        if count == 0 or count > len(words) - offset:
+            raise ValueError(f"{label}: incomplete SPIR-V instruction at word {offset}")
+        if words[offset] & 0xFFFF == 15:  # OpEntryPoint
+            if count < 4 or not 0 < words[offset + 2] < words[3]:
+                raise ValueError(f"{label}: invalid SPIR-V entry point at word {offset}")
+            has_entry |= words[offset + 1] == model
+        offset += count
+    if model is not None and not has_entry:
+        raise ValueError(f"{label}: SPIR-V has no {stage} entry point")
+    return words
+
+
+def check_generated(text, names, target, stages=None, preamble=("#pragma once", "#include <cstdint>")):
+    arrays = _ARRAY.findall(text)
+    if [name for name, _ in arrays] != names:
+        raise ValueError(f"{target}: generated shader arrays differ from the build list")
+    remainder = (line.strip() for line in _ARRAY.sub("", text).splitlines())
+    if tuple(line for line in remainder if line and not line.startswith("//")) != preamble:
+        raise ValueError(f"{target}: unexpected content outside the generated shader arrays")
+    generated = {}
+    for name, body in arrays:
+        label = f"{target}: {name}"
+        if not _WORDS.fullmatch(body):
+            raise ValueError(f"{label}: invalid generated shader words")
+        words = tuple(int(word, 16) for word in re.findall(r"0x[0-9a-fA-F]{8}", body))
+        generated[name] = checked_words(words, label, stages.get(name) if stages else None)
+    return generated
+
+
+def compile_words(compiler, src, out, extra=()):
+    # A compiler wrapper may report success without an output. Remove the previous
+    # pass before compiling so it cannot be reused for a different shader.
+    out.unlink(missing_ok=True)
+    command = [compiler, "-V", "--target-env", "vulkan1.3", *extra, "-o", str(out), str(src)]
+    try:
+        run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             encoding="utf-8", errors="replace", timeout=120)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"{compiler} timed out compiling {src.name} {' '.join(extra)}".rstrip()) from error
+    if run.returncode:
+        raise ValueError(f"{compiler} failed on {src.name} {' '.join(extra)}:\n{run.stdout}")
+    try:
+        binary = out.read_bytes()
+    except FileNotFoundError as error:
+        detail = f"\n{run.stdout.strip()}" if run.stdout.strip() else ""
+        raise ValueError(f"{compiler} reported success on {src.name} without writing SPIR-V{detail}") from error
+    if len(binary) % 4:
+        raise ValueError(f"{src}: compiler output is missing a complete SPIR-V word")
+    return checked_words(struct.unpack(f"<{len(binary) // 4}I", binary), src, shader_stage(src, extra))
+
+
+def validate_spirv(validator, binary, target_environment, label):
+    try:
+        result = subprocess.run([validator, "--target-env", target_environment, str(binary)],
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"spirv-val timed out validating {label}") from error
+    if result.returncode:
+        raise ValueError(f"spirv-val failed on {label}:\n{result.stdout}{result.stderr}")
+
+
+def write_generated(target, lines):
+    write_bytes(target, ("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def _new_file_mode():
+    """What open() would give a new file: 0666 less the umask (NamedTemporaryFile makes 0600)."""
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+def write_bytes(target, data):
+    if target.is_file() and target.read_bytes() == data:
+        return
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".qilin-generated-", delete=False) as stream:
+            temporary = pathlib.Path(stream.name)
+            stream.write(data)
+        # The file it replaces keeps its mode; a new one gets an ordinary file's.
+        temporary.chmod(stat.S_IMODE(target.stat().st_mode) if target.is_file() else _new_file_mode())
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def sources_hash(src: pathlib.Path, shaders) -> str:
+    h = hashlib.sha256(repr(shaders).encode())  # the variants too, not just the files
+    for f in sorted(src.rglob("*")):
+        if f.is_file():
+            h.update(f.relative_to(src).as_posix().encode() + b"\0")
+            h.update(f.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return h.hexdigest()
+
+
+def third_party(root, src, tmp):
+    """Stage verified headers in an include tree isolated from build caches."""
+    pins = src / "third_party.txt"
+    if not pins.exists():
+        return []
+    entries = {}
+    for number, line in enumerate(pins.read_text(encoding='utf-8').splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        if len(fields) != 3 or not re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
+            raise ValueError(f"{pins}:{number}: expected SHA-256, relative path and URL")
+        digest, path, url = fields
+        digest = digest.lower()
+        relative = pathlib.PurePosixPath(path)
+        if relative.is_absolute() or ".." in relative.parts or not relative.parts or "\\" in path or ":" in path:
+            raise ValueError(f"{pins}:{number}: include path must stay inside the dependency folder")
+        key = relative.as_posix().casefold()
+        if key in entries:
+            if entries[key][:2] != (relative, digest):
+                raise ValueError(f"{pins}:{number}: conflicting pin for {relative}")
+            continue
+        entries[key] = (relative, digest, url)
+
+    caches = [build / "_deps" / "qilin_post" for build in sorted(root.glob("build*"))]
+    folders = []
+    for relative, digest, url in entries.values():
+        for cache in caches:
+            try:
+                data = (cache / relative).read_bytes()
+            except (FileNotFoundError, NotADirectoryError, IsADirectoryError, PermissionError):
+                continue
+            if hashlib.sha256(data).hexdigest() == digest:
+                break
+        else:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                data = r.read()
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError(f"{url} does not match its pinned SHA-256")
+        staged = tmp / "third_party" / relative
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(data)
+        if staged.parent not in folders:
+            folders.append(staged.parent)
+    return [f"-I{f}" for f in folders]
+
+
+def find_compiler(root, named):
+    named = named or os.environ.get("GLSLANG_VALIDATOR")
+    if named:
+        path = pathlib.Path(named)
+        if path.is_file():
+            return str(path.resolve())
+        if found := shutil.which(named):
+            return found
+        raise ValueError(f"no compiler at {named}")
+    for name in ("glslangValidator", "glslang"):
+        if found := shutil.which(name):
+            return found
+    exe = ".exe" if os.name == "nt" else ""
+    for build in sorted(root.glob("build*")):
+        directory = build / "_deps" / "glslang-build"
+        for name in ("glslang", "glslangValidator"):
+            for found in sorted(directory.rglob(name + exe)):
+                if found.is_file():
+                    return str(found)
+    return None
+
+
+def select_group(root, groups, option):
+    target = pathlib.PurePosixPath(option.replace("\\", "/")).as_posix()
+    matches = [group for group in groups if target in (group[1].name, group[1].relative_to(root).as_posix())]
+    if not matches:
+        raise ValueError(f"--only {option}: no matching generated shader file")
+    if len(matches) > 1:
+        paths = ", ".join(group[1].relative_to(root).as_posix() for group in matches)
+        raise ValueError(f"--only {option}: choose a repository-relative path ({paths})")
+    return matches
+
+
+def script_name(root):
+    """The script that is running, as a developer would type it (tools/build_shaders.py)."""
+    script = pathlib.Path(sys.argv[0] or "build_shaders.py")
+    try:
+        return script.resolve().relative_to(pathlib.Path(root).resolve()).as_posix()
+    except (OSError, ValueError):
+        return script.name
+
+
+def run_group(root, compiler, src, target, shaders, checking, verify_output=False):
+    stamp = f"// Sources: {sources_hash(src, shaders)}"
+    script = script_name(root)
+    if checking:
+        existing = target.read_text(encoding="utf-8-sig") if target.is_file() else ""
+        if stamp not in existing.splitlines()[:4]:
+            raise ValueError(f"{target.relative_to(root)} is out of date: run {script}")
+        stages = {ident: shader_stage(name, extra) for name, ident, extra in shaders}
+        generated = check_generated(existing, [ident for _, ident, _ in shaders], target.relative_to(root), stages)
+    if compiler is None:
+        return
+    lines = [f"// Generated by {script} from {src.relative_to(root).as_posix()}/: do not edit.",
+             stamp, "#pragma once", "#include <cstdint>", ""]
+    with tempfile.TemporaryDirectory() as tmp:
+        scratch = pathlib.Path(tmp)
+        include = third_party(root, src, scratch)
+        for name, ident, extra in shaders:
+            words = compile_words(compiler, src / name, scratch / "out.spv", [*include, *extra])
+            if checking:
+                if verify_output and words != generated[ident]:
+                    raise ValueError(f"{target.relative_to(root)}: {ident} differs from glslang output")
+                continue
+            lines.append(f"inline constexpr uint32_t {ident}[] = {{")
+            for i in range(0, len(words), 8):
+                lines.append("    " + ", ".join(f"0x{w:08x}" for w in words[i:i + 8]) + ",")
+            lines.append("};")
+    if not checking:
+        write_generated(target, lines)
+
+
+def main(root, groups) -> int:
+    parser = argparse.ArgumentParser(description="Build or check the Qilin shader headers.")
+    parser.add_argument("--check", action="store_true", help="check sources and generated SPIR-V")
+    parser.add_argument("--verify-output", action="store_true",
+                        help="check generated SPIR-V against output from the selected compiler")
+    parser.add_argument("--compiler", help="glslang executable")
+    parser.add_argument("--only", help="a generated file, relative to the repository root")
+    args = parser.parse_args()
+    try:
+        if args.only is not None:
+            groups = select_group(root, groups, args.only)
+        compiler = find_compiler(root, args.compiler)
+    except ValueError as error:
+        parser.error(str(error))
+    if not compiler and (args.verify_output or not args.check):
+        parser.error("glslang not found: install it or set --compiler")
+    failed = False
+    for src, target, shaders in groups:
+        try:
+            run_group(root, compiler, src, target, shaders, args.check or args.verify_output, args.verify_output)
+        except (OSError, ValueError) as error:
+            print(f"{pathlib.Path(sys.argv[0] or 'build_shaders').stem}: {error}", file=sys.stderr)
+            failed = True
+    if not compiler:
+        print("glslang not found: checked the hashes and generated SPIR-V structure")
+    return 1 if failed else 0

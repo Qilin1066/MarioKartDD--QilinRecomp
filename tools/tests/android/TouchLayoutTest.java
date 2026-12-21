@@ -15,8 +15,9 @@ public final class TouchLayoutTest {
         l.mode(true,false);
         l.driving(true);
         TouchLayout.Button b=button(l,0x200), r=button(l,0x20), item=button(l,0x400);
-        for (TouchLayout.Button x : l.buttons) check(x.code != 0x100 && x.code != 0x40 && x.code != 0x800 && x.code != 0x1000,
-            "no accelerator, duplicate shoulder/item, or Start button in the driving layout");
+        TouchLayout.Button start=button(l,0x1000);
+        for (TouchLayout.Button x : l.buttons) check(x.code != 0x100 && x.code != 0x40 && x.code != 0x800,
+            "no accelerator or duplicate shoulder/item button in the driving layout");
         check(r.label.equals("Drift"),"one Drift button replaces the shoulders");
         check(item.label.equals("Item"),"one Item button replaces X and Y");
         check(l.down(10,l.stick.x,l.stick.y),"first finger captures the stick");
@@ -32,7 +33,11 @@ public final class TouchLayoutTest {
         l.move(60,b.x,b.y-b.radius*3); check(l.held == 0x20,"dragging off a button releases it");
         l.move(60,b.x,b.y); check(l.held == (0x200|0x20),"dragging back onto a held button restores it");
         l.up(60); check(l.held == 0x20,"releasing B has an independent edge");
+        check(l.down(61,start.x,start.y) && l.held == (0x1000|0x20) && l.stickX == 100,
+            "Start sends the GameCube button while steering and drifting");
+        l.up(61); check(l.held == 0x20,"releasing Start preserves the other fingers");
         l.mode(true,true); check(l.held == 0 && l.stickX == 0,"opening F1 releases all driving fingers");
+        check(!l.down(62,start.x,start.y),"Start is hidden with the F1 settings menu open");
         check(!l.down(1,b.x,b.y),"the overlay does not intercept settings taps at the B position");
         check(!l.down(2,700,300),"settings content receives touch through transparent space");
         check(!l.down(3,l.stick.x,l.stick.y),"the steering area is transparent to settings too");
@@ -42,9 +47,19 @@ public final class TouchLayoutTest {
         l.mode(true,false); l.driving(true);
         check(!l.down(70,l.confirm.x,l.confirm.y),"there is no confirmation hit area during driving");
         l.driving(false);
+        check(l.down(73,start.x,start.y) && l.held == 0x1000,"Start is available at the title and pause menus");
+        l.up(73);
         check(l.down(71,l.confirm.x,l.confirm.y) && l.held == 0x100,"Confirm is available in the game's menus");
         l.down(72,b.x,b.y); l.driving(true);
         check(l.held == 0x200,"starting a race releases Confirm while preserving a held B override");
+        check(l.down(75,l.stick.x,l.stick.y), "a second pointer takes the stick");
+        check(l.position(72,b.x,b.y-b.radius*2) && l.position(75,l.stick.x+l.stick.radius,l.stick.y),
+            "a motion event can update two pointers");
+        check(l.held == 0x200 && l.stickX == 0, "the sample stays stable until all pointers are updated");
+        l.sample();
+        check(l.held == 0 && l.stickX == 100, "one sample sees braking released and steering moved");
+        check(!l.position(75,l.stick.x+l.stick.radius,l.stick.y) && !l.position(999,0,0),
+            "identical motion and untracked fingers need no sample");
         for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1}}) {
             l=new TouchLayout(size[0],size[1],size[2],32,16,24,16);
             for (TouchLayout.Button x : l.buttons) {
@@ -57,6 +72,16 @@ public final class TouchLayoutTest {
             l.mode(true,false);
             l.down(1,l.stick.x,l.stick.y); l.move(1,l.stick.x+l.stick.radius,l.stick.y-l.stick.radius);
             check(l.stickX > 0 && l.stickY > 0 && Math.hypot(l.stickX,l.stickY) <= 101,"diagonal steering keeps a circular range");
+        }
+        for (TouchLayout unusable : new TouchLayout[] {
+                new TouchLayout(40, 20, 1, 25, 15, 25, 15),
+                new TouchLayout(40, 20, Float.NaN, 0, 0, 0, 0),
+                new TouchLayout(0, 20, 1, 0, 0, 0, 0)}) {
+            unusable.mode(true, false);
+            check(unusable.scale == 0 && !unusable.down(1, unusable.stick.x, unusable.stick.y)
+                      && !unusable.down(2, unusable.confirm.x, unusable.confirm.y)
+                      && unusable.held == 0 && unusable.stickX == 0 && unusable.stickY == 0,
+                  "temporary zero-area or invalid layouts expose no touch controls");
         }
         System.out.println("Touch layout: " + checks + " checks passed");
     }

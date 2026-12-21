@@ -24,11 +24,36 @@ const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unk
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
 void set_fatal_handler(void (*handler)(const char* message));
 
+namespace detail {
+// A driver's list can grow between counting and filling it. Discard partial
+// results and give persistently changing lists a bounded failure path.
+template <typename T, typename Query>
+VkResult enumerate(std::vector<T>& entries, Query query) {
+    std::vector<T> pending;
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        uint32_t count = 0;
+        const auto counted = query(&count, nullptr);
+        if (counted != VK_SUCCESS) return counted;
+        pending.resize(count);
+        if (count != 0) {
+            const auto result = query(&count, pending.data());
+            if (result == VK_INCOMPLETE) continue;
+            if (result != VK_SUCCESS) return result;
+            if (count > pending.size()) return VK_ERROR_INITIALIZATION_FAILED;
+            pending.resize(count);
+        }
+        entries.swap(pending);
+        return VK_SUCCESS;
+    }
+    return VK_INCOMPLETE;
+}
+}  // namespace detail
+
 struct Gpu {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
-    VkQueue queue = VK_NULL_HANDLE;  // graphics, transfer and (with a surface) present
+    VkQueue queue = VK_NULL_HANDLE;  // graphics, compute, transfer and (with a surface) present
     uint32_t family = 0;
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory{};
@@ -113,6 +138,9 @@ struct Image {
     void destroy(const Gpu& gpu);
 };
 
+// Make the same synchronization2 barrier for either a single transition or a batch.
+VkImageMemoryBarrier2 image_barrier(VkImage image, VkImageLayout from, VkImageLayout to,
+                                    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
 // One layout transition with synchronization2, for everything the image needs
 // (and an execution and memory dependency on all earlier work on the queue).
 void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,

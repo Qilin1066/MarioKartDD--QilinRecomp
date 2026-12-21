@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -36,6 +37,7 @@ public:
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
         Picture picture;
+        std::filesystem::path controller_history;
     };
     explicit Display(const Options& options);
     ~Display();
@@ -49,6 +51,8 @@ public:
     // The buttons held on all of them together and the mouse's left button
     // (PadButton bits), as of the last poll.
     uint32_t buttons() const;
+    // Physical mouse input also remains available to the settings controls.
+    uint32_t buttons_for_menu() const;
     // Whose controller is whose: four places, each with a controller of its
     // own. A place set to a device's identity (Controller::key) is that
     // device's; one left empty is automatic: the controllers nobody named,
@@ -65,6 +69,10 @@ public:
     std::string player_controller_name(int place) const;
     // The controller at a place, as of the last poll (not connected: at rest).
     PadState pad_state(int place) const;
+    // That controller's buttons (PadButton bits) with the presses the event
+    // hook took (the settings menu's) put back, as buttons_for_menu does for
+    // all of them together: what binding by pressing reads.
+    uint32_t pad_buttons_for_menu(int place) const;
     bool focused() const;
     // iPadOS and iOS: the app isn't in front (the system's "will enter the
     // background" until "did enter the foreground", as of the last poll).
@@ -89,13 +97,14 @@ public:
     // Show a frame of RGBA8 pixels, at `aspect` (displayed width / height);
     // `lines`: the console picture's height in its own pixels (whole
     // multiples and the CRT's raster go by it). Black around it.
-    void present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
+    // False when the frame could not be presented or drawn headless.
+    bool present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
     // Show an image drawn on this display's GPU (in TRANSFER_SRC_OPTIMAL
     // layout, with sampled usage and a colour view, its work submitted to the
     // same queue before this call), the same way. It's left as it was given.
     // The display keeps the handles for present_again and capture: the image
     // must stay alive, in that layout, until the next present or present_image.
-    void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
+    bool present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
     // Show the last picture again (for a menu over a paused game). Not
     // counted in frame_times().
     void present_again();
@@ -157,8 +166,8 @@ private:
 // Before SDL starts (the display does this with the program's folder): a gamecontrollerdb.txt in
 // `folder` (a UTF-8 path ending in its separator, as SDL_GetBasePath gives) is read as SDL starts.
 // Its lines (SDL_GameControllerDB's, or a mapping tool's) give controllers SDL has no layout for
-// one, so they can play. SDL_GAMECONTROLLERCONFIG_FILE in the environment, if set, wins. True if
-// there is one.
+// one, so they can play. SDL_GAMECONTROLLERCONFIG_FILE in the environment, if set, wins. True
+// when the local file exists and is accepted, or the player's environment overrides it.
 bool use_controller_db(const char* folder);
 
 // The window's pixel format, of those its surface offers: one that stores the picture's values as they
@@ -170,8 +179,10 @@ VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& 
 // A controller's key (controllers() and the settings' choice), from `family` (its kind and serial,
 // or its name where it has none) and a number telling identical ones apart: the number it had when
 // last opened at the same SDL path (`path`: its USB port, where SDL gives one) if none of those
-// `open` has it, else the lowest free. So two identical controllers without serials, unplugged and
-// plugged in again in the other order, keep their places. `last_paths`: each key's path when last opened.
+// `open` has it; else, where only one of its family is remembered and it is free, that one's number
+// (the same controller on another port); else the lowest free (one without a serial, or among several
+// remembered, skipping the remembered numbers). So two identical controllers without serials, unplugged
+// and plugged in again in the other order, keep their places. `last_paths`: each key's path when last opened.
 std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
                            const std::map<std::string, std::string>& last_paths);
 
