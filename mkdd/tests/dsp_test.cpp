@@ -185,6 +185,14 @@ void arithmetic() {
     c.hw_write(0xFFD1, 0x0005);  // byte reads still allow word writes
     c.hw_write(0xFFD3, 0xCDEF);
     CHECK(aram[0x82] == 0xCD && aram[0x83] == 0xEF && c.acc_current == 0x80000042u);
+    c.hw_write(0xFFD1, 0x000A);
+    aram[aram.size() - 2] = 0x89, aram.back() = 0xAB;
+    c.acc_current = uint32_t(aram.size() / 2 - 1);
+    CHECK_EQ(c.hw_read(0xFFD3), 0x89AB);  // the last word in ARAM
+    c.acc_current |= 0x80000000u;       // enable writes through the raw port
+    c.hw_write(0xFFD3, 0xCDEF);          // the mirrored address at the start
+    CHECK(aram[0] == 0xCD && aram[1] == 0xEF);
+
     c.dram[0x0100] = 1, c.dram[0x0120] = 2, c.dram[0x0500] = 3;
     CHECK_EQ(c.rd_second(0x0100, 0x0120), 1);
     CHECK_EQ(c.rd_second(0x0100, 0x0500), 3);

@@ -30,16 +30,21 @@ public final class GameActivity extends SDLActivity {
     private boolean resumed;
     private final GameBackInput backPress = new GameBackInput();
     private final OnBackInvokedCallback systemBack = this::openSettings;
+    private String launchDisc;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private int lastUiState = -1;
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             if (controls == null || isFinishing()) return;
-            int state=nativeUiState();
-            boolean open = (state & 1) != 0;
-            controls.setState(open,(state & 2) != 0);
-            String caption=open ? "Close" : "Settings";
-            if (!caption.contentEquals(settings.getText())) settings.setText(caption);
-            handler.postDelayed(this,33);
+            int state = nativeUiState();
+            if (state != lastUiState) {
+                boolean open = (state & 1) != 0;
+                controls.setState(open, (state & 2) != 0);
+                if (lastUiState < 0 || ((state ^ lastUiState) & 1) != 0)
+                    settings.setText(open ? "Close" : "Settings");
+                lastUiState = state;
+            }
+            handler.postDelayed(this, 33);
         }
     };
     // SDL's activity runs the game once per process: created again in the same process (Android
@@ -48,8 +53,9 @@ public final class GameActivity extends SDLActivity {
     private static boolean created;
     @Override protected void onCreate(Bundle state) {
         AppLog.catchErrors(this);
+        launchDisc = LauncherActivity.discFile(this).getAbsolutePath();
         if (created) AppLog.event(this, "the game's screen was created again in the same process: SDL closes the app (open it again)");
-        else AppLog.event(this, "the game starts: " + LauncherActivity.discFile(this).getAbsolutePath());
+        else AppLog.event(this, "the game starts: " + launchDisc);
         created = true;
         super.onCreate(state);
         if (mLayout == null) {
@@ -72,8 +78,13 @@ public final class GameActivity extends SDLActivity {
         settings.setOnApplyWindowInsetsListener((view,insets) -> {
             Insets safe=insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             RelativeLayout.LayoutParams p=(RelativeLayout.LayoutParams)view.getLayoutParams();
-            p.topMargin=safe.top+Math.round(8*density); p.rightMargin=safe.right+Math.round(12*density);
-            view.setLayoutParams(p); return insets;
+            int top = safe.top + Math.round(8 * density), right = safe.right + Math.round(12 * density);
+            if (p.topMargin != top || p.rightMargin != right) {
+                p.topMargin = top;
+                p.rightMargin = right;
+                view.setLayoutParams(p);
+            }
+            return insets;
         });
     }
     @Override protected void onResume() {
@@ -141,6 +152,6 @@ public final class GameActivity extends SDLActivity {
         return DeviceBuild.installed(this) ? DeviceBuild.library(this).getAbsolutePath() : super.getMainSharedObject();
     }
     @Override protected String[] getArguments() {
-        return new String[] { LauncherActivity.discFile(this).getAbsolutePath() };
+        return new String[] { launchDisc };
     }
 }

@@ -66,15 +66,22 @@ final class TouchLayout {
         pointers.put(id,new Pointer(found,x,y)); sample(); return true;
     }
     void move(int id, float x, float y) {
+        if (position(id, x, y)) sample();
+    }
+    // Android delivers all pointers in one motion event. Update their positions before sampling.
+    boolean position(int id, float x, float y) {
         Pointer p = pointers.get(id);
-        if (p != null) { p.x=x; p.y=y; sample(); }
+        if (p == null || (p.x == x && p.y == y)) return false;
+        p.x = x;
+        p.y = y;
+        return true;
     }
     void up(int id) {
         pointers.remove(id);
         sample();
     }
     void clear() { pointers.clear(); held=stickX=stickY=0; }
-    private void sample() {
+    void sample() {
         held=stickX=stickY=0;
         for (Pointer p : pointers.values()) {
             if (p.button == stick) {

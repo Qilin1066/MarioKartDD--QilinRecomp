@@ -480,14 +480,14 @@ inline Bytes write_wia(const Source& source, const Spec& spec) {
 }
 
 // GCZ: every other block stored as it is (the pointer's top bit), the rest as zlib streams.
-inline Bytes write_gcz(const Bytes& iso, uint32_t block) {
+inline Bytes write_gcz(const Bytes& iso, uint32_t block, bool all_stored = false) {
     const uint32_t count = static_cast<uint32_t>((iso.size() + block - 1) / block);
     Bytes data;
     std::vector<uint64_t> pointers;
     for (uint32_t i = 0; i < count; ++i) {
         const size_t at = size_t{i} * block, n = std::min<size_t>(block, iso.size() - at);
         const Bytes piece(iso.begin() + static_cast<std::ptrdiff_t>(at), iso.begin() + static_cast<std::ptrdiff_t>(at + n));
-        if (i % 2) {
+        if (all_stored || i % 2) {
             pointers.push_back(data.size() | 1ull << 63);
             data.insert(data.end(), piece.begin(), piece.end());
         } else {
@@ -718,6 +718,26 @@ inline int run_compressed_disc_tests() {
         if (bad) {
             Bytes all(gc.iso.size());
             c.check(!bad->read_disc(0, all), "GameCube GCZ: a damaged block is an error");
+        }
+    }
+    {
+        Bytes expected = gc.iso;
+        expected.resize(expected.size() - 13);  // The last block is partial.
+        const Bytes file = write_gcz(expected, 0x4000, true);
+        const auto backing = reader(file);
+        unsigned reads = 0;
+        auto image = Image::open([&](uint64_t offset, std::span<uint8_t> out) {
+            ++reads;
+            return backing(offset, out);
+        }, file.size());
+        c.check(image.has_value(), "stored-block GCZ", image ? "" : image.error());
+        if (image) {
+            constexpr size_t start = 0x78;
+            Bytes out(expected.size() - start);
+            reads = 0;
+            c.check(image->read_disc(start, out) && std::ranges::equal(out, std::span(expected).subspan(start)),
+                    "stored-block GCZ: unaligned read through the last partial block");
+            c.check(reads == 1, "stored-block GCZ: contiguous blocks share one backing-file read");
         }
     }
     {

@@ -1570,9 +1570,9 @@ void replay_changes(Target& t, Stream& st, bool anisotropy) {
     if (anisotropy) {
         frame(1.0f, true), frame(1.2f, true);
         check(!t.between(0.5f).empty(), "replay is ready before changing filtering");
-        t.renderer.set_anisotropy(2);
+        t.renderer.set_texture_filtering(2, 0.25f);
         check(!t.renderer.held() && t.between(0.5f).empty(), "changing filtering discards descriptors using destroyed samplers");
-        t.renderer.set_anisotropy(1);
+        t.renderer.set_texture_filtering(1, 0.0f);
     }
 }
 
@@ -2784,6 +2784,35 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::strcmp(argv[1], "--scaled-copy-test") == 0) {  // (a renderer at 2x of its own, in its own run)
         scaled_copy_filter(gpu);
+        gpu.destroy();
+        return g_failures ? 1 : 0;
+    }
+    const bool msaa_switch = argc >= 2 && std::strcmp(argv[1], "--msaa-switch-test") == 0;
+    const bool texture_upload = argc >= 2 && std::strcmp(argv[1], "--texture-upload-test") == 0;
+    if (msaa_switch || texture_upload) {
+        {
+            Target target(gpu);
+            Gx commands;
+            commands.setup();
+            if (msaa_switch) multisampling(target, commands);
+            else many_textures(target, commands);
+        }
+        gpu.destroy();
+        return g_failures ? 1 : 0;
+    }
+    const bool filtering = argc >= 2 && std::strcmp(argv[1], "--texture-filter-test") == 0;
+    const bool copy_readback = argc >= 2 && std::strcmp(argv[1], "--copy-readback-test") == 0;
+    if (filtering || copy_readback) {
+        {
+            Target target(gpu);
+            Stream commands;
+            if (filtering) replay_changes(target, commands, gpu.max_anisotropy >= 2.0f);
+            else {
+                depth_copies(target, commands);
+                empty_cpu_copy(target, commands);
+                cpu_frame_buffer(target, commands);
+            }
+        }
         gpu.destroy();
         return g_failures ? 1 : 0;
     }

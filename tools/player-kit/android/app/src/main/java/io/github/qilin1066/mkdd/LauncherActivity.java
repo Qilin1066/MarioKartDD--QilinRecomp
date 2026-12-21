@@ -143,7 +143,6 @@ public final class LauncherActivity extends Activity {
             .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "double-dash-saves.zip"), EXPORT_SAVES));
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
-        update();
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
         if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) {
@@ -183,7 +182,7 @@ public final class LauncherActivity extends Activity {
         boolean ready = imported && DeviceBuild.ready(this);
         status.setText(!supported ? Troubleshooting.vulkanMissing(vulkan)
             : ready ? "Ready to play" : imported ? "Ready to build your game" : "Choose your game to get started");
-        choose.setText(discFile(this).isFile() ? "Change game image" : "Choose game image");
+        choose.setText(imported ? "Change game image" : "Choose game image");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
         play.setEnabled(supported && imported && presentation.canLaunch());
     }
@@ -282,14 +281,20 @@ public final class LauncherActivity extends Activity {
                         try (InputStream in = app.getContentResolver().openInputStream(uri);
                              OutputStream out = new FileOutputStream(temporary)) {
                             if (in == null) throw new java.io.IOException("Cannot open the selected file.");
-                            byte[] buffer = new byte[1024 * 1024]; int n; long copied = 0, shown = -1;
+                            byte[] buffer = new byte[1024 * 1024];
+                            int n;
+                            long copied = 0, shown = -1, lastUpdate = 0;
                             while ((n = in.read(buffer)) != -1) {
-                                out.write(buffer, 0, n); copied += n;
-                                long mb = copied / (1024 * 1024);
-                                if (mb / 8 != shown) {
-                                    shown = mb / 8;
-                                    progress(Troubleshooting.copyProgress(copied, size));
-                                }
+                                out.write(buffer, 0, n);
+                                copied += n;
+                                long units = copied / (8 * 1024 * 1024);
+                                if (units == shown) continue;
+                                long now = System.nanoTime();
+                                // Don't flood the main thread and notification service on fast storage.
+                                if (shown >= 0 && now - lastUpdate < 125_000_000L) continue;
+                                shown = units;
+                                lastUpdate = now;
+                                progress(Troubleshooting.copyProgress(copied, size));
                             }
                         }
                         if (DeviceBuild.installed(app)) {

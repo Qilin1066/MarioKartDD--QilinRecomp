@@ -138,9 +138,10 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, u
     gain_ramp_.jump(gain_);
     discontinuity_ = false;
     silent_ = 0;
-    opened_ns_ = checked_ns_ = SDL_GetTicksNS();
+    opened_ns_ = SDL_GetTicksNS();
+    checked_ns_.store(opened_ns_, std::memory_order_relaxed);
     feeds_seen_ = feeds_.load(std::memory_order_relaxed);
-    preferred_probe_ns_ = checked_ns_ + (uint64_t{1'000'000'000} << preferred_backoff_);
+    preferred_probe_ns_ = opened_ns_ + (uint64_t{1'000'000'000} << preferred_backoff_);
     callback_stream_.store(stream_, std::memory_order_release);
 }
 
@@ -224,21 +225,26 @@ void AudioOut::set_target() {
 // by name just goes quiet. Try the default after a named device is lost.
 // If no device can open, retry the configured device first.
 std::string AudioOut::keep_playing() {
+    constexpr uint64_t kCheckIntervalNs = 500'000'000;
+    const uint64_t last = checked_ns_.load(std::memory_order_relaxed);
+    if (SDL_GetTicksNS() - last < kCheckIntervalNs) return {};
     const std::lock_guard lock(device_lock_);
     const uint64_t now = SDL_GetTicksNS();
-    if (now - checked_ns_ < 500'000'000) return {};
+    const uint64_t since = now - checked_ns_.load(std::memory_order_relaxed);
+    if (since < kCheckIntervalNs) return {};
     // A stream SDL failed on (lose): opened again now, paused or not.
     const bool lost = lost_.load(std::memory_order_acquire);
     if (!lost && try_preferred_device(now)) return "sound: returned to the preferred output " + device_name_;
     if (lost) {
-        checked_ns_ = now, feeds_seen_ = feeds_.load(std::memory_order_relaxed);
+        checked_ns_.store(now, std::memory_order_relaxed);
+        feeds_seen_ = feeds_.load(std::memory_order_relaxed);
     } else {
         if (paused_ && stream_) {  // (a paused device asks for nothing: that isn't its being lost)
-            checked_ns_ = now, feeds_seen_ = feeds_.load(std::memory_order_relaxed), silent_ = 0;
+            checked_ns_.store(now, std::memory_order_relaxed);
+            feeds_seen_ = feeds_.load(std::memory_order_relaxed), silent_ = 0;
             return {};
         }
-        const uint64_t since = now - checked_ns_;
-        checked_ns_ = now;
+        checked_ns_.store(now, std::memory_order_relaxed);
         const uint64_t feeds = feeds_.load(std::memory_order_relaxed);
         const bool moved = feeds != feeds_seen_;
         feeds_seen_ = feeds;
@@ -364,8 +370,18 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     if (bytes <= 0) return;
     const size_t frame_bytes = size_t{2} * channels_;
     const size_t frames = (static_cast<size_t>(bytes) + frame_bytes - 1) / frame_bytes;
-    feeding_.resize(frames * 2);
     callbacks_.fetch_add(1, std::memory_order_relaxed);
+    const auto put = [&](const int16_t* data) {
+        if (!SDL_PutAudioStreamData(stream, data, static_cast<int>(frames * frame_bytes)))
+            lose(lost_, "the sound callback can't queue data");
+    };
+    if (channels_ == 2 && !discontinuity_ && transitions_.can_pass_through() && gain_ramp_.unity() &&
+        queue_.drain_contiguous(frames, [&](const int16_t* data) {
+            transitions_.remember_last(data + 2 * (frames - 1));
+            put(data);  // SDL copies the samples while the callback still holds the stream lock.
+        }))
+        return;
+    if (feeding_.size() < frames * 2) feeding_.resize(frames * 2);
     bool ran_dry;
     const size_t n = queue_.pull(feeding_.data(), frames, ran_dry);
     if (ran_dry) empty_.fetch_add(1, std::memory_order_relaxed);
@@ -374,11 +390,11 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     gain_ramp_.process(feeding_.data(), frames);  // (the volume)
     const int16_t* data = feeding_.data();
     if (channels_ == 6) {
-        decoded_.resize(frames * 6);
+        if (decoded_.size() < frames * 6) decoded_.resize(frames * 6);
         surround_.decode(feeding_.data(), frames, decoded_.data());
         data = decoded_.data();
     }
-    if (!SDL_PutAudioStreamData(stream, data, static_cast<int>(frames * frame_bytes))) lose(lost_, "the sound callback can't queue data");
+    put(data);
 }
 
 void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
@@ -458,7 +474,7 @@ void AudioOut::set_paused(bool paused) {
     if (paused == paused_) return;
     paused_ = paused;  // a replacement opens in the same state
     silent_ = 0;
-    checked_ns_ = SDL_GetTicksNS();
+    checked_ns_.store(SDL_GetTicksNS(), std::memory_order_relaxed);
     feeds_seen_ = feeds_.load(std::memory_order_relaxed);
     if (!stream_ || (!paused && lost_.load(std::memory_order_acquire))) return;
     if (!paused) {

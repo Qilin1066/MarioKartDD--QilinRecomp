@@ -205,8 +205,8 @@ void log_guest_words() {
 void poll_retrace() {
     if (g_next_retrace == 0) return;  // before VIInit
     const uint64_t now = time_base();
-    const uint64_t period = g_period.load(std::memory_order_relaxed);
     if (now >= g_next_retrace) {
+        const uint64_t period = g_period.load(std::memory_order_relaxed);
         const uint64_t late = now - g_next_retrace;
         const uint64_t late_us = late * 1000000 / kTimerHz;
         ++g_late.retraces, g_late.total_us += late_us;
@@ -216,11 +216,10 @@ void poll_retrace() {
         if (late >= period) {  // a whole frame behind: start again from now
             ++g_late.resyncs;
             g_next_retrace = now + period;
-            g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
         } else {
             g_next_retrace += period;
-            g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
         }
+        g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
         // Keep counting deadlines while a masked retrace waits for delivery: one waits at most,
         // as the VI's interrupt is one bit, however many retraces pass meanwhile.
         if (g_retrace_pending) return;

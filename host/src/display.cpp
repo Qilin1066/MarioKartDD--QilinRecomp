@@ -52,6 +52,11 @@ static constexpr GamepadButton kGamepadButtons[] = {
     {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kPadRB},  {SDL_GAMEPAD_BUTTON_LEFT_STICK, kPadL3},
     {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kPadR3},
 };
+constexpr auto kButtonBits = [] {
+    std::array<uint32_t, SDL_GAMEPAD_BUTTON_COUNT> bits{};
+    for (const auto& mapping : kGamepadButtons) bits[mapping.sdl] = mapping.bit;
+    return bits;
+}();
 
 // The face buttons by the letters printed on them (pad.hpp, face_buttons): SDL's are by position,
 // so a Switch Pro controller's A (east) would otherwise play the GameCube's X.
@@ -78,9 +83,8 @@ uint32_t bit_for(const std::array<uint32_t, 4>& faces, SDL_GamepadButton button)
     case SDL_GAMEPAD_BUTTON_NORTH: return faces[3];
     default: break;
     }
-    for (const auto& m : kGamepadButtons)
-        if (m.sdl == button) return m.bit;
-    return 0;
+    const auto index = static_cast<unsigned>(button);
+    return index < kButtonBits.size() ? kButtonBits[index] : 0;
 }
 
 static_assert(SDL_GAMEPAD_AXIS_LEFTX == 0 && SDL_GAMEPAD_AXIS_LEFTY == 1 &&
@@ -291,6 +295,8 @@ struct Display::Impl {
         std::array<uint32_t, 4> faces{kPadA, kPadB, kPadX, kPadY};  // south, east, west, north (pad_faces)
     };
     std::vector<Pad> pads;                // every controller, as opened
+    std::array<Pad*, kPlayerPlaces> port_pads{};
+    bool port_pads_current = false;
     uint64_t next_pad_scan = 0;
     bool pad_topology_changed = false;
     // Controllers SDL lists but can't open (held by another program, say): tried again at each
@@ -338,6 +344,7 @@ struct Display::Impl {
         entry.faces = pad_faces(pad);
         entry.pressed = std::find(joined.begin(), joined.end(), key) != joined.end();
         pads.push_back(std::move(entry));
+        port_pads_current = false;
         pad_topology_changed = true;
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
@@ -351,6 +358,7 @@ struct Display::Impl {
                 SDL_RumbleGamepad(pads[i].pad, 0, 0, 0);
                 SDL_CloseGamepad(pads[i].pad);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
+                port_pads_current = false;
                 pad_topology_changed = true;
                 return;
             }
@@ -399,6 +407,7 @@ struct Display::Impl {
     }
     // The controller at a place (display.hpp, set_player_controllers).
     void fill_automatic_places() {
+        port_pads_current = false;
         const auto automatic = [&](const std::string& key) {
             return std::find(selected.begin(), selected.end(), key) == selected.end();
         };
@@ -430,7 +439,15 @@ struct Display::Impl {
     }
     Pad* pad_at(int place) {
         if (place < 0 || place >= kPlayerPlaces) return nullptr;
-        const std::string* key = &selected[static_cast<size_t>(place)];  // (not a copy: a pass asks for each place twice)
+        if (!port_pads_current) {
+            for (int p = 0; p < kPlayerPlaces; ++p) port_pads[static_cast<size_t>(p)] = find_pad_at(p);
+            port_pads_current = true;
+        }
+        return port_pads[static_cast<size_t>(place)];
+    }
+
+    Pad* find_pad_at(int place) {
+        const std::string* key = &selected[static_cast<size_t>(place)];
         // Saved bindings can contain duplicates. The first explicit port owns the pad.
         if (!key->empty() && std::find(selected.begin(), selected.begin() + place, *key) != selected.begin() + place)
             return nullptr;
@@ -792,11 +809,9 @@ struct Display::Impl {
 
     // Before a frame's commands, with nothing in flight: the passes before the
     // look made ready for this picture and size, and the look's source set.
-    void prepare(VkImageView view, uint32_t sw, uint32_t sh, VkExtent2D dst_size, float aspect, uint32_t lines) {
-        const VkRect2D r = place(dst_size, aspect, lines);
+    void prepare(VkImageView view, uint32_t sw, uint32_t sh, VkRect2D r) {
         // FSR where the picture is shown larger than it is: at whole multiples its pixels are the point.
-        const bool fsr = picture.fsr && picture.scaling != Scaling::integer &&
-                         post.fsr_upscales(sw, sh, r.extent.width, r.extent.height);
+        const bool fsr = picture.fsr && picture.scaling != Scaling::integer;
         const Post::Result shown = post.prepare(view, sw, sh, picture.smaa, fsr, r.extent.width, r.extent.height, picture.sharpness);
         VkDescriptorImageInfo ii{picture.smooth || picture.look == Look::crt ? linear : nearest, shown.view,
                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -810,7 +825,7 @@ struct Display::Impl {
 
     // Record: the source ready to sample (uploading the frame if it's ours),
     // the passes on it, then the drawing into dst, left in final_layout.
-    VkRect2D record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkImageLayout final_layout, float aspect, uint32_t lines,
+    void record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkRect2D r, VkImageLayout final_layout, float aspect, uint32_t lines,
                 VkImage src, const VkPipeline* looks, bool with_overlay) {
         if (src == VK_NULL_HANDLE) {
             transition(cmd, frame.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -827,7 +842,8 @@ struct Display::Impl {
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = dst_view;
         color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        const bool fills_target = r.offset.x == 0 && r.offset.y == 0 && r.extent.width == dst_size.width && r.extent.height == dst_size.height;
+        color.loadOp = fills_target ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         color.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -836,15 +852,18 @@ struct Display::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        const VkRect2D r = place(dst_size, aspect, lines);
         const VkViewport vp{float(r.offset.x), float(r.offset.y), float(r.extent.width), float(r.extent.height), 0, 1};
         const VkRect2D whole{{0, 0}, dst_size};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &whole);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, looks[picture.look == Look::crt ? 1 : 0]);
+        const bool use_crt = picture.look == Look::crt;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, looks[use_crt ? 1 : 0]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-        const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : vp.width, lines ? float(lines) : vp.height}, picture.scanlines, picture.mask};
-        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        if (use_crt) {
+            const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : vp.width,
+                          lines ? float(lines) : vp.height}, picture.scanlines, picture.mask};
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        }
         vkCmdDraw(cmd, 3, 1, 0, 0);
         if (overlay && with_overlay) {
             const VkViewport full{0, 0, float(dst_size.width), float(dst_size.height), 0, 1};
@@ -855,7 +874,6 @@ struct Display::Impl {
         transition(cmd, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
         if (src != VK_NULL_HANDLE)  // back as the caller gave it
             transition(cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        return r;
     }
 };
 
@@ -1104,11 +1122,10 @@ bool Display::poll() {
     d.menu_mouse_buttons = 0;
     d.tapped_keys.fill(false);
     SDL_MouseButtonFlags mouse_pressed = 0;
-    const SDL_WindowID keyboard_window = SDL_GetWindowID(d.window);
+    const SDL_WindowID window_id = SDL_GetWindowID(d.window);
     bool accepts_keys = focused();
     SDL_Event e;
-    const SDL_WindowID window_id = SDL_GetWindowID(d.window);
-    bool accepts_presses = focused();
+    bool accepts_presses = accepts_keys;
     const auto clear_taps = [](Impl::Pad& pad) {
         pad.tapped = pad.trigger_tap_l = pad.trigger_tap_r = 0;
         pad.first_press = Impl::Pad::kNoPress;
@@ -1127,7 +1144,7 @@ bool Display::poll() {
     bool refresh_pads = false;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
-            (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == keyboard_window)) {
+            (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == window_id)) {
             d.tapped_keys.fill(false);
             d.menu_mouse_buttons = 0;
             mouse_pressed = 0;
@@ -1198,7 +1215,7 @@ bool Display::poll() {
         }
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
         const bool local_key = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
-            e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT;
+            e.key.windowID == window_id && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT;
         // A non-repeating down starts a new press even if focus changes hid
         // the preceding release. Repeats keep the original press's owner.
         if (local_key && (e.type == SDL_EVENT_KEY_UP || !e.key.repeat))
@@ -1212,7 +1229,7 @@ bool Display::poll() {
         }
         const SDL_MouseButtonFlags mouse_button = [&] {
             if ((e.type != SDL_EVENT_MOUSE_BUTTON_DOWN && e.type != SDL_EVENT_MOUSE_BUTTON_UP) ||
-                e.button.windowID != keyboard_window) return SDL_MouseButtonFlags{0};
+                e.button.windowID != window_id) return SDL_MouseButtonFlags{0};
             switch (e.button.button) {
             case SDL_BUTTON_LEFT: return SDL_BUTTON_LMASK;
             case SDL_BUTTON_RIGHT: return SDL_BUTTON_RMASK;
@@ -1222,7 +1239,7 @@ bool Display::poll() {
         }();
         // A press starts fresh, and a release clears any menu ownership.
         d.consumed_mouse &= ~mouse_button;
-        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == keyboard_window)
+        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == window_id)
             d.menu_mouse_buttons = 0;
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && accepts_keys) d.menu_mouse_buttons |= mouse_button;
         const bool handled = d.hook && d.hook(&e);
@@ -1272,7 +1289,7 @@ bool Display::poll() {
             continue;
         }
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && accepts_keys) mouse_pressed |= mouse_button;
-        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == keyboard_window) mouse_pressed = 0;
+        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == window_id) mouse_pressed = 0;
         // SDL's held state is already up for a press and release in this poll.
         if (local_key && e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && accepts_keys)
             d.tapped_keys[e.key.scancode] = true;
@@ -1294,8 +1311,10 @@ bool Display::poll() {
     }
     int key_count = 0;
     const bool* held_keys = SDL_GetKeyboardState(&key_count);
-    for (int i = 0; i < SDL_SCANCODE_COUNT; ++i)
-        d.game_keys[i] = d.tapped_keys[i] || (held_keys && i < key_count && held_keys[i] && !d.consumed_keys[i]);
+    const int available = held_keys ? std::clamp(key_count, 0, int(SDL_SCANCODE_COUNT)) : 0;
+    for (int i = 0; i < available; ++i)
+        d.game_keys[i] = d.tapped_keys[i] || (held_keys[i] && !d.consumed_keys[i]);
+    std::copy(d.tapped_keys.begin() + available, d.tapped_keys.end(), d.game_keys.begin() + available);
     d.refresh_gamepads(refresh_pads);
     if (!focused()) {
         clear_focus_input();
@@ -1364,13 +1383,15 @@ bool Display::poll() {
         const char* name = SDL_GetGamepadName(pad->pad);
         say("controllers: \"%s\" works (buttons 0x%x)", name ? name : "the controller", joined_buttons);
     }
-    if (SDL_GetMouseFocus() == d.window && (((SDL_GetMouseState(nullptr, nullptr) & ~d.consumed_mouse) | mouse_pressed) & SDL_BUTTON_LMASK)) b |= kPadClick;
+    if (SDL_GetMouseFocus() == d.window) {
+        const auto mouse = SDL_GetMouseState(nullptr, nullptr);
+        if ((((mouse & ~d.consumed_mouse) | mouse_pressed) & SDL_BUTTON_LMASK) != 0) b |= kPadClick;
+        d.menu_mouse_buttons |= mouse;
+    } else {
+        d.menu_mouse_buttons = 0;
+    }
     if (d.log_input && b != d.logged) say("input: buttons 0x%05x", b);
     d.logged = b;
-    if (SDL_GetMouseFocus() == d.window)
-        d.menu_mouse_buttons |= SDL_GetMouseState(nullptr, nullptr);
-    else
-        d.menu_mouse_buttons = 0;
     d.buttons = b;
     return true;
 }
@@ -1420,6 +1441,7 @@ void Display::set_player_controllers(const std::array<std::string, kPlayerPlaces
 void Display::reset_player_order() {
     rumble_off();
     impl_->joined.clear();
+    impl_->port_pads_current = false;
     for (auto& pad : impl_->pads) {
         pad.pressed = false;
         pad.awaiting_release = (pad.state.buttons | pad.menu_buttons) != 0;
@@ -1541,15 +1563,16 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
     }
     // The source, through the passes and the sampler the settings ask for
     // (the fence was waited for: the sets aren't in use).
-    d.prepare(src ? view : d.frame.view, sw, sh, dst_size, aspect, lines);
+    const auto picture_rect = d.place(dst_size, aspect, lines);
+    d.prepare(src ? view : d.frame.view, sw, sh, picture_rect);
 
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
-    const auto picture_rect = d.record(dst, dst_view, dst_size, d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect,
-             lines, src, d.pipelines, true);
+    d.record(dst, dst_view, dst_size, picture_rect,
+             d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect, lines, src, d.pipelines, true);
     check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
 
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
@@ -1737,13 +1760,14 @@ std::vector<uint8_t> Display::capture(uint32_t& width, uint32_t& height) {
     }
     if (!d.shot_pipelines[0]) d.build_pipelines(kFrameFormat, d.shot_pipelines);
     // The last picture again, as show() draws it, into the capture's own image.
-    d.prepare(d.last_image ? d.last_view : d.frame.view, d.last_w, d.last_h, size, d.last_aspect, d.last_lines);
+    const auto picture_rect = d.place(size, d.last_aspect, d.last_lines);
+    d.prepare(d.last_image ? d.last_view : d.frame.view, d.last_w, d.last_h, picture_rect);
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
-    d.record(d.shot.image, d.shot.view, size, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.last_aspect, d.last_lines, d.last_image,
+    d.record(d.shot.image, d.shot.view, size, picture_rect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.last_aspect, d.last_lines, d.last_image,
              d.shot_pipelines, false);
     check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};

@@ -5,6 +5,7 @@ import android.util.Log;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -19,6 +20,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -109,19 +111,28 @@ final class DeviceBuild {
     private static void unpack(Context context, Path kit) throws IOException {
         Path marker = kit.resolve("apk-version");
         String version = kitId(context);
-        if (kitUnpacked(context, kit)) return;
         // An interrupted extraction or an APK update can leave files the new kit no longer supplies.
         clearTree(kit);
+        byte[] buffer = new byte[128 * 1024];
         try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(
-                context.getAssets().open("device-kit.zip")))) {
+                context.getAssets().open("device-kit.zip"), buffer.length))) {
+            Path lastParent = null;
             for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
                 Path output = kit.resolve(entry.getName()).normalize();
                 if (!output.startsWith(kit) || output.equals(marker) || output.equals(kit))
                     throw new IOException("Invalid path in the compiler kit");
                 if (entry.isDirectory()) Files.createDirectories(output);
                 else {
-                    Files.createDirectories(output.getParent());
-                    Files.copy(zip, output, StandardCopyOption.REPLACE_EXISTING);
+                    // The compiler headers arrive grouped by directory.
+                    Path parent = output.getParent();
+                    if (!parent.equals(lastParent)) {
+                        Files.createDirectories(parent);
+                        lastParent = parent;
+                    }
+                    try (OutputStream file = Files.newOutputStream(output, StandardOpenOption.CREATE,
+                            StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                        for (int read; (read = zip.read(buffer)) != -1;) file.write(buffer, 0, read);
+                    }
                 }
             }
         }
@@ -306,14 +317,16 @@ final class DeviceBuild {
         }
     }
 
-    private static final class Compilation {
+    private static final class PendingCompile {
         final List<String> command;
-        final Path object, cached;
+        final Path output, cached;
+        final long sourceBytes;
 
-        Compilation(List<String> command, Path object, Path cached) {
+        PendingCompile(List<String> command, Path output, Path cached, long sourceBytes) {
             this.command = command;
-            this.object = object;
+            this.output = output;
             this.cached = cached;
+            this.sourceBytes = sourceBytes;
         }
     }
 
@@ -332,34 +345,37 @@ final class DeviceBuild {
         if (sources.size() < 2) throw new IOException("The recompiler did not generate game code.");
         String clang = tool(context, "qilin_clang").getPath();
         Path include = kit.resolve("sysroot/usr/include");
-        List<String> objects = new ArrayList<>();
-        List<Compilation> compiles = new ArrayList<>();
-        int reused = 0;
-        for (int i = 0; i < sources.size(); ++i) {
-            Path source = sources.get(i);
-            List<String> compile = new ArrayList<>(List.of(clang, "clang", "--target=" + PLATFORM,
+        List<String> objects = new ArrayList<>(sources.size());
+        List<PendingCompile> compiles = new ArrayList<>(sources.size());
+        List<String> flags = new ArrayList<>(List.of(clang, "clang", "--target=" + PLATFORM,
                 "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
                 "-isystem", include.resolve("c++/v1").toString(),
                 "-isystem", kit.resolve("clang/include").toString(),
                 "-isystem", include.resolve(TRIPLE).toString(), "-isystem", include.toString(),
                 "-I", kit.resolve("include").toString()));
-            compile.addAll(DeviceRecipe.compilerFlags());
+        flags.addAll(DeviceRecipe.compilerFlags());
+        Troubleshooting.ObjectNames names = kept != null ? new Troubleshooting.ObjectNames(flags, kitId(context)) : null;
+        int reused = 0;
+        for (int i = 0; i < sources.size(); ++i) {
+            Path source = sources.get(i);
             Path object = stage.resolve("chunk-" + i + ".o");
-            Path cached = null;
-            if (kept != null) {
-                cached = kept.resolve(Troubleshooting.objectName(Files.readAllBytes(source), compile, kitId(context)));
-                if (presentFile(cached)) {
-                    objects.add(cached.toString());
-                    ++reused;
-                    continue;
-                }
-                objects.add(cached.toString());
-            } else {
-                objects.add(object.toString());
+            Path cached = names == null ? null : kept.resolve(names.name(source));
+            objects.add((cached == null ? object : cached).toString());
+            if (cached != null && presentFile(cached)) {
+                ++reused;
+                continue;
             }
+            List<String> compile = new ArrayList<>(flags);
             compile.addAll(List.of("-c", source.toString(), "-o", object.toString()));
-            compiles.add(new Compilation(compile, object, cached));
+            compiles.add(new PendingCompile(compile, object, cached, Files.size(source)));
         }
+        if (!compiles.isEmpty()) compilePending(context, stage, compiles, sources.size(), reused, progress);
+        progress.accept("Linking the game runtime…");
+        return link(context, kit, stage, clang, objects);
+    }
+
+    private static void compilePending(Context context, Path stage, List<PendingCompile> compiles, int total, int reused,
+                                       Consumer<String> progress) throws IOException, InterruptedException {
         // Several files at once, as many as the processor's cores and the free memory allow
         // (Troubleshooting.compileWorkers): one at a time left most of a phone's cores idle for
         // the longest step of the build.
@@ -367,22 +383,27 @@ final class DeviceBuild {
         android.app.ActivityManager manager = context.getSystemService(android.app.ActivityManager.class);
         if (manager != null) manager.getMemoryInfo(memory);
         int workers = Troubleshooting.compileWorkers(memory.availMem, memory.threshold, Runtime.getRuntime().availableProcessors(),
-            Math.max(1, compiles.size()));
-        final int total = sources.size(), before = reused;
-        progress.accept(Troubleshooting.compileProgress(before, total, before, workers));
-        List<Callable<Void>> tasks = new ArrayList<>();
-        for (Compilation compile : compiles) {
+            compiles.size());
+        // Start larger jobs first so they overlap the smaller ones. The link still uses source order.
+        if (workers > 1) compiles.sort(Comparator.comparingLong((PendingCompile job) -> job.sourceBytes).reversed());
+        progress.accept(Troubleshooting.compileProgress(reused, total, reused, workers));
+        List<Callable<Void>> tasks = new ArrayList<>(compiles.size());
+        for (PendingCompile job : compiles) {
             tasks.add(() -> {
-                run(context, stage, "Native compilation", compile.command);
-                NativeBuildTools.requireOutput(compile.object, "native compiler");
+                run(context, stage, "Native compilation", job.command);
+                NativeBuildTools.requireOutput(job.output, "native compiler");
                 // Only complete objects enter the cache.
-                if (compile.cached != null) Files.move(compile.object, compile.cached, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                if (job.cached != null)
+                    Files.move(job.output, job.cached, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
                 return null;
             });
         }
         NativeBuildTools.runCompiles(workers, tasks,
-            compiled -> progress.accept(Troubleshooting.compileProgress(before + compiled, total, before, workers)));
-        progress.accept("Linking the game runtime…");
+            done -> progress.accept(Troubleshooting.compileProgress(reused + done, total, reused, workers)));
+    }
+
+    private static Path link(Context context, Path kit, Path stage, String clang, List<String> objects)
+            throws IOException, InterruptedException {
         Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
         Path apiLib = abiLib.resolve("33");
         Path output = stage.resolve("libmain.so");
@@ -410,7 +431,7 @@ final class DeviceBuild {
         withBuildLock(root, () -> {
             writeText(log(context).toPath(), "Self-test\n");
             Path kit = root.resolve("kit");
-            unpack(context, kit);
+            if (!kitUnpacked(context, kit)) unpack(context, kit);
             try (BuildJob job = new BuildJob(root.resolve("selftest"))) {
                 // A DOL of one function at 0x80003100: li r3,0 ; blr. Its header: the first text
                 // section's file offset (0x100), address and size, and the entry point.
@@ -441,26 +462,35 @@ final class DeviceBuild {
         writeText(log(context).toPath(), "Preparing the game on this device\n");
         File disc = DeviceRecipe.input(context);
         // Room for the build first: a phone that fills up partway fails late, with a stranger error.
-        String shortfall = Troubleshooting.buildSpaceShortfall(kitUnpacked(context, kit), root.toFile().getUsableSpace());
+        boolean kitReady = kitUnpacked(context, kit);
+        String shortfall = Troubleshooting.buildSpaceShortfall(kitReady, root.toFile().getUsableSpace());
         if (shortfall != null) throw new IOException(shortfall);
         progress.accept("Checking your game image…");
         checkDisc(context, disc);
-        progress.accept("Preparing compiler files…");
-        unpack(context, kit);
+        if (!kitReady) {
+            progress.accept("Preparing compiler files…");
+            unpack(context, kit);
+        }
         // The compiled files an interrupted build of this same image kept (compileAndLink).
         Path kept = root.resolve("compiled");
         Path keptFor = root.resolve("compiled-for");
         if (!presentFile(keptFor) || !readText(keptFor).equals(input)) {
             clearTree(kept);
             Files.deleteIfExists(keptFor);
+            writeText(keptFor, input);
         }
         Files.createDirectories(kept);
-        writeText(keptFor, input);
         try (BuildJob job = new BuildJob(root.resolve("job"))) {
             Path stage = job.stage;
-            Path generated = Files.createDirectory(stage.resolve("generated"));
-            progress.accept("Recompiling your game image…");
-            DeviceRecipe.generate(context, disc, kit, stage, generated);
+            // Keep a complete lift so a retry can start at the native compile. The APK and disc
+            // identity above clears it along with the objects if either input changes.
+            Path generated = kept.resolve("generated");
+            if (!Files.isDirectory(generated)) {
+                Path generatedInStage = Files.createDirectory(stage.resolve("generated"));
+                progress.accept("Recompiling your game image…");
+                DeviceRecipe.generate(context, disc, kit, stage, generatedInStage);
+                Files.move(generatedInStage, generated, StandardCopyOption.ATOMIC_MOVE);
+            }
             Path output = compileAndLink(context, kit, stage, generated, kept, progress);
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
             if (!output.toFile().setReadOnly())

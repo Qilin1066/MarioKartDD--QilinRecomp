@@ -165,7 +165,12 @@ int main() {
         check(d.language == 0 && d.sound == 1 && d.progressive && !d.eu_rgb60, "the console's defaults: English, stereo, progressive");
         check(d.component_cable, "a component cable by default (the game offers progressive scan)");
         check(d.reset.empty(), "the reset button isn't bound by default");
-        check(d.frame_rate == mkdd::FrameRate::display && d.aspect_w == 0 && d.hud == mkdd::Hud::edges && d.low_latency && !d.smaa && !d.fsr,
+#if defined(QILIN_ANDROID)
+        check(d.frame_rate == mkdd::FrameRate::original, "Android defaults to the game's frame rate");
+#else
+        check(d.frame_rate == mkdd::FrameRate::display, "desktop defaults to display-rate presentation");
+#endif
+        check(d.aspect_w == 0 && d.hud == mkdd::Hud::edges && d.low_latency && !d.smaa && !d.fsr,
               "the display's defaults");
     }
     {
@@ -250,9 +255,14 @@ int main() {
         check(mkdd::parse_settings("[display]\nrender_resolution = auto\nmatch_refresh = false\nvariable_refresh = true\n", s, e) &&
                   s.scale == 0 && !s.match_refresh && s.variable_refresh,
               "auto resolution and the refresh switches");
+#if defined(QILIN_ANDROID)
+        check(mkdd::render_scale(s, 720) == 1 && mkdd::render_scale(s, 1080) == 1 && mkdd::render_scale(s, 0) == 1,
+              "Android auto renders at the original resolution at any display size");
+#else
         check(mkdd::render_scale(s, 480) == 1 && mkdd::render_scale(s, 481) == 2 && mkdd::render_scale(s, 1080) == 3 &&
                   mkdd::render_scale(s, 2160) == 5 && mkdd::render_scale(s, 9000) == 8 && mkdd::render_scale(s, 0) == 3,
               "auto: the smallest multiple of 480 lines that fills the window, 1 to 8");
+#endif
         s.scale = 4;
         check(mkdd::render_scale(s, 480) == 4, "a set resolution is itself");
     }

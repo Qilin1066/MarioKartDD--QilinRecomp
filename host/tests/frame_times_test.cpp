@@ -94,6 +94,10 @@ int main() {
     for (size_t i = 0; i < FrameTimes::kWindow + 4; ++i) t.add(0.5);
     check(t.summary().frames == FrameTimes::kWindow && near(t.summary().fps, 2000.0),
           "unlimited rendering still has a fixed sample cap");
+    t.add(0.25);
+    t.add(0.75);
+    check(t.recent(8) == std::vector<float>{0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.25f, 0.75f},
+          "a recent range crossing the ring's end joins both spans in chronological order");
 
     // One bad frame in a few: the 0.1% low takes at least one frame.
     t.clear();

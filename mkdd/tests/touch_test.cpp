@@ -92,5 +92,13 @@ int main() {
     touch::set_input(kGcA,0,0); check(sample().buttons == kGcA,"manual A still confirms selections in game menus");
     rt::poke32(0x803CB7E8,0xffffffff); touch::set_input(0,0,0);
     check(sample().buttons == 0,"an invalid or changing race pointer safely disables automatic A");
+    const auto* pal = qilin::build_named("GM4P01");
+    check(pal != nullptr, "the PAL build is available");
+    if (pal) {
+        qilin::set_running_build(*pal);
+        rt::poke32(pal->address("sRaceManager__7RaceMgr"), race);
+        rt::poke8(pal->address("mIsPause__12PauseManager"), 0);
+        check(sample().buttons == kGcA, "a different build refreshes the cached guest addresses");
+    }
     return failures ? 1 : 0;
 }

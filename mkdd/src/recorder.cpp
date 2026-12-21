@@ -343,12 +343,15 @@ struct Plan {
     size_t (*fused_full)(const Registers&, const Format&, const Plan&, const uint8_t*, uint32_t, Vertex*) = nullptr;
 };
 void choose_fused(Plan& pl);
-Plan plan_of(const Registers& r, const Format& f) {
-    Plan pl;
+void set_default_matrices(Plan& pl, const Registers& r) {
     const uint32_t ia = r.cp[0x30], ib = r.cp[0x40];
     pl.mtx[0] = uint8_t(ia & 63);
     for (int i = 0; i < 4; ++i) pl.mtx[1 + i] = uint8_t((ia >> (6 + 6 * i)) & 63);
     for (int i = 0; i < 4; ++i) pl.mtx[5 + i] = uint8_t((ib >> (6 * i)) & 63);
+}
+Plan plan_of(const Registers& r, const Format& f) {
+    Plan pl;
+    set_default_matrices(pl, r);
     const auto add = [&](Step st) { pl.steps[pl.count++] = st; };
     if (f.vcd_lo & 1) add({Step::kPosMtx, 0, 0, 0, 0, 0, 0}), pl.has |= kHasPosMatrix;
     for (uint8_t i = 0; i < 8; ++i)
@@ -863,9 +866,21 @@ State g_built{};
 // and change a few colours).
 uint32_t g_pos_lo = 0, g_pos_hi = 256;
 uint64_t g_bp_dirty[4] = {~0ull, ~0ull, ~0ull, ~0ull};
-void build_bp_derived(const Registers& r, State& s);
+uint32_t g_draw_shape = kNoLoad;
+unsigned g_texture_maps = 0;
+bool g_texture_maps_known = false;
+enum BpDerived : unsigned {
+    kDerivedTexture = 1, kDerivedTev = 2, kDerivedIndirect = 4,
+    kDerivedFog = 8, kDerivedFogViewport = 16, kDerivedZBias = 32, kAllDerived = 63,
+};
+constexpr uint64_t register_bits(unsigned first, unsigned last) {
+    return ((uint64_t{1} << (last - first + 1)) - 1) << (first & 63);
+}
+void build_bp_derived(const Registers& r, State& s, unsigned changed = kAllDerived);
 void build_whole(const Registers& r, State& s) {
     build_state(r, s, kPartAll);
+    g_draw_shape = kNoLoad;
+    g_texture_maps_known = false;
     g_pos_lo = 256, g_pos_hi = 0;
     std::fill(std::begin(g_bp_dirty), std::end(g_bp_dirty), 0ull);
 }
@@ -878,17 +893,38 @@ uint32_t build_changed(const Registers& r, State& s, uint32_t parts) {
     }
     build_state(r, s, parts & (kPartNormal | kPartPost | kPartLights));
     if (parts & kPartXfRegs) build_xf_regs(r.xf, s);
-    if (parts & kPartBp)
+    if (parts & kPartBp) {
+        // Only the BP inputs to shape_of(), as opposed to colours or draw state.
+        constexpr uint64_t kShapeLow = register_bits(0x10, 0x1F) | register_bits(0x25, 0x2F);
+        constexpr uint64_t kShapeHigh = register_bits(0xC0, 0xDF) | register_bits(0xF6, 0xFD);
+        const auto shape_field_changed = [&](unsigned reg, uint32_t bits) {
+            return ((r.bp[reg] ^ s.bp[reg / 4][reg % 4]) & bits) != 0;
+        };
+        if ((g_bp_dirty[0] & kShapeLow) || (g_bp_dirty[3] & kShapeHigh) ||
+            ((g_bp_dirty[0] & 1) && shape_field_changed(0x00, 0x73C00u)) ||
+            ((g_bp_dirty[3] & register_bits(0xF3, 0xF3)) && shape_field_changed(0xF3, 0xFF0000u)) ||
+            ((g_bp_dirty[3] & register_bits(0xF5, 0xF5)) && shape_field_changed(0xF5, 0xFu))) g_draw_shape = kNoLoad;
+        constexpr uint64_t kTextureMapRegs = (uint64_t{0x1FF} << 0x27) | 1;  // BP 0x27?0x2F and 0x00
+        if (g_bp_dirty[0] & kTextureMapRegs) g_texture_maps_known = false;
         for (unsigned w = 0; w < 4; ++w)
             for (uint64_t m = g_bp_dirty[w]; m; m &= m - 1) {
                 const unsigned reg = 64 * w + unsigned(std::countr_zero(m));
                 s.bp[reg / 4][reg % 4] = r.bp[reg];
                 blocks |= blocks_in(offsetof(State, bp) + 4 * reg, offsetof(State, bp) + 4 * reg + 4);
             }
+    }
     if (parts & (kPartBp | kPartXfRegs)) {
         // (The write mask, 0xFE, changes without a BP write's notice: set by its own write, cleared by the next.)
         s.bp[0xFE / 4][0xFE % 4] = r.bp[0xFE];
-        build_bp_derived(r, s);
+        unsigned derived = (parts & kPartXfRegs) ? kDerivedFogViewport : 0u;
+        if (g_bp_dirty[0] & register_bits(0x30, 0x3F) ||
+            g_bp_dirty[2] & (register_bits(0x88, 0x8B) | register_bits(0xA8, 0xAB))) derived |= kDerivedTexture;
+        if (g_bp_dirty[3] & register_bits(0xE0, 0xE7)) derived |= kDerivedTev;
+        if (g_bp_dirty[0] & register_bits(0x06, 0x0E)) derived |= kDerivedIndirect;
+        if (g_bp_dirty[3] & register_bits(0xE9, 0xF2)) derived |= kDerivedFog;
+        if (g_bp_dirty[3] & register_bits(0xE8, 0xE8)) derived |= kDerivedFogViewport;
+        if (g_bp_dirty[3] & register_bits(0xF4, 0xF4)) derived |= kDerivedZBias;
+        if (derived) build_bp_derived(r, s, derived);
         blocks |= blocks_in(offsetof(State, bp) + 4 * 0xFE, sizeof(State));
     }
     g_pos_lo = 256, g_pos_hi = 0;
@@ -958,53 +994,64 @@ void build_bp(const Registers& r, State& s) {
     for (int i = 0; i < 256; ++i) s.bp[i / 4][i % 4] = r.bp[i];
     build_bp_derived(r, s);
 }
-// What the shaders take from BP registers worked out (and the fog's part of the viewport).
-void build_bp_derived(const Registers& r, State& s) {
-    const uint32_t* xf = r.xf;
-    for (unsigned m2 = 0; m2 < 8; ++m2) {
-        const uint32_t image0 = r.bp[(m2 < 4 ? 0x88 : 0xA8) + m2 % 4];
-        s.texdims[m2][0] = int32_t((image0 & 0x3FF) + 1);
-        s.texdims[m2][1] = int32_t(((image0 >> 10) & 0x3FF) + 1);
-        s.texdims[m2][2] = int32_t((r.bp[0x30 + 2 * m2] & 0xFFFF) + 1);
-        s.texdims[m2][3] = int32_t((r.bp[0x31 + 2 * m2] & 0xFFFF) + 1);
-    }
-    std::memcpy(s.tev_regs, g_tev_regs, sizeof g_tev_regs);
-    std::memcpy(s.konst, g_konst, sizeof g_konst);
-    // Indirect matrices: 11-bit signed S0.10 entries; the scale is 2^(scale - 17).
-    for (int i = 0; i < 3; ++i) {
-        const uint32_t A = r.bp[0x06 + 3 * i], B = r.bp[0x07 + 3 * i], C = r.bp[0x08 + 3 * i];
-        const auto s11 = [](uint32_t v) { return int32_t(v << 21) >> 21; };
-        const int scale = int(((A >> 22) & 3) | (((B >> 22) & 3) << 2) | (((C >> 22) & 1) << 4));
-        s.indmtx[2 * i][0] = s11(A), s.indmtx[2 * i][1] = s11(B), s.indmtx[2 * i][2] = s11(C);
-        s.indmtx[2 * i + 1][0] = s11(A >> 11), s.indmtx[2 * i + 1][1] = s11(B >> 11), s.indmtx[2 * i + 1][2] = s11(C >> 11);
-        s.indmtx[2 * i][3] = 17 - scale;
-    }
-    // Fog: the shader's terms, as Dolphin's PixelShaderManager derives them.
-    const uint32_t f1 = r.bp[0xEE], f2 = r.bp[0xEF], f3 = r.bp[0xF0], f4 = r.bp[0xF1];
-    const auto fog_float = [](uint32_t v) {  // 1 sign, 8 exponent, 11 mantissa: a float's top bits
-        return std::bit_cast<float>(((v & 0xFFFFF) << 12));
-    };
-    const uint32_t b_mag = f2 & 0xFFFFFF;
-    const uint32_t b_shf = f3 & 31;
-    const float a = fog_float(f1);
-    const float c = fog_float(f4);
-    s.fog[0][0] = a;  // the shader: ze = a * 2^24 / (b_mag - (z >> b_shift)), then minus c
-    s.fog[0][1] = c;
-    s.misc[0][0] = int32_t(b_mag);
-    s.misc[0][1] = int32_t(b_shf);
-    for (int k = 0; k < 3; ++k) s.misc[1][k] = int32_t((r.bp[0xF2] >> (16 - 8 * k)) & 255);
-    // Fog's range adjustment: the screen's centre in -1..1, and the K table (scaled by 4 / 256).
+// Adjust fog coordinates for the current viewport width.
+void build_fog_viewport(const Registers& r, State& s) {
     const uint32_t range = r.bp[0xE8];
-    const float wd2 = 2.0f * as_float(xf[0x101A]);
+    const float wd2 = 2.0f * as_float(r.xf[0x101A]);
     s.fog[0][2] = ((float(int(range & 0x3FF)) - 342.0f) / wd2) * 2.0f - 1.0f;
     s.fog[0][3] = wd2;
-    for (int i = 0; i < 5; ++i) {
-        const uint32_t k = r.bp[0xE9 + i];
-        s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 64.0f;
-        s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 64.0f;
+}
+
+// What the shaders take from BP registers worked out (and the fog's part of the viewport).
+void build_bp_derived(const Registers& r, State& s, unsigned changed) {
+    if (changed & kDerivedTexture) {
+        for (unsigned m2 = 0; m2 < 8; ++m2) {
+            const uint32_t image0 = r.bp[(m2 < 4 ? 0x88 : 0xA8) + m2 % 4];
+            s.texdims[m2][0] = int32_t((image0 & 0x3FF) + 1);
+            s.texdims[m2][1] = int32_t(((image0 >> 10) & 0x3FF) + 1);
+            s.texdims[m2][2] = int32_t((r.bp[0x30 + 2 * m2] & 0xFFFF) + 1);
+            s.texdims[m2][3] = int32_t((r.bp[0x31 + 2 * m2] & 0xFFFF) + 1);
+        }
     }
-    // Z texture bias.
-    s.misc[2][0] = int32_t(r.bp[0xF4] & 0xFFFFFF);
+    if (changed & kDerivedTev) {
+        std::memcpy(s.tev_regs, g_tev_regs, sizeof g_tev_regs);
+        std::memcpy(s.konst, g_konst, sizeof g_konst);
+    }
+    if (changed & kDerivedIndirect) {
+        // Indirect matrices: 11-bit signed S0.10 entries; the scale is 2^(scale - 17).
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t A = r.bp[0x06 + 3 * i], B = r.bp[0x07 + 3 * i], C = r.bp[0x08 + 3 * i];
+            const auto s11 = [](uint32_t v) { return int32_t(v << 21) >> 21; };
+            const int scale = int(((A >> 22) & 3) | (((B >> 22) & 3) << 2) | (((C >> 22) & 1) << 4));
+            s.indmtx[2 * i][0] = s11(A), s.indmtx[2 * i][1] = s11(B), s.indmtx[2 * i][2] = s11(C);
+            s.indmtx[2 * i + 1][0] = s11(A >> 11), s.indmtx[2 * i + 1][1] = s11(B >> 11), s.indmtx[2 * i + 1][2] = s11(C >> 11);
+            s.indmtx[2 * i][3] = 17 - scale;
+        }
+    }
+    if (changed & kDerivedFog) {
+        // Fog: the shader's terms, as Dolphin's PixelShaderManager derives them.
+        const uint32_t f1 = r.bp[0xEE], f2 = r.bp[0xEF], f3 = r.bp[0xF0], f4 = r.bp[0xF1];
+        const auto fog_float = [](uint32_t v) {  // 1 sign, 8 exponent, 11 mantissa: a float's top bits
+            return std::bit_cast<float>(((v & 0xFFFFF) << 12));
+        };
+        const uint32_t b_mag = f2 & 0xFFFFFF;
+        const uint32_t b_shf = f3 & 31;
+        const float a = fog_float(f1);
+        const float c = fog_float(f4);
+        s.fog[0][0] = a;  // the shader: ze = a * 2^24 / (b_mag - (z >> b_shift)), then minus c
+        s.fog[0][1] = c;
+        s.misc[0][0] = int32_t(b_mag);
+        s.misc[0][1] = int32_t(b_shf);
+        for (int k = 0; k < 3; ++k) s.misc[1][k] = int32_t((r.bp[0xF2] >> (16 - 8 * k)) & 255);
+        // Fog's K table (scaled by 4 / 256).
+        for (int i = 0; i < 5; ++i) {
+            const uint32_t k = r.bp[0xE9 + i];
+            s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 64.0f;
+            s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 64.0f;
+        }
+    }
+    if (changed & kDerivedFogViewport) build_fog_viewport(r, s);
+    if (changed & kDerivedZBias) s.misc[2][0] = int32_t(r.bp[0xF4] & 0xFFFFFF);
 }
 
 // ---- pipeline state
@@ -1119,18 +1166,25 @@ void viewport_and_scissor(const Registers& r, Draw& d) {
 
 // ---- textures for a draw
 
-void bind_textures(const Registers& r, Draw& d) {
-    for (auto& t : d.textures) t = -1;
+unsigned texture_maps(const Registers& r) {
+    if (g_texture_maps_known) return g_texture_maps;
     const uint32_t gen = r.bp[0x00];
-    const unsigned stages = ((gen >> 10) & 15) + 1, ind_stages = (gen >> 16) & 7;
-    bool used[8] = {};
+    const unsigned stages = ((gen >> 10) & 15) + 1;
+    const unsigned ind_stages = std::min((gen >> 16) & 7, 4u);  // each of the four stages occupies six BP bits
+    unsigned used = 0;
     for (unsigned s = 0; s < stages; ++s) {
         const uint32_t order = r.bp[0x28 + s / 2] >> ((s & 1) ? 12 : 0);
-        if ((order >> 6) & 1) used[order & 7] = true;
+        if ((order >> 6) & 1) used |= 1u << (order & 7);
     }
-    for (unsigned i = 0; i < ind_stages; ++i) used[(r.bp[0x27] >> (6 * i)) & 7] = true;
-    for (unsigned m = 0; m < 8; ++m) {
-        if (!used[m]) continue;
+    for (unsigned i = 0; i < ind_stages; ++i) used |= 1u << ((r.bp[0x27] >> (6 * i)) & 7);
+    g_texture_maps_known = true;
+    return g_texture_maps = used;
+}
+
+void bind_textures(const Registers& r, Draw& d) {
+    for (auto& t : d.textures) t = -1;
+    for (unsigned used = texture_maps(r); used; used &= used - 1) {
+        const unsigned m = static_cast<unsigned>(std::countr_zero(used));
         uint32_t w, h;
         d.textures[m] = texture_for(r.bp, m, *g_frame, w, h);
         const uint32_t mode0 = r.bp[(m < 4 ? 0x80 : 0xA0) + m % 4], mode1 = r.bp[(m < 4 ? 0x84 : 0xA4) + m % 4];
@@ -1197,7 +1251,8 @@ static std::unique_ptr<Frame> spare_frame() {
 std::unique_ptr<Frame> next_frame(unsigned timeout_ms) { return next_frame_us(uint64_t{timeout_ms} * 1000); }
 std::unique_ptr<Frame> next_frame_us(uint64_t timeout_us, bool (*stop)()) {
     std::unique_lock l(g_queue_lock);
-    g_queue_cv.wait_for(l, std::chrono::microseconds(timeout_us), [stop] { return !g_queue.empty() || (stop && stop()); });
+    if (timeout_us)
+        g_queue_cv.wait_for(l, std::chrono::microseconds(timeout_us), [stop] { return !g_queue.empty() || (stop && stop()); });
     if (g_queue.empty()) return nullptr;
     auto f = std::move(g_queue.front());
     g_queue.pop_front();
@@ -1212,7 +1267,11 @@ void wake_frame_waiter() {
     g_queue_cv.notify_all();
 }
 
-void state_changed() { g_dirty = true, g_parts = kPartAll, cp_changed(); }
+void state_changed() {
+    g_dirty = true;
+    g_parts = kPartAll;
+    cp_changed();
+}
 void matrix_loaded(uint32_t address, const uint32_t* words, uint32_t tag, const float* view, uint32_t id, uint8_t context) {
     Frame& f = *g_frame;
     if (view) {
@@ -1242,8 +1301,11 @@ void xf_changed(uint32_t address, uint32_t count) {
     const auto overlaps = [&](uint32_t lo, uint32_t hi) { return address < hi && end > lo; };
     // A partial or untagged write supersedes the old object's load too.
     // Full tagged loads follow this call and install their new provenance.
-    for (unsigned slot = 0; slot < kMatrixSlots; ++slot)
-        if (overlaps(slot * 12, (slot + 1) * 12)) g_slot_load[slot] = kNoLoad;
+    if (count && address < kMatrixSlots * 12) {
+        const unsigned first = address / 12;
+        const unsigned past_last = (std::min(end, kMatrixSlots * 12u) + 11) / 12;
+        std::fill(g_slot_load + first, g_slot_load + past_last, kNoLoad);
+    }
     uint32_t parts = 0;
     if (overlaps(0x000, 0x100)) parts |= kPartPos, g_pos_lo = std::min(g_pos_lo, address), g_pos_hi = std::max(g_pos_hi, std::min(end, 0x100u));
     if (overlaps(0x400, 0x460)) parts |= kPartNormal;
@@ -1262,16 +1324,16 @@ static struct {
     uint32_t draw = 0, has = 0;
     uint8_t small = 0;  // the vertex layout (kLayout...)
 } g_join;
-// The vertex format last used and its plan, kept while the CP registers
-// they're made from stay as they are (cp_changed): a model's display list is
-// hundreds of short strips in one format.
+// A plan for each vertex attribute table. Updating the shared matrix indices
+// refreshes the defaults for a table when it is next used.
 static struct {
-    bool valid = false;
-    unsigned vat = 0;
     Format fmt;
     Plan plan;
-} g_kept;
-void cp_changed() { g_kept.valid = false; }
+} g_kept[8];
+static unsigned g_format_known = 0, g_matrices_known = 0;
+void cp_changed() { g_format_known = 0; }
+void cp_vat_changed(unsigned vat) { g_format_known &= ~(1u << vat); }
+void cp_matrices_changed() { g_matrices_known = 0; }
 static bool g_capture_next = false;
 void mark_captured_frame() { g_capture_next = true; }
 static uint32_t g_primitive_serial = 0;
@@ -1292,14 +1354,20 @@ void record_copy(const Registers& r, uint32_t command) { record_copy_timed(r, co
 static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
     if (count == 0) return;
     Frame& f = *g_frame;
-    if (const unsigned vat = opcode & 7; !g_kept.valid || g_kept.vat != vat) {
-        g_kept.fmt = format_of(r, vat);
-        g_kept.plan = plan_of(r, g_kept.fmt);
-        g_kept.vat = vat, g_kept.valid = true;
+    const unsigned vat = opcode & 7, bit = 1u << vat;
+    auto& cached_layout = g_kept[vat];
+    if (!(g_format_known & bit)) {
+        cached_layout.fmt = format_of(r, vat);
+        cached_layout.plan = plan_of(r, cached_layout.fmt);
+        g_format_known |= bit;
+        g_matrices_known |= bit;
+    } else if (!(g_matrices_known & bit)) {
+        set_default_matrices(cached_layout.plan, r);
+        g_matrices_known |= bit;
     }
-    const Format& fmt = g_kept.fmt;
+    const Format& fmt = cached_layout.fmt;
     uint32_t has = 0;
-    const Plan& plan = g_kept.plan;
+    const Plan& plan = cached_layout.plan;
     if (g_dff_use) [[unlikely]]
         std::fill(std::begin(g_use_lo), std::end(g_use_lo), ~0u), std::fill(std::begin(g_use_hi), std::end(g_use_hi), 0u);
     // A compact layout when nothing needs the rest: no tangents or binormals in the format, and
@@ -1486,7 +1554,10 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     d.pipeline = pipeline_key(r.bp, alpha_target);
     d.pipeline.small_vertices = small;
     d.pipeline.no_clip = uint8_t(r.xf[0x1005] & 1);  // GXSetClipMode(GX_CLIP_DISABLE)
-    d.shape = shape_id(r.bp);
+    if (g_draw_shape == kNoLoad) g_draw_shape = shape_id(r.bp);
+    else if (g_check_decode && shape_id(r.bp) != g_draw_shape) [[unlikely]]
+        rt::fatal(nullptr, "MKDD_CHECK_DECODE: the cached TEV shape differs from the BP registers");
+    d.shape = g_draw_shape;
     f.alpha_target = alpha_target;
     d.pipeline.topology = type <= 4 ? 0 : type <= 6 ? 1 : 2;
     d.line_width = uint8_t(r.bp[0x22] & 255);         // in sixths of a pixel

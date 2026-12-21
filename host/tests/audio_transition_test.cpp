@@ -56,6 +56,29 @@ int main() {
         surround.decode(lr.data(), lr.size() / 2, six.data());
         check(six[six.size() - 2] == 0 && six[six.size() - 1] == 0, "a silent callback drains old surround history");
     }
+    {
+        AudioQueue queue(2, 6);
+        AudioTransitions transitions;
+        const int16_t input[] = {10, -10, 20, -20, 30, -30, 40, -40, 50, -50, 60, -60};
+        int16_t copy[12] = {};
+        bool ran_dry = false;
+        queue.push(input, 6);
+        const auto unexpected = [](const int16_t*) { check(false, "a declined direct read must not call its sink"); };
+        check(!queue.drain_contiguous(4, unexpected) && queue.size() == 6, "startup must use the normal queue path");
+        check(queue.pull(copy, 4, ran_dry) == 4 && !ran_dry, "the first callback starts the queue");
+        queue.push(input, 3);
+        check(!queue.drain_contiguous(3, unexpected) && queue.size() == 5, "a wrapped direct read keeps the queue intact");
+        check(!queue.drain_contiguous(6, unexpected) && queue.size() == 5, "a short queue keeps the underrun for the normal path");
+        bool received = false;
+        check(queue.drain_contiguous(2, [&](const int16_t* data) {
+                  received = std::equal(data, data + 4, input + 8);
+                  transitions.remember_last(data + 2);
+              }) && received && queue.size() == 3, "a full contiguous read consumes the oldest stereo frames");
+        transitions.process(copy, 3, 3, true);
+        check(copy[0] == 60 && copy[1] == -60, "a discontinuity ramps from the last directly queued stereo pair");
+        check(queue.pull(copy, 3, ran_dry) == 3 && !ran_dry && std::equal(copy, copy + 6, input),
+              "the following wrapped samples keep their original order");
+    }
     // The volume: a change (the mute when another window takes the focus) reaches the samples over
     // 10 ms, not in one step; full volume leaves them bit for bit.
     for (unsigned rate : {32000u, 48000u}) {

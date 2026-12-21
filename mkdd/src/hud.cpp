@@ -183,10 +183,23 @@ void place(gx::Frame& f) {
     if (!squeezing && !insets) return;
     const Place lanes = squeezing ? p : Place::edges;  // (the parts' sides, for joining them into lines)
 
-    // The frame's views: what any draw's scissor bounds when it covers most of its viewport.
+    // Record view bounds and the much sparser colour copies in a single packet pass.
+    struct ColourCopy { size_t packet; Box box; };
     thread_local std::vector<Box> ports;
+    thread_local std::vector<ColourCopy> copies;
     ports.clear();
-    for (const gx::Packet& pk : f.packets) {
+    copies.clear();
+    for (size_t pi = 0; pi < f.packets.size(); ++pi) {
+        const gx::Packet& pk = f.packets[pi];
+        if (pk.kind == gx::Packet::kCopy) {
+            const gx::Copy& c = f.copies[pk.index];
+            if (!c.to_xfb && !c.from_depth) {
+                // Unclamped filter taps can read one EFB row on either side.
+                const float y0 = float(c.src[1]) - (!c.clamp_top && c.filter[0] != 0 ? 1.0f : 0.0f);
+                const float y1 = float(c.src[1] + c.src[3]) + (!c.clamp_bottom && c.filter[2] != 0 ? 1.0f : 0.0f);
+                copies.push_back({pi, {float(c.src[0]), y0, float(c.src[0] + c.src[2]), y1}});
+            }
+        }
         if (pk.kind != gx::Packet::kDraw) continue;
         const gx::Draw& d = f.draws[pk.index];
         if (!is_port(d)) continue;
@@ -198,13 +211,25 @@ void place(gx::Frame& f) {
 
     thread_local std::vector<Flat> flats;
     flats.clear();
-    thread_local gx::State s;  // the draw's state (the frame keeps them as blocks)
+    thread_local gx::State s;  // only the fields used for HUD extents are read
     uint32_t s_at = ~0u;
+    bool flat_state = false;
+    auto next_copy = copies.cbegin();
     for (uint32_t pi = 0; pi < f.packets.size(); ++pi) {
         if (f.packets[pi].kind != gx::Packet::kDraw) continue;
         const gx::Draw& d = f.draws[f.packets[pi].index];
-        if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
-        if (s.projection[3][3] != 1.0f || d.index_count == 0) continue;  // perspective: the cameras' business
+        if (d.index_count == 0) continue;
+        if (d.state != s_at) {
+            s_at = d.state;
+            f.states.read(s_at, offsetof(gx::State, projection) + 15 * sizeof(float), sizeof(float), &s.projection[3][3]);
+            flat_state = s.projection[3][3] == 1.0f;
+            if (flat_state) {
+                f.states.read(s_at, offsetof(gx::State, posmtx), sizeof s.posmtx, s.posmtx);
+                f.states.read(s_at, offsetof(gx::State, projection), 2 * sizeof s.projection[0], s.projection);
+                f.states.read(s_at, offsetof(gx::State, pixel_center), 2 * sizeof(float), s.pixel_center);
+            }
+        }
+        if (!flat_state) continue;  // perspective: the cameras' business
         float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
         if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, f.tiny.data(), lo, hi);
         else if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi);
@@ -244,18 +269,11 @@ void place(gx::Frame& f) {
         // Read back by a texture copy later in the frame: something's work area.
         const Box visible{std::max(fl.x0, view.x0), std::max(fl.y0, view.y0),
                           std::min(fl.x1, view.x1), std::min(fl.y1, view.y1)};
-        bool copied = false;
-        for (uint32_t pj = pi + 1; pj < f.packets.size() && !copied; ++pj) {
-            if (f.packets[pj].kind != gx::Packet::kCopy) continue;
-            const gx::Copy& c = f.copies[f.packets[pj].index];
-            if (c.to_xfb || c.from_depth) continue;
-            // Unclamped filter taps can also read one EFB row on either side of the copy.
-            const float y0 = float(c.src[1]) - (!c.clamp_top && c.filter[0] != 0 ? 1.0f : 0.0f);
-            const float y1 = float(c.src[1] + c.src[3]) + (!c.clamp_bottom && c.filter[2] != 0 ? 1.0f : 0.0f);
-            copied = float(c.src[0]) < visible.x1 && float(c.src[0] + c.src[2]) > visible.x0 &&
-                     y0 < visible.y1 && y1 > visible.y0;
-        }
-        if (copied) continue;
+        while (next_copy != copies.cend() && next_copy->packet <= pi) ++next_copy;
+        if (std::any_of(next_copy, copies.cend(), [&](const ColourCopy& copy) {
+                const Box& b = copy.box;
+                return b.x0 < visible.x1 && b.x1 > visible.x0 && b.y0 < visible.y1 && b.y1 > visible.y0;
+            })) continue;
         fl.follows = follows && follows(f, d);
         float anchor;
         if (!anchor_of(lanes, fl.left, fl.right, fl.x0, fl.x1, fl.follows, anchor)) continue;

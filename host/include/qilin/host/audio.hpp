@@ -103,6 +103,17 @@ public:
         return count;
     }
 
+    // A complete, uninterrupted callback that can consume the queue storage directly.
+    // For startup, underruns and wrapped spans, leave all state for drain().
+    template<class Sink>
+    bool drain_contiguous(size_t frames, Sink&& sink) {
+        if (!frames || !playing_ || frames > queued_ || frames > capacity() - head_) return false;
+        last_request_ = frames;
+        sink(data_.data() + head_ * 2);
+        advance(frames);
+        return true;
+    }
+
     size_t pull(int16_t* out, size_t frames, bool& ran_dry) {
         return drain(frames, ran_dry, [&](const int16_t* src, size_t n) {
             std::memcpy(out, src, n * 2 * sizeof(int16_t));
@@ -153,29 +164,47 @@ public:
         last_[0] = last_[1] = 0;
         sounding_ = false;
     }
+    bool can_pass_through() const { return sounding_ && !remaining_; }
+
+    void remember_last(const int16_t* pair) { last_[0] = pair[0], last_[1] = pair[1]; }
+
     // `data` has room for frames stereo pairs; only the first `valid` pairs
     // need initialising. The rest become silence, with a short outgoing ramp.
     void process(int16_t* data, size_t valid, size_t frames, bool discontinuity = false) {
-        for (size_t i = 0; i < frames; ++i) {
-            const bool sounding = i < valid;
-            const int16_t raw[2] = {sounding ? data[2 * i] : int16_t{0}, sounding ? data[2 * i + 1] : int16_t{0}};
-            if ((i == 0 && discontinuity) || sounding != sounding_) {
-                for (unsigned c = 0; c < 2; ++c) offset_[c] = float(last_[c]) - raw[c];
-                remaining_ = ramp_;
-            }
-            sounding_ = sounding;
-            for (unsigned c = 0; c < 2; ++c) {
-                const float v = raw[c] + (remaining_ ? offset_[c] * float(remaining_) / float(ramp_) : 0);
-                data[2 * i + c] = last_[c] = static_cast<int16_t>(std::clamp(v, -32768.0f, 32767.0f));
-            }
-            if (remaining_) --remaining_;
-        }
+        const size_t sounding = std::min(valid, frames);
+        if (sounding) process_run<true>(data, sounding, discontinuity);
+        if (sounding < frames) process_run<false>(data + 2 * sounding, frames - sounding, discontinuity && !sounding);
     }
 private:
     unsigned ramp_ = 64, remaining_ = 0;
     int16_t last_[2] = {};
     float offset_[2] = {};
     bool sounding_ = false;
+
+    template<bool Sounding>
+    void process_run(int16_t* data, size_t frames, bool discontinuity) {
+        if (discontinuity || Sounding != sounding_) {
+            for (unsigned c = 0; c < 2; ++c) offset_[c] = float(last_[c]) - (Sounding ? data[c] : 0);
+            remaining_ = ramp_;
+            sounding_ = Sounding;
+        }
+        const size_t ramp_frames = std::min<size_t>(frames, remaining_);
+        for (size_t i = 0; i < ramp_frames; ++i, --remaining_)
+            for (unsigned c = 0; c < 2; ++c) {
+                const size_t at = 2 * i + c;
+                const int16_t raw = Sounding ? data[at] : int16_t{0};
+                const float v = raw + offset_[c] * float(remaining_) / float(ramp_);
+                data[at] = last_[c] = static_cast<int16_t>(std::clamp(v, -32768.0f, 32767.0f));
+            }
+        if (ramp_frames < frames) {
+            if constexpr (Sounding) {
+                remember_last(data + 2 * (frames - 1));
+            } else {
+                std::fill_n(data + 2 * ramp_frames, 2 * (frames - ramp_frames), int16_t{0});
+                last_[0] = last_[1] = 0;
+            }
+        }
+    }
 };
 
 // The volume, and the mute while another window has the focus (settings), on the samples
@@ -188,13 +217,20 @@ public:
     void set(float gain) { target_ = std::clamp(gain, 0.0f, 1.0f); }  // reached over 10 ms
     void jump(float gain) { now_ = target_ = std::clamp(gain, 0.0f, 1.0f); }  // at once: nothing sounding yet
     float now() const { return now_; }
+    bool unity() const { return now_ == 1.0f && target_ == 1.0f; }
     // `frames` left/right pairs.
     void process(int16_t* data, size_t frames) {
-        if (now_ == 1.0f && target_ == 1.0f) return;
-        for (size_t i = 0; i < frames; ++i) {
-            if (now_ != target_) now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
+        size_t i = 0;
+        for (; i < frames && now_ != target_; ++i) {
+            now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
             for (unsigned c = 0; c < 2; ++c) data[2 * i + c] = static_cast<int16_t>(float(data[2 * i + c]) * now_);
         }
+        if (i == frames || now_ == 1.0f) return;
+        if (now_ == 0.0f) {
+            std::fill_n(data + 2 * i, 2 * (frames - i), int16_t{0});
+            return;
+        }
+        for (size_t at = 2 * i; at < 2 * frames; ++at) data[at] = static_cast<int16_t>(float(data[at]) * now_);
     }
 private:
     float now_ = 1.0f, target_ = 1.0f, step_ = 1.0f / 480;
@@ -232,7 +268,7 @@ public:
             low_ += k_ * ((l - r) * half_power - low_);
             const float rear = delay_[at_];
             delay_[at_] = low_;
-            at_ = (at_ + 1) % delay_.size();
+            if (++at_ == delay_.size()) at_ = 0;
             int16_t* o = out + 6 * i;
             o[0] = lr[2 * i], o[1] = lr[2 * i + 1];
             o[2] = clip((l + r) * half_power);
@@ -341,7 +377,8 @@ private:
     bool started_ = false;            // SDL's audio subsystem is up (the constructor's try, or keep_playing's)
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
     std::atomic<bool> lost_{false};   // SDL failed on the stream (lose): keep_playing opens a device again
-    uint64_t feeds_seen_ = 0, checked_ns_ = 0, retry_ns_ = 0;  // keep_playing's own
+    uint64_t feeds_seen_ = 0, retry_ns_ = 0;  // keep_playing's own
+    std::atomic<uint64_t> checked_ns_{0};  // avoid locking the device between health checks
     unsigned silent_ = 0;
     bool paused_ = false;  // (set_paused; under device_lock_ where it's changed)
     unsigned rate_ = 0, channels_ = 2;
