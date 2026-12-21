@@ -271,8 +271,9 @@ void place(gx::Frame& f) {
                           std::min(fl.x1, view.x1), std::min(fl.y1, view.y1)};
         while (next_copy != copies.cend() && next_copy->packet <= pi) ++next_copy;
         if (std::any_of(next_copy, copies.cend(), [&](const ColourCopy& copy) {
-                const Box& b = copy.box;
-                return b.x0 < visible.x1 && b.x1 > visible.x0 && b.y0 < visible.y1 && b.y1 > visible.y0;
+                const Box& copy_bounds = copy.box;
+                return copy_bounds.x0 < visible.x1 && copy_bounds.x1 > visible.x0 &&
+                       copy_bounds.y0 < visible.y1 && copy_bounds.y1 > visible.y0;
             })) continue;
         fl.follows = follows && follows(f, d);
         float anchor;

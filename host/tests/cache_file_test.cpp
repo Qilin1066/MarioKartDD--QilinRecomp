@@ -1,7 +1,8 @@
 #include "qilin/host/cache_file.hpp"
 
 #include <array>
-#include <barrier>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -74,14 +75,20 @@ int main() {
         const auto parallel = root / "parallel-journal.bin";
         constexpr size_t writers = 6, batches = 4, bytes_per_batch = 4096;
         std::array<bool, writers> ok{};
-        std::barrier start(static_cast<std::ptrdiff_t>(writers));
+        std::array<size_t, batches> ready{};
+        std::mutex start_mutex;
+        std::condition_variable start;
         std::vector<std::thread> threads;
         for (size_t i = 0; i < writers; ++i) {
             threads.emplace_back([&, i] {
                 const std::string batch(bytes_per_batch, static_cast<char>('a' + i));
                 ok[i] = true;
                 for (size_t j = 0; j < batches; ++j) {
-                    start.arrive_and_wait();
+                    {
+                        std::unique_lock lock(start_mutex);
+                        if (++ready[j] == writers) start.notify_all();
+                        else start.wait(lock, [&] { return ready[j] == writers; });
+                    }
                     ok[i] = cache::append(parallel, batch) && ok[i];
                 }
             });

@@ -438,15 +438,15 @@ int main() {
 
     {
         const auto put = [&](const fs::path& path, std::string_view label, uint8_t blocks, char fill, char padding = 0) {
-            std::string image(64 + blocks * 8192, fill);
-            std::memset(image.data(), 0, 64);
-            std::memcpy(image.data(), "GM4E01", 6);
-            std::memcpy(image.data() + 8, label.data(), label.size());
-            if (label.size() < 31) image[9 + label.size()] = padding;  // byte after the terminator
-            image[0x34] = 4;
-            image[0x39] = blocks;
+            std::string gci_image(64 + blocks * 8192, fill);
+            std::memset(gci_image.data(), 0, 64);
+            std::memcpy(gci_image.data(), "GM4E01", 6);
+            std::memcpy(gci_image.data() + 8, label.data(), label.size());
+            if (label.size() < 31) gci_image[9 + label.size()] = padding;  // byte after the terminator
+            gci_image[0x34] = 4;
+            gci_image[0x39] = blocks;
             std::ofstream output(path, std::ios::binary);
-            output.write(image.data(), static_cast<std::streamsize>(image.size()));
+            output.write(gci_image.data(), static_cast<std::streamsize>(gci_image.size()));
             output.close();
             return output.good();
         };
