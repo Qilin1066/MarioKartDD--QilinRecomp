@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -88,7 +87,7 @@ int32_t path_to_entry(std::string_view path) {
 constexpr uint32_t kCommand = 0x08, kState = 0x0C, kOffset = 0x10, kLength = 0x14, kAddr = 0x18, kTransferred = 0x20,
                    kCallback = 0x28;
 constexpr uint32_t kFileStart = 0x30, kFileLength = 0x34, kFileCallback = 0x38;
-enum : uint32_t { kEnd = 0, kBusy = 1, kWaiting = 2, kCancelled = 10, kFatal = 0xFFFFFFFFu };
+enum : uint32_t { kEnd = 0, kBusy = 1, kWaiting = 2, kNoDisk = 4, kCancelled = 10, kFatal = 0xFFFFFFFFu };
 constexpr uint32_t kSyncQueue = 0x00000200u;  // threads in DVDReadPrio (a key of our own)
 
 struct Command {
@@ -107,6 +106,12 @@ bool g_finishing = false;
 uint64_t g_serial = 0;   // of the command running: a completion posted for one cancelled since finds another
 uint64_t g_done_at = 0;  // time base
 uint64_t g_head = 0;     // where the last read ended on the disc
+// A read the host couldn't do (the image's drive unplugged, a network share gone): tried again
+// on the drive's own clock, the game running on meanwhile; after a few tries the drive says
+// there's no disc (DVD_STATE_NO_DISK), and the game shows its own message until it reads again.
+unsigned g_failures = 0;
+bool g_no_disk = false;
+constexpr unsigned kTriesBeforeNoDisk = 6;  // 0.1 s, doubling to 1 s: about 3 s
 
 // How long a read takes. The drive turns at a constant rate, so data passes
 // faster towards the outer edge: 2 MiB/s at the start of the disc to 3.125
@@ -177,24 +182,44 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     if (!g_busy || serial != g_serial) return;  // cancelled since
     g_completion_posted = false;
     const Command cmd = g_executing;
-    const uint32_t b = cmd.block, offset = rt::peek32(b + kOffset), length = rt::peek32(b + kLength), addr = rt::peek32(b + kAddr);
-    if (addr < 0x80000000u || uint64_t{addr} + length > 0x81800000u) rt::fatal(&c, "DVD read of %u bytes to %08X, outside memory", length, addr);
-    // A read that fails is tried again for a few seconds: a disc image on a network or USB drive
-    // can stop answering for a moment (a drive spinning up, a network hiccup). The game waits, as
-    // the console's drive retries a bad sector; only then does it stop, saying why.
+    const uint32_t b = cmd.block, offset = rt::peek32(b + kOffset), length = rt::peek32(b + kLength), given = rt::peek32(b + kAddr);
+    // The drive's DMA takes a physical address: a buffer given cached (0x80...), uncached (0xC0...)
+    // or physical is the same memory.
+    const uint32_t physical = given & 0x1FFFFFFFu, addr = 0x80000000u | physical;
+    if (uint64_t{physical} + length > 0x01800000u) rt::fatal(&c, "DVD read of %u bytes to %08X, outside memory", length, given);
+    // A read that fails is tried again: a disc image on a network or USB drive can stop answering
+    // for a moment (a drive spinning up, a network hiccup), or go away and come back. Each try is a
+    // timer of the drive's, so the game (its sound, the error screen) carries on meanwhile.
     auto read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
-    unsigned retries = 0;
-    for (; !read && retries < 6; ++retries) {
-        rt::log("DVD read of %u bytes at %08X failed (%s): trying again", length, offset, read.error().c_str());
-        std::this_thread::sleep_for(std::chrono::milliseconds(100u << retries));  // 0.1 s, then twice as long: 6.3 s in all
-        read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
+    if (!read && g_failures > 0 && g_failures % 3 == 0) {  // a drive that came back: its file must be opened again
+        std::string why;
+        if (reopen_game_disc(&why)) {
+            rt::log("DVD: the disc image was opened again");
+            read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
+        } else {
+            rt::log("DVD: the disc image can't be opened again yet: %s", why.c_str());
+        }
     }
-    if (!read)
-        rt::fatal(&c, "DVD read of %u bytes at %08X: %s (the disc image or folder was removed, or the drive it is on stopped "
-                      "answering)", length, offset, read.error().c_str());
+    if (!read) {
+        ++g_failures;
+        if (g_failures <= kTriesBeforeNoDisk || g_failures % 30 == 0)
+            rt::log("DVD read of %u bytes at %08X failed (%s): trying again", length, offset, read.error().c_str());
+        if (g_failures == kTriesBeforeNoDisk && !g_no_disk) {
+            g_no_disk = true;
+            rt::poke32(b + kState, kNoDisk);
+            rt::log("DVD: the disc image can't be read (it was removed, or the drive it is on stopped answering): the game "
+                    "is told the disc is missing, and carries on once it can be read again");
+        }
+        const double seconds = std::min(1.0, 0.1 * double(1u << std::min(g_failures - 1, 4u)));
+        g_done_at = time_base() + static_cast<uint64_t>(seconds * double(kTimerHz));
+        note_deadline(g_done_at);
+        return;
+    }
     // Said too when a retry got the bytes: the log then shows a passing hiccup (the drive the image
     // is on), not only the failures, which read as if the game had stopped there.
-    if (retries) rt::log("DVD read of %u bytes at %08X read on retry %u: the game carries on", length, offset, retries);
+    if (g_failures) rt::log("DVD read of %u bytes at %08X read on retry %u: the game carries on", length, offset, g_failures);
+    g_failures = 0;
+    g_no_disk = false;
     g_head = uint64_t{offset} + length;
     rt::poke32(b + kTransferred, length);
     g_busy = false;
@@ -252,6 +277,9 @@ void DVDConvertPathToEntrynum(Cpu& c) {
 // The last file opened and when (steady clock, ns), for the watchdog's report of a game that
 // stands still (dvd_last_open: any thread).
 std::atomic<int32_t> g_last_opened{-1};
+// The file table's paths for that report, copied once: the watchdog's thread never looks at the
+// disc itself, which reopen_game_disc may replace on the game's thread meanwhile.
+std::atomic<const std::vector<std::string>*> g_opened_names{nullptr};
 std::atomic<int64_t> g_last_opened_ns{0};
 int64_t steady_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -263,6 +291,12 @@ bool open_entry(uint32_t n, uint32_t fi) {
     static const bool say = std::getenv("MKDD_DVD_LOG") != nullptr;  // development: which files the game opens, and when
     static const uint64_t first = time_base();
     if (say) rt::log("DVD: %.2f s: opens %s (%u bytes)", double(time_base() - first) / double(kTimerHz), entries[n].path.c_str(), entries[n].size);
+    if (!g_opened_names.load(std::memory_order_relaxed)) {
+        static std::vector<std::string> names;  // (filled once, before it is published)
+        names.reserve(entries.size());
+        for (const auto& entry : entries) names.push_back(entry.path);
+        g_opened_names.store(&names, std::memory_order_release);
+    }
     g_last_opened_ns.store(steady_ns(), std::memory_order_relaxed);
     g_last_opened.store(static_cast<int32_t>(n), std::memory_order_release);
     // A movie (the opening one after the logos, the title's demos): a stage of the start-up that
@@ -299,9 +333,11 @@ void cancel(Cpu& c, uint32_t block) {
                 finish(c, cmd, kCancelled, -3, false);
                 return;
             }
-    } else if (state == kBusy && g_busy && g_executing.block == block) {
+    } else if ((state == kBusy || state == kNoDisk) && g_busy && g_executing.block == block) {
         const Command cmd = g_executing;
         g_busy = false;
+        g_failures = 0;
+        g_no_disk = false;
         finish(c, cmd, kCancelled, -3, true);
     }
 }
@@ -356,9 +392,9 @@ void DVDGetCommandBlockStatus(Cpu& c) {
 
 void DVDGetDriveStatus(Cpu& c) {
     deliver_interrupts(c);
-    c.r[3] = (g_busy || g_finishing) ? kBusy : kEnd;
+    c.r[3] = g_no_disk ? kNoDisk : (g_busy || g_finishing) ? kBusy : kEnd;
 }
-void DVDCheckDisk(Cpu& c) { c.r[3] = 1; }  // the game's disc is in the drive
+void DVDCheckDisk(Cpu& c) { c.r[3] = g_no_disk ? 0 : 1; }  // the game's disc is in the drive, unless its image can't be read
 void DVDGetCurrentDiskID(Cpu& c) { c.r[3] = 0x80000000u; }  // where the boot ROM read it to
 
 }  // namespace
@@ -366,8 +402,10 @@ void DVDGetCurrentDiskID(Cpu& c) { c.r[3] = 0x80000000u; }  // where the boot RO
 std::string dvd_last_open() {
     const int32_t n = g_last_opened.load(std::memory_order_acquire);
     if (n < 0) return "the game has opened no file on the disc yet";
+    const std::vector<std::string>* names = g_opened_names.load(std::memory_order_acquire);
     char text[512];
-    std::snprintf(text, sizeof text, "the last file the game opened: %s, %.1f s ago", fst()[static_cast<size_t>(n)].path.c_str(),
+    std::snprintf(text, sizeof text, "the last file the game opened: %s, %.1f s ago",
+                  names && size_t(n) < names->size() ? (*names)[static_cast<size_t>(n)].c_str() : "?",
                   double(steady_ns() - g_last_opened_ns.load(std::memory_order_relaxed)) / 1e9);
     return text;
 }
@@ -379,9 +417,9 @@ void log_dvd_state() {
     }
     const uint32_t b = g_executing.block;
     const uint64_t now = time_base();
-    rt::log("DVD: the drive reads %u bytes at %08X, due %s%.3f s%s; %zu more waiting", rt::peek32(b + kLength), rt::peek32(b + kOffset),
+    rt::log("DVD: the drive reads %u bytes at %08X, due %s%.3f s%s; %zu more waiting%s", rt::peek32(b + kLength), rt::peek32(b + kOffset),
             g_done_at >= now ? "in " : "", double(g_done_at >= now ? g_done_at - now : now - g_done_at) / double(kTimerHz),
-            g_done_at >= now ? "" : " ago", g_waiting.size());
+            g_done_at >= now ? "" : " ago", g_waiting.size(), g_no_disk ? " (the disc image can't be read: the game is told there's no disc)" : "");
 }
 
 namespace {

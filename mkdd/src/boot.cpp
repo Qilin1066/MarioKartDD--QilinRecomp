@@ -4,6 +4,7 @@
 #include "qilin/rt/report.hpp"
 #include "boot.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <vector>
@@ -77,12 +78,35 @@ void write_boot_info(std::span<const uint8_t> header, std::span<const uint8_t> b
 }
 
 std::optional<qilin::disc::Disc> g_disc;
+// Discs replaced by reopen_game_disc: kept, since another thread (the watchdog's report) may
+// still hold one of their entries' names.
+std::vector<qilin::disc::Disc> g_retired_discs;
 
 }  // namespace
 
 const qilin::disc::Disc& game_disc() {
     if (!g_disc) rt::fatal(nullptr, "the disc is read before it's opened");
     return *g_disc;
+}
+
+bool reopen_game_disc(std::string* why) {
+    if (!g_disc) return false;
+    auto disc = qilin::disc::Disc::open(g_disc->path());
+    if (!disc) {
+        if (why) *why = disc.error();
+        return false;
+    }
+    // The same game, revision and file table: a disc whose files moved would have the game read
+    // the wrong bytes at the offsets it already holds.
+    const qilin::disc::Header &was = g_disc->header(), &now = disc->header();
+    if (now.game_id != was.game_id || now.revision != was.revision || disc->fst().size() != g_disc->fst().size() ||
+        !std::equal(disc->fst().begin(), disc->fst().end(), g_disc->fst().begin())) {
+        if (why) *why = "it is now another disc, or another revision of it";
+        return false;
+    }
+    if (g_retired_discs.size() < 8) g_retired_discs.push_back(std::move(*g_disc));
+    g_disc.emplace(std::move(*disc));
+    return true;
 }
 
 void load_game(const std::filesystem::path& path) {

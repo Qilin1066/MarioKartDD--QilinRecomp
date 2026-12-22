@@ -19,6 +19,9 @@ namespace mkdd {
 void load_game(const std::filesystem::path& disc);
 // The disc load_game opened: everything the drive reads comes from it (dvd.cpp).
 const qilin::disc::Disc& game_disc();
+// Open the same image or folder again (after its drive went away and came back): only if it is
+// still the same game with the same file table. The guest's running thread. False, and why, if not.
+bool reopen_game_disc(std::string* why);
 
 // __start, natively: registers, data, DBInit, OSInit, constructors, main, exit.
 [[noreturn]] void start_game();

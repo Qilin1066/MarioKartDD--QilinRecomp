@@ -22,9 +22,22 @@ using namespace harness;
 
 namespace {
 std::optional<qilin::disc::Disc> disc;
+// The disc as reopen_game_disc finds it again: none while "unplugged".
+std::optional<qilin::disc::Disc> disc_back;
+unsigned reopens = 0;
 }
 namespace mkdd {
 const qilin::disc::Disc& game_disc() { return *disc; }
+bool reopen_game_disc(std::string* why) {
+    ++reopens;
+    if (!disc_back) {
+        if (why) *why = "not there";
+        return false;
+    }
+    disc = std::move(disc_back);
+    disc_back.reset();
+    return true;
+}
 void wake_idle() {}
 // The CPU's interrupt flag, and how many callbacks came while it was off.
 bool g_enabled = true;
@@ -246,7 +259,45 @@ int main() {
           "a nested cancellation does not start the next transfer before the outer callback returns");
     check(dvd("DVDCheckDisk") == 1 && dvd("DVDGetCurrentDiskID") == 0x80000000u, "the disc is in; its ID is where the boot ROM read it");
 
+    // ---- the image goes away mid-read: tried again without stopping the game; after a few tries the
+    // drive says there's no disc; when the image can be opened again, the read finishes.
+    {
+        // The same disc as an extracted folder, whose big.bin then goes away (a drive unplugged).
+        const auto folder = std::filesystem::path(path).replace_extension(".folder");
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+        const bool extracted = qilin::disc::extract(*disc, folder).has_value();
+        auto opened_folder = extracted ? qilin::disc::Disc::open(folder) : qilin::disc::Result<qilin::disc::Disc>(std::unexpected(std::string("not extracted")));
+        check(opened_folder.has_value(), "the disc opens as an extracted folder");
+        const auto big = folder / "files" / "Course" / "big.bin", away = folder / "big.bin.away";
+        if (opened_folder) {
+            disc.emplace(std::move(*opened_folder));
+            std::filesystem::rename(big, away, ec);
+            check(!ec, "its big.bin is moved away");
+            callbacks.clear();
+            dvd("DVDReadAsyncPrio", file2, buffer, 0x1000, 0x20000, cb + 16, 2);
+            advance(cpu, ms(400));
+            check(callbacks.empty() && rt::peek32(file2 + 0x0C) == 1 && dvd("DVDGetDriveStatus") == 1,
+                  "a failed read is tried again: still busy, no callback, the game not stopped");
+            advance(cpu, ms(4000));
+            check(rt::peek32(file2 + 0x0C) == 4 && dvd("DVDGetDriveStatus") == 4 && dvd("DVDGetCommandBlockStatus", file2) == 4 &&
+                      dvd("DVDCheckDisk") == 0,
+                  "after a few seconds the drive says there's no disc");
+            check(reopens > 0, "the image is opened again while it can't be read");
+            std::filesystem::rename(away, big, ec);
+            if (auto again = qilin::disc::Disc::open(folder)) disc_back.emplace(std::move(*again));
+            advance(cpu, ms(5000));
+            check(callbacks.size() == 1 && callbacks[0].fn == cb + 16 && callbacks[0].a0 == 0x1000 && holds(buffer, kBig + 0x20000, 0x1000) &&
+                      rt::peek32(file2 + 0x0C) == 0 && dvd("DVDGetDriveStatus") == 0 && dvd("DVDCheckDisk") == 1,
+                  "once the image is back the read finishes and the drive is ready");
+        }
+        disc.reset();
+        disc_back.reset();
+        std::filesystem::remove_all(folder, ec);
+    }
+
     disc.reset();
+    disc_back.reset();
     std::error_code ec;
     std::filesystem::remove(path, ec);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
