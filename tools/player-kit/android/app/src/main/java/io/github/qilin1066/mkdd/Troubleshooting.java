@@ -7,6 +7,7 @@ import java.io.PrintWriter;
 import java.io.RandomAccessFile;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -19,6 +20,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 // The app's troubleshooting log: what "Save troubleshooting log" writes, and the app's own
@@ -78,7 +80,7 @@ final class Troubleshooting {
     static List<Section> unfinishedBuildLogs(List<Path> directories) {
         List<Section> found = new ArrayList<>();
         for (Path directory : directories) {
-            try (var entries = Files.newDirectoryStream(directory, "tool-output-*.log")) {
+            try (DirectoryStream<Path> entries = Files.newDirectoryStream(directory, "tool-output-*.log")) {
                 for (Path entry : entries) {
                     if (!Files.isRegularFile(entry)) continue;
                     found.add(new Section("Unfinished build tool (" + directory.getFileName() + ")", entry));
@@ -204,7 +206,7 @@ final class Troubleshooting {
     // identify --json), or else its last non-empty line. At most 400 characters; "" if nothing.
     static String failureDetail(byte[] output) {
         String text = new String(output, StandardCharsets.UTF_8);
-        var fields = MESSAGE_VALUE.matcher(text);
+        Matcher fields = MESSAGE_VALUE.matcher(text);
         int start = -1;
         while (fields.find()) start = fields.end();
         if (start >= 0) {

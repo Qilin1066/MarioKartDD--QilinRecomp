@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-22
+
+- Fix Android APK compilation with the Java 8 language level used by the app.
+
 ## [0.8.7] - 2026-12-22
 
 - Add the Arcade GP launcher and integrate Double Dash runtime improvements.

@@ -16,9 +16,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/tests/android/TouchLayoutTest.java')],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.TouchLayoutTest'],check=True)
     # The troubleshooting log's plain-Java part (AppLog.java is its Android side).
-    subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
+    # These production classes must also compile with the APK's Java 8 source target.
+    subprocess.run([a.javac,'--release','8','-encoding','UTF-8','-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/Troubleshooting.java'),
-                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/NativeBuildTools.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/NativeBuildTools.java')],check=True)
+    subprocess.run([a.javac,'-encoding','UTF-8','-cp',tmp,'-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/LauncherPresentation.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/GameBackInput.java'),
                     str(root/'tools/tests/android/LauncherPresentationTest.java'),

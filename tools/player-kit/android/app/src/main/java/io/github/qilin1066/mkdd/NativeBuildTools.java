@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntConsumer;
@@ -22,10 +23,10 @@ final class NativeBuildTools {
 
     static void runCompiles(int workers, List<Callable<Void>> tasks, IntConsumer completed) throws IOException, InterruptedException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException("The build was interrupted.");
-        var pool = Executors.newFixedThreadPool(workers);
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
         boolean interrupted = false;
         try {
-            var completion = new ExecutorCompletionService<Void>(pool);
+            ExecutorCompletionService<Void> completion = new ExecutorCompletionService<>(pool);
             for (Callable<Void> task : tasks) completion.submit(task);
             for (int i = 0; i < tasks.size(); ++i) {
                 try {
