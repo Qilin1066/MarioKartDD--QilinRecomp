@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- A disc image that stops answering (a USB drive unplugged, a network share gone) no longer ends the game: reads are tried again while the game runs on, the image is opened again, and after a few seconds the game is told the disc is missing and shows its own message; it carries on as soon as the image can be read again.
+- A PAL console set to 50 Hz locks to a 50, 100 or 200 Hz display and is no longer steered towards a 60 Hz one, which made its speed wander.
+- Turning vsync on or off in full screen picks the right full-screen mode at once; the reset button can be bound to and held on any controller.
+- On GPUs without logic operations, four logic ops are now drawn exactly; indirect bump alpha no longer overflows; RGB565 and RGB5A3 copies match the texture the game reads back.
+- Memory card deletes and formats survive a virus scanner holding the save and a power cut straight after; the game starts with slot A empty when the card folder can't be made, instead of not at all.
+- The launcher no longer reads the whole disc image twice to extract it, judges free space correctly for RVZ, WIA and GCZ images, and rebuilds a cached extraction that lost files. Android refuses an image copy that ended early and frees a cut-short import before checking space.
 - The build now carries a pipeline seed of 858 pipelines (22 ubershader blend states and 836 specialised shapes) recorded across races, cups, time trials, split screen and battle, so a first run no longer pauses on the drawing thread while those shaders are built. The seed tool reads older 12-byte journals and adds the ubershader record each specialised key needs.
 
 ## [0.8.8] - 2026-12-22
