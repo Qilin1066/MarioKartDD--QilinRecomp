@@ -522,6 +522,9 @@ void OSCancelThread(Cpu& c) {
     // One that has ended: nothing, as the OS's switch on the state does. (A detached one left the
     // active list as it ended; unlinking it again would cut the list where its neighbours changed.)
     if (t->state == kMoribund) return;
+    // The main thread runs on the program's own host thread, with nothing past it to end into: said
+    // plainly, rather than an exception nothing catches (as OSExitThread on it is).
+    if (t->guest == default_thread()) rt::fatal(&c, "the main thread was cancelled (OSCancelThread)");
     if (t == g_current) throw ThreadExit{rt::peek32(t->guest + kVal)};
     if (t->state == kReady) unready(t);
     leave_queue(t);

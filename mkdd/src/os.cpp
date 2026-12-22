@@ -235,6 +235,7 @@ std::string g_console;
 void InitializeUART(Cpu& c) { c.r[3] = 0; }  // (baud) -> 0: ready
 void WriteUARTN(Cpu& c) {                    // (buffer, count) -> 0
     g_console.append(reinterpret_cast<const char*>(rt::guest_ptr(c.r[3])), c.r[4]);
+    if (g_console.size() > 4096 && g_console.find('\n') == std::string::npos) g_console += '\n';  // (output with no line ends: a line every 4 KiB)
     for (size_t nl; (nl = g_console.find('\n')) != std::string::npos; g_console.erase(0, nl + 1)) {
         std::string line = g_console.substr(0, nl);
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -500,7 +501,13 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
     // thousand of them could pass in a fraction of a second on one machine and not on another.
     const uint64_t give_up = time_base() + 10 * kTimerHz;
     while (!call_reset_functions(c, false)) {
-        if (time_base() >= give_up) rt::fatal(&c, "OSResetSystem: a reset function never says it's ready (10 s)");
+        if (time_base() >= give_up) {
+            // The player's reset goes ahead all the same, as a console's switch would have it.
+            for (const uint32_t info : g_reset_functions)
+                rt::log("OSResetSystem: the reset function at %08X (priority %d) may not be ready after 10 s: resetting all the same",
+                        rt::peek32(info), static_cast<int32_t>(rt::peek32(info + 4)));
+            break;
+        }
         poll_loop(c);  // what it waits for arrives as an interrupt
     }
     // A memory card write still under way (committed when its time is up, card.cpp) is let
@@ -631,7 +638,14 @@ void post_interrupt(std::function<void(Cpu&)> work) { g_pending.push_back(std::m
 bool call_interrupt_handler(Cpu& c, uint32_t n) {
     if (g_mask & (0x80000000u >> n)) return false;
     const uint32_t h = rt::peek32(kInterruptTable + 4 * n);
-    if (!h) rt::fatal(&c, "interrupt %u has no handler", n);
+    if (!h) {
+        // The SDK's dispatcher returns to what was interrupted when nothing handles it: dropped,
+        // said once a source.
+        static uint32_t said = 0;
+        if (!(said & (1u << n))) rt::log("interrupt %u has no handler: dropped, as the console's OS does", n);
+        said |= 1u << n;
+        return true;
+    }
     guest_callback(c, h, n, rt::peek32(kCurrentContext));
     return true;
 }
@@ -1067,6 +1081,7 @@ void clock_wait(uint64_t until) {
 }
 
 void clock_main() {
+    rt::prepare_crash_stack();  // (a crash here: a report, as on the game's threads)
     set_this_thread_priority(Priority::high);  // late, it makes a deadline late
     rt::set_thread_role("the poll clock");
     constexpr uint64_t kRetry = kTimerHz / 1000, kStale = kTimerHz / 250;  // 1 ms, 4 ms
@@ -1110,9 +1125,11 @@ void start_poll_clock() {
     // MKDD_POLL=0: no safe points in loops, as before them; MKDD_POLL=ms: the
     // flag every millisecond, deadline or not (development: to measure against).
     const char* mode = std::getenv("MKDD_POLL");
-    if (mode && *mode == '0') return;
+    if (mode && std::strcmp(mode, "0") == 0) return;
+    if (mode && *mode && std::strcmp(mode, "ms") != 0) rt::log("MKDD_POLL=%s: expected 0 or ms; the poll clock as normal", mode);
     if (mode && std::strcmp(mode, "ms") == 0) {
         std::thread([] {
+            rt::prepare_crash_stack();
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 rt::g_poll_due.store(true, std::memory_order_relaxed);

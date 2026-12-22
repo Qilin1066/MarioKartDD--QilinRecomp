@@ -57,6 +57,45 @@ void rename_file(const std::filesystem::path& from, const std::filesystem::path&
 #endif
 }
 
+bool remove_file(const std::filesystem::path& path, std::error_code& ec) {
+    ec.clear();
+    if (!valid_file_path(path)) {
+        ec = std::make_error_code(std::errc::invalid_argument);
+        return false;
+    }
+#if defined(_WIN32)
+    const auto target = storage_path(path);
+    for (int tries = 0;; ++tries) {
+        if (DeleteFileW(target.c_str())) return true;
+        const DWORD error = GetLastError();
+        if (tries == 100 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION)) {
+            ec = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+                     ? std::make_error_code(std::errc::no_such_file_or_directory)
+                     : std::error_code(static_cast<int>(error), std::system_category());
+            return false;
+        }
+        const DWORD attributes = GetFileAttributesW(target.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))) {
+            ec.assign(static_cast<int>(error), std::system_category());
+            return false;
+        }
+        Sleep(10);
+    }
+#else
+    if (::unlink(path.c_str()) != 0) {
+        ec.assign(errno, std::generic_category());
+        return false;
+    }
+    const std::filesystem::path folder = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+    const int fd = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)sync_descriptor(fd);
+        close(fd);
+    }
+    return true;
+#endif
+}
+
 std::filesystem::path open_frame_dump(const std::filesystem::path& path, std::error_code& ec) {
     namespace fs = std::filesystem;
     if (!valid_file_path(path)) {

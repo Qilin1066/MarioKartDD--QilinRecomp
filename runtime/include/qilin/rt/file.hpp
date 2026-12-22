@@ -76,6 +76,11 @@ inline int64_t tell_file(FILE* file) {
 // through on Windows, the folder synced elsewhere): a file synced and swapped in this way is the
 // new one after a power cut that follows, not the one it replaced. ec as std::filesystem::rename's.
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec);
+// `path` removed, the removal on the disk before it returns, as rename_file's (a deleted save that
+// came back after a power cut), and tried again for a moment while another program holds the file
+// (Windows: a virus scanner reading the save just written). False, with ec, if it couldn't be; a
+// file already gone is an error too (no_such_file_or_directory).
+bool remove_file(const std::filesystem::path& path, std::error_code& ec);
 // Read a complete file, changing bytes only on success.
 bool read_file(const std::filesystem::path& path, std::string& bytes);
 // Reserve a frame dump directory and initialize its CSV index. Occupied roots get numbered run folders.

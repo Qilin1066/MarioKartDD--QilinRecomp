@@ -382,7 +382,7 @@ void configure_card_pull(const char* option) {
     const auto seconds = colon == text.npos ? std::optional{0.0} : rt::parse_finite_real(text.substr(colon + 1));
     // ticks_from_us multiplies the microseconds by the clock rate.
     constexpr auto max_us = UINT64_MAX / kTimerHz;
-    if (!at || !seconds || *seconds < 0.0 || *seconds > double(max_us) / 1e6) {
+    if (!at || *at == 0 || !seconds || *seconds < 0.0 || *seconds > double(max_us) / 1e6) {  // (0 would be off: say so)
         rt::log("MKDD_CARD_PULL_AT: expected a write count and an optional nonnegative delay in seconds");
         return;
     }
@@ -510,7 +510,7 @@ Outcome do_format(uint32_t slot) {
             if (!f) continue;
             std::error_code ec;
             f->kept = false;  // what it holds now is what is lost
-            if (!keep(*f) || !fs::remove(f->host, ec) || ec) {
+            if (!keep(*f) || !rt::remove_file(f->host, ec)) {
                 rt::log("saves: %s couldn't be removed to format the card: it stays", qilin::utf8_path(f->host).c_str());
                 result = kIoError;
                 continue;
@@ -575,7 +575,12 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
     const std::string base = host_name(f);
     std::error_code ec;
     f.host = folder / (base + kSuffix);
-    for (unsigned n = 2; fs::exists(f.host, ec); ++n) f.host = folder / (base + "~" + std::to_string(n) + kSuffix);
+    for (unsigned n = 2; fs::exists(rt::storage_path(f.host), ec) || ec; ++n) {
+        // (A name that can't be looked at may be a save the scan left out: never written over.)
+        if (ec && ec != std::errc::no_such_file_or_directory) return refuse(kIoError);
+        if (ec) break;
+        f.host = folder / (base + "~" + std::to_string(n) + kSuffix);
+    }
     f.kept = true;  // nothing before it to keep
     const auto no = static_cast<uint32_t>(free - k->dir.begin());
     return after(write_ticks(2), [slot, no, size, info, f = std::move(f)] {  // the block map, then the directory
@@ -658,7 +663,7 @@ Outcome do_delete(Card& k, uint32_t no) {
         if (!f) return kNoCard;
         f->kept = false;
         std::error_code ec;
-        if (!keep(*f) || !fs::remove(f->host, ec) || ec) {
+        if (!keep(*f) || !rt::remove_file(f->host, ec)) {
             // (No error code: the save history couldn't keep it first, logged above, or it was already gone.)
             rt::log("saves: %s couldn't be deleted%s%s", qilin::utf8_path(f->host).c_str(), ec ? ": " : "", ec ? ec.message().c_str() : "");
             return kIoError;
@@ -871,8 +876,12 @@ void CARDInit(Cpu&) {
     // A reset waits for a card call under way (os.hpp).
     set_reset_waits_for([] { return std::any_of(g_cards.begin(), g_cards.end(), [](const Card& k) { return k.busy; }); });
     std::error_code ec;
-    fs::create_directories(card_folder(0), ec);
-    if (ec) rt::fatal(nullptr, "can't create the memory card's folder %s: %s", qilin::utf8_path(card_folder(0)).c_str(), ec.message().c_str());
+    fs::create_directories(rt::storage_path(card_folder(0)), ec);
+    // A user folder that is read-only or full: the game runs with slot A empty (its own "no memory
+    // card" screens), rather than not at all.
+    if (ec)
+        rt::log("saves: can't create the memory card's folder %s (%s): the game runs with no card in slot A",
+                qilin::utf8_path(card_folder(0)).c_str(), ec.message().c_str());
     rt::log("saves: memory card A is %s%s", qilin::utf8_path(card_folder(0)).c_str(),
             card_present(1) ? ", and there is a card B beside it" : "");
 }

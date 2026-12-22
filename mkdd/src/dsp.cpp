@@ -212,6 +212,7 @@ void run_core() {
 }
 
 void dsp_thread() {
+    rt::prepare_crash_stack();  // (a crash here: a report, as on the game's threads)
     set_this_thread_priority(Priority::high);
     rt::set_thread_role("the DSP worker (the sound microcode)");
     for (;;) {
