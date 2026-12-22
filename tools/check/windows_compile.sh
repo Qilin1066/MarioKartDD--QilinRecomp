@@ -77,6 +77,11 @@ else
 fi
 
 for name in threads_test.exe settings_test.exe; do
-    mv -fT -- "$stage/$name" "$out/$name"
+    if [ "$(uname -s)" = Darwin ]; then
+        # BSD mv has no -T. Replace the exact path without treating it as a directory.
+        python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$stage/$name" "$out/$name"
+    else
+        mv -fT -- "$stage/$name" "$out/$name"
+    fi
 done
 echo "Windows build of the runtime, thread model and settings: ok ($out)"
