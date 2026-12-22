@@ -16,7 +16,7 @@ class SourceLauncherTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         (self.root / "mkdd.sh").write_bytes((ROOT / "mkdd.sh").read_bytes().replace(b"\r\n", b"\n"))
         self.bin = self.root / "bin"
         self.bin.mkdir()

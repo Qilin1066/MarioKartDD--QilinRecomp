@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     if (argc > 1 && std::string(argv[1]) == "--frame-dump") {
         const auto original = fs::current_path();
-        const auto root = fs::temp_directory_path() / ("qilin-frame-dir-" + std::to_string(std::random_device{}()));
+        const auto root = fs::canonical(fs::temp_directory_path()) / ("qilin-frame-dir-" + std::to_string(std::random_device{}()));
         const auto initial = root / "initial";
         const auto later = root / "later";
         fs::create_directories(initial);
@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string(argv[1]) == "--relative") {
         const auto original = fs::current_path();
-        const auto root = fs::temp_directory_path() / ("qilin-relative-save-" + std::to_string(std::random_device{}()));
+        const auto root = fs::canonical(fs::temp_directory_path()) / ("qilin-relative-save-" + std::to_string(std::random_device{}()));
         const auto initial = root / "initial";
         const auto later = root / "later";
         fs::create_directories(initial);

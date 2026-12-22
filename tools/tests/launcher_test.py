@@ -57,7 +57,7 @@ printf "played:%s\\n" "$1"
 class LauncherTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="mkdd launcher ")
-        self.root = root = Path(self.tmp.name)
+        self.root = root = Path(self.tmp.name).resolve()
         shutil.copyfile(Path(__file__).resolve().parents[2] / "mkdd.sh", root / "mkdd.sh")
         tools = root / "tools"
         tools.mkdir()
