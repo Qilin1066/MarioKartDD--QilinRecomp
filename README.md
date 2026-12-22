@@ -103,8 +103,8 @@ The game plays from the disc through the opening movie, the title and every menu
 **Limitations:**
 
 - LAN play (no Broadband Adapter is reported, so the game never starts its network code) and the steering wheel.
-- The console's reset button (nothing sets it yet); the disc drive's errors and its cover.
-- The pipeline cache starts empty, so a first run may pause while it builds its shaders.
+- The disc drive's errors and its cover.
+- A pipeline the recorded runs never met (a course or effect outside them) is still built the first time it's drawn.
 
 **Platforms.** CI (`.github/workflows/ci.yml`) builds everything except the game's own code (which needs the disc) and runs the tests on Linux x64 (GCC 14 and Clang 19), Linux ARM64 (GCC 14), macOS ARM64 and x64, and Windows x64, with warnings as errors, and every test again on Linux under AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer (the threading tests under ThreadSanitizer too); the downloads are built and checked by `.github/workflows/player-kit.yml`, `player-kit-linux.yml` and `player-kit-macos.yml` (the Windows one cross-built with llvm-mingw, the Linux ones with zig on x86-64 and ARM64, the Mac's universal).
 

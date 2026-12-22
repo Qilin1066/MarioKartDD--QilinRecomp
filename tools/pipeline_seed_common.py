@@ -26,13 +26,16 @@ def fnv64(data):
     return value
 
 
-def gx_records(data, path, shape, recover=False):
+def gx_records(data, path, shape, recover=False, derive=False):
     if len(data) < GX_HEADER.size:
         raise ValueError(f"{path}: pipeline journal header is incomplete")
     magic, key_bytes, words = GX_HEADER.unpack_from(data)
     if magic != b"POPKEYS1":
         raise ValueError(f"{path}: invalid pipeline journal signature")
-    if (key_bytes, words) != shape:
+    # Journals written before the clipping flag joined the key (12 bytes) are taken with the flag
+    # clear, as those builds drew: a run's old pipelines.keys still seeds this build.
+    legacy = key_bytes == len(GX_KEY_FIELDS) - 1 and shape[0] == len(GX_KEY_FIELDS) and words == shape[1]
+    if (key_bytes, words) != shape and not legacy:
         raise ValueError(f"{path}: pipeline key layout is {key_bytes}/{words}, expected {shape[0]}/{shape[1]}")
     offset = GX_HEADER.size
     result = []
@@ -42,8 +45,8 @@ def gx_records(data, path, shape, recover=False):
         issue = None
         if kind > 1 or size > len(data) - offset:
             issue = f"{path}: incomplete or invalid pipeline record at byte {offset}"
-        elif key_bytes == len(GX_KEY_FIELDS):
-            for byte, (field, maximum) in enumerate(GX_KEY_FIELDS, offset + 1):
+        elif key_bytes in (len(GX_KEY_FIELDS), len(GX_KEY_FIELDS) - 1):
+            for byte, (field, maximum) in zip(range(offset + 1, offset + 1 + key_bytes), GX_KEY_FIELDS):
                 if data[byte] > maximum:
                     issue = f"{path}: invalid {field} in pipeline record at byte {offset}"
                     break
@@ -52,7 +55,14 @@ def gx_records(data, path, shape, recover=False):
                 raise ValueError(issue)
             print(f"{issue}; using the complete prefix", file=sys.stderr)
             break
-        result.append(data[offset:offset + size])
+        record = data[offset:offset + size]
+        if legacy:
+            record = record[:1 + key_bytes] + b"\x00" + record[1 + key_bytes:]
+        # A specialised pipeline's draws used the ubershader's pipeline for the same key until it was
+        # ready, and that one is compiled on the drawing thread when it isn't known: seed it too.
+        if kind == 1 and derive:
+            result.append(b"\x00" + record[1:1 + shape[0]])
+        result.append(record)
         offset += size
     return result
 
@@ -104,10 +114,10 @@ def main(*, gx_shape=None, version_header=None):
     try:
         version = version_from(version_header) if version_header is not None else None
         if gx_shape is not None:
-            def read_records(data, path):
-                return gx_records(data, path, gx_shape, recover)
+            def read_records(data, path, derive=False):
+                return gx_records(data, path, gx_shape, recover, derive)
         else:
-            def read_records(data, path):
+            def read_records(data, path, derive=False):
                 return rr7_records(data, path, version)
         if args.check:
             records = read_records(read_seed(args.seed), args.seed)
@@ -120,7 +130,7 @@ def main(*, gx_shape=None, version_header=None):
         for path in args.journals:
             if path.resolve() == output or (output.exists() and path.exists() and output.samefile(path)):
                 raise ValueError(f"{path}: the seed output must be separate from the source journal")
-            for record in read_records(path.read_bytes(), path):
+            for record in read_records(path.read_bytes(), path, True):
                 unique.setdefault(record, None)
         if not unique and not args.empty:
             raise ValueError("the journals contain no complete pipelines; use --empty to replace the seed")

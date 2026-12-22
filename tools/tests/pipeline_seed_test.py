@@ -85,6 +85,25 @@ class PipelineSeedTest(unittest.TestCase):
                 if repeat > 1:
                     self.assertIn("duplicate pipeline records", error)
 
+    def test_legacy_journal_gains_the_clip_flag_and_its_ubershader_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            journal, target = folder / "legacy.keys", folder / "seed.inc"
+            key = bytes([0, 1, 4, 5, 6, 7, 0, 0, 15, 0, 0, 1])  # twelve bytes: no clipping flag
+            words = bytes(range(70 * 4 % 256)) + b"\0" * (70 * 4 - 70 * 4 % 256)
+            journal.write_bytes(struct.pack("<8sII", b"POPKEYS1", 12, 70) + b"\x01" + key + words)
+            code, output, error = run(target, journal)
+            self.assertEqual(code, 0, error)
+            self.assertIn("2 pipelines", output)
+            code, output, error = run("--check", target)
+            self.assertEqual(code, 0, error)
+            text = target.read_text(encoding="utf-8")
+            self.assertIn("1 of the ubershader's, 1 specialised", text)
+            journal.write_bytes(struct.pack("<8sII", b"POPKEYS1", 11, 70) + b"\x00" * 12)
+            code, _, error = run(target, journal)
+            self.assertNotEqual(code, 0)
+            self.assertIn("layout is 11/70", error)
+
     def test_output_cannot_replace_the_source_journal_or_an_alias(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)

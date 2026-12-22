@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- The build now carries a pipeline seed of 858 pipelines (22 ubershader blend states and 836 specialised shapes) recorded across races, cups, time trials, split screen and battle, so a first run no longer pauses on the drawing thread while those shaders are built. The seed tool reads older 12-byte journals and adds the ubershader record each specialised key needs.
+
 ## [0.8.8] - 2026-12-22
 
 - Fix Android APK compilation with the Java 8 language level used by the app.
