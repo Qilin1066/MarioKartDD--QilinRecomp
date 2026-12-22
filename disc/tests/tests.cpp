@@ -669,19 +669,21 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
     // An extraction failing because another writer created files/ owns only sys/.
     {
         bool exercised = false;
-        for (unsigned attempt = 0; attempt < 8 && !exercised; ++attempt) {
+        for (unsigned attempt = 0; attempt < 32 && !exercised; ++attempt) {
             const auto output = dir / ("concurrent files " + std::to_string(attempt));
             fs::create_directory(output);
-            std::atomic<bool> done{false};
+            std::atomic<bool> ready{false}, done{false};
             std::error_code insertion_error;
             bool inserted = false;
             std::thread other([&] {
+                ready.store(true, std::memory_order_release);
                 while (!done.load(std::memory_order_acquire)) {
                     if (!fs::is_directory(output / "sys", insertion_error)) continue;
                     inserted = fs::create_directory(output / "files", insertion_error);
                     break;
                 }
             });
+            while (!ready.load(std::memory_order_acquire)) std::this_thread::yield();
             const auto result = extract(reference, output);
             done.store(true, std::memory_order_release);
             other.join();
