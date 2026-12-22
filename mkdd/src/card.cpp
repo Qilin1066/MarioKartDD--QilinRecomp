@@ -517,6 +517,33 @@ Outcome do_format(uint32_t slot) {
             }
             f.reset();
         }
+        // The .gci files the scan left out (a second copy of a save, one that didn't fit, one that
+        // didn't read) are on the card's folder too: a formatted card that brought them back at the
+        // next mount wasn't formatted. Each goes into the save history first, as the rest did.
+        std::error_code ec;
+        if (result == kReady)
+            for (const auto& item : fs::directory_iterator(rt::storage_path(card_folder(slot)), ec)) {
+                std::error_code item_ec;
+                std::string ext = qilin::utf8_path(item.path().extension());
+                for (char& ch : ext) ch = char(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+                if (ext != kSuffix || !item.is_regular_file(item_ec)) continue;
+                // Only a card file (as the scan reads one): anything else in the folder is left alone.
+                Entry f;
+                FILE* in = rt::open_file(item.path(), "rb");
+                const bool read = in && std::fread(f.e.data(), 1, kEntrySize, in) == kEntrySize;
+                if (in) std::fclose(in);
+                const uintmax_t size = fs::file_size(item.path(), item_ec);
+                const uint32_t blocks = read ? blocks_of(f) : 0;
+                if (!read || item_ec || f.e[kGame] == 0xFF || f.e[kGame] == 0 || blocks == 0 ||
+                    size != kEntrySize + uintmax_t{blocks} * kCardSectorSize)
+                    continue;
+                std::string error;
+                if (!backup_save(user(), item.path(), error) || !rt::remove_file(item.path(), item_ec)) {
+                    rt::log("saves: %s couldn't be removed to format the card: it stays%s%s", qilin::utf8_path(item.path()).c_str(),
+                            error.empty() ? "" : ": ", error.c_str());
+                    result = kIoError;
+                }
+            }
         return result;
     });
 }

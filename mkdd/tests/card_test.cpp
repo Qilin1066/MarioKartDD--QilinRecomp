@@ -376,11 +376,14 @@ int main() {
     advance(cpu, 1);
     check(callbacks.size() == 1 && callbacks[0] == Callback{detach_cb, 1, 0xFFFFFFFDu, t}, "and its detach callback says so");
     const size_t kept = mkdd::save_backups(folder).size();
+    // A second copy of a save, which the scan leaves out: formatting removes it too (into the history).
+    fs::copy_file(folder / "card-a" / "GM4E01-Other.gci", folder / "card-a" / "GM4E01-Other copy.gci");
     t = now;
     check(call("CARDFormat", 0) == 0 && now - t == ms(750) && free_bytes() == 251 * 8192 && free_files() == 127 &&
           !fs::exists(folder / "card-a" / "public.gci"), "formatting empties the card");
-    check(mkdd::save_backups(folder).size() == kept + 3 && fs::exists(folder / "card-a" / "broken.gci"),
+    check(mkdd::save_backups(folder).size() == kept + 4 && fs::exists(folder / "card-a" / "broken.gci"),
           "each file it held is in the history; what wasn't a card file is left alone");
+    check(!fs::exists(folder / "card-a" / "GM4E01-Other copy.gci"), "a copy the scan left out is formatted away too, not back at the next mount");
 
     // ---- two copies of one save (a download beside the game's own): the game's is the one on the card
     {
