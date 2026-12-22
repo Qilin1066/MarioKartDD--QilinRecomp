@@ -423,7 +423,10 @@ double g_base_period = double(kRetraceTicks);
 double g_speed = 1.0;
 std::atomic<bool> g_pal50{false};  // a PAL console showing PAL (50 Hz) follows its own rate
 void apply_period() {  // with g_period_lock held
-    const double base = g_pal50.load(std::memory_order_relaxed) ? double(kTimerHz) / 50.0 : g_base_period;
+    // A PAL console showing PAL keeps its own 50 Hz, unless the display was matched to it (a 50 or
+    // 100 Hz display's own refresh: within 1%).
+    const double pal = double(kTimerHz) / 50.0;
+    const double base = !g_pal50.load(std::memory_order_relaxed) ? g_base_period : std::abs(g_base_period - pal) < pal * 0.01 ? g_base_period : pal;
     const auto rounded = static_cast<uint64_t>(base / g_speed + 0.5);
     g_period.store(rounded ? rounded : kRetraceTicks, std::memory_order_relaxed);
 }

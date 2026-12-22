@@ -184,7 +184,8 @@ void match_retrace_to_display(qilin::host::Display& display) {
         n = refresh.num, d = refresh.den;
     }
     const double display_hz = n && d ? double(n) / double(d) : 0;
-    const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, display.picture().vsync, display.picture().variable_refresh);
+    const double field_hz = mkdd::vi_field_hz();  // (50 on a PAL console showing PAL)
+    const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, display.picture().vsync, display.picture().variable_refresh, field_hz);
     g_display_locked = r.locked;
     mkdd::g_display_hz.store(display_hz, std::memory_order_relaxed);
     const uint64_t key = uint64_t(r.num) << 32 | r.den;
@@ -194,7 +195,7 @@ void match_retrace_to_display(qilin::host::Display& display) {
     if (r.locked)
         rt::log("retraces at %.3f Hz, matching the display's %.3f Hz refresh (a frame every %u)", r.hz(), display_hz, r.every);
     else
-        rt::log("retraces at %.3f Hz, the console's own%s", r.hz(),
+        rt::log("retraces at %.3f Hz, the console's own%s", field_hz,
                 !display.picture().vsync              ? " (no vsync)"
                 : display.picture().variable_refresh ? " (variable refresh)"
                 : display_hz > 0                     ? " (the display's refresh isn't near a multiple of it: frames are uneven)"
@@ -929,7 +930,12 @@ static int run(int argc, char** argv) {
             any = any || mkdd::android_touch::manual_held();
 #endif
             // The reset button, held while its input is; the game's own reset (ResetAgent) does the rest.
-            bool reset = mkdd::reset_held(bound_reset, states, mkdd::kPlayers, keys);
+            // Reset is bound by pressing on any controller (the menu reads them all), so it is held from
+            // any too: one on no player's port included.
+            qilin::host::PadState every[mkdd::kPlayers + 1];
+            std::copy(std::begin(states), std::end(states), every);
+            if (display) every[mkdd::kPlayers] = {true, display->buttons() & ~uint32_t(qilin::host::kPadClick), 0, 0, 0, 0, 0, 0};
+            bool reset = mkdd::reset_held(bound_reset, every, mkdd::kPlayers + 1, keys);
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) reset = reset || mkdd::script_reset(scripts[p], now);
             any = any || reset;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).

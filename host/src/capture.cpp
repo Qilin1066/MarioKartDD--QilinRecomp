@@ -379,8 +379,9 @@ bool TarWriter::add_text_file(const std::string& name, const std::filesystem::pa
     if (!privacy.active()) return add_file(name, file);
     if (!out_ || !ok_ || !rt::valid_file_path(file)) return false;
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(file, ec)) return false;
-    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    const auto source = detail::storage_path(file);  // (a long path on Windows, as add_file reads it)
+    if (!std::filesystem::is_regular_file(source, ec)) return false;
+    std::ifstream in(source, std::ios::binary | std::ios::ate);
     const auto size = static_cast<std::streamoff>(in.tellg());
     if (size < 0) return false;
     constexpr std::streamoff limit = 16 << 20;

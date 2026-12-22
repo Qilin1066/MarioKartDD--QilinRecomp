@@ -24,6 +24,7 @@
 #include "qilin/host/capture.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 
@@ -530,7 +531,8 @@ void Menu::finish_capture(bool exiting) {
     std::fflush(nullptr);  // the log, as far as it has got
     const std::filesystem::path dir = folder_ / "captures";
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    std::filesystem::create_directories(qilin::rt::storage_path(dir), ec);  // (a long path on Windows, as the archive is opened)
+    if (ec) qilin::rt::log("capture: the folder %s can't be made: %s", qilin::utf8_path(dir).c_str(), ec.message().c_str());
     const std::string name = qilin::host::capture_archive_name();
     const std::filesystem::path file = dir / (name + ".tar");
     host::TarWriter tar(file);
@@ -586,9 +588,11 @@ void Menu::draw_frame_times() {
         // display shows each one more than once, with less wait before it's seen.
         const double hz = mkdd::g_display_hz.load(std::memory_order_relaxed);
         if (hz > 0) {
-            const host::RetraceRate r = host::retrace_rate(uint32_t(std::lround(hz * 1000.0)), 1000, s_.vsync, s_.variable_refresh);
+            const double field_hz = vi_field_hz();
+            const host::RetraceRate r = host::retrace_rate(uint32_t(std::lround(hz * 1000.0)), 1000, s_.vsync, s_.variable_refresh, field_hz);
             if (r.locked && r.every >= 2) ImGui::Text("display %.0f Hz: each frame shown %u times", hz, r.every);
-            else if (!r.locked && s_.vsync && !s_.variable_refresh) ImGui::Text("display %.1f Hz: not a multiple of 59.94 (uneven)", hz);
+            else if (!r.locked && s_.vsync && !s_.variable_refresh)
+                ImGui::Text("display %.1f Hz: not a multiple of %s (uneven)", hz, field_hz < 55 ? "50" : "59.94");
             else ImGui::Text("display %.0f Hz", hz);
         }
         std::array<float, 240> samples;
@@ -977,6 +981,8 @@ void Menu::display_page() {
     } else {
         ImGui::Checkbox("Smooth (bilinear; off: sharp pixels)", &s_.smooth);
     }
+    // (Full screen's mode depends on vsync too: without it, the desktop's own.)
+    [[maybe_unused]] const bool was_vsync = s_.vsync;
     ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync);
     {
         static constexpr const char* kRates[] = {"60 (original)", "The display's refresh rate", "Unlimited"};
@@ -1006,7 +1012,7 @@ void Menu::display_page() {
     const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
     ImGui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
-    if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh) && display_.fullscreen()) {
+    if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh || was_vsync != s_.vsync) && display_.fullscreen()) {
         display_.set_picture(picture_of(s_));
         display_.set_fullscreen(true);  // the mode for the new choice
     }

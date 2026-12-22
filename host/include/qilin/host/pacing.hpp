@@ -30,13 +30,16 @@ struct RetraceRate {
 
 // `refresh_num / refresh_den`: the display's refresh (0: unknown). Locks to
 // refreshes of 59.64 to 60.3 Hz and their multiples up to eight (480 Hz).
-inline RetraceRate retrace_rate(uint32_t refresh_num, uint32_t refresh_den, bool vsync, bool variable_refresh) {
+// `field_hz`: the console's own field rate, 59.94 (NTSC, PAL60) or 50 (a PAL console showing PAL,
+// which locks to a 50, 100 or 200 Hz display and is never steered to a 60 Hz one).
+inline bool near_field_rate(double each, double field_hz) { return each >= field_hz - 0.3 && each <= field_hz + 0.36; }
+inline RetraceRate retrace_rate(uint32_t refresh_num, uint32_t refresh_den, bool vsync, bool variable_refresh, double field_hz = 59.94) {
     RetraceRate r;
     if (!vsync || variable_refresh || refresh_num == 0 || refresh_den == 0) return r;
     const double hz = double(refresh_num) / double(refresh_den);
     for (uint32_t k = 1; k <= 8; ++k) {
         const double each = hz / k;
-        if (each >= 59.94 - 0.3 && each <= 60.0 + 0.3) {
+        if (near_field_rate(each, field_hz)) {
             r.num = refresh_num, r.den = refresh_den * k, r.locked = true, r.every = k;
             return r;
         }
@@ -46,9 +49,9 @@ inline RetraceRate retrace_rate(uint32_t refresh_num, uint32_t refresh_den, bool
 
 // Whether a mode's refresh shows the console's frames evenly (fullscreen
 // picks such a mode where the desktop's isn't one).
-inline bool even_refresh(double hz) {
+inline bool even_refresh(double hz, double field_hz = 59.94) {
     for (int k = 1; k <= 8; ++k)
-        if (hz / k >= 59.94 - 0.3 && hz / k <= 60.0 + 0.3) return true;
+        if (near_field_rate(hz / k, field_hz)) return true;
     return false;
 }
 
