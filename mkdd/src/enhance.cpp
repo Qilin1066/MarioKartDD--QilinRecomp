@@ -64,7 +64,9 @@ constexpr float kOriginal = 4.0f / 3.0f;  // the shape the unwidened frame is sh
 
 std::atomic<float> g_wanted{1.0f};  // the settings' (main thread)
 std::atomic<float> g_shown{1.0f};   // the newest finished frame's
-float g_widening = 1.0f;            // what the getters give and the cameras hold (the game's thread)
+// What the getters give and the cameras hold: read on the game's thread, set where the frame ends
+// (the GPU thread's decode): atomic, so the two never race on it.
+std::atomic<float> g_widening{1.0f};
 std::atomic<float> g_current{1.0f};  // the same value published for the renderer's thread
 
 std::atomic<unsigned> g_distance{1};
@@ -83,9 +85,9 @@ bool in_ram(uint32_t a) { return a >= 0x80000000u && a < 0x81800000u - 0x200u; }
 void give(Cpu& c, float f) { c.ps0[1] = c.ps1[1] = f; }  // lfs f1 fills both halves
 
 // 801D0F50, 801D0F58, 801D0F60: each a load of the float and a return.
-void getPerspAspect(Cpu& c) { give(c, peekf(places().aspect) * g_widening); }
-void getPerspAspectDiv2(Cpu& c) { give(c, peekf(places().half_aspect) * g_widening); }
-void getPerspAspectDiv4(Cpu& c) { give(c, peekf(places().aspect) * g_widening); }
+void getPerspAspect(Cpu& c) { give(c, peekf(places().aspect) * g_widening.load(std::memory_order_relaxed)); }
+void getPerspAspectDiv2(Cpu& c) { give(c, peekf(places().half_aspect) * g_widening.load(std::memory_order_relaxed)); }
+void getPerspAspectDiv4(Cpu& c) { give(c, peekf(places().aspect) * g_widening.load(std::memory_order_relaxed)); }
 
 const build::Native kReplacements[] = {
     {"getPerspAspect__6SystemFv", getPerspAspect, "System::getPerspAspect"},
@@ -158,14 +160,15 @@ float widening() { return g_current.load(std::memory_order_relaxed); }
 
 float end_frame() {
     const bool race = in_race();
-    const float drawn = race ? g_widening : 1.0f;
+    const float widening = g_widening.load(std::memory_order_relaxed);
+    const float drawn = race ? widening : 1.0f;
     g_shown.store(drawn, std::memory_order_relaxed);
     const float wanted = g_wanted.load(std::memory_order_relaxed);
     const unsigned distance = g_distance.load(std::memory_order_relaxed);
-    if (wanted != g_widening || distance != 1 || !g_camera_distances.empty())
-        rescale_cameras(wanted / g_widening, distance);
-    if (wanted != g_widening) {
-        g_widening = wanted;
+    if (wanted != widening || distance != 1 || !g_camera_distances.empty())
+        rescale_cameras(wanted / widening, distance);
+    if (wanted != widening) {
+        g_widening.store(wanted, std::memory_order_relaxed);
         g_current.store(wanted, std::memory_order_relaxed);
     }
     return drawn;

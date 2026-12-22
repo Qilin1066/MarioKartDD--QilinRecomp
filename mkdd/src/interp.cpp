@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <unordered_map>
 
 namespace mkdd::interp {
@@ -24,8 +25,11 @@ bool scene_projection(const float p[4][4], const gx::Frame& f, uint16_t view) {
     if (p[3][2] != -1.0f || view >= f.views.size()) return false;
     const auto& v = f.views[view];
     if (!v.has_projection) return true;
-    const float values[6] = {p[0][0], p[0][2], p[1][1], p[1][2], p[2][2], p[2][3]};
-    return std::ranges::equal(values, v.projection);
+    // The lens alone (field of view and offset): a draw under the camera with its own near and far
+    // planes (a close-up, a pass drawn nearer) is still the camera's, and moves with it; kept out,
+    // it was drawn as the newer frame had it and slid against the blended world.
+    const float values[4] = {p[0][0], p[0][2], p[1][1], p[1][2]};
+    return std::ranges::equal(values, std::span(v.projection, 4));
 }
 
 float far_distance(const gx::View& view) {
