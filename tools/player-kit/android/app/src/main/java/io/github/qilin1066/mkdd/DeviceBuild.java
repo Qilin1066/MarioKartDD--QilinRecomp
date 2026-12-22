@@ -236,6 +236,16 @@ final class DeviceBuild {
         void copy(File temporary) throws IOException, InterruptedException;
     }
 
+    // A copy cut short by the app being stopped leaves its staging file (up to the image's size) beside
+    // either slot: removed before the space check, which counted it as used and refused an import that fits.
+    static void clearStaleImports(Context context, File original, String stagingName) throws IOException, InterruptedException {
+        Path root = work(context);
+        withBuildLock(root, () -> {
+            clearTree(imagePath(original, "0:").resolveSibling(stagingName));
+            clearTree(imagePath(original, "1:").resolveSibling(stagingName));
+        });
+    }
+
     static void importImage(Context context, File original, String stagingName, ImportCopy copy)
             throws IOException, InterruptedException {
         Path root = work(context);

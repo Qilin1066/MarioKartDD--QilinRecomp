@@ -418,12 +418,18 @@ bool refers_to(const Dol& dol, uint32_t start, uint32_t target, uint32_t r13, ui
             continue;
         }
         if (op >= 32 && op <= 55) {  // D-form loads and stores (lmw/stmw included)
-            if (base(ra, b) && b + s16(imm) == target) return true;
+            const bool has_base = base(ra, b);
+            if (has_base && b + s16(imm) == target) return true;
             const bool store = op == 36 || op == 37 || op == 38 || op == 39 || op == 44 || op == 45 || op == 47 ||
                                (op >= 52 && op <= 55);
             if (!store && op < 48) known[d] = false;  // an integer load writes rD (lmw: from rD up)
             if (op == 46)
                 for (uint32_t r = d; r < 32; ++r) known[r] = false;
+            // The update forms (lwzu, stwu, lfsu, ...: odd, but stmw) leave the address in rA.
+            if ((op & 1u) && op != 47 && ra != 0) {
+                if (has_base) value[ra] = b + s16(imm), known[ra] = true;
+                else known[ra] = false;
+            }
             continue;
         }
         if (op == 18 && (w & 1u)) {  // bl: the callee may change the volatile registers

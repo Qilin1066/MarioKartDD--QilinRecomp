@@ -368,7 +368,7 @@ def install(root, tools):
         raise RuntimeError("Automatic tool downloads currently support Windows x64. On Linux/macOS, use the README's SDK setup.")
     manifest = json.loads((KIT / "dependencies.json").read_text(encoding="utf-8"))
     if not java17(java):
-        emit("status", message="Downloading Java 17â€¦")
+        emit("status", message="Downloading Java 17...")
         java = root / "jdk"
         install_archive(manifest["jdk"], "jdk17.zip", java, root, None, validate=java17)
     commandline_tools = sdk / "cmdline-tools/latest"
@@ -376,11 +376,11 @@ def install(root, tools):
     manager = commandline_tools / manager_jar
     if sdk_missing(sdk):
         if not nonempty_file(manager):
-            emit("status", message="Downloading Android SDK toolsâ€¦")
+            emit("status", message="Downloading Android SDK tools...")
             install_archive(manifest["commandline"], "android-commandline.zip",
                             commandline_tools, root, "cmdline-tools",
                             validate=lambda folder: nonempty_file(folder / manager_jar))
-        emit("status", message="Installing Android build tools. Review each SDK licence when shownâ€¦")
+        emit("status", message="Installing Android build tools. Review each SDK licence when shown...")
         env = build_environment(root, java, sdk)
         env["ANDROID_USER_HOME"] = str(root / "sdk-user")
         # Invoke Java directly, avoiding .bat / shell quoting of user paths.

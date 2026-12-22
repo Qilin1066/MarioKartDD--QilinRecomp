@@ -79,6 +79,9 @@ Result<void> write_dol(const Disc& disc, const fs::path& file) {
         }
     } stage;
     static std::atomic<uint64_t> serial{0};
+    // A destination folder that isn't there: said so, not "cannot stage output: no such file".
+    if (const fs::path parent = target.parent_path(); !parent.empty() && !fs::is_directory(parent, ec))
+        return fail(show(file) + ": the folder " + show(parent) + " does not exist");
     const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
     for (unsigned attempt = 0; attempt < 64; ++attempt) {
         auto folder = target.parent_path() / (".qilin-dol-" + std::to_string(ticks) + "-" +

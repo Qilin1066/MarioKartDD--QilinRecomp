@@ -273,6 +273,7 @@ public final class LauncherActivity extends Activity {
                 if (request == IMPORT) {
                     File destination = importDestination(app);
                     long size = selectedSize(app, uri);
+                    DeviceBuild.clearStaleImports(app, destination, "disc.importing");
                     // The whole image is copied before the old one goes: it must fit beside it.
                     File folder = destination.getParentFile();
                     String shortfall = Troubleshooting.spaceShortfall(size, folder != null ? folder.getUsableSpace() : -1);
@@ -296,6 +297,10 @@ public final class LauncherActivity extends Activity {
                                 lastUpdate = now;
                                 progress(Troubleshooting.copyProgress(copied, size));
                             }
+                            // Some cloud and USB providers end the stream early instead of failing:
+                            // a shortened image would only fail later, when the game reads it.
+                            if (size > 0 && copied != size)
+                                throw new java.io.IOException("The copy ended early (" + copied + " of " + size + " bytes). Choose the image again.");
                         }
                         if (DeviceBuild.installed(app)) {
                             progress("Checking your game image…");

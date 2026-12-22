@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "compressed_disc.hpp"
+#include "file.hpp"  // native_path: long paths on Windows, as the disc library opens them
 #include "qilin/disc/disc.hpp"
 #include "sha1.hpp"
 #include "sha256.hpp"
@@ -25,7 +26,7 @@ constexpr uint64_t kCisoHeader = 0x8000;      // a CISO's block map; the disc's 
 
 // Up to `count` bytes from `offset` of a file; fewer at its end, nothing if it can't be read.
 std::optional<std::vector<uint8_t>> read_bytes(const fs::path& file, uint64_t offset, size_t count) {
-    std::ifstream f(file, std::ios::binary);
+    std::ifstream f(disc::native_path(file), std::ios::binary);
     if (!f) return std::nullopt;
     f.seekg(static_cast<std::streamoff>(offset));
     if (!f) return std::vector<uint8_t>{};
@@ -162,7 +163,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     const std::string choose = " Choose your disc image (.iso, .gcm, .ciso, .gcz, .wia or .rvz), or its extracted folder with sys/ and files/.";
 
     std::error_code ec;
-    const bool there = fs::exists(input, ec);
+    const bool there = fs::exists(disc::native_path(input), ec);
     // There, perhaps, but not to be looked at (in a folder this account may not open, on a drive
     // that doesn't answer): the system's reason, rather than "moved or deleted", which sent the
     // player looking for a file that is where they left it.
@@ -170,17 +171,17 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         return answer(2, "Can't look at " + shown(input.filename()) + " (" + ec.message() +
                              "): it may be in a folder you aren't allowed to open, or on a drive that isn't answering.");
     if (!there) return answer(2, "Can't find " + shown(input.filename()) + ": it may have been moved or deleted.");
-    const bool extracted = fs::is_directory(input, ec);
+    const bool extracted = fs::is_directory(disc::native_path(input), ec);
     fs::path boot_path = input;
     if (extracted) {
         auto boot = disc::extracted_boot_path(input);
         if (!boot) return answer(2, "This extracted disc can't be read: " + reason(boot.error(), input));
-        if (!fs::is_regular_file(*boot, ec)) return answer(2, "This folder has no readable sys/boot.bin." + choose);
+        if (!fs::is_regular_file(disc::native_path(*boot), ec)) return answer(2, "This folder has no readable sys/boot.bin." + choose);
         boot_path = std::move(*boot);
     }
     // A named pipe, socket or device (a script's FIFO in the disc's place): reading it waited for a
     // writer, forever. Not a disc image file, said so.
-    if (const auto type = fs::status(input, ec).type();
+    if (const auto type = fs::status(disc::native_path(input), ec).type();
         type == fs::file_type::fifo || type == fs::file_type::socket || type == fs::file_type::character)
         return answer(2, "This is a pipe or a device, not a disc image file." + choose);
 
@@ -199,7 +200,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         const std::string kind(compressed::name(*format));
         as = std::string(", as ") + (kind == "RVZ" ? "an " : "a ") + kind + " image";
         std::error_code size_ec;
-        const uint64_t size = fs::file_size(input, size_ec);
+        const uint64_t size = fs::file_size(disc::native_path(input), size_ec);
         const auto image = compressed::Image::open(
             [&input](uint64_t offset, std::span<uint8_t> out) {
                 const auto bytes = read_bytes(input, offset, out.size());

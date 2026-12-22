@@ -414,6 +414,9 @@ struct Image::Impl {
     // A table (raw data, groups), compressed as the chunks are.
     Result<std::vector<uint8_t>> table(uint64_t offset, uint64_t stored, uint64_t size) const {
         if (size > kMaxTable) return fail("its tables are too large (" + num(size) + " bytes)");
+        // The stored size is the file's word too: a compressed table is never much larger than
+        // what it holds, and nothing is read (or allocated) for one that claims gigabytes.
+        if (stored > kMaxTable + (1u << 20)) return fail("a table claims " + num(stored) + " bytes on the disc");
         auto bytes = file(offset, stored);
         if (!bytes) return bytes;
         if (method == kNone) {
@@ -751,6 +754,9 @@ Result<void> Image::Impl::open_wia() {
     // The partitions: their data decrypted, hashes left out.
     if (n_parts) {
         if (auto r = read_partition_table(); !r) return r;
+        // A partition entry (wia_part_t) is 48 bytes: shorter would leave its data ranges unread (the
+        // partition then read as zeros), and a size of gigabytes is no image's.
+        if (part_size < 48 || part_size > 0x1000) return fail("its partition entries are " + num(part_size) + " bytes, not 48");
         auto part_bytes = file(parts_at, uint64_t{n_parts} * part_size);
         if (!part_bytes) return fail(std::move(part_bytes.error()));
         partition_areas.resize(partitions.size());

@@ -178,15 +178,19 @@ bool unchanged(const ImageInfo& before) {
     return after && before.size == after->size && before.time == after->time;
 }
 
-std::expected<std::string, std::string> extraction_input(const ImageInfo& info) {
-    auto identity = build_input_identity(info.path);
+// The image's identity, from the digests Play already remembers (input-hashes.txt) where the file
+// is unchanged: each extraction read the whole image twice for it, before and after.
+std::expected<std::string, std::string> extraction_input(const Kit& kit, const ImageInfo& info) {
+    FileDigests digests(kit.user / "input-hashes.txt");
+    auto identity = build_input_identity(info.path, nullptr, &digests);
     if (!identity) return identity;
+    digests.save();
     if (!unchanged(info)) return std::unexpected(std::string("The disc image changed while it was being read. Choose it again."));
     return identity;
 }
 
-bool same_input(const ImageInfo& info, std::string_view expected) {
-    const auto current = extraction_input(info);
+bool same_input(const Kit& kit, const ImageInfo& info, std::string_view expected) {
+    const auto current = extraction_input(kit, info);
     return current && *current == expected;
 }
 
@@ -402,7 +406,7 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
 std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs::path& image) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info);
+    const auto input_identity = extraction_input(kit, *info);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const auto extractor = sha256_file(kit.qilin());
@@ -410,8 +414,13 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
     const std::string from = "qilin-extract\n" + sha256_hex(kit.game) + "\n" + *extractor + "\n" + *input_identity + "\n";
     const std::string key = sha256_hex(from).substr(0, 16);
     const std::vector<fs::path> places = disc_places(kit, image);
-    if (const auto cached = cached_disc(places, from, nonempty_folder); cached && unchanged(*info)) return *cached;
-    const auto discs = place_with_room(places, space_needed(info->size, false), "Extracting " + name);
+    // Whole, not merely not empty: a cached extraction that has since lost files is made again.
+    const auto is_whole = [](const fs::path& folder) { return check_unpacked(folder).has_value(); };
+    if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) return *cached;
+    // A compressed image (RVZ, WIA, GCZ) unpacks to far more than its own size.
+    const std::string ext = lower(show(info->path.extension()));
+    const bool compressed = ext == ".rvz" || ext == ".wia" || ext == ".gcz";
+    const auto discs = place_with_room(places, space_needed(info->size, compressed), "Extracting " + name);
     if (!discs) return std::unexpected(discs.error());
     const auto stage = extraction_stage(*discs);
     if (!stage) return std::unexpected(stage.error());
@@ -429,9 +438,9 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
         return std::unexpected("Couldn't extract " + name + " (" + describe_exit(*code) + ")." + (said.empty() ? "" : " " + said) + " See " +
                                show(*discs / command.out.filename()) + ".");
     }
-    if (!same_input(*info, *input_identity)) return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
+    if (!same_input(kit, *info, *input_identity)) return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
     const std::string image_record = "qilin-extract\n" + kit.game + "\n" + show(info->path) + "\n";
-    return publish_disc(staging, *stage, *discs, key, from, image_record, places, nonempty_folder);
+    return publish_disc(staging, *stage, *discs, key, from, image_record, places, is_whole);
 }
 
 // native_images: the kit's own recompiler unpacks the image, as above, into
@@ -442,7 +451,7 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
     declined = false;
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info);
+    const auto input_identity = extraction_input(kit, *info);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const auto extractor = sha256_file(kit.qilin());
@@ -473,7 +482,7 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
                                " If Dolphin can't start it either, the image is damaged: make it again from your disc.");
     if (const auto whole = check_unpacked(staging); !whole)
         return std::unexpected("Reading " + name + " came out incomplete (" + whole.error() + "). Make sure the drive has room and choose it again.");
-    if (!same_input(*info, *input_identity)) return std::unexpected("The disc image changed while it was being read. Choose it again.");
+    if (!same_input(kit, *info, *input_identity)) return std::unexpected("The disc image changed while it was being read. Choose it again.");
     const auto id = disc_id(staging);
     if (!id) return std::unexpected(name + "'s sys/boot.bin doesn't name a disc.");
     const std::string key = *id + "-" + sha256_hex(from).substr(0, 16);
@@ -611,7 +620,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
                                                        const fs::path& image, bool frontend) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info);
+    const auto input_identity = extraction_input(kit, *info);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const std::vector<fs::path> places = disc_places(kit, image);
@@ -683,7 +692,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
                                    "Properties, Filesystem tab, right-click the disc, Extract Entire Disc) and choose that folder with "
                                    "\"Choose an extracted disc's folder\".");
     }
-    if (!same_input(*info, *input_identity)) return std::unexpected("The disc image changed while it was being unpacked. Choose it again.");
+    if (!same_input(kit, *info, *input_identity)) return std::unexpected("The disc image changed while it was being unpacked. Choose it again.");
     const auto id = disc_id(data);
     if (!id) return std::unexpected(name + "'s unpacked sys/boot.bin doesn't name a disc.");
     const std::string key = *id + "-" + sha256_hex(from).substr(0, 16);
