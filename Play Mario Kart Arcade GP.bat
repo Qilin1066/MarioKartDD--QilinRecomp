@@ -2,6 +2,8 @@
 setlocal DisableDelayedExpansion
 if /i "%~x1"==".iso" goto :image
 if /i "%~x1"==".gcm" goto :image
+rem Any other file dropped on it: the script says what it is, rather than "not one of gp, gp2-us, gp2-jp".
+if not "%~1"=="" if exist "%~1" goto :image
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\play-arcade.ps1" %*
 goto :result
 

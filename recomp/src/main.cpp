@@ -490,7 +490,7 @@ int cmd_lift(const Args& a) {
     if (a.plans) {
         if (!build)
             throw Failure{std::format("{} is no build this port describes (SHA-256 {}, SHA-1 {}): {}", a.input, dol.sha256, dol.sha1,
-                                      "the supported one is Mario Kart: Double Dash!! (USA), GM4E01 revision 0")};
+                                      "the supported ones are Mario Kart: Double Dash!! GM4E01 revision 0 (USA) and GM4P01 revision 0 (Europe, unchecked)")};
         plan_path = utf8_path(std::filesystem::path(native_path(*a.plans)) / std::string(build->disc_id) / "plan.tsv");
     }
     if (build && !build->checked()) {

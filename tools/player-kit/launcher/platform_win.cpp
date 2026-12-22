@@ -303,11 +303,19 @@ std::expected<void, std::string> open_arcade_companion(const Kit& kit) {
     if (!fs::is_regular_file(powershell, ec)) return std::unexpected("Windows PowerShell wasn't found");
     // A new console is needed for the menu. Start PowerShell directly so a
     // percent sign in the package path is never expanded by cmd.exe.
-    const std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File " + quote_argument(script->wstring());
-    const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", powershell.c_str(), args.c_str(),
-                                                                kit.top.c_str(), SW_SHOWNORMAL));
-    if (result > 32) return {};
-    return std::unexpected(system_message(static_cast<unsigned long>(result)));
+    // -PauseOnError: the console stays until the player has read why it stopped.
+    const std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File " + quote_argument(script->wstring()) + L" -PauseOnError";
+    // ShellExecuteEx, for the Win32 error itself (ShellExecute's SE_ERR_ codes read as other errors).
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof info;
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = L"open";
+    info.lpFile = powershell.c_str();
+    info.lpParameters = args.c_str();
+    info.lpDirectory = kit.top.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&info)) return {};
+    return std::unexpected(system_message(GetLastError()));
 }
 
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {

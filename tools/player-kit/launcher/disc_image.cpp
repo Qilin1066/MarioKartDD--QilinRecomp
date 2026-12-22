@@ -414,9 +414,7 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
     const std::string from = "qilin-extract\n" + sha256_hex(kit.game) + "\n" + *extractor + "\n" + *input_identity + "\n";
     const std::string key = sha256_hex(from).substr(0, 16);
     const std::vector<fs::path> places = disc_places(kit, image);
-    // Whole, not merely not empty: a cached extraction that has since lost files is made again.
-    const auto is_whole = [](const fs::path& folder) { return check_unpacked(folder).has_value(); };
-    if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) return *cached;
+    if (const auto cached = cached_disc(places, from, nonempty_folder); cached && unchanged(*info)) return *cached;
     // A compressed image (RVZ, WIA, GCZ) unpacks to far more than its own size.
     const std::string ext = lower(show(info->path.extension()));
     const bool compressed = ext == ".rvz" || ext == ".wia" || ext == ".gcz";
@@ -440,7 +438,7 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
     }
     if (!same_input(kit, *info, *input_identity)) return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
     const std::string image_record = "qilin-extract\n" + kit.game + "\n" + show(info->path) + "\n";
-    return publish_disc(staging, *stage, *discs, key, from, image_record, places, is_whole);
+    return publish_disc(staging, *stage, *discs, key, from, image_record, places, nonempty_folder);
 }
 
 // native_images: the kit's own recompiler unpacks the image, as above, into

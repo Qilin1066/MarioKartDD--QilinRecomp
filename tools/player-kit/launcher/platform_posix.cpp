@@ -352,12 +352,12 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
     };
     if (status("403") || status("429"))
         return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
-    std::string lower_said = said;
-    for (char& ch : lower_said)
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    // curl's "Could not resolve host", "Failed to connect", "Connection timed out"; wget's "unable to resolve".
-    if (lower_said.find("resolve") != std::string::npos || lower_said.find("connect") != std::string::npos)
-        return std::unexpected(std::string("can't reach the server (is this computer online?)"));
+    // By the tool's exit code, not its words: a connection reset mid-download ("Recv failure:
+    // Connection reset") or a TLS failure ("SSL_connect") said "connect" too, and told a player who
+    // is online to check their connection. curl: 6 can't resolve, 7 can't connect, 28 timed out;
+    // wget: 4 a network failure.
+    const bool unreachable = by_wget ? code == 4 : (code == 6 || code == 7 || code == 28);
+    if (unreachable) return std::unexpected(std::string("can't reach the server (is this computer online?)"));
     return std::unexpected(said.empty() ? describe_exit(code) : said);
 }
 

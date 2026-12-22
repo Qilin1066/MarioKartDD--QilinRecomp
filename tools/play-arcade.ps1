@@ -9,10 +9,18 @@ param(
     [switch]$List,
     [string]$DolphinPath = $env:QILIN_ARCADE_DOLPHIN,
     [string]$RomDirectory,
-    [string]$DolphinUserDirectory
+    [string]$DolphinUserDirectory,
+    # Wait for Enter after an error, so a console the launcher opened doesn't close before it is read.
+    [switch]$PauseOnError
 )
 
 $ErrorActionPreference = 'Stop'
+trap {
+    if (-not $PauseOnError) { break }  # (called from a script: the error goes on to it, as thrown)
+    Write-Host $_ -ForegroundColor Red
+    [void](Read-Host 'Press Enter to close')
+    exit 1
+}
 $games = [ordered]@{
     'gp'     = @{ Id = 'GGPE01'; Name = 'Mario Kart Arcade GP (USA)' }
     'gp2-us' = @{ Id = 'GGPE02'; Name = 'Mario Kart Arcade GP 2 (USA)' }
@@ -334,6 +342,14 @@ if ($Image) {
     if (-not $selected) { return }
 }
 
+# A path saved with its quotes, or one that no longer exists (Dolphin moved), is said as such: it
+# (Only to launch: a listing needs no Dolphin.) It otherwise skipped every other place Dolphin is looked for and ended "set QILIN_ARCADE_DOLPHIN".
+if ($DolphinPath) {
+    $DolphinPath = $DolphinPath.Trim().Trim('"')
+    if ($DolphinPath -and -not (Test-Path -LiteralPath $DolphinPath)) {
+        throw "QILIN_ARCADE_DOLPHIN or -DolphinPath names '$DolphinPath', which doesn't exist. Point it at Dolphin 2512-395 or newer, or clear it."
+    }
+}
 if ($DolphinPath -and (Test-Path -LiteralPath $DolphinPath -PathType Container)) {
     $provided = $DolphinPath
     $DolphinPath = Find-DolphinInDirectory $provided
