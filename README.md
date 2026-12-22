@@ -8,6 +8,8 @@ A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 200
 
 ## Your disc
 
+**Expanded support.** Later `GM4E01` and `GM4P01` revisions can use their matching executable build. The European build and disc data from later revisions are untested. The Windows companion launcher opens Arcade GP (USA) and Arcade GP 2 (USA and Japan) in Dolphin's Triforce emulator.
+
 Later revisions of GM4E01 or GM4P01 can use the corresponding build if their executable digest matches. Their disc data remains untested.
 
 | Game | Release | Disc ID | Revision | `main.dol` | Standing |

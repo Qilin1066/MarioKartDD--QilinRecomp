@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-22
+
+- Add the Arcade GP launcher and integrate Double Dash runtime improvements.
+- Fix disc and launcher checks across Windows, Linux, and macOS, including remembered relative disc paths.
+- Redact local profile paths in crash reports and GPU captures.
+
 ## [0.8.6] - 2026-12-19
 
 - Batch Vulkan texture uploads and post-processing descriptor updates, reuse copy descriptors, samplers and recently used pipelines, and create multisample shaders only when multisampling is used.
