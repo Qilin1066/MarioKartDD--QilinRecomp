@@ -67,6 +67,11 @@ bool convert() {
     return true;
 }
 
+// A channel cut to five or six bits, then widened as the GPU's texture unit widens it (the top
+// bits repeated below): what reading the copy as a texture gives, to the last bit.
+float widen5(uint x) { uint v = x >> 3; return float((v << 3) | (v >> 2)) / 255.0; }
+float widen6(uint x) { uint v = x >> 2; return float((v << 2) | (v >> 4)) / 255.0; }
+
 void main() {
     if (convert()) return;
     // The copy filter, as the hardware's (and Dolphin's): the line above, the
@@ -120,9 +125,9 @@ void main() {
         if ((pc.flags & 2u) != 0u) ocol0 = vec4(c.g, c.g, c.g, c.r);
         else ocol0 = vec4(R, R, R, c.a);
         break;
-    case 4u: ocol0 = vec4(float(rgb.r & 0xF8u) / 248.0, float(rgb.g & 0xFCu) / 252.0, float(rgb.b & 0xF8u) / 248.0, 1.0); break;  // RGB565
+    case 4u: ocol0 = vec4(widen5(rgb.r), widen6(rgb.g), widen5(rgb.b), 1.0); break;  // RGB565
     case 5u:                                                                         // RGB5A3: five bits opaque, else four and three of alpha
-        if (a8 >= 224u) ocol0 = vec4(vec3(rgb & 0xF8u) / 248.0, 1.0);
+        if (a8 >= 224u) ocol0 = vec4(widen5(rgb.r), widen5(rgb.g), widen5(rgb.b), 1.0);
         else ocol0 = vec4(vec3(rgb & 0xF0u) / 240.0, float(a8 & 0xE0u) / 224.0);
         break;
     case 7u: ocol0 = vec4(c.a); break;                                               // A8

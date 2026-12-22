@@ -374,15 +374,15 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
                 break;
             case 1u:
                 indcoord = (indcoord >> 3) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = AlphaBump << 5;
+                AlphaBump = (AlphaBump << 5) & 0xe0;  // (the bits the offset doesn't use, kept to 8)
                 break;
             case 2u:
                 indcoord = (indcoord >> 4) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = AlphaBump << 4;
+                AlphaBump = (AlphaBump << 4) & 0xf0;
                 break;
             default:
                 indcoord = (indcoord >> 5) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = AlphaBump << 3;
+                AlphaBump = (AlphaBump << 3) & 0xf8;
                 break;
             }
             if (matrix_index != 0u) {

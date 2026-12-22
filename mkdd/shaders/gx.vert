@@ -73,7 +73,8 @@ invariant gl_Position;
 void main() {
     vec4 rawpos = vec4(a_pos, 1.0);
     uint posidx = mtx_index(0u);
-    vec4 P0 = S.posmtx[posidx], P1 = S.posmtx[posidx + 1u], P2 = S.posmtx[posidx + 2u];
+    // (Rows past the 64 of matrix memory wrap: index 62 or 63 never reads past the array.)
+    vec4 P0 = S.posmtx[posidx & 63u], P1 = S.posmtx[(posidx + 1u) & 63u], P2 = S.posmtx[(posidx + 2u) & 63u];
     uint normidx = posidx >= 32u ? posidx - 32u : posidx;
     vec3 N0 = S.nrmmtx[normidx].xyz, N1 = S.nrmmtx[(normidx + 1u) & 31u].xyz, N2 = S.nrmmtx[(normidx + 2u) & 31u].xyz;
 
@@ -156,9 +157,9 @@ void main() {
         } else {
             uint m = mtx_index(1u + texgen);
             if (bits(info, 1u, 1u) != 0u)  // STQ
-                out_tex = vec3(dot(coord, S.posmtx[m]), dot(coord, S.posmtx[m + 1u]), dot(coord, S.posmtx[m + 2u]));
+                out_tex = vec3(dot(coord, S.posmtx[m & 63u]), dot(coord, S.posmtx[(m + 1u) & 63u]), dot(coord, S.posmtx[(m + 2u) & 63u]));
             else
-                out_tex = vec3(dot(coord, S.posmtx[m]), dot(coord, S.posmtx[m + 1u]), 1.0);
+                out_tex = vec3(dot(coord, S.posmtx[m & 63u]), dot(coord, S.posmtx[(m + 1u) & 63u]), 1.0);
         }
         if (S.xf[1].y != 0u) {  // dual texture transform
             uint post = S.xf[4u + (texgen >> 2)][texgen & 3u];
