@@ -195,6 +195,19 @@ unsigned vertex_size(unsigned vat) {
     if (!(g_vertex_size_known & (1u << vat))) g_vertex_size[vat] = uint16_t(vertex_size_of(g_cpmem, vat)), g_vertex_size_known |= uint8_t(1u << vat);
     return g_vertex_size[vat];
 }
+// The register a LOAD_CP_REG writes. The CP decodes only part of the address: 0x30-0x3F all write the
+// matrix indices A, 0x40-0x4F B, 0x50-0x5F and 0x60-0x6F the two vertex descriptor words, and in each
+// attribute table (0x70, 0x80, 0x90) the low three bits pick the format, so 0x7B writes format 3's 0x73.
+// Stored at the raw address, a write through such an alias was never read and the vertex size it set
+// was lost, which ends the decode at the next primitive's bytes.
+constexpr uint8_t cp_register(uint8_t reg) {
+    switch (reg & 0xF0u) {
+    case 0x30: case 0x40: case 0x50: case 0x60: return static_cast<uint8_t>(reg & 0xF0u);
+    case 0x70: case 0x80: case 0x90: return static_cast<uint8_t>((reg & 0xF0u) | (reg & 7u));
+    default: return reg;
+    }
+}
+static_assert(cp_register(0x58) == 0x50 && cp_register(0x7B) == 0x73 && cp_register(0x9F) == 0x97 && cp_register(0xA5) == 0xA5);
 constexpr uint32_t cp_register_value(unsigned reg, uint32_t value) {
     return (reg & 0xF0u) == 0xB0u ? value & 0xFFu : value;  // array strides are eight-bit registers
 }
@@ -801,8 +814,13 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
             const uint32_t v = be32(p + 2);
             // Vertex formats and arrays: read by each primitive, not part of a draw's state. (The game writes
             // the same values again nine times in ten.)
-            const uint32_t effective = cp_register_value(p[1], v);
-            if (g_cpmem[p[1]] != effective) g_cpmem[p[1]] = effective, cp_register_written(p[1]);
+            const uint8_t reg = cp_register(p[1]);
+            if (reg != p[1]) [[unlikely]] {
+                static std::atomic<bool> told{false};
+                if (!told.exchange(true)) rt::log("GPU: CP register %02X written through its alias %02X (and perhaps others; told once)", reg, p[1]);
+            }
+            const uint32_t effective = cp_register_value(reg, v);
+            if (g_cpmem[reg] != effective) g_cpmem[reg] = effective, cp_register_written(reg);
             g_cp_writes[g_cp_write_count++ % 8] = {p[1], v, in_display_list};
             n = 6;
             break;
@@ -958,7 +976,8 @@ struct ListScan {
     bool lost = false;        // an unknown command: the decoder stops there, so this does too
     uint8_t known = 0;        // a bit a vertex format whose size is in sizes[]
     unsigned sizes[8] = {};
-    void set_cp(uint8_t reg, uint32_t value) {  // (as the decoder's LOAD_CP_REG; an array stride's 8 bits don't size a vertex)
+    void set_cp(uint8_t written, uint32_t value) {  // (as the decoder's LOAD_CP_REG; an array stride's 8 bits don't size a vertex)
+        const uint8_t reg = cp_register(written);
         if (cp[reg] == value) return;
         cp[reg] = value;
         if (reg == 0x50 || reg == 0x60) known = 0;

@@ -2537,7 +2537,8 @@ int pe_interrupts() {
 
 // mkdd_render_test --display-list-copy-test (no GPU needed): display lists called through the
 // write-gather pipe, with the GPU thread a few frames behind (the renderer takes none for a while).
-// The first list sets a vertex format of its own and draws 3 vertices, the FIFO then draws 2 in
+// The first list sets a vertex format of its own, through the descriptor's alias 0x58 (the CP reads
+// 0x50-0x5F as one register), and draws 3 vertices, the FIFO then draws 2 in
 // that format, and the list's memory is cleared before the GPU thread reaches the call (a game
 // freeing it at a scene change); the second list is written over after its call. Each is decoded
 // from the copy the guest's side made as the call was sent, as it was then.
@@ -2575,7 +2576,7 @@ int display_list_copy_test() {
     });
     write_list(kList, 3);
     {
-        const uint8_t list[32] = {0x08, 0x50, 0x00, 0x00, 0x14, 0x01, 0x98, 0x00, 0x03, 0, 0, 0, 0, 1, 1, 0, 2, 2};
+        const uint8_t list[32] = {0x08, 0x58, 0x00, 0x00, 0x14, 0x01, 0x98, 0x00, 0x03, 0, 0, 0, 0, 1, 1, 0, 2, 2};
         std::memcpy(rt::guest_ptr(kFreedList), list, sizeof list);
     }
     const mkdd::Stats before = mkdd::gpu_stats();
