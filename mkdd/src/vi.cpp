@@ -90,8 +90,8 @@ void report() {
     last_frames = g_frames;
     static AudioStats a_last;
     const AudioStats& a = audio_stats();
-    rt::log("  sound: %llu DMA buffers, %llu command lists, %llu voice-frames, %llu mails in and %llu out",
-            static_cast<unsigned long long>(a.dma_periods - a_last.dma_periods), static_cast<unsigned long long>(a.command_lists - a_last.command_lists),
+    rt::log("  sound: %llu DMA buffers (%llu started again after a stall), %llu command lists, %llu voice-frames, %llu mails in and %llu out",
+            static_cast<unsigned long long>(a.dma_periods - a_last.dma_periods), static_cast<unsigned long long>(a.dma_restarts - a_last.dma_restarts), static_cast<unsigned long long>(a.command_lists - a_last.command_lists),
             static_cast<unsigned long long>(a.voices - a_last.voices), static_cast<unsigned long long>(a.mails_in - a_last.mails_in),
             static_cast<unsigned long long>(a.mails_out - a_last.mails_out));
     a_last = a;

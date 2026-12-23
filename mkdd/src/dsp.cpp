@@ -524,7 +524,15 @@ void poll_aid(uint64_t now) {
         ++g_stats.dma_periods;
         play_dma_until(dma_buffer_end());
     }
-    g_dma_t0 = stalled ? now : end;
+    // A whole buffer or more behind (the host held the game's thread up): start again from now, as the
+    // retraces do (vi.cpp, poll_retrace), instead of asking for the missed buffers back to back. The
+    // console's audio and video run off one clock, and the game relies on it: the movie player hands
+    // out a frame's sound as it decodes the frame's picture, once a retrace, so with the retraces
+    // starting again and the sound catching up, the sound ran out and the opening movie had a silent
+    // gap after each stall (15-70 ms; 18 of them after fifteen forced 50 ms stalls). JAudio, asked for several
+    // buffers at once, missed frames too.
+    if (now - end >= g_dma_ticks) ++g_stats.dma_restarts;
+    g_dma_t0 = stalled || now - end >= g_dma_ticks ? now : end;
     const uint32_t next_blocks = g_dma_control & 0x7FFF;
     const bool duration_changed = g_dma_position || next_blocks != g_dma_blocks;
     g_dma_position = 0;

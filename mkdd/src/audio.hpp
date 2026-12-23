@@ -31,6 +31,7 @@ void set_audio_sink(AudioSink sink, void* user);
 
 // command_lists: times the CPU interrupted the DSP (a command or a release of channels).
 struct AudioStats {
+    uint64_t dma_restarts = 0;  // DMA buffers started again from now after a stall of a buffer or more
     uint64_t dma_periods = 0, frames = 0, command_lists = 0, voices = 0, mails_in = 0, mails_out = 0, dsp_runs = 0;
     uint64_t dsp_ns = 0;  // host time spent in the microcode (measured only while tracing: dsp_trace.cpp)
     // With the DSP on its own thread: the game thread's time waiting on it (while tracing), the

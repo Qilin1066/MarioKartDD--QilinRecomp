@@ -119,9 +119,22 @@ int main(int argc, char**) {
     advance(c, ms(5));
     check(interrupts == 4 && played.size() == recovered + 320 && played[recovered] == 100 && played[recovered + 1] == 200,
           "the reloaded buffer plays normally after recovery");
+    // A shorter stall, past a whole buffer (12 ms against 5): the finished buffer plays and the clock
+    // starts again from now, as the retraces do, instead of asking for the missed buffer at once.
+    const auto restarts = mkdd::audio_stats().dma_restarts;
+    now += ms(12);
+    deliver(c);
+    check(interrupts == 5 && played.size() == recovered + 640 && next_deadline() == now + ms(5) &&
+              mkdd::audio_stats().dma_restarts == restarts + 1,
+          "a stall of more than a buffer plays the finished one and starts again from now, without catching up");
+    now += ms(8);  // 3 ms late, under a buffer: kept on its schedule
+    deliver(c);
+    check(interrupts == 6 && next_deadline() == now + ms(2) && mkdd::audio_stats().dma_restarts == restarts + 1,
+          "a buffer less than a period late keeps the clock's schedule");
+    advance(c, ms(2));  // to the buffer's end, so the stop below has no prefix to play
     write(0x36, 0);
     advance(c, ms(20));
-    check(interrupts == 4, "stopping DMA stops its clock");
+    check(interrupts == 7, "stopping DMA stops its clock");
     ai_write(0x41); // running, stream at 32 kHz, DMA at 32 kHz
     advance(c, ms(10));
     check(counter() == 320, "the AI stream counter advances at 32 kHz");
