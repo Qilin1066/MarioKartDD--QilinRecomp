@@ -102,6 +102,28 @@ const build::Native kReplacements[] = {
     {"getPerspAspectDiv4__6SystemFv", getPerspAspectDiv4, "System::getPerspAspectDiv4"},
 };
 
+// TWipeCircle::drawBufferImage(JUTTexture*, TBox2<f>& circle, TBox2<f>& view) (80278978), the
+// iris wipe: one quad over the whole view, its texture (a disc) laid over the circle's box, so
+// texture coordinates outside the box clamp to the disc's black surround. The box is square in
+// the 608x448 frame, which a widened picture shows stretched: an ellipse. Drawn with the box
+// narrowed by the widening about its own centre, it is round again, and the quad still covers
+// the view. The box is the caller's (TWipeCircle::drawMain's stack), put back after.
+constexpr const char* kWipeCircle = "drawBufferImage__11TWipeCircleFP10JUTTextureRQ29JGeometry8TBox2<f>RQ29JGeometry8TBox2<f>";
+void wipe_circle(Cpu& c) {
+    static const rt::GuestFn original = rt::wrapped(build::at(kWipeCircle));
+    const float drawn = in_race() ? g_widening.load(std::memory_order_relaxed) : 1.0f;
+    const uint32_t box = c.r[5];
+    if (drawn == 1.0f || !in_ram(box)) return original(c);
+    const float x0 = peekf(box), x1 = peekf(box + 8);
+    const float middle = (x0 + x1) * 0.5f, half = (x1 - x0) * 0.5f / drawn;
+    pokef(box, middle - half), pokef(box + 8, middle + half);
+    original(c);
+    pokef(box, x0), pokef(box + 8, x1);
+}
+const build::Native kWrappers[] = {
+    {kWipeCircle, wipe_circle, "TWipeCircle::drawBufferImage"},
+};
+
 // A race in progress holds copies of the getters' values: each camera's is
 // rescaled, and its clipper follows at the camera's next step (CheckClipper
 // compares). RaceMgr's constructor makes KartCtrl and its cameras before it
@@ -201,6 +223,10 @@ void draw_every_tick() {
 std::span<const rt::Provided> replacements() {
     static std::vector<rt::Provided> at;  // (the running build's addresses)
     return build::resolve(kReplacements, at);
+}
+std::span<const rt::Provided> wrappers() {
+    static std::vector<rt::Provided> at;
+    return build::resolve(kWrappers, at);
 }
 
 }  // namespace mkdd::enhance

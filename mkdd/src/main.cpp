@@ -561,6 +561,7 @@ static int run(int argc, char** argv) {
     rt::provide(mkdd::exi_replacements());
     rt::provide(mkdd::ar_replacements());
     rt::provide(mkdd::enhance::replacements());
+    rt::provide(mkdd::enhance::wrappers());  // the iris wipe, round on a widened picture
     rt::provide(mkdd::mtxtag::wrappers());  // Race2D's marks over karts, flagged for the HUD's placing
     rt::provide(mkdd::mtxtag::replacements());  // the tagged matrix loaders: pictures between frames (interp.hpp)
 

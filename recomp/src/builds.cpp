@@ -266,6 +266,7 @@ constexpr Place kGm4e01Places[] = {
     {"drawAlarm__6Race2DFv", 0x80146CF0u, true},
     {"drawBomb__6Race2DFv", 0x80147B1Cu, true},
     {"getZValue__Q214ZCaptureScreen12ZCaptureNodeFv", 0x8029582Cu, true},
+    {"drawBufferImage__11TWipeCircleFP10JUTTextureRQ29JGeometry8TBox2<f>RQ29JGeometry8TBox2<f>", 0x80278978u, true},
     {"getPerspAspect__6SystemFv", 0x801D0F50u, true},
     {"getPerspAspectDiv2__6SystemFv", 0x801D0F58u, true},
     {"getPerspAspectDiv4__6SystemFv", 0x801D0F60u, true},

@@ -232,6 +232,7 @@ constexpr Place kGm4p01Places[] = {
     {"drawAlarm__6Race2DFv", 0x80146D20u, true},  // GM4E01 +0x30, its neighbours' shift
     {"drawBomb__6Race2DFv", 0x80147B4Cu, true},  // GM4E01 +0x30, its neighbours' shift
     {"getZValue__Q214ZCaptureScreen12ZCaptureNodeFv", 0x8029580Cu, true},  // GM4E01 -0x20, its neighbours' shift
+    {"drawBufferImage__11TWipeCircleFP10JUTTextureRQ29JGeometry8TBox2<f>RQ29JGeometry8TBox2<f>", 0x80278918u, true},  // symbols.yml (-0x60, as its neighbours)
     {"getPerspAspect__6SystemFv", 0x801D0EDCu, true},  // symbols.yml (-0x74, as its neighbours)
     {"getPerspAspectDiv2__6SystemFv", 0x801D0EE4u, true},  // symbols.yml (-0x74, as its neighbours)
     {"getPerspAspectDiv4__6SystemFv", 0x801D0EECu, true},  // symbols.yml (-0x74, as its neighbours)

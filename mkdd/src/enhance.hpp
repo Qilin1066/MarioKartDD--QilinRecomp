@@ -55,5 +55,7 @@ bool frame_in_race();
 void draw_every_tick();
 // System::getPerspAspect, getPerspAspectDiv2, getPerspAspectDiv4.
 std::span<const qilin::rt::Provided> replacements();
+// The iris wipe (TWipeCircle) kept round on a widened picture.
+std::span<const qilin::rt::Provided> wrappers();
 
 }  // namespace mkdd::enhance
