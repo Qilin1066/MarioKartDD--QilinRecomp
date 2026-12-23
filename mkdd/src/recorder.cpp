@@ -994,12 +994,22 @@ void build_bp(const Registers& r, State& s) {
     for (int i = 0; i < 256; ++i) s.bp[i / 4][i % 4] = r.bp[i];
     build_bp_derived(r, s);
 }
-// Adjust fog coordinates for the current viewport width.
+// The range fog's centre column (GXSetFogRangeAdj writes it plus 342), in EFB pixels. The hardware
+// measures each pixel's distance from it in pixels: the viewport's width doesn't enter.
 void build_fog_viewport(const Registers& r, State& s) {
     const uint32_t range = r.bp[0xE8];
-    const float wd2 = 2.0f * as_float(r.xf[0x101A]);
-    s.fog[0][2] = ((float(int(range & 0x3FF)) - 342.0f) / wd2) * 2.0f - 1.0f;
-    s.fog[0][3] = wd2;
+    s.fog[0][2] = float(int(range & 0x3FF)) - 342.0f;
+    s.fog[0][3] = 0.0f;
+    if (range & (1u << 10)) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            rt::log("gx: range fog on: centre %d, factors %u %u %u %u %u %u %u %u %u %u (256 = 1)", int(range & 0x3FF) - 342,
+                    r.bp[0xE9] & 0xFFF, (r.bp[0xE9] >> 12) & 0xFFF, r.bp[0xEA] & 0xFFF, (r.bp[0xEA] >> 12) & 0xFFF,
+                    r.bp[0xEB] & 0xFFF, (r.bp[0xEB] >> 12) & 0xFFF, r.bp[0xEC] & 0xFFF, (r.bp[0xEC] >> 12) & 0xFFF,
+                    r.bp[0xED] & 0xFFF, (r.bp[0xED] >> 12) & 0xFFF);
+        }
+    }
 }
 
 // What the shaders take from BP registers worked out (and the fog's part of the viewport).
@@ -1044,11 +1054,14 @@ void build_bp_derived(const Registers& r, State& s, unsigned changed) {
         s.misc[0][0] = int32_t(b_mag);
         s.misc[0][1] = int32_t(b_shf);
         for (int k = 0; k < 3; ++k) s.misc[1][k] = int32_t((r.bp[0xF2] >> (16 - 8 * k)) & 255);
-        // Fog's K table (scaled by 4 / 256).
+        // The range fog's table (GXInitFogAdjTable): entry i is the factor on the eye-space Z at
+        // 32 * (i + 1) pixels from the centre column, 1/cos of that column's angle, unsigned 4.8
+        // fixed point (256 = 1, growing outward). Register 0xE9 + k holds entry 2k in bits 0-11 and
+        // 2k + 1 in bits 12-23. Kept here as the factor itself.
         for (int i = 0; i < 5; ++i) {
             const uint32_t k = r.bp[0xE9 + i];
-            s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 64.0f;
-            s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 64.0f;
+            s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 256.0f;
+            s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 256.0f;
         }
     }
     if (changed & kDerivedFogViewport) build_fog_viewport(r, s);

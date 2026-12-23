@@ -594,11 +594,14 @@ void main() {
         else
             ze = S.fog[0].x * float(zCoord) / 16777216.0;
         if (bits(bp(0xE8u), 10u, 1u) != 0u) {
-            float offset = (2.0 * ((gl_FragCoord.x / pc.scale_x) / S.fog[0].w)) - 1.0 - S.fog[0].z;
-            float floatindex = clamp(9.0 - abs(offset) * 9.0, 0.0, 9.0);
-            uint lo = uint(floatindex), hi = lo + 1u;
-            float k = mix(S.fog_range[lo >> 2u][lo & 3u], S.fog_range[hi >> 2u][hi & 3u], fract(floatindex));
-            ze *= sqrt(offset * offset + k * k) / k;
+            // Range fog: ze times the table's factor for this pixel's distance from the centre
+            // column, in EFB pixels; entry i is at 32 * (i + 1), the centre itself is 1, and past
+            // 320 pixels the last entry holds. Between entries, linear.
+            float t = min(abs(gl_FragCoord.x / pc.scale_x - S.fog[0].z) / 32.0, 10.0);
+            uint i = min(uint(t), 9u);
+            float lo = i == 0u ? 1.0 : S.fog_range[(i - 1u) >> 2u][(i - 1u) & 3u];
+            float hi = S.fog_range[i >> 2u][i & 3u];
+            ze *= mix(lo, hi, t - float(i));
         }
         float fog = clamp(ze - S.fog[0].y, 0.0, 1.0);
         if (fog_function == 4u) fog = 1.0 - exp2(-8.0 * fog);

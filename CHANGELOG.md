@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Renderer: fog range adjustment follows the SDK's table: each entry is the factor on the fog's distance at 32, 64 ... 320 pixels from the centre column (256 = 1), read nearest the centre first. It was read the other way round, at a quarter of its value and against the viewport's width, which left the screen's edges almost unfogged. Mario Kart: Double Dash!! itself never turns it on; `mkdd_render_test` checks it.
 - Picture: each display list is copied as the game sends the call to it, and the GPU thread draws the copy. The GPU thread can be a frame behind, and a model's list the game had freed by then (its memory cleared or used again as a course or menu changes) was read as it was being cleared: the game stopped with "unknown command", or drew the wrong thing. `MKDD_GPU_COPY_LISTS=0` reads them from memory as before.
 - The opening movie's sound no longer drops out for 15-70 ms after each hitch of the PC: the sound's clock now starts again after a stall of a buffer or more, as the picture's retraces do, instead of catching up while the movie (which hands out its sound with each frame it shows) had none to give.
 - Renderer: a vertex format written through one of the command processor's register aliases (0x58 for 0x50, 0x7B for 0x73, as the console decodes them) now takes effect, in the decoder and in the display-list copier alike; it was stored where nothing read it, and the next draw's vertices were misread.
