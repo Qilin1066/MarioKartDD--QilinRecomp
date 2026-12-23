@@ -715,9 +715,11 @@ Outcome do_delete_number(uint32_t slot, uint32_t no) {
 // Where a file's banner, icons and their palettes lie in its data, from the
 // formats: an 8-bit banner is 96x32 bytes and a 256-colour palette, a 16-bit
 // one 96x32 words; an icon 32x32 bytes or words; the 8-bit icons share one
-// palette after the last icon.
-void write_offsets(uint32_t stat) {
-    uint32_t at = rt::peek32(stat + kStatIconAddr);
+// palette after the last icon. The formats are the entry's: with no icon
+// address the status shows them as none, but the SDK still lays the offsets
+// out from the entry's own (UpdateIconOffsets).
+void write_offsets(uint32_t stat, const Entry& f) {
+    uint32_t at = get32(f, kIconAddr);
     if (at == 0xFFFFFFFFu) {
         rt::poke8(stat + kStatBannerFormat, 0);
         rt::poke16(stat + kStatIconFormat, 0);
@@ -725,7 +727,7 @@ void write_offsets(uint32_t stat) {
         at = 0;
     }
     const uint32_t none = 0xFFFFFFFFu;
-    switch (*rt::guest_ptr(stat + kStatBannerFormat) & 3) {
+    switch (f.e[kBannerFormat] & 3) {
     case 1:
         rt::poke32(stat + kStatOffsetBanner, at);
         rt::poke32(stat + kStatOffsetBannerTlut, at + 3072);
@@ -742,7 +744,7 @@ void write_offsets(uint32_t stat) {
         break;
     }
     bool palette = false;
-    const uint32_t formats = rt::peek16(stat + kStatIconFormat);
+    const uint32_t formats = get16(f, kIconFormat);
     for (uint32_t i = 0; i < 8; ++i) {
         const uint32_t format = formats >> (2 * i) & 3;
         rt::poke32(stat + kStatOffsetIcon + 4 * i, format == 1 || format == 2 ? at : none);
@@ -769,7 +771,7 @@ Outcome do_get_status(uint32_t slot, uint32_t no, uint32_t stat) {
     rt::poke16(stat + kStatIconFormat, get16(f, kIconFormat));
     rt::poke16(stat + kStatIconSpeed, get16(f, kIconSpeed));
     rt::poke32(stat + kStatCommentAddr, get32(f, kCommentAddr));
-    write_offsets(stat);
+    write_offsets(stat, f);
     return refuse(kReady);
 }
 Outcome do_set_status(Cpu& c, uint32_t slot, uint32_t no, uint32_t stat) {
@@ -789,7 +791,7 @@ Outcome do_set_status(Cpu& c, uint32_t slot, uint32_t no, uint32_t stat) {
     put16(next, kIconFormat, rt::peek16(stat + kStatIconFormat));
     put16(next, kIconSpeed, rt::peek16(stat + kStatIconSpeed));
     put32(next, kCommentAddr, comment);
-    write_offsets(stat);
+    write_offsets(stat, next);
     if (icon == 0xFFFFFFFFu) put16(next, kIconSpeed, static_cast<uint16_t>((get16(next, kIconSpeed) & ~3u) | 1));
     put32(next, kTime, now_seconds(c));
     return after(write_ticks(1), [slot, no, e = next.e] {

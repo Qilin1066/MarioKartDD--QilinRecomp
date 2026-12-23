@@ -192,7 +192,18 @@ int main() {
     check(image[7] == 1 && image[0x31] == 0x15 && image[0x33] == 0x2A && image[0x2F] == 0x40, "the .gci's entry holds the new status");
     rt::poke32(stat + 0x30, 512);
     check(call("CARDSetStatus", 0, 0, stat) == -128, "pictures must start in the first 512 bytes");
+    rt::poke32(stat + 0x30, 0xFFFFFFFFu);  // no pictures: the formats read as none, the offsets still follow the entry's
+    check(call("CARDSetStatus", 0, 0, stat) == 0 && *rt::guest_ptr(stat + 0x2E) == 0 && rt::peek16(stat + 0x34) == 0 &&
+              rt::peek32(stat + 0x3C) == 0 && rt::peek32(stat + 0x40) == 3072 && rt::peek32(stat + 0x68) == 3584 + 3072 + 512,
+          "with no icon address the offsets are laid out from the entry's formats, from 0");
+    check(call("CARDGetStatus", 0, 0, stat) == 0 && *rt::guest_ptr(stat + 0x2E) == 0 && rt::peek32(stat + 0x3C) == 0 &&
+              rt::peek32(stat + 0x44) == 3584 && (rt::peek16(stat + 0x36) == 0),
+          "and read back the same way");
+    rt::poke8(stat + 0x2E, 1);
     rt::poke32(stat + 0x30, 0x40);
+    rt::poke16(stat + 0x34, 0x0015);
+    rt::poke16(stat + 0x36, 0x002A);
+    check(call("CARDSetStatus", 0, 0, stat) == 0, "the pictures are put back");
     check(call("CARDClose", info) == 0 && rt::peek32(info) == 0xFFFFFFFFu && call("CARDRead", info, buffer2, 0x200, 0) == -128,
           "a closed file's info names no card");
     check(call("CARDFastOpen", 0, 0, info) == 0 && call("CARDFastOpen", 0, 5, info2) == -4 && call("CARDFastOpen", 0, 127, info2) == -128,
