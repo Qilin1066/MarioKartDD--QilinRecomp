@@ -19,6 +19,13 @@ enum class Priority { background, high };
 // thread isn't held back behind background work.
 bool set_this_thread_priority(Priority p);
 
+// On a phone whose cores aren't all alike (big.LITTLE): the calling thread is kept to the
+// slower ones, so background work (shader compiles) never takes a fast core from the game.
+// True if it was; false where every core is the same, or elsewhere than Android.
+bool keep_off_fastest_cores();
+// How many background compile threads to run on a machine with `cores` (at least one).
+unsigned background_workers(unsigned cores);
+
 // Once, at start, on Windows: the process at above-normal priority
 // (MKDD_PRIORITY=normal leaves it normal), so other programs' busy threads
 // don't hold the game's back; and no throttling when the window is hidden or

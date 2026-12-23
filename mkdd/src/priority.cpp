@@ -18,9 +18,12 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #else
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <cstdio>
+#include <vector>
 #endif
 
 namespace mkdd {
@@ -62,6 +65,56 @@ bool set_this_thread_priority(Priority p) {
 #else
     const id_t tid = static_cast<id_t>(syscall(SYS_gettid));  // per thread on Linux
     return setpriority(PRIO_PROCESS, tid, p == Priority::high ? -5 : 10) == 0;
+#endif
+}
+
+#if defined(__ANDROID__)
+namespace {
+// Each core's top clock (cpufreq's cpuinfo_max_freq, kHz), 0 where it can't be read.
+std::vector<unsigned long> core_clocks() {
+    std::vector<unsigned long> clocks;
+    const long n = sysconf(_SC_NPROCESSORS_CONF);
+    for (long i = 0; i < n && i < CPU_SETSIZE; ++i) {
+        char path[96];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", i);
+        unsigned long khz = 0;
+        if (FILE* f = std::fopen(path, "r")) {
+            if (std::fscanf(f, "%lu", &khz) != 1) khz = 0;
+            std::fclose(f);
+        }
+        clocks.push_back(khz);
+    }
+    return clocks;
+}
+}  // namespace
+#endif
+
+bool keep_off_fastest_cores() {
+#if defined(__ANDROID__)
+    static const std::vector<unsigned long> clocks = core_clocks();
+    unsigned long top = 0;
+    for (const unsigned long khz : clocks) top = khz > top ? khz : top;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    unsigned slower = 0;
+    for (size_t i = 0; i < clocks.size(); ++i)
+        if (clocks[i] != 0 && clocks[i] < top) CPU_SET(static_cast<int>(i), &set), ++slower;
+    if (top == 0 || slower == 0 || slower == clocks.size()) return false;  // one kind of core (or unknown)
+    return sched_setaffinity(0, sizeof set, &set) == 0;  // (0: the calling thread)
+#else
+    return false;
+#endif
+}
+
+unsigned background_workers(unsigned cores) {
+#if defined(__ANDROID__)
+    // A phone's few fast cores run the game, the GPU commands' decoder and the drawing; more
+    // compiling threads than that heat the chip and lower every core's clock, and each compile
+    // takes memory a 4 GB phone hasn't to spare (issue #8: Redmi 14C, two fast cores of eight).
+    return cores >= 6 ? 2u : 1u;
+#else
+    // Leave a core each for the game and the drawing thread; at most 8.
+    return cores > 2 ? (cores - 2 < 8 ? cores - 2 : 8u) : 1u;
 #endif
 }
 

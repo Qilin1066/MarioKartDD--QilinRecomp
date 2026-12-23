@@ -1704,6 +1704,7 @@ struct Renderer::Impl {
     // A worker: compiles queued pipelines, in order.
     void compile_specialized() {
         set_this_thread_priority(Priority::background);  // the ubershaders cover it meanwhile
+        keep_off_fastest_cores();                         // (a phone's slower cores only)
         for (;;) {
             Job job;
             {
@@ -1795,6 +1796,7 @@ struct Renderer::Impl {
     // against the workers' vkCreateGraphicsPipelines) and the new keys.
     void save_loop() {
         set_this_thread_priority(Priority::background);  // never ahead of a frame
+        keep_off_fastest_cores();
         for (;;) {
             std::vector<uint8_t> keys;
             bool quit;
@@ -1862,9 +1864,10 @@ struct Renderer::Impl {
             check(vkCreatePipelineCache(gpu.device, &ci, nullptr, &pipeline_cache), "vkCreatePipelineCache");
         }
         if (specialize == Specialize::kAsync) {
-            // Leave a core each for the game and the drawing thread; at most 8.
+            // priority.hpp's count: a core each left for the game and the drawing thread, fewer on a phone.
             const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-            const unsigned n = std::clamp(cores > 2 ? cores - 2 : 1u, 1u, 8u);
+            const unsigned n = std::max(1u, background_workers(cores));
+            rt::log("render: %u pipeline compile thread%s", n, n == 1 ? "" : "s");
             for (unsigned i = 0; i < n; ++i) spec_workers.emplace_back([this] { compile_specialized(); });
         }
         if (specialize != Specialize::kOff) saver = std::thread([this] { save_loop(); });
