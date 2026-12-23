@@ -565,7 +565,27 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
         cur.states.resolve(i, was);
         gx::State& s = out[i];
         const gx::StateInfo& info = cur.state_info[i];
-        if (!scene_projection(was.projection, cur, info.view)) continue;  // flat drawing and separate perspective UI keep their own transforms
+        if (!scene_projection(was.projection, cur, info.view)) {
+            // Flat drawing and separate perspective UI keep their own transforms, except a HUD mark
+            // that follows the scene (a player's mark, the alarm, a bomb's: gx::kContextFollowsWorld):
+            // the game places it over its kart at the tick's camera, so between frames it is moved
+            // part of the way from where it was, in step with the kart under it. One that moves a
+            // quarter of the screen or more in a tick (another kart's mark in its place) stays.
+            if (was.projection[3][3] != 1.0f) continue;
+            for (unsigned slot = 0; slot < gx::kMatrixSlots; ++slot) {
+                const uint32_t l = info.load[slot];
+                if (l == gx::kNoLoad || l >= loads || prepared_[l].how != 1 || cur.loads[l].context != gx::kContextFollowsWorld) continue;
+                const float* m0 = prepared_[l].mv0;
+                const float (*rows)[4] = was.posmtx + 3 * slot;
+                const float across = std::fabs(was.projection[0][0] * (rows[0][3] - m0[3]));
+                const float down = std::fabs(was.projection[1][1] * (rows[1][3] - m0[7]));
+                if (!(across < 0.5f && down < 0.5f)) continue;
+                float (*to)[4] = s.posmtx + 3 * slot;
+                for (int a = 0; a < 3; ++a)
+                    for (int b = 0; b < 4; ++b) to[a][b] = m0[4 * a + b] + (rows[a][b] - m0[4 * a + b]) * t;
+            }
+            continue;
+        }
         for (unsigned slot = 0; slot < gx::kMatrixSlots; ++slot) {
             const uint32_t l = info.load[slot];
             if (l == gx::kNoLoad || prepared_[l].how == 0) continue;

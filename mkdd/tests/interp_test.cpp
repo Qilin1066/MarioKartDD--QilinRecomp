@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <tuple>
 #include <limits>
 #include <vector>
 #include <thread>
@@ -493,6 +494,43 @@ void pose_maths() {
 }
 }  // namespace
 
+// A HUD mark over a kart (gx::kContextFollowsWorld) moves part of the way between frames, in step
+// with the kart; a plain HUD part, or a mark that moves a quarter of the screen in a tick, stays.
+void world_marks() {
+    const auto add_mark = [](gx::Frame& f, float x, uint8_t context) {
+        gx::Load l{};
+        l.tag = 0x80145741u;  // (a caller's address, bit 1 set as mtxtag.cpp gives it)
+        l.view = 0;
+        l.context = context;
+        identity(l.mv);
+        l.mv[3] = x;
+        gx::State s{};
+        std::memcpy(s.posmtx, l.mv, sizeof l.mv);
+        s.projection[0][0] = 2.0f / 640, s.projection[0][3] = -1;
+        s.projection[1][1] = 2.0f / 480, s.projection[1][3] = -1;
+        s.projection[3][3] = 1;
+        f.state_info.push_back(info(0, uint32_t(f.loads.size())));
+        f.loads.push_back(l);
+        f.states.push(s);
+    };
+    // (The test's view reaches 400 deep: a move past 3 of its units would be a model's jump.)
+    for (const auto& [context, to, moves] : {std::tuple{gx::kContextFollowsWorld, 102.0f, true},
+                                             std::tuple{gx::kContextNone, 102.0f, false},
+                                             std::tuple{gx::kContextFollowsWorld, 420.0f, false}}) {
+        gx::Frame prev, cur;
+        add_view(prev), add_view(cur);
+        add_model(prev, 0, 0), add_model(cur, 0, 0.5f);
+        add_mark(prev, 100, context), add_mark(cur, to, context);
+        interp::Blender b;
+        check(b.pair(prev, cur), "frames with a mark pair");
+        std::vector<gx::State> out(cur.states.size());
+        b.states(cur, 0.5f, out.data());
+        const float x = out[1].posmtx[0][3];
+        check(moves ? std::fabs(x - 0.5f * (100 + to)) < 1e-4f : x == to,
+              moves ? "a mark over the scene moves halfway between frames" : "a HUD part, or a mark that jumps, stays where the newer frame has it");
+    }
+}
+
 int main() {
     pal_frame_pacing();
     pose_maths();
@@ -511,6 +549,7 @@ int main() {
     jump_with_new_projection();
     skipped_frames();
     callback_handoff();
+    world_marks();
     std::printf("interp_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }
