@@ -506,6 +506,9 @@ if(QILIN_HOST)
     set_tests_properties(mkdd_pe_test PROPERTIES TIMEOUT 60)
     # The game's read of a copy for the CPU waits for a slow renderer, not a fixed quarter second (no GPU needed).
     add_test(NAME mkdd_cpu_copy_test COMMAND mkdd_render_test --cpu-copy-test)
+    # Display lists decoded from the copies made as their calls were sent, the GPU thread behind (no GPU needed).
+    add_test(NAME mkdd_display_list_copy_test COMMAND mkdd_render_test --display-list-copy-test)
+    set_tests_properties(mkdd_display_list_copy_test PROPERTIES TIMEOUT 60 ENVIRONMENT "MKDD_GPU_THREAD=1")
     set_tests_properties(mkdd_cpu_copy_test PROPERTIES TIMEOUT 60)
     add_test(NAME mkdd_pack_test COMMAND mkdd_render_test --pack-test)  # (texture packs: names, PNG files, dumps, replacements; no GPU)
     set_tests_properties(mkdd_pack_test PROPERTIES TIMEOUT 60)

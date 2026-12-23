@@ -2535,6 +2535,76 @@ int pe_interrupts() {
     return g_failures ? 1 : 0;
 }
 
+// mkdd_render_test --display-list-copy-test (no GPU needed): display lists called through the
+// write-gather pipe, with the GPU thread a few frames behind (the renderer takes none for a while).
+// The first list sets a vertex format of its own and draws 3 vertices, the FIFO then draws 2 in
+// that format, and the list's memory is cleared before the GPU thread reaches the call (a game
+// freeing it at a scene change); the second list is written over after its call. Each is decoded
+// from the copy the guest's side made as the call was sent, as it was then.
+int display_list_copy_test() {
+    constexpr uint32_t kFifo = 0x00700000u, kPositions = 0x00710000u, kNormals = 0x00711000u;
+    constexpr uint32_t kList = 0x80300000u, kFreedList = 0x80300100u;
+    mkdd::init_gpu();
+    gx::set_rendering(true);  // frames are queued for a renderer, two at most
+    rt::Cpu c = rt::new_cpu();
+    const auto reg = [&](uint32_t address, uint32_t value, unsigned size) {
+        for (const mkdd::MmioRange& r : mkdd::g_mapped)
+            if (address >= r.begin && address < r.end) return r.write(c, address, value, size);
+        rt::fatal(nullptr, "render_test: register %08X isn't mapped", address);
+    };
+    reg(0xCC00300Cu, kFifo, 4), reg(0xCC003010u, kFifo + 0xFFE0u, 4), reg(0xCC003014u, kFifo, 4);
+    reg(0xCC000002u, 0x10, 2);  // the command processor reads the CPU's FIFO
+    const auto u8 = [&](uint32_t v) { rt::write8(c, 0xCC008000u, v); };
+    const auto u32 = [&](uint32_t v) { rt::write32(c, 0xCC008000u, v); };
+    const auto cp = [&](uint32_t r, uint32_t v) { u8(0x08), u8(r), u32(v); };
+    const auto bp = [&](uint32_t r, uint32_t v) { u8(0x61), u32(r << 24 | (v & 0xFFFFFF)); };
+    const auto write_list = [](uint32_t at, unsigned count) {  // a strip of `count` vertices: a position and a normal index each
+        uint8_t list[32] = {0x98, 0, uint8_t(count)};
+        for (unsigned i = 0; i < count; ++i) list[3 + 2 * i] = list[4 + 2 * i] = uint8_t(i);
+        std::memcpy(rt::guest_ptr(at), list, sizeof list);
+    };
+    cp(0x50, 0x1400), cp(0x60, 0), cp(0x70, 0x1009), cp(0x80, 0), cp(0x90, 0);  // a position and a normal index, floats
+    cp(0xA0, kPositions), cp(0xB0, 12), cp(0xA1, kNormals), cp(0xB1, 12);
+    bp(0x49, 0), bp(0x4A, (15u << 10) | 15u);  // a 16x16 copy source
+    for (int i = 0; i < 3; ++i) bp(0x52, 1u << 14);  // three frames: the GPU thread waits at the third
+    std::atomic<bool> renderer_on{false}, stop{false};
+    std::thread renderer([&] {
+        while (!renderer_on.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        while (!stop.load())
+            if (auto f = gx::next_frame(5)) gx::recycle_frame(std::move(f));
+    });
+    write_list(kList, 3);
+    {
+        const uint8_t list[32] = {0x08, 0x50, 0x00, 0x00, 0x14, 0x01, 0x98, 0x00, 0x03, 0, 0, 0, 0, 1, 1, 0, 2, 2};
+        std::memcpy(rt::guest_ptr(kFreedList), list, sizeof list);
+    }
+    const mkdd::Stats before = mkdd::gpu_stats();
+    u8(0x40), u32(kFreedList & 0x03FFFFFFu), u32(32);  // GXCallDisplayList
+    u8(0x98), u8(0), u8(2), u8(0), u8(1), u8(1), u8(0), u8(2), u8(2);
+    cp(0x50, 0x1400);
+    u8(0x40), u32(kList & 0x03FFFFFFu), u32(32);
+    for (int i = 0; i < 32; ++i) u8(0);  // as GXFlush: a burst of NOPs
+    std::memset(rt::guest_ptr(kFreedList), 0, 32);
+    write_list(kList, 5);
+    std::thread later([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        renderer_on.store(true);
+    });
+    mkdd::sync_decoder();
+    const mkdd::Stats after = mkdd::gpu_stats();
+    later.join();
+    stop.store(true);
+    renderer.join();
+    check(after.display_lists - before.display_lists == 2, "display list copies: the lists called are decoded once each");
+    check(after.display_lists_copied - before.display_lists_copied == 2, "display list copies: both from the copies made as the calls were sent");
+    check(after.vertices - before.vertices == 3 + 2 + 3,
+          "display list copies: each as it was when it was called (3 vertices from the one cleared since, 2 in the format it set, "
+          "3 from the one written again, not its new 5)");
+    std::puts(g_failures ? "FAILED" : "all passed");
+    std::fflush(nullptr);
+    std::_Exit(g_failures ? 1 : 0);  // (the GPU thread is detached and waiting)
+}
+
 int vertex_array_test() {
     gx::set_rendering(true);
     constexpr uint32_t positions = 0x00740000, matrices = 0x00742000;
@@ -2733,6 +2803,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--pe") == 0) {  // (no GPU needed)
         rt::init({kNoFunctions, {}});
         return pe_interrupts();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--display-list-copy-test") == 0) {  // (no GPU needed)
+        rt::init({kNoFunctions, {}});
+        return display_list_copy_test();
     }
     if (argc >= 2 && std::strcmp(argv[1], "--vertex-array-test") == 0) {
         rt::init({kNoFunctions, {}});
