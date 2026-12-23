@@ -985,7 +985,7 @@ void build_xf_regs(const uint32_t* xf, State& s) {
     s.xf[0][3] = xf[0x1010];
     s.xf[1][0] = xf[0x1011];
     s.xf[1][1] = xf[0x1012] & 1;
-    s.xf[1][2] = xf[0x103F] & 15;
+    s.xf[1][2] = std::min(xf[0x103F] & 15, 8u);  // (the field has four bits; there are eight texgens and the shader's arrays hold eight)
     for (int i = 0; i < 8; ++i) s.xf[2 + i / 4][i % 4] = xf[0x1040 + i];
     for (int i = 0; i < 8; ++i) s.xf[4 + i / 4][i % 4] = xf[0x1050 + i];
 }
@@ -1022,7 +1022,8 @@ void build_bp_derived(const Registers& r, State& s, unsigned changed) {
         for (int i = 0; i < 3; ++i) {
             const uint32_t A = r.bp[0x06 + 3 * i], B = r.bp[0x07 + 3 * i], C = r.bp[0x08 + 3 * i];
             const auto s11 = [](uint32_t v) { return int32_t(v << 21) >> 21; };
-            const int scale = int(((A >> 22) & 3) | (((B >> 22) & 3) << 2) | (((C >> 22) & 1) << 4));
+            // Six bits, two from each register: GXSetIndTexMtx's exponent runs from -17 to 46.
+            const int scale = int(((A >> 22) & 3) | (((B >> 22) & 3) << 2) | (((C >> 22) & 3) << 4));
             s.indmtx[2 * i][0] = s11(A), s.indmtx[2 * i][1] = s11(B), s.indmtx[2 * i][2] = s11(C);
             s.indmtx[2 * i + 1][0] = s11(A >> 11), s.indmtx[2 * i + 1][1] = s11(B >> 11), s.indmtx[2 * i + 1][2] = s11(C >> 11);
             s.indmtx[2 * i][3] = 17 - scale;

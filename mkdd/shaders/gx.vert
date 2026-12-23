@@ -179,8 +179,9 @@ void main() {
 
     // Depth into Vulkan's range, the half-pixel offset, Vulkan's y.
     o_pos.z = o_pos.w * S.pixel_center.w - o_pos.z * S.pixel_center.z;
-    o_pos.xy *= sign(S.pixel_center.xy * vec2(1.0, -1.0));
-    o_pos.xy = o_pos.xy - o_pos.w * S.pixel_center.xy;
+    // (The offset first, then the flip a mirrored viewport needs: flipped first, a
+    // mirrored picture's offset went the other way, a sixth of a pixel off.)
+    o_pos.xy = (o_pos.xy - o_pos.w * S.pixel_center.xy) * sign(S.pixel_center.xy * vec2(1.0, -1.0));
 
     colors_0 = o_colors_0;
     colors_1 = o_colors_1;

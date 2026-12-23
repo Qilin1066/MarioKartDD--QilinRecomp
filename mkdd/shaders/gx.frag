@@ -397,8 +397,10 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
                 } else if (matrix_id == 2u) {
                     indtevtrans = (fixedPoint_uv * indcoord.yy) >> 8;
                 }
+                // (Scaled up by 2^32 or more, nothing is left in the 24 bits a coordinate keeps.)
                 if (shift >= 0) indtevtrans = indtevtrans >> shift;
-                else indtevtrans = indtevtrans << ((-shift) & 31);
+                else if (shift > -32) indtevtrans = indtevtrans << (-shift);
+                else indtevtrans = ivec2(0);
             }
         }
         ivec2 wrapped = ivec2(wrap(fixedPoint_uv.x, bits(tevind, 13u, 3u)), wrap(fixedPoint_uv.y, bits(tevind, 16u, 3u)));
