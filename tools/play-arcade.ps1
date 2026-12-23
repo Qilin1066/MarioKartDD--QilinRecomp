@@ -374,6 +374,21 @@ if (-not $DolphinPath -or -not (Test-Path -LiteralPath $DolphinPath -PathType Le
 }
 
 $dolphin = Get-Item -LiteralPath $DolphinPath
+# The Triforce's boards need Dolphin 2512-395 or newer. Its version is the executable's product
+# version (2512-395; a development build's own number after the dash; the old series' 5.0-21088): an
+# older one is named before it starts, rather than leaving a black screen or a board error to
+# guess from. A version that can't be read (a build of one's own) is let through.
+$dolphinVersion = "$($dolphin.VersionInfo.ProductVersion)".Trim()
+$tooOld = $false
+if ($dolphinVersion -match '^([0-9]{4})(?:[-.]([0-9]{1,8}))?') {
+    $serial = if ($Matches[2]) { [int]$Matches[2] } else { 0 }
+    $tooOld = [version]::new([int]$Matches[1], $serial) -lt [version]::new(2512, 395)
+} elseif ($dolphinVersion -match '^[1-5]\.[0-9]') {
+    $tooOld = $true  # the 5.0 series and before: years older than the Triforce support
+}
+if ($tooOld) {
+    Write-Warning "Dolphin $dolphinVersion ($($dolphin.FullName)) is older than 2512-395, which Mario Kart Arcade GP needs: it may not start. Newer builds: https://dolphin-emu.org/download/"
+}
 $dolphinArguments = @('-b', '-e', ('"{0}"' -f $selected.Image.FullName))
 if ($DolphinUserDirectory) {
     $userDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DolphinUserDirectory)
