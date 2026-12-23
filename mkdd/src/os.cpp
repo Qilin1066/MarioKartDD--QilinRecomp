@@ -527,6 +527,20 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
 void OSGetResetCode(Cpu& c) { c.r[3] = 0; }  // a cold boot
 // The reset switch: the host says when it's held (os.hpp's g_reset_button).
 void OSGetResetButtonState(Cpu& c) { c.r[3] = g_reset_button.load(std::memory_order_relaxed) ? 1 : 0; }
+// OSGetResetSwitchState, as the SDK's: the switch reads pressed while held, and for 40 ms after it
+// is let go (its own debounce, which the game's JUTGamePad::checkResetSwitch counts on to see a
+// press from one frame to the next). A press the host saw that came and went between two looks
+// is reported too, so a short tap resets as on the console.
+uint32_t g_reset_presses_seen = 0;
+uint64_t g_reset_held_until = 0;
+void OSGetResetSwitchState(Cpu& c) {
+    const uint32_t presses = g_reset_presses.load(std::memory_order_relaxed);
+    const bool pressed = g_reset_button.load(std::memory_order_relaxed) || presses != g_reset_presses_seen;
+    g_reset_presses_seen = presses;
+    const uint64_t now = time_base();
+    if (pressed) g_reset_held_until = now + kTimerHz / 25;  // 40 ms
+    c.r[3] = pressed || now < g_reset_held_until ? 1 : 0;
+}
 
 const build::Native kReplacements[] = {
     // db.c
@@ -590,7 +604,7 @@ const build::Native kReplacements[] = {
     {"OSResetSystem", OSResetSystem},
     {"OSGetResetCode", OSGetResetCode},
     {"OSGetResetButtonState", OSGetResetButtonState},
-    {"OSGetResetSwitchState", OSGetResetButtonState},
+    {"OSGetResetSwitchState", OSGetResetSwitchState},
     // OSRtc.c
     {"__OSLockSram", __OSLockSram},
     {"__OSLockSramEx", __OSLockSramEx},
@@ -1160,6 +1174,19 @@ void guest_callback(Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1) {
     c.lr = 0;
     rt::call(c, fn);
     c = saved;
+}
+
+uint32_t guest_call(Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1) {
+    const Cpu saved = c;
+    c.r[1] = (saved.r[1] - 0x100u) & ~15u;
+    rt::poke32(c.r[1], saved.r[1]);
+    c.r[3] = a0;
+    c.r[4] = a1;
+    c.lr = 0;
+    rt::call(c, fn);
+    const uint32_t result = c.r[3];
+    c = saved;
+    return result;
 }
 
 }  // namespace mkdd

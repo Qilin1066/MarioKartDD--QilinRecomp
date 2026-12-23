@@ -1,4 +1,5 @@
 #include "settings.hpp"
+#include "lan.hpp"
 #include "qilin/host/settings_storage.hpp"
 
 #include <sstream>
@@ -478,9 +479,9 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
         if (line.front() == '[') {
             if (line.back() != ']') return fail("a section is written [name]");
             section = lower(trim(line.substr(1, line.size() - 2)));
-            if (section != "display" && section != "sound" && section != "controls" && section != "console" &&
+            if (section != "display" && section != "sound" && section != "controls" && section != "console" && section != "network" &&
                 !(section.size() == 7 && section.starts_with("player") && section[6] >= '1' && section[6] <= '4'))
-                return fail("there's no section [" + section + "] (display, sound, controls, player1 to player4, console)");
+                return fail("there's no section [" + section + "] (display, sound, controls, player1 to player4, console, network)");
             return true;
         }
         const size_t eq = line.find('=');
@@ -685,6 +686,27 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             }
             return true;
         }
+        if (section == "network") {
+            if (name == "lan") {
+                if (!boolean(s.lan)) return false;
+            } else if (name == "port") {  // (five digits: number() takes four)
+                unsigned port = 0;
+                bool digits = !v.empty() && v.size() <= 5;
+                for (char ch : v) digits = digits && settings_digit(ch), port = port * 10 + unsigned(ch - '0');
+                if (!digits || port < 1024 || port > 65535) return fail("port is a whole number from 1024 to 65535");
+                s.lan_port = port;
+            } else if (name == "multicast") {
+                if (!boolean(s.lan_multicast)) return false;
+            } else if (name == "peers") {
+                std::vector<std::string> peers;
+                std::string why;
+                if (!lan::parse_peers(value, peers, why)) return fail(why);
+                s.lan_peers = value;
+            } else {
+                return fail("[network] has no '" + name + "' (lan port multicast peers)");
+            }
+            return true;
+        }
         if (section == "controls") {
             if (name == "stick_deadzone") {
                 if (!number(s.stick_deadzone, 0, 50, "%")) return false;
@@ -714,11 +736,17 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             if (!boolean(p.rumble)) return false;
             return true;
         }
+        if (name == "device") {
+            if (v == "controller") p.wheel = false;
+            else if (v == "wheel") p.wheel = true;
+            else return fail("device is controller or wheel");
+            return true;
+        }
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
             return fail("'" + name + "' isn't one of a GameCube controller's controls (a b x y z l r start up down left right "
-                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right), controller or rumble");
+                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right), controller, rumble or device");
         std::string why;
         if (!parse_bindings(value, p.controls[c], why)) return fail(why);
         return true;
@@ -903,7 +931,10 @@ std::string settings_text(const Settings& s) {
         "\n"
         "# The four controller ports. controller: which controller plays the port: empty, automatic (the\n"
         "# controllers take the ports in the order each first has a button pressed); a device's identity, as\n"
-        "# the settings menu writes it; or none. rumble: the controller's rumble, true or false.\n"
+        "# the settings menu writes it; or none. rumble: the controller's rumble, true or false. device:\n"
+        "# controller, a GameCube controller; or wheel, the Logitech Speed Force steering wheel, played with the\n"
+        "# same controls (the stick steers, A and B are the pedals, L and R the paddles; its force feedback is\n"
+        "# the controller's rumble).\n"
         "# Each of the GameCube controller's controls takes a list of inputs, separated by commas; an empty\n"
         "# list leaves it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<input>   the port's controller, by an Xbox pad's names: A B X Y (by position: bottom, right,\n"
@@ -921,6 +952,7 @@ std::string settings_text(const Settings& s) {
         t += "\n[player" + std::to_string(p + 1) + "]\n";
         t += "controller = " + q(pl.controller) + "\n";
         t += std::string("rumble = ") + b(pl.rumble) + "\n";
+        t += std::string("device = ") + (pl.wheel ? "wheel" : "controller") + "\n";
         for (unsigned c = 0; c < kControlCount; ++c) {
             std::string list;
             for (size_t i = 0; i < pl.controls[c].size(); ++i) list += (i ? ", " : "") + binding_text(pl.controls[c][i]);
@@ -946,7 +978,18 @@ std::string settings_text(const Settings& s) {
          "component_cable = " + b(s.component_cable) + "\n"
          "# pal60: the European disc only: true, 60 Hz (EuRGB60), set at start-up without the game's question\n"
          "# (hold B then to be asked); false, 50 Hz, as a PAL television shows. The game saves the answer here.\n"
-         "pal60 = " + b(s.eu_rgb60) + "\n";
+         "pal60 = " + b(s.eu_rgb60) + "\n"
+         "\n"
+         "[network]\n"
+         "# LAN play, from the next start. lan: true fits the Broadband Adapter, and the game offers LAN play;\n"
+         "# each console of a LAN game is a copy of the game, on this computer or another. port: the UDP port\n"
+         "# they all use (1024-65535). multicast: true reaches the copies on this computer and its local\n"
+         "# network. peers: other computers to reach as well (another network, over a VPN), by name or\n"
+         "# address, each with :port if it uses another, separated by commas.\n"
+         "lan = " + b(s.lan) + "\n"
+         "port = " + std::to_string(s.lan_port) + "\n"
+         "multicast = " + b(s.lan_multicast) + "\n"
+         "peers = " + q(s.lan_peers) + "\n";
     return t;
 }
 

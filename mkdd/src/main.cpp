@@ -45,6 +45,8 @@
 #include "gx.hpp"
 #include "gpu.hpp"
 #include "enhance.hpp"
+#include "eth.hpp"
+#include "lan.hpp"
 #include "hud.hpp"
 #include "interp.hpp"
 #include "input.hpp"
@@ -569,6 +571,18 @@ static int run(int argc, char** argv) {
     // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
     mkdd::set_console(settings.language, settings.sound != 0, settings.progressive, settings.eu_rgb60);
     mkdd::g_component_cable.store(settings.component_cable, std::memory_order_relaxed);
+    {  // LAN play: the Broadband Adapter in serial port 1, for this run, as the settings say (eth.hpp)
+        mkdd::LanSettings lan;
+        lan.on = settings.lan;
+        lan.port = static_cast<uint16_t>(settings.lan_port);
+        lan.multicast = settings.lan_multicast;
+        std::string why;
+        if (!mkdd::lan::parse_peers(settings.lan_peers, lan.peers, why)) rt::log("LAN: the peers are left out: %s", why.c_str());
+        mkdd::set_lan(lan);
+        rt::provide(mkdd::eth_replacements());
+    }
+    // Which ports hold the steering wheel rather than a controller (pad.cpp), as the settings say.
+    for (unsigned p = 0; p < mkdd::kPlayers; ++p) mkdd::set_gc_wheel(int(p), settings.players[p].wheel);
     // The picture's shape in races (enhance.hpp); everything else is shown 4:3.
     float aspect = 4.0f / 3.0f;
     std::unique_ptr<qilin::host::Display> display;
@@ -789,6 +803,7 @@ static int run(int argc, char** argv) {
                 if (std::string why; !mkdd::save_settings(data, settings, &why)) rt::log("the settings can't be saved: %s", why.c_str());
             }
         }
+        for (unsigned p = 0; p < mkdd::kPlayers; ++p) mkdd::set_gc_wheel(int(p), settings.players[p].wheel);  // (the menu's choice, live)
         if (display) {
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
                 const std::string& selected = settings.players[p].controller;
@@ -945,6 +960,7 @@ static int run(int argc, char** argv) {
             if (focused && !any) wait_control_release = false;
             if (block_controls) reset = false;
             if (mkdd::g_reset_button.load(std::memory_order_relaxed) != reset) {
+                if (reset) mkdd::g_reset_presses.fetch_add(1, std::memory_order_relaxed);
                 mkdd::g_reset_button.store(reset, std::memory_order_relaxed);
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
             }

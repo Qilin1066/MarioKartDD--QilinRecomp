@@ -1,0 +1,68 @@
+// The wire under the emulated Broadband Adapter (eth.cpp): the Ethernet frames
+// the game's network stack sends, carried between running copies of the game in
+// UDP datagrams, as a hub would carry them between consoles.
+//
+// Each datagram is the magic "QBA1" and one frame, from its destination address
+// to the end of its payload (no checksum: UDP has its own). They go to an IPv4
+// multicast group on the local network (every copy on this computer and on the
+// others of its network that joined it), and to each peer named in the
+// settings (a computer the group doesn't reach: another network, over a VPN).
+// What comes in is every datagram that carries a frame; whether a frame is for
+// this console is the adapter's to decide, as a hub delivers every frame to
+// every port.
+//
+// No SDL, no game: lan_test.cpp runs two links over the loopback interface.
+// Runtime code: no std::format.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace mkdd::lan {
+
+inline constexpr uint16_t kDefaultPort = 26510;
+inline constexpr const char* kGroup = "239.255.66.65";  // administratively scoped (RFC 2365): never routed past the site
+inline constexpr size_t kMinFrame = 14, kMaxFrame = 1514;  // an Ethernet header, up to a full payload of 1500
+
+struct Options {
+    uint16_t port = kDefaultPort;  // the UDP port every copy uses
+    bool multicast = true;         // join the group (the local network); off: the peers only
+    std::vector<std::string> peers;  // "host" or "host:port", each sent every frame
+};
+
+// The settings' peer list: names or addresses, each with an optional :port,
+// separated by commas or spaces. False with `error` for one that doesn't read
+// (a port out of range, an empty name).
+bool parse_peers(const std::string& text, std::vector<std::string>& out, std::string& error);
+
+class Link {
+public:
+    // Open the socket, join the group and look up the peers. Null, with why,
+    // if the socket can't be had (the port taken by something else, no
+    // network at all); a peer that can't be looked up is left out and said
+    // in `why` with the link still opened.
+    static std::unique_ptr<Link> open(const Options& options, std::string& why);
+    ~Link();
+    Link(const Link&) = delete;
+    Link& operator=(const Link&) = delete;
+
+    // One frame to the group and every peer. False if it went nowhere.
+    bool send(const uint8_t* frame, size_t size);
+    // Wait up to `timeout_ms` for a datagram that carries a frame: true with
+    // the frame in `frame`. Other datagrams on the port are skipped.
+    bool receive(std::vector<uint8_t>& frame, int timeout_ms);
+    // What the log says of it: the port, the group, the peers.
+    const std::string& description() const { return description_; }
+    size_t peer_count() const;
+
+private:
+    Link() = default;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    std::string description_;
+};
+
+}  // namespace mkdd::lan

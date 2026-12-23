@@ -89,7 +89,8 @@ const qilin::disc::Disc& game_disc() {
     return *g_disc;
 }
 
-bool reopen_game_disc(std::string* why) {
+bool reopen_game_disc(std::string* why, bool* another) {
+    if (another) *another = false;
     if (!g_disc) return false;
     auto disc = qilin::disc::Disc::open(g_disc->path());
     if (!disc) {
@@ -102,6 +103,7 @@ bool reopen_game_disc(std::string* why) {
     if (now.game_id != was.game_id || now.revision != was.revision || disc->fst().size() != g_disc->fst().size() ||
         !std::equal(disc->fst().begin(), disc->fst().end(), g_disc->fst().begin())) {
         if (why) *why = "it is now another disc, or another revision of it";
+        if (another) *another = true;
         return false;
     }
     if (g_retired_discs.size() < 8) g_retired_discs.push_back(std::move(*g_disc));

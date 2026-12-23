@@ -28,6 +28,7 @@ struct PadPort {
 };
 PadPort g_ports[kGcPorts];
 std::atomic<bool> g_motor[kGcPorts];
+std::atomic<bool> g_wheel[kGcPorts];
 
 uint64_t pack(const GcPad& p) {
     return uint64_t((p.buttons & 0x7FFFu) | (p.connected ? 0x8000u : 0u)) | uint64_t(uint8_t(p.stick_x)) << 16 |
@@ -125,6 +126,10 @@ void set_gc_pad(int port, const GcPad& pad, const GcPad* live) {
     input.state.store(pack(pad), std::memory_order_relaxed);
 }
 bool gc_rumble_wanted(int port) { return port >= 0 && port < kGcPorts && g_motor[port].load(std::memory_order_relaxed); }
+bool gc_wheel(int port) { return port >= 0 && port < kGcPorts && g_wheel[port].load(std::memory_order_relaxed); }
+void set_gc_wheel(int port, bool wheel) {
+    if (port >= 0 && port < kGcPorts) g_wheel[port].store(wheel, std::memory_order_relaxed);
+}
 
 GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const KeySource& keys, unsigned stick_deadzone,
                  unsigned trigger_threshold, uint8_t& clicks) {

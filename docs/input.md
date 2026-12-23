@@ -74,11 +74,24 @@ multi-finger model on a desktop JVM.
 ## The steering wheel
 
 The SDK's Logitech wheel library is linked in, and JUTGamePad opens a wheel
-on any port where `SIProbe` reports one (0x08000000). None ever does. The SI
-calls under that library are replaced to say so: a reset answers "no
-controller" through its callback, a read returns the same error, and the
-library's sampling callback runs twice a field while a controller is being
-polled, as on the console, and finds nothing open.
+on any port where `SIProbe` reports one (0x08000000). A player whose
+settings say `device = wheel` (the Controls page's Wheel box) has the
+Logitech Speed Force on their port: the PAD library sees no controller
+there, and the SI steering calls under the wheel library answer for it
+(`mkdd/src/pad.cpp`). A reset succeeds through its callback; each read gives
+the wheel's report from the port's controls: its buttons in the
+controller's layout, the steering from the stick's left and right (-128 to
+127), the gas and brake pedals from A and B, the paddles from L and R, and
+the pedals marked plugged in. The library calibrates every axis from the
+range it has seen, as for a real wheel, so the first full turn of the stick
+sets the steering's range. The wheel's force feedback (`SIControlSteering`:
+a constant force with its level, or off) is the controller's rumble while
+the force is strong enough to feel. The library's sampling callback runs
+twice a field while a controller or a wheel is polled, as on the console.
+
+Unchecked: whether every menu reads the wheel's buttons as the controller's
+(the game's own wheel support was made for its races); a joystick-class
+wheel on the PC is read as a controller, through SDL, as before.
 
 ## Audio RAM
 
@@ -100,9 +113,29 @@ belongs to the audio layer, whose DSP reads samples from it.
 
 The game offers LAN play through the Broadband Adapter in serial port 1, and
 looks for it once, at start-up (`EXIGetType`, which stays lifted, over
-`EXIGetID`, which is replaced in `mkdd/src/exi.cpp`). The port answers as a
-bare connector, so the game finds no adapter and never starts its network
-code. A memory card slot answers with its card's size, or not at all.
+`EXIGetID`, which is replaced in `mkdd/src/exi.cpp`). With the settings'
+`[network] lan = false` (the default) the port answers as a bare connector,
+so the game finds no adapter and never starts its network code. With
+`lan = true` it answers as the adapter (0x04020200), and the adapter's
+driver (the SDK's eth library, which the TCP/IP stack above it calls) is
+answered natively (`mkdd/src/eth.cpp`): each Ethernet frame the game sends
+goes out as one UDP datagram (`mkdd/src/lan.cpp`) to a multicast group on
+the local network (239.255.66.65) and to the computers the settings name
+(`peers`), all on one port (`port`, 26510 by default); frames that come in
+are filtered as the adapter's hardware would (to its address, broadcast or
+a joined multicast group, and the frame types the stack asked for), and
+handed to the stack's receive callbacks as the adapter's interrupt. Each
+copy of the game has its own adapter address, made up when it starts
+(00:09:BF, then three random bytes). The game's own LAN play (up to eight
+consoles, each with its own screens) then runs as it would on a network of
+consoles. The link is said to be up at 100 Mbit/s; a send is reported done
+after the time its bytes would take at that rate.
+
+Unchecked: a LAN race between copies of the game has not been played
+through; the game's network code is the console's own, unchanged, and runs
+over the same frames it would send on a real network.
+
+A memory card slot answers with its card's size, or not at all.
 
 Nothing else reaches the expansion interface: the memory cards are replaced
 above it (see [saves.md](saves.md)), and the clock chip and the debug serial

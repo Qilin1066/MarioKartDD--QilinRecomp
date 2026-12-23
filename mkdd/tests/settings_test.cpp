@@ -47,10 +47,11 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
         a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound || a.progressive != b.progressive ||
         a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.reset != b.reset ||
+        a.lan != b.lan || a.lan_port != b.lan_port || a.lan_multicast != b.lan_multicast || a.lan_peers != b.lan_peers ||
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load)
         return false;
     for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
-        if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble) return false;
+        if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble || a.players[p].wheel != b.players[p].wheel) return false;
         for (unsigned c = 0; c < mkdd::kControlCount; ++c)
             if (a.players[p].controls[c] != b.players[p].controls[c]) return false;
     }
@@ -527,6 +528,25 @@ int main() {
         check(mkdd::parse_settings(mkdd::settings_text(s), back, e) && back.reset.empty(), "unbound reads back unbound");
     }
     check(error_has("[console]\nwidescreen = true\n", "[console] has no 'widescreen'"), "the GameCube has no widescreen setting");
+    {
+        // [network]: LAN play, off by default; and a player's device.
+        mkdd::Settings s;
+        std::string e;
+        check(!s.lan && s.lan_port == 26510 && s.lan_multicast && s.lan_peers.empty() && !s.players[0].wheel,
+              "LAN play is off by default and every port holds a controller");
+        check(mkdd::parse_settings("[network]\nlan = true\nport = 30000\nmulticast = false\npeers = \"10.0.0.2, box:30001\"\n[player2]\ndevice = wheel\n", s, e) &&
+                  s.lan && s.lan_port == 30000 && !s.lan_multicast && s.lan_peers == "10.0.0.2, box:30001" && s.players[1].wheel && !s.players[0].wheel,
+              "the adapter, its port, the group and the peers; a player's wheel");
+        mkdd::Settings back;
+        check(mkdd::parse_settings(mkdd::settings_text(s), back, e) && back.lan && back.lan_port == 30000 && !back.lan_multicast &&
+                  back.lan_peers == s.lan_peers && back.players[1].wheel && !back.players[2].wheel,
+              "they read back as written");
+        check(error_has("[network]\nport = 80\n", "port is a whole number from 1024 to 65535"), "a port below 1024 is refused");
+        check(error_has("[network]\nport = 70000\n", "port is a whole number"), "and one past 65535");
+        check(error_has("[network]\npeers = host:0\n", "no port from 1 to 65535"), "a peer's port is checked");
+        check(error_has("[network]\nbridge = on\n", "[network] has no 'bridge'"), "an unknown network setting is named");
+        check(error_has("[player1]\ndevice = bongos\n", "device is controller or wheel"), "a device is a controller or the wheel");
+    }
 
     // The file's shape.
     check(error_of("scale = 2\n").rfind("line 1: 'scale' comes before any [section]", 0) == 0, "a setting outside a section");
@@ -549,6 +569,7 @@ int main() {
         s.lod_bias = -3;
         for (unsigned p = 0; p < mkdd::kPlayers; ++p) {  // every control of every player away from its default
             s.players[p].rumble = false;
+            s.players[p].wheel = true;
             for (unsigned c = 0; c < mkdd::kControlCount; ++c) s.players[p].controls[c] = {{Binding::kKey, 0, "Keypad " + std::to_string(100 * p + c)}};
         }
         s.players[2].controller = "guid:n:70616433:0";
@@ -560,6 +581,7 @@ int main() {
         s.players[2].controls[mkdd::kCtlStart].clear();
         s.sound = 0, s.progressive = false, s.component_cable = false, s.eu_rgb60 = true, s.language = 1;
         s.reset = {{Binding::kKey, 0, "Right Ctrl"}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kMouse, 0, {}}};
+        s.lan = true, s.lan_port = 40000, s.lan_multicast = false, s.lan_peers = "10.0.0.9 #2:40001";
         mkdd::Settings back;
         std::string e;
         check(mkdd::parse_settings(mkdd::settings_text(s), back, e) && same(back, s), "every setting reads back as written");

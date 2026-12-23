@@ -25,11 +25,17 @@ std::optional<qilin::disc::Disc> disc;
 // The disc as reopen_game_disc finds it again: none while "unplugged".
 std::optional<qilin::disc::Disc> disc_back;
 unsigned reopens = 0;
+bool disc_is_another = false;  // the image now holds another game
 }
 namespace mkdd {
 const qilin::disc::Disc& game_disc() { return *disc; }
-bool reopen_game_disc(std::string* why) {
+bool reopen_game_disc(std::string* why, bool* another) {
     ++reopens;
+    if (another) *another = disc_is_another;
+    if (disc_is_another) {
+        if (why) *why = "another disc";
+        return false;
+    }
     if (!disc_back) {
         if (why) *why = "not there";
         return false;

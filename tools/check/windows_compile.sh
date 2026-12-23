@@ -56,7 +56,7 @@ stage=$(mktemp -d "$out/.qilin-windows-check.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 set -- -std=c++23 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iruntime/include -Ihost/include -Imkdd/src -Irecomp/src
 "$cxx" "$@" -O2 -static -o "$stage/threads_test.exe" mkdd/tests/threads_test.cpp mkdd/src/threads.cpp mkdd/src/os.cpp mkdd/src/restart.cpp mkdd/src/priority.cpp runtime/src/*.cpp
-"$cxx" "$@" -O2 -static -o "$stage/settings_test.exe" mkdd/tests/settings_test.cpp mkdd/src/settings.cpp runtime/src/*.cpp
+"$cxx" "$@" -O2 -static -o "$stage/settings_test.exe" mkdd/tests/settings_test.cpp mkdd/src/settings.cpp mkdd/src/lan.cpp runtime/src/*.cpp -lws2_32
 for name in threads_test.exe settings_test.exe; do
     if [ ! -f "$stage/$name" ] || [ ! -s "$stage/$name" ]; then
         echo "Windows compile check: compiler did not produce $name" >&2

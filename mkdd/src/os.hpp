@@ -81,6 +81,12 @@ bool sram_eurgb60();
 // The console's reset switch, held or not: the host sets it; the game reads
 // it through OSGetResetSwitchState.
 inline std::atomic<bool> g_reset_button{false};
+// Each press of it, counted by the host as it goes down: a tap let go again before the game next
+// looks (a frame, more while it loads) still reaches it (os.cpp's OSGetResetSwitchState).
+inline std::atomic<uint32_t> g_reset_presses{0};
+// The disc drive's cover, open or not: the settings menu opens and closes it; the drive (dvd.cpp)
+// stops while it's open, and the game shows its own "the Disc Cover is open" message.
+inline std::atomic<bool> g_disc_cover_open{false};
 
 // Pausing the game for the settings menu. The main thread asks; the guest's
 // running thread parks at the next retrace (vi.cpp), and since only one
@@ -162,5 +168,8 @@ void preempt(qilin::rt::Cpu& c);
 // Call guest function `fn` with r3, r4 as if from an interrupt: on a fresh
 // frame below the current stack, with every register restored afterwards.
 void guest_callback(qilin::rt::Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1);
+// The same, for a callback whose result the caller needs: what it left in r3 (the Broadband
+// Adapter's receive callback gives the buffer to receive into).
+uint32_t guest_call(qilin::rt::Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1);
 
 }  // namespace mkdd

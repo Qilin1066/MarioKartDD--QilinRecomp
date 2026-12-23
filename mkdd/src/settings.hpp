@@ -61,6 +61,11 @@ struct Player {
     // "none", no controller (the port's keys still play it).
     std::string controller;
     bool rumble = true;
+    // What the port holds: a standard controller, or the Logitech Speed Force steering wheel
+    // (pad.cpp: the game's own wheel support, its force feedback as the controller's rumble). The
+    // wheel is played with the same controls: the stick's left and right steer, A and B are the
+    // gas and brake pedals, L and R the paddles.
+    bool wheel = false;
     std::vector<Binding> controls[kControlCount];
 };
 
@@ -148,6 +153,11 @@ struct Settings {
     bool progressive = true;          // OSGetProgressiveMode: 480p rather than 480i (the game saves its own choice here)
     bool component_cable = true;      // VIGetDTVStatus: the game offers progressive scan only with one
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode ("pal60"): the European disc's 60 Hz (EuRGB60) rather than 50; the game saves its own choice here
+    // [network]: LAN play through the Broadband Adapter (eth.hpp, lan.hpp), from the next start.
+    bool lan = false;                 // the adapter fitted in serial port 1 (the game then offers LAN play)
+    unsigned lan_port = 26510;        // the UDP port every copy of the game uses, 1024-65535
+    bool lan_multicast = true;        // reach the copies on this computer and its local network
+    std::string lan_peers;            // and these computers: names or addresses, each with an optional :port
 
     // Session state, never written to the INI. A failed recovery must not
     // let a later menu save or autosave discard the original file.

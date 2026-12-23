@@ -18,6 +18,8 @@
 
 #include "builds.hpp"
 #include "enhance.hpp"
+#include "eth.hpp"
+#include "lan.hpp"
 #include "os.hpp"
 #include "save_history.hpp"
 #include "video.hpp"
@@ -708,6 +710,12 @@ void Menu::controls_page() {
             else ImGui::TextDisabled(keys ? "The keyboard" : "Not connected");
             ImGui::TableNextColumn();
             ImGui::Checkbox("Rumble", &pl.rumble);
+            // The steering wheel: the game's own wheel support (pad.cpp), from the next time the
+            // game looks at the port (a new race or menu).
+            ImGui::Checkbox("Wheel", &pl.wheel);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The port holds the Logitech Speed Force wheel: the stick steers, A and B are the pedals, "
+                                  "L and R the paddles; the wheel's force feedback is the rumble.");
             ImGui::PopID();
         }
         ImGui::EndTable();
@@ -1177,6 +1185,38 @@ void Menu::game_page() {
         ImGui::TextDisabled(s_.component_cable ? "While it is saved on, the game starts in progressive scan without asking; hold B at start-up to be asked."
                                                : "Without one the game never offers progressive scan and stays interlaced.");
     }
+
+    ImGui::SeparatorText("Disc drive");
+    {
+        // The cover, as the console's: the game stops and says so while it's open; the disc image
+        // may be changed meanwhile (dvd.cpp reads it again when the cover closes).
+        const bool open = g_disc_cover_open.load(std::memory_order_relaxed);
+        if (ImGui::Button(open ? "Close the disc cover" : "Open the disc cover")) g_disc_cover_open.store(!open, std::memory_order_relaxed);
+        ImGui::SameLine();
+        ImGui::TextDisabled(open ? "Open: the game waits for it to close." : "Closed.");
+    }
+
+    ImGui::SeparatorText("LAN play (from the next start)");
+    ImGui::Checkbox("Broadband Adapter fitted", &s_.lan);
+    ImGui::TextDisabled("The game then offers LAN play: each console is a copy of the game, on this computer or another on the network.");
+    ImGui::BeginDisabled(!s_.lan);
+    int port = int(s_.lan_port);
+    if (ImGui::InputInt("UDP port", &port, 1, 100)) s_.lan_port = unsigned(std::clamp(port, 1024, 65535));
+    ImGui::Checkbox("Find the copies on this network (multicast)", &s_.lan_multicast);
+    {
+        char peers[256] = {};
+        std::snprintf(peers, sizeof peers, "%s", s_.lan_peers.c_str());
+        if (ImGui::InputText("Other computers", peers, sizeof peers)) {
+            std::vector<std::string> parsed;
+            std::string why;
+            lan_note_ = lan::parse_peers(peers, parsed, why) ? std::string() : why;
+            if (lan_note_.empty()) s_.lan_peers = peers;
+        }
+        ImGui::TextDisabled("Names or addresses, comma separated, each with :port if it uses another (for a VPN or another network).");
+        if (!lan_note_.empty()) ImGui::TextWrapped("Not kept: %s", lan_note_.c_str());
+    }
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("Now: %s", lan_status().c_str());
 
     ImGui::SeparatorText("Save recovery");
     ImGui::TextWrapped("The five latest previous copies of each save are kept. Restore restarts the game; the current save is backed up first.");

@@ -14,9 +14,19 @@
 // the game reset it again, so a controller plugged in later is found on the
 // game's next try. One that goes away is disabled by the read that misses it.
 //
-// The Logitech wheel library (linked into the SDK and used by JUTGamePad
-// when SIProbe names a wheel) sits on the SI steering calls: no port ever
-// holds a wheel, and they say so.
+// The Logitech Speed Force wheel: the wheel library (linked into the SDK,
+// allsrc.c's LG*, lifted) opens a wheel on a port where SIProbe names one
+// (JUTGamePad::read, 8001DD10; Wheels::ReadAll, 80024120), through the SI
+// steering calls below. A port the settings make a wheel (input.hpp's
+// gc_wheel) answers as one: it isn't a controller to the PAD library, and
+// SIReadSteering reports it from the port's controls, as the wheel's own
+// report: the buttons in the controller's bit layout (CButton::update for
+// LGPosition, 8001E764, takes them as such), a misc byte whose 0x08 says the
+// pedals are plugged in (HandlePedals, 800F82BC), the steering -128..127, the
+// gas and brake pedals and the two paddles 0..255. The library calibrates
+// each from the range it has seen (CookValues, 800F8708), as for a real wheel.
+// Its force feedback (SIControlSteering: 0x600 with a level, 0x400 off) is the
+// controller's rumble.
 #include <algorithm>
 #include <cstring>
 #include <utility>
@@ -43,7 +53,7 @@ constexpr uint32_t kPorts = 4;
 // PAD_ERR_* (pad.h).
 constexpr int8_t kErrNone = 0, kErrNoController = -1, kErrNotReady = -2;
 // What SIProbe says of a port (si.h): a standard controller, or no answer.
-constexpr uint32_t kTypeController = 0x09000000u, kTypeNoResponse = 0x00000008u;
+constexpr uint32_t kTypeController = 0x09000000u, kTypeNoResponse = 0x00000008u, kTypeSteering = 0x08000000u;  // SI_GC_STEERING
 // The buttons a standard controller has: the D-pad, Z, R, L, A, B, X, Y, START.
 constexpr uint16_t kButtons = 0x1F7F;
 constexpr uint32_t kStatusSize = 12;  // PADStatus has one trailing byte of padding
@@ -52,6 +62,9 @@ constexpr uint32_t kStatusError = 10;  // after buttons, four stick bytes, two t
 constexpr uint32_t bit(uint32_t port) { return 0x80000000u >> port; }  // PAD_CHANn_BIT
 
 uint32_t g_enabled = 0, g_resetting = 0;
+uint32_t g_steering_on = 0;  // ports whose wheel the library opened (a reset answered), polled by the sampling
+bool wheel_at(uint32_t port) { return gc_wheel(static_cast<int>(port)) && gc_pad(static_cast<int>(port)).connected; }
+bool any_polled() { return (g_enabled | g_steering_on) != 0; }
 uint32_t g_analog_mode = 3;
 uint64_t g_reset_free = 0;  // when the reset in flight ends: the next one starts then
 bool g_sampling_pending = false;
@@ -64,7 +77,7 @@ uint64_t reset_ticks() { return ticks_from_us(1000); }
 void disable(uint32_t port) {
     if (devices_log() && (g_enabled & bit(port))) rt::log("pad: port %u disabled", port);
     g_enabled &= ~bit(port);
-    if (!g_enabled) g_sampling_pending = false;
+    if (!any_polled()) g_sampling_pending = false;
     gc_rumble(static_cast<int>(port), false);
 }
 
@@ -78,9 +91,11 @@ void reset(uint32_t mask) {
         g_reset_free = std::max(g_reset_free, now) + reset_ticks();
         run_after(g_reset_free - now, [port](Cpu&) {
             g_resetting &= ~bit(port);
-            if (gc_pad(static_cast<int>(port)).connected) {
+            // A wheel answers the PAD library's reset as a steering type: not a controller, so
+            // the port stays disabled for it (the wheel library opens it instead).
+            if (gc_pad(static_cast<int>(port)).connected && !gc_wheel(static_cast<int>(port))) {
                 if (devices_log()) rt::log("pad: port %u has a controller", port);
-                const bool first_port = g_enabled == 0;
+                const bool first_port = !any_polled();
                 g_enabled |= bit(port);
                 if (first_port) update_sampling_period(true);
             }
@@ -154,7 +169,7 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
             write_error(s, kErrNotReady);
         } else if (!(g_enabled & bit(port))) {
             write_error(s, kErrNoController);
-        } else if (!p.connected) {
+        } else if (!p.connected || gc_wheel(static_cast<int>(port))) {  // gone, or the port made a wheel since
             disable(port);
             write_error(s, kErrNoController);
         } else {
@@ -192,7 +207,7 @@ void PADSetAnalogMode(Cpu& c) {  // (mode): as in the SDK, every port is disable
 void SIInit(Cpu&) {}
 void SIProbe(Cpu& c) {  // (port) -> its device's type
     const uint32_t port = port_of(c, "SIProbe");
-    c.r[3] = gc_pad(static_cast<int>(port)).connected ? kTypeController : kTypeNoResponse;
+    c.r[3] = wheel_at(port) ? kTypeSteering : gc_pad(static_cast<int>(port)).connected ? kTypeController : kTypeNoResponse;
 }
 // ---- the steering wheel. Its sampling callback runs on the serial interface's
 // polling interrupt, while any port is being polled.
@@ -211,7 +226,7 @@ void update_sampling_period(bool restart) {
     if (!restart && period == g_sampling_period) return;
     g_sampling_period = period;
     g_next_sampling = time_base() + period;
-    if (g_enabled) note_deadline(g_next_sampling);
+    if (any_polled()) note_deadline(g_next_sampling);
 }
 
 void SISetSamplingRate(Cpu& c) {
@@ -221,7 +236,7 @@ void SISetSamplingRate(Cpu& c) {
 void SIRefreshSamplingRate(Cpu&) { update_sampling_period(false); }
 
 void poll_sampling() {
-    if (!g_steering_sampling || !g_enabled) return;
+    if (!g_steering_sampling || !any_polled()) return;
     update_sampling_period(false);
     const uint64_t now = time_base();
     if (now < g_next_sampling) return;
@@ -238,7 +253,7 @@ void poll_sampling() {
             guest_callback(c, g_steering_sampling, 0, 0);
     });
 }
-uint64_t sampling_deadline() { return g_steering_sampling && g_enabled ? g_next_sampling : UINT64_MAX; }
+uint64_t sampling_deadline() { return g_steering_sampling && any_polled() ? g_next_sampling : UINT64_MAX; }
 
 void SIResetSteeringAsync(Cpu& c) {  // (port, callback(port, err)) -> 0, or -2 while one is in flight
     const uint32_t port = port_of(c, "SIResetSteeringAsync"), cb = c.r[4];
@@ -252,15 +267,47 @@ void SIResetSteeringAsync(Cpu& c) {  // (port, callback(port, err)) -> 0, or -2 
         run_after(reset_ticks(), [port](Cpu& cc) {
             const uint32_t fn = g_steering_reset[port];
             g_steering_reset[port] = 0;
-            guest_callback(cc, fn, port, static_cast<uint32_t>(kErrNoController));
+            const bool wheel = wheel_at(port);
+            if (wheel) {
+                const bool first = !any_polled();
+                g_steering_on |= bit(port);
+                if (first) update_sampling_period(true);
+            } else {
+                g_steering_on &= ~bit(port);
+            }
+            if (devices_log()) rt::log("pad: port %u %s", port, wheel ? "has the steering wheel" : "has no wheel");
+            guest_callback(cc, fn, port, static_cast<uint32_t>(wheel ? kErrNone : kErrNoController));
         });
     }
     c.r[3] = 0;
 }
+// The wheel's report from the port's controls (the settings' device = wheel): the stick's left and
+// right steer, A and B are the gas and brake pedals (all the way), L and R the paddles, by their
+// travel and their clicks.
+constexpr int kStickFull = 100;  // a stick all the way, as input_map.hpp's kGcStickFull gives it
 void SIReadSteering(Cpu& c) {  // (port, status*) -> err; the status's err is its ninth byte
-    port_of(c, "SIReadSteering");
-    if (c.r[4]) rt::write8(c, c.r[4] + 8, static_cast<uint8_t>(kErrNoController));
-    c.r[3] = static_cast<uint32_t>(kErrNoController);
+    const uint32_t port = port_of(c, "SIReadSteering"), s = c.r[4];
+    int8_t err = kErrNone;
+    if (!(g_steering_on & bit(port))) {
+        err = kErrNoController;  // not opened: the SDK's "not enabled" answer
+    } else if (!wheel_at(port)) {
+        g_steering_on &= ~bit(port);  // unplugged, or made a controller again
+        if (!any_polled()) g_sampling_pending = false;
+        gc_rumble(static_cast<int>(port), false);
+        err = kErrNoController;
+    } else if (s) {
+        const GcPad p = gc_pad(static_cast<int>(port));
+        const int steer = std::clamp(int(p.stick_x) * 127 / kStickFull, -128, 127);
+        rt::write16(c, s, p.buttons & kButtons);
+        rt::write8(c, s + 2, 0x08);  // the pedals plugged in
+        rt::write8(c, s + 3, static_cast<uint8_t>(static_cast<int8_t>(steer)));
+        rt::write8(c, s + 4, (p.buttons & 0x0100) ? 0xFF : 0x00);  // gas: A
+        rt::write8(c, s + 5, (p.buttons & 0x0200) ? 0xFF : 0x00);  // brake: B
+        rt::write8(c, s + 6, p.l);  // the left paddle
+        rt::write8(c, s + 7, p.r);  // the right paddle
+    }
+    if (s) rt::write8(c, s + 8, static_cast<uint8_t>(err));
+    c.r[3] = static_cast<uint32_t>(static_cast<int32_t>(err));
 }
 void SISetSteeringSamplingCallback(Cpu& c) {  // (callback) -> the one before
     const uint32_t was = g_steering_sampling;
@@ -273,7 +320,21 @@ void SISetSteeringSamplingCallback(Cpu& c) {  // (callback) -> the one before
     else g_sampling_pending = false;
     c.r[3] = was;
 }
-void SIControlSteering(Cpu& c) { port_of(c, "SIControlSteering"); }  // (port, command, force): nothing to command
+// (port, control, level): the wheel's motor. 0x600 drives it at `level` (-128 to 127, a constant
+// force one way or the other), 0x400 stops it (SimThread_Step, 800FA134). The force is the
+// controller's rumble while it is strong enough to feel.
+void SIControlSteering(Cpu& c) {
+    const uint32_t port = port_of(c, "SIControlSteering"), control = c.r[4];
+    const int32_t level = static_cast<int32_t>(c.r[5]);
+    if (!(g_steering_on & bit(port))) return;
+    const bool on = (control & 0x600u) == 0x600u && (level >= 24 || level <= -24);
+    if (devices_log()) {
+        static bool last[kPorts] = {};
+        if (last[port] != on) rt::log("pad: port %u wheel force %s (level %d)", port, on ? "on" : "off", level);
+        last[port] = on;
+    }
+    gc_rumble(static_cast<int>(port), on);
+}
 
 const build::Native kReplacements[] = {
     {"PADReset", PADReset},

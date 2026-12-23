@@ -6,8 +6,10 @@
 // debug serial port with the OS's console output. What is left is asking a
 // port what it holds. The game asks serial port 1 for the Broadband Adapter
 // (BBAMgr, through EXIGetType, which stays lifted over EXIGetID) and offers
-// LAN play if it answers; no adapter is fitted, as on most consoles, and the
-// game goes on as it does there.
+// LAN play if it answers. The adapter is fitted when the settings' [network]
+// lan is on (eth.hpp): its driver's calls are then answered natively (eth.cpp),
+// above EXI as the cards are. Otherwise the port is empty, as on most consoles,
+// and the game goes on as it does there.
 //
 // Every other EXI call stays lifted and unreached. One that were reached
 // would touch the bus's registers, which no device answers: the runtime stops
@@ -15,6 +17,7 @@
 #include "boot.hpp"
 #include "build.hpp"
 #include "card.hpp"
+#include "eth.hpp"
 
 namespace mkdd {
 namespace rt = qilin::rt;
@@ -41,6 +44,8 @@ void EXIGetID(Cpu& c) {
             return;
         }
         rt::write32(c, id, kCardMegabits);
+    } else if (channel == 0 && device == 2 && g_bba_fitted.load(std::memory_order_relaxed)) {
+        rt::write32(c, id, kBbaExiId);  // serial port 1: the Broadband Adapter
     } else {
         rt::write32(c, id, 0);
     }

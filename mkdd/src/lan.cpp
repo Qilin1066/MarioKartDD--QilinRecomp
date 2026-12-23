@@ -1,0 +1,266 @@
+// The wire under the emulated Broadband Adapter (lan.hpp).
+#include "lan.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mstcpip.h>
+#ifndef SIO_UDP_CONNRESET  // (not in every SDK's headers: its value is fixed)
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+namespace mkdd::lan {
+
+namespace {
+
+constexpr uint8_t kMagic[4] = {'Q', 'B', 'A', '1'};
+
+#if defined(_WIN32)
+using Socket = SOCKET;
+constexpr Socket kNoSocket = INVALID_SOCKET;
+void close_socket(Socket s) { closesocket(s); }
+std::string socket_error() {
+    char text[64];
+    std::snprintf(text, sizeof text, "socket error %d", WSAGetLastError());
+    return text;
+}
+// Winsock is started once for the process and left running: the program ends with _Exit.
+bool start_sockets(std::string& why) {
+    static const int started = [] {
+        WSADATA data;
+        return WSAStartup(MAKEWORD(2, 2), &data);
+    }();
+    if (started != 0) {
+        char text[64];
+        std::snprintf(text, sizeof text, "the network can't be started (error %d)", started);
+        why = text;
+        return false;
+    }
+    return true;
+}
+#else
+using Socket = int;
+constexpr Socket kNoSocket = -1;
+void close_socket(Socket s) { ::close(s); }
+std::string socket_error() { return std::strerror(errno); }
+bool start_sockets(std::string&) { return true; }
+#endif
+
+// "host", "host:port" or "[v6]:port" is refused: the adapter's wire is IPv4, as its group is.
+bool split_peer(const std::string& peer, std::string& host, uint16_t& port, std::string& error) {
+    host = peer;
+    port = 0;
+    const size_t colon = peer.rfind(':');
+    if (colon != std::string::npos) {
+        host = peer.substr(0, colon);
+        const std::string digits = peer.substr(colon + 1);
+        unsigned value = 0;
+        bool ok = !digits.empty() && digits.size() <= 5;
+        for (char ch : digits) ok = ok && ch >= '0' && ch <= '9', value = value * 10 + unsigned(ch - '0');
+        if (!ok || value == 0 || value > 65535) {
+            error = "the peer " + peer + " has no port from 1 to 65535 after its colon";
+            return false;
+        }
+        port = uint16_t(value);
+    }
+    if (host.empty()) {
+        error = "a peer needs a name or an address before its port";
+        return false;
+    }
+    if (host.find(':') != std::string::npos || host.find('[') != std::string::npos) {
+        error = "the peer " + peer + " is an IPv6 address: the adapter's network is IPv4";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool parse_peers(const std::string& text, std::vector<std::string>& out, std::string& error) {
+    std::vector<std::string> peers;
+    std::string one;
+    const auto take = [&]() -> bool {
+        if (one.empty()) return true;
+        std::string host;
+        uint16_t port = 0;
+        if (!split_peer(one, host, port, error)) return false;
+        if (std::find(peers.begin(), peers.end(), one) == peers.end()) peers.push_back(one);
+        one.clear();
+        return true;
+    };
+    for (const char ch : text) {
+        if (ch == ',' || ch == ' ' || ch == '\t' || ch == ';') {
+            if (!take()) return false;
+        } else {
+            one += ch;
+        }
+    }
+    if (!take()) return false;
+    if (peers.size() > 16) {
+        error = "at most 16 peers (the game's LAN has eight consoles)";
+        return false;
+    }
+    out = std::move(peers);
+    return true;
+}
+
+struct Link::Impl {
+    Socket s = kNoSocket;
+    sockaddr_in group{};
+    bool multicast = false;
+    std::vector<sockaddr_in> peers;
+    std::vector<uint8_t> datagram = std::vector<uint8_t>(sizeof kMagic + kMaxFrame + 64);
+    ~Impl() {
+        if (s != kNoSocket) close_socket(s);
+    }
+};
+
+size_t Link::peer_count() const { return impl_ ? impl_->peers.size() : 0; }
+
+std::unique_ptr<Link> Link::open(const Options& options, std::string& why) {
+    why.clear();
+    if (!start_sockets(why)) return nullptr;
+    std::unique_ptr<Link> link(new Link);
+    link->impl_ = std::make_unique<Impl>();
+    Impl& d = *link->impl_;
+    d.s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (d.s == kNoSocket) {
+        why = "no UDP socket: " + socket_error();
+        return nullptr;
+    }
+#if defined(_WIN32)
+    // A peer not (yet) running answers a datagram with "port unreachable", which Winsock would
+    // report as an error on the next receive: the wire is a hub's, and takes no notice.
+    BOOL report = FALSE;
+    DWORD returned = 0;
+    WSAIoctl(d.s, SIO_UDP_CONNRESET, &report, sizeof report, nullptr, 0, &returned, nullptr, nullptr);
+#endif
+    // Several copies of the game on one computer share the port: each gets the group's datagrams.
+    const int yes = 1;
+    setsockopt(d.s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof yes);
+#if defined(SO_REUSEPORT) && !defined(_WIN32)
+    setsockopt(d.s, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char*>(&yes), sizeof yes);
+#endif
+    sockaddr_in any{};
+    any.sin_family = AF_INET;
+    any.sin_port = htons(options.port);
+    any.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (::bind(d.s, reinterpret_cast<const sockaddr*>(&any), sizeof any) != 0) {
+        why = "UDP port " + std::to_string(options.port) + " can't be used: " + socket_error();
+        return nullptr;
+    }
+    char text[160];
+    std::snprintf(text, sizeof text, "UDP port %u", unsigned(options.port));
+    link->description_ = text;
+    if (options.multicast) {
+        d.group.sin_family = AF_INET;
+        d.group.sin_port = htons(options.port);
+        inet_pton(AF_INET, kGroup, &d.group.sin_addr);
+        ip_mreq join{};
+        join.imr_multiaddr = d.group.sin_addr;
+        join.imr_interface.s_addr = htonl(INADDR_ANY);
+        const unsigned char ttl = 1, loop = 1;  // this network only; and the copies on this computer
+        if (setsockopt(d.s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof join) == 0) {
+            setsockopt(d.s, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof ttl);
+            setsockopt(d.s, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof loop);
+            d.multicast = true;
+            link->description_ += std::string(", the local network's group ") + kGroup;
+        } else {
+            why = "the local network's group can't be joined (" + socket_error() + "): only the peers are reached";
+        }
+    }
+    for (const std::string& peer : options.peers) {
+        std::string host, error;
+        uint16_t port = 0;
+        if (!split_peer(peer, host, port, error)) {
+            why += (why.empty() ? "" : "; ") + error;
+            continue;
+        }
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* found = nullptr;
+        if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 || !found) {
+            why += (why.empty() ? "" : "; ") + std::string("the peer ") + peer + " can't be found";
+            continue;
+        }
+        sockaddr_in to{};
+        std::memcpy(&to, found->ai_addr, std::min<size_t>(sizeof to, size_t(found->ai_addrlen)));
+        freeaddrinfo(found);
+        to.sin_port = htons(port ? port : options.port);
+        d.peers.push_back(to);
+        char address[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &to.sin_addr, address, sizeof address);
+        std::snprintf(text, sizeof text, ", peer %s (%s:%u)", peer.c_str(), address, unsigned(ntohs(to.sin_port)));
+        link->description_ += text;
+    }
+    if (!d.multicast && d.peers.empty()) {
+        if (why.empty()) why = "neither the local network's group nor a peer: no other console can be reached";
+        return nullptr;
+    }
+    return link;
+}
+
+Link::~Link() = default;
+
+bool Link::send(const uint8_t* frame, size_t size) {
+    if (!impl_ || size < kMinFrame || size > kMaxFrame) return false;
+    Impl& d = *impl_;
+    uint8_t out[sizeof kMagic + kMaxFrame];
+    std::memcpy(out, kMagic, sizeof kMagic);
+    std::memcpy(out + sizeof kMagic, frame, size);
+    const int n = int(sizeof kMagic + size);
+    bool any = false;
+    const auto to = [&](const sockaddr_in& a) {
+        any = ::sendto(d.s, reinterpret_cast<const char*>(out), n, 0, reinterpret_cast<const sockaddr*>(&a), sizeof a) == n || any;
+    };
+    if (d.multicast) to(d.group);
+    for (const sockaddr_in& peer : d.peers) to(peer);
+    return any;
+}
+
+bool Link::receive(std::vector<uint8_t>& frame, int timeout_ms) {
+    if (!impl_) return false;
+    Impl& d = *impl_;
+#if defined(_WIN32)
+    WSAPOLLFD p{};
+    p.fd = d.s;
+    p.events = POLLRDNORM;
+    if (WSAPoll(&p, 1, timeout_ms) <= 0) return false;
+#else
+    pollfd p{};
+    p.fd = d.s;
+    p.events = POLLIN;
+    if (::poll(&p, 1, timeout_ms) <= 0) return false;
+#endif
+    const auto got = ::recvfrom(d.s, reinterpret_cast<char*>(d.datagram.data()), int(d.datagram.size()), 0, nullptr, nullptr);
+    if (got < 0) return false;
+    const size_t n = size_t(got);
+    if (n < sizeof kMagic + kMinFrame || n > sizeof kMagic + kMaxFrame || std::memcmp(d.datagram.data(), kMagic, sizeof kMagic) != 0)
+        return false;
+    frame.assign(d.datagram.begin() + sizeof kMagic, d.datagram.begin() + long(n));
+    return true;
+}
+
+}  // namespace mkdd::lan

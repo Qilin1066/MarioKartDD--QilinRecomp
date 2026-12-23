@@ -220,6 +220,15 @@ constexpr Place kGm4e01Places[] = {
     {"CARDRename", 0x800BA4B4u, true},
     // dolphin/exi (exi.cpp)
     {"EXIGetID", 0x800C4EE4u, true},
+    // dolphin/eth: the Broadband Adapter's driver (eth.cpp; LAN play)
+    {"ETHInit", 0x800E282Cu, true},
+    {"ETHSendAsync", 0x800E3094u, true},
+    {"ETHGetMACAddr", 0x800E3228u, true},
+    {"ETHSetRecvCallback", 0x800E3250u, true},
+    {"ETHGetLinkStateAsync", 0x800E32B4u, true},
+    {"ETHSetProtoType", 0x800E3338u, true},
+    {"ETHAddMulticastAddress", 0x800E34F0u, true},
+    {"ETHClearMulticastAddresses", 0x800E36A0u, true},
     // dolphin/pad and si (pad.cpp)
     {"PADReset", 0x800ED5BCu, true},
     {"PADRecalibrate", 0x800ED6CCu, true},

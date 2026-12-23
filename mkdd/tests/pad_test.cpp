@@ -14,12 +14,14 @@ using namespace harness;
 namespace {
 mkdd::GcPad pads[4] = {};
 bool rumble[4] = {};
+bool wheel[4] = {};
 bool pal50 = false;
 }
 namespace mkdd {
 GcPad gc_pad(int port) { return pads[port]; }
 GcPad consume_gc_pad(int port) { return gc_pad(port); }
 void gc_rumble(int port, bool on) { rumble[port] = on; }
+bool gc_wheel(int port) { return wheel[port]; }
 void pilot_frame() {}  // (pilot.hpp: no pilot here)
 bool pilot_pad(GcPad&) { return false; }
 void pilot_status(uint32_t) {}
@@ -218,5 +220,38 @@ int main() {
     call("PADSetAnalogMode", 4);
     deliver(cpu);
     check(callbacks.empty(), "disabling the last port drops the pending steering sample");
+
+    // A port made the wheel (device = wheel): SIProbe names it, the PAD library sees no controller,
+    // the wheel library's reset opens it, and its reads are the wheel's report from the controls.
+    pads[3] = {true, 0x0100 | 0x0040 | 0x1000, -100, 0, 0, 0, 200, 30};
+    wheel[3] = true;
+    check(call("SIProbe", 3) == 0x08000000u, "SIProbe names the wheel on its port");
+    call("PADReset", 0x80000000u >> 3);
+    advance(cpu, ms(2));
+    check((read(), err(3)) == -1, "the PAD library finds no controller where the wheel is");
+    callbacks.clear();
+    call("SIResetSteeringAsync", 3, 0x80200000u);
+    advance(cpu, ms(2));
+    check(callbacks.size() == 1 && callbacks[0].a0 == 3 && callbacks[0].a1 == 0, "the wheel's reset succeeds");
+    callbacks.clear();
+    std::memset(rt::guest_ptr(steering), 0xAA, 16);
+    check(call("SIReadSteering", 3, steering) == 0 && *rt::guest_ptr(steering + 8) == 0, "the open wheel reads");
+    check(rt::peek16(steering) == (0x0100 | 0x0040 | 0x1000) && *rt::guest_ptr(steering + 2) == 0x08,
+          "its buttons in the controller's layout, the pedals plugged in");
+    check(static_cast<int8_t>(*rt::guest_ptr(steering + 3)) == -127 && *rt::guest_ptr(steering + 4) == 0xFF && *rt::guest_ptr(steering + 5) == 0,
+          "the stick all the way left steers all the way; A is the gas pedal down, B's brake up");
+    check(*rt::guest_ptr(steering + 6) == 200 && *rt::guest_ptr(steering + 7) == 30, "L and R are the paddles");
+    advance(cpu, ms(50));
+    check(!callbacks.empty(), "the steering sampling runs while only the wheel is polled");
+    call("SIControlSteering", 3, 0x600, static_cast<uint32_t>(-90));
+    check(rumble[3], "a strong constant force is the rumble");
+    call("SIControlSteering", 3, 0x600, 10);
+    check(!rumble[3], "a faint one isn't felt");
+    call("SIControlSteering", 3, 0x600, 100);
+    call("SIControlSteering", 3, 0x400, 0);
+    check(!rumble[3], "the motor stopped stops it");
+    wheel[3] = false;
+    check(static_cast<int32_t>(call("SIReadSteering", 3, steering)) == -1, "made a controller again, the port has no wheel");
+    check(call("SIProbe", 3) == 0x09000000u, "and SIProbe names the controller");
     return failures ? 1 : 0;
 }

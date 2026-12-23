@@ -649,7 +649,7 @@ add_test(NAME mkdd_guest_clock_test COMMAND mkdd_guest_clock_test)
 set_tests_properties(mkdd_guest_clock_test PROPERTIES TIMEOUT 30)
 
 # The settings file's reader and writer.
-add_executable(mkdd_settings_test mkdd/tests/settings_test.cpp mkdd/src/settings.cpp)
+add_executable(mkdd_settings_test mkdd/tests/settings_test.cpp mkdd/src/settings.cpp mkdd/src/lan.cpp)
 target_include_directories(mkdd_settings_test PRIVATE mkdd/src host/include)
 target_link_libraries(mkdd_settings_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_settings_test)
@@ -666,7 +666,7 @@ if(QILIN_HOST)
     add_test(NAME mkdd_enhance_test COMMAND mkdd_enhance_test)
 endif()
 # The controller ports: bindings to a GameCube controller, and scripted input.
-add_executable(mkdd_input_test mkdd/tests/input_test.cpp mkdd/src/input.cpp mkdd/src/settings.cpp)
+add_executable(mkdd_input_test mkdd/tests/input_test.cpp mkdd/src/input.cpp mkdd/src/settings.cpp mkdd/src/lan.cpp)
 target_include_directories(mkdd_input_test PRIVATE mkdd/src host/include)
 target_link_libraries(mkdd_input_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_input_test)
@@ -770,7 +770,7 @@ if(Python3_FOUND)
 endif()
 
 # The game's runtime: everything in mkdd but the code lifted from main.dol.
-set(mkdd_runtime_sources mkdd/src/save_history.cpp mkdd/src/latency.cpp mkdd/src/main.cpp mkdd/src/boot.cpp mkdd/src/os.cpp mkdd/src/dvd.cpp mkdd/src/vi.cpp mkdd/src/threads.cpp mkdd/src/gpu.cpp mkdd/src/video.cpp mkdd/src/pad.cpp mkdd/src/pilot.cpp mkdd/src/card.cpp mkdd/src/exi.cpp mkdd/src/ar.cpp mkdd/src/later.cpp mkdd/src/hw.cpp mkdd/src/dsp.cpp mkdd/src/dsp_core.cpp mkdd/src/recorder.cpp mkdd/src/texture.cpp mkdd/src/renderer.cpp mkdd/src/interp.cpp mkdd/src/mtxtag.cpp mkdd/src/settings.cpp mkdd/src/restart.cpp mkdd/src/profile.cpp mkdd/src/menu.cpp mkdd/src/priority.cpp)
+set(mkdd_runtime_sources mkdd/src/save_history.cpp mkdd/src/latency.cpp mkdd/src/main.cpp mkdd/src/boot.cpp mkdd/src/os.cpp mkdd/src/dvd.cpp mkdd/src/vi.cpp mkdd/src/threads.cpp mkdd/src/gpu.cpp mkdd/src/video.cpp mkdd/src/pad.cpp mkdd/src/pilot.cpp mkdd/src/card.cpp mkdd/src/exi.cpp mkdd/src/eth.cpp mkdd/src/lan.cpp mkdd/src/ar.cpp mkdd/src/later.cpp mkdd/src/hw.cpp mkdd/src/dsp.cpp mkdd/src/dsp_core.cpp mkdd/src/recorder.cpp mkdd/src/texture.cpp mkdd/src/renderer.cpp mkdd/src/interp.cpp mkdd/src/mtxtag.cpp mkdd/src/settings.cpp mkdd/src/restart.cpp mkdd/src/profile.cpp mkdd/src/menu.cpp mkdd/src/priority.cpp)
 list(APPEND mkdd_runtime_sources mkdd/src/dsp_trace.cpp)  # (MKDD_AUDIO_DUMP, MKDD_AUDIO_TRACE)
 list(APPEND mkdd_runtime_sources mkdd/src/input.cpp)  # the controller ports (input.hpp)
 list(APPEND mkdd_runtime_sources mkdd/src/enhance.cpp mkdd/src/hud.cpp)  # the widened picture (enhance.hpp)
@@ -842,11 +842,11 @@ if(QILIN_GAME_DOL)
     target_include_directories(mkdd PRIVATE mkdd/src ${gen})
     target_link_libraries(mkdd PRIVATE qilin_rt qilin_dol qilin_disc qilin_host qilin_imgui SDL3::SDL3-static)
     if(WIN32)
-        target_link_libraries(mkdd PRIVATE winmm)  # timeBeginPeriod (main.cpp)
+        target_link_libraries(mkdd PRIVATE winmm ws2_32)  # timeBeginPeriod (main.cpp); the LAN's sockets (lan.cpp)
     endif()
     target_compile_definitions(mkdd PRIVATE MKDD_VERSION="${PROJECT_VERSION}")
     # Our own sources get the warning set; the lifter's output doesn't (unused labels and locals).
-    set_source_files_properties(mkdd/src/main.cpp mkdd/src/boot.cpp mkdd/src/os.cpp mkdd/src/dvd.cpp mkdd/src/vi.cpp mkdd/src/threads.cpp mkdd/src/gpu.cpp mkdd/src/video.cpp mkdd/src/pad.cpp mkdd/src/pilot.cpp mkdd/src/card.cpp mkdd/src/exi.cpp mkdd/src/ar.cpp mkdd/src/later.cpp mkdd/src/hw.cpp mkdd/src/dsp.cpp mkdd/src/ax.cpp mkdd/src/recorder.cpp mkdd/src/texture.cpp mkdd/src/settings.cpp
+    set_source_files_properties(mkdd/src/main.cpp mkdd/src/boot.cpp mkdd/src/os.cpp mkdd/src/dvd.cpp mkdd/src/vi.cpp mkdd/src/threads.cpp mkdd/src/gpu.cpp mkdd/src/video.cpp mkdd/src/pad.cpp mkdd/src/pilot.cpp mkdd/src/card.cpp mkdd/src/exi.cpp mkdd/src/eth.cpp mkdd/src/lan.cpp mkdd/src/ar.cpp mkdd/src/later.cpp mkdd/src/hw.cpp mkdd/src/dsp.cpp mkdd/src/ax.cpp mkdd/src/recorder.cpp mkdd/src/texture.cpp mkdd/src/settings.cpp
         PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-,-Wall;-Wextra;-Wpedantic;-Wshadow>")
     # The renderer writes Vulkan structures {sType} with the rest zeroed, as the host layer does.
     set_source_files_properties(mkdd/src/renderer.cpp mkdd/src/menu.cpp
@@ -939,7 +939,7 @@ if(QILIN_PLAYER_KIT)
             # as MSVC's /STACK. The game's manifest (mkdd_manifest.o: UTF-8
             # paths, long paths) and icon (icon.o) are objects of their own:
             # from an archive, nothing would pull them in.
-            set(kit_system_libraries -lm -lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32
+            set(kit_system_libraries -lm -lkernel32 -luser32 -lgdi32 -lwinmm -lws2_32 -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32
                 -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32)
             set(kit_ldflags "-static -O2 -Wl,--stack,16777216")
             set(kit_objects " $kit/lib/mkdd_manifest.o $kit/lib/icon.o")
@@ -1008,7 +1008,7 @@ if(QILIN_HOST AND NOT QILIN_GAME_DOL AND NOT QILIN_PLAYER_KIT)
     target_compile_definitions(mkdd_runtime_check PRIVATE MKDD_VERSION="${PROJECT_VERSION}")
     # Until the host's input layer and the audio layer's ARAM are merged: pad.cpp and ar.cpp bring stand-ins.
     if(WIN32)
-        target_link_libraries(mkdd_runtime_check PRIVATE winmm)
+        target_link_libraries(mkdd_runtime_check PRIVATE winmm ws2_32)
     endif()
     if(NOT MSVC)
         set_source_files_properties(mkdd/src/renderer.cpp mkdd/src/menu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
@@ -1086,6 +1086,20 @@ add_test(NAME mkdd_vi_test COMMAND mkdd_vi_test)
 add_test(NAME mkdd_vi_pal_boot_test COMMAND mkdd_vi_test --pal-boot)
 add_test(NAME mkdd_vi_uncached_configure_test COMMAND mkdd_vi_test --uncached-configure)
 set_tests_properties(mkdd_vi_pal_boot_test mkdd_vi_uncached_configure_test PROPERTIES TIMEOUT 10)
+
+# LAN play: the wire between copies of the game over the loopback interface (lan.cpp), and the
+# Broadband Adapter's driver calls over it (eth.cpp).
+add_executable(mkdd_lan_test mkdd/tests/lan_test.cpp mkdd/src/lan.cpp mkdd/src/eth.cpp mkdd/src/later.cpp)
+target_include_directories(mkdd_lan_test PRIVATE mkdd/src)
+target_link_libraries(mkdd_lan_test PRIVATE qilin_dol qilin_rt qilin_warnings)
+if(WIN32)
+    target_link_libraries(mkdd_lan_test PRIVATE ws2_32)
+    target_link_libraries(mkdd_settings_test PRIVATE ws2_32)
+    target_link_libraries(mkdd_input_test PRIVATE ws2_32)
+endif()
+qilin_tool(mkdd_lan_test)
+add_test(NAME mkdd_lan_test COMMAND mkdd_lan_test)
+set_tests_properties(mkdd_lan_test PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
 
 # The DVD replacements over a small synthetic disc image.
 add_executable(mkdd_dvd_test mkdd/tests/dvd_test.cpp mkdd/src/dvd.cpp)

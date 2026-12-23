@@ -1,6 +1,7 @@
 package io.github.qilin1066.mkdd;
 
 import org.libsdl.app.SDLActivity;
+import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -51,6 +52,24 @@ public final class GameActivity extends SDLActivity {
     // re-creating the screen), SDL ends the process at once (SDLActivity.onCreate), which looks
     // like the app not opening. The manifest's configChanges keep that rare; this says when.
     private static boolean created;
+    // LAN play's multicast group (mkdd/src/lan.hpp): Wi-Fi drivers drop multicast to save power
+    // unless an app holds this, so the other consoles on the network would never be heard.
+    // Held while the game is in front.
+    private WifiManager.MulticastLock multicast;
+    private void holdMulticast(boolean hold) {
+        try {
+            if (multicast == null) {
+                WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                if (wifi == null) return;
+                multicast = wifi.createMulticastLock("mkdd-lan");
+                multicast.setReferenceCounted(false);
+            }
+            if (hold) multicast.acquire();
+            else if (multicast.isHeld()) multicast.release();
+        } catch (RuntimeException e) {
+            AppLog.event(this, "LAN: the Wi-Fi multicast lock can't be " + (hold ? "held" : "let go") + " (" + e + ")");
+        }
+    }
     @Override protected void onCreate(Bundle state) {
         AppLog.catchErrors(this);
         launchDisc = LauncherActivity.discFile(this).getAbsolutePath();
@@ -90,6 +109,7 @@ public final class GameActivity extends SDLActivity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        holdMulticast(true);
         if (controls != null) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, systemBack);
             nativeResumed(true);
@@ -98,6 +118,7 @@ public final class GameActivity extends SDLActivity {
     }
     @Override protected void onPause() {
         resumed = false;
+        holdMulticast(false);
         backPress.clear();
         handler.removeCallbacks(refresh);
         if (controls != null) {

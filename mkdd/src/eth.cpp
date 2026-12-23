@@ -1,0 +1,309 @@
+// The Broadband Adapter's driver (dolphin/eth), replaced: LAN play.
+//
+// The game's network code is the SDK's whole TCP/IP stack (IP*.c: ARP, DHCP
+// and its link-local fallback, UDP, TCP, IGMP; lifted) over this driver's
+// eight calls, which IPEther.c makes (IFInit 800CD7A0, IFMute 800CD9B0, Go
+// 800CD040, LinkCheckHandler 800CD700). What they are, from those callers:
+//
+//   ETHInit(mode) -> 1 when the adapter is there (IFInit takes anything else
+//     as "no adapter", config error 5); the mode is the link's speed and duplex.
+//   ETHGetMACAddr(u8 mac[6]).
+//   ETHSetProtoType(u16* types, s32 count): the EtherTypes to receive
+//     (IPv4, ARP and PPPoE's two: IFInit gives four).
+//   ETHSetRecvCallback(header, frame): header(type, length) -> the buffer to
+//     receive the frame into, or null to drop it (IPEther's Callback0,
+//     800CCFA8); then frame(buffer, length) (Callback1, 800CD004, which gives
+//     ETHIn the length less 4: the adapter counts the frame's checksum).
+//     Both null: muted (IFMute).
+//   ETHSendAsync(frame, length, done): one frame, from its destination address
+//     (padded to 60 bytes by Go); done(status) as an interrupt when it is on
+//     the wire: status's low four bits count collisions and bit 7 an error
+//     (GoCallback counts both); 0 is a clean send.
+//   ETHGetLinkStateAsync(BOOL* up) -> TRUE: polled by a periodic alarm; a link
+//     that comes up starts DHCP, one that goes down is config error -112.
+//   ETHAddMulticastAddress(u8 mac[6]), ETHClearMulticastAddresses(): the
+//     groups IGMP joins (the adapter's hash filter).
+//
+// Here the adapter is a port on lan.hpp's wire: what the game sends goes to the
+// other copies of the game; what arrives is filtered as the adapter's receiver
+// does (this console's address, broadcast, the groups joined; the EtherTypes
+// asked for) and delivered as the adapter's interrupt, the two callbacks in
+// turn. The adapter's own address is the BBA's maker's prefix, 00:09:BF, and
+// three random bytes for each run, so copies on one computer differ.
+//
+// With no DHCP server on the wire, the stack falls back to a link-local
+// address (BBAMgr::processAutoIP) after its DHCP tries, as consoles on a
+// switch without a router did.
+#include "eth.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <thread>
+
+#include "build.hpp"
+#include "lan.hpp"
+#include "later.hpp"
+#include "os.hpp"
+
+namespace mkdd {
+namespace rt = qilin::rt;
+using rt::Cpu;
+
+namespace {
+
+constexpr size_t kInboxMost = 256;  // frames waiting for the game; older ones go first when it falls behind
+constexpr uint32_t kRam = 0x01800000u;
+
+using Mac = std::array<uint8_t, 6>;
+constexpr Mac kBroadcast{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+struct Adapter {
+    LanSettings settings;
+    bool fitted = false, initialised = false;
+    std::atomic<bool> ready{false};  // ETHInit has set the address and the link (lan_status reads them, the main thread)
+    Mac mac{};
+    uint32_t on_header = 0, on_frame = 0;  // ETHSetRecvCallback's
+    std::vector<uint16_t> types;           // ETHSetProtoType's; empty: every type
+    std::vector<Mac> groups;               // ETHAddMulticastAddress's
+    std::unique_ptr<lan::Link> link;
+    std::string link_note;
+    // The receiver thread's side.
+    std::mutex lock;
+    std::deque<std::vector<uint8_t>> inbox;
+    std::atomic<bool> waiting{false}, listening{false};
+    std::atomic<uint64_t> sent{0}, received{0}, delivered{0}, dropped{0}, refused{0};
+    bool posted = false;  // a delivery is queued (the guest's thread)
+};
+// Never destroyed: the receiver thread runs until the process ends.
+Adapter& adapter() {
+    static Adapter& a = *new Adapter;
+    return a;
+}
+
+Mac random_mac() {
+    std::random_device device;
+    const uint64_t mixed = (uint64_t(device()) << 32) ^ device() ^
+                           uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    return {0x00, 0x09, 0xBF, uint8_t(mixed >> 16), uint8_t(mixed >> 8), uint8_t(mixed)};
+}
+
+std::string mac_text(const Mac& m) {
+    char text[24];
+    std::snprintf(text, sizeof text, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+    return text;
+}
+
+// The adapter's receive filter: this console's address, broadcast, a group it joined; one of the
+// EtherTypes asked for. Its own frames (the group's loopback) never come back to it.
+bool accepted(const Adapter& a, const std::vector<uint8_t>& frame) {
+    if (frame.size() < lan::kMinFrame) return false;
+    Mac to, from;
+    std::memcpy(to.data(), frame.data(), 6);
+    std::memcpy(from.data(), frame.data() + 6, 6);
+    if (from == a.mac) return false;
+    const bool ours = to == a.mac || to == kBroadcast || ((to[0] & 1) && std::find(a.groups.begin(), a.groups.end(), to) != a.groups.end());
+    if (!ours) return false;
+    if (a.types.empty()) return true;
+    const uint16_t type = uint16_t(frame[12] << 8 | frame[13]);
+    return std::find(a.types.begin(), a.types.end(), type) != a.types.end();
+}
+
+// The adapter's interrupt: each frame waiting, through the two callbacks.
+void deliver(Cpu& c) {
+    Adapter& a = adapter();
+    a.posted = false;
+    std::deque<std::vector<uint8_t>> frames;
+    {
+        std::lock_guard l(a.lock);
+        frames.swap(a.inbox);
+        a.waiting.store(false, std::memory_order_relaxed);
+    }
+    for (const std::vector<uint8_t>& frame : frames) {
+        if (!a.on_header || !a.on_frame) {  // muted since
+            a.dropped.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (!accepted(a, frame)) continue;
+        const uint32_t length = uint32_t(frame.size()) + 4;  // with its checksum, as the adapter counts it
+        const uint16_t type = uint16_t(frame[12] << 8 | frame[13]);
+        const uint32_t buffer = guest_call(c, a.on_header, type, length);
+        if (!buffer) {
+            a.dropped.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        const uint32_t physical = buffer & 0x1FFFFFFFu;
+        if (uint64_t{physical} + length > kRam) {
+            rt::log("LAN: the game gave a receive buffer at %08X for %u bytes, outside memory: the frame is dropped", buffer, length);
+            a.dropped.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        uint8_t* to = rt::guest_ptr(0x80000000u | physical);
+        std::memcpy(to, frame.data(), frame.size());
+        std::memset(to + frame.size(), 0, 4);  // (the checksum: the stack doesn't look at it)
+        guest_callback(c, a.on_frame, buffer, length);
+        a.delivered.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void poll_adapter() {
+    Adapter& a = adapter();
+    if (a.posted || !a.on_header || !a.waiting.load(std::memory_order_relaxed)) return;
+    a.posted = true;
+    post_interrupt(deliver);
+}
+uint64_t adapter_deadline() {
+    const Adapter& a = adapter();
+    return !a.posted && a.on_header && a.waiting.load(std::memory_order_relaxed) ? 0 : UINT64_MAX;
+}
+
+void receive_loop(lan::Link* link) {
+    Adapter& a = adapter();
+    std::vector<uint8_t> frame;
+    for (;;) {
+        if (!link->receive(frame, 200)) continue;
+        a.received.fetch_add(1, std::memory_order_relaxed);
+        if (!a.listening.load(std::memory_order_relaxed)) continue;  // muted: the adapter takes nothing in
+        {
+            std::lock_guard l(a.lock);
+            if (a.inbox.size() >= kInboxMost) {
+                a.inbox.pop_front();
+                a.dropped.fetch_add(1, std::memory_order_relaxed);
+            }
+            a.inbox.push_back(frame);
+            a.waiting.store(true, std::memory_order_relaxed);
+        }
+        wake_idle();
+    }
+}
+
+// The time a frame takes on a 100 Mbit/s wire, with its preamble, checksum and gap.
+uint64_t wire_ticks(uint32_t length) {
+    const uint64_t bits = (uint64_t{length} + 24) * 8;
+    return std::max<uint64_t>(1, bits * kTimerHz / 100000000u);
+}
+
+// ---- the driver's calls
+void ETHInit(Cpu& c) {  // (mode) -> 1
+    Adapter& a = adapter();
+    if (!a.initialised) {
+        a.initialised = true;
+        a.mac = random_mac();
+        lan::Options o;
+        o.port = a.settings.port;
+        o.multicast = a.settings.multicast;
+        o.peers = a.settings.peers;
+        std::string why;
+        a.link = lan::Link::open(o, why);
+        if (a.link) {
+            a.link_note = a.link->description();
+            rt::log("LAN: the Broadband Adapter is %s, on %s%s%s", mac_text(a.mac).c_str(), a.link_note.c_str(), why.empty() ? "" : "; ",
+                    why.c_str());
+            std::thread(receive_loop, a.link.get()).detach();
+        } else {
+            a.link_note = why;
+            rt::log("LAN: the Broadband Adapter has no network (%s): the game sees its cable unplugged", why.c_str());
+        }
+        add_timer_source(poll_adapter, adapter_deadline);
+        a.ready.store(true, std::memory_order_release);
+    }
+    c.r[3] = 1;
+}
+void ETHGetMACAddr(Cpu& c) {  // (u8 mac[6])
+    const Adapter& a = adapter();
+    for (unsigned i = 0; i < 6; ++i) rt::write8(c, c.r[3] + i, a.mac[i]);
+}
+void ETHSetProtoType(Cpu& c) {  // (u16* types, s32 count)
+    Adapter& a = adapter();
+    a.types.clear();
+    const int32_t count = static_cast<int32_t>(c.r[4]);
+    for (int32_t i = 0; i < std::min(count, 16); ++i) a.types.push_back(uint16_t(rt::read16(c, c.r[3] + 2 * uint32_t(i))));
+}
+void ETHSetRecvCallback(Cpu& c) {  // (header, frame)
+    Adapter& a = adapter();
+    a.on_header = c.r[3];
+    a.on_frame = c.r[4];
+    const bool listening = a.on_header && a.on_frame;
+    a.listening.store(listening, std::memory_order_relaxed);
+    if (!listening) {
+        std::lock_guard l(a.lock);
+        a.inbox.clear();
+        a.waiting.store(false, std::memory_order_relaxed);
+    }
+}
+void ETHGetLinkStateAsync(Cpu& c) {  // (BOOL* up) -> TRUE
+    rt::write32(c, c.r[3], adapter().link ? 1u : 0u);
+    c.r[3] = 1;
+}
+void ETHSendAsync(Cpu& c) {  // (frame, length, done)
+    Adapter& a = adapter();
+    const uint32_t frame = c.r[3], length = c.r[4], done = c.r[5];
+    uint32_t status = 0;
+    if (length < lan::kMinFrame || length > lan::kMaxFrame || uint64_t{frame & 0x1FFFFFFFu} + length > kRam) {
+        if (a.refused.fetch_add(1, std::memory_order_relaxed) < 4)
+            rt::log("LAN: the game sent a frame of %u bytes at %08X: not one the adapter sends", length, frame);
+        status = 0x80;  // (an error, as GoCallback counts them)
+    } else if (a.link) {
+        uint8_t bytes[lan::kMaxFrame];
+        for (uint32_t i = 0; i < length; ++i) bytes[i] = uint8_t(rt::read8(c, frame + i));
+        if (a.link->send(bytes, length)) a.sent.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (done) run_after(wire_ticks(length), [done, status](Cpu& cc) { guest_callback(cc, done, status, 0); });
+}
+void ETHAddMulticastAddress(Cpu& c) {  // (u8 mac[6])
+    Adapter& a = adapter();
+    Mac m;
+    for (unsigned i = 0; i < 6; ++i) m[i] = uint8_t(rt::read8(c, c.r[3] + i));
+    if (std::find(a.groups.begin(), a.groups.end(), m) == a.groups.end() && a.groups.size() < 64) a.groups.push_back(m);
+}
+void ETHClearMulticastAddresses(Cpu&) { adapter().groups.clear(); }
+
+const build::Native kReplacements[] = {
+    {"ETHInit", ETHInit},
+    {"ETHSendAsync", ETHSendAsync},
+    {"ETHGetMACAddr", ETHGetMACAddr},
+    {"ETHSetRecvCallback", ETHSetRecvCallback},
+    {"ETHGetLinkStateAsync", ETHGetLinkStateAsync},
+    {"ETHSetProtoType", ETHSetProtoType},
+    {"ETHAddMulticastAddress", ETHAddMulticastAddress},
+    {"ETHClearMulticastAddresses", ETHClearMulticastAddresses},
+};
+
+}  // namespace
+
+void set_lan(const LanSettings& lan) {
+    Adapter& a = adapter();
+    a.settings = lan;
+    a.fitted = lan.on && build::current().address("ETHInit") != 0;
+    if (lan.on && !a.fitted) rt::log("LAN: this build's description has no Broadband Adapter driver: LAN play is off");
+    g_bba_fitted.store(a.fitted, std::memory_order_relaxed);
+}
+
+std::string lan_status() {
+    const Adapter& a = adapter();
+    if (!a.fitted) return "off";
+    if (!a.ready.load(std::memory_order_acquire)) return "the Broadband Adapter is fitted; the game hasn't started its network yet";
+    char text[320];
+    std::snprintf(text, sizeof text, "%s on %s: %llu frames sent, %llu received, %llu given to the game, %llu dropped",
+                  mac_text(a.mac).c_str(), a.link ? a.link_note.c_str() : ("no network: " + a.link_note).c_str(),
+                  static_cast<unsigned long long>(a.sent.load()), static_cast<unsigned long long>(a.received.load()),
+                  static_cast<unsigned long long>(a.delivered.load()), static_cast<unsigned long long>(a.dropped.load()));
+    return text;
+}
+
+std::span<const rt::Provided> eth_replacements() {
+    static std::vector<rt::Provided> at;  // (the running build's addresses)
+    if (!adapter().fitted) {
+        at.clear();  // no adapter: the driver's calls stay the plan's stops (unreached: EXIGetID says there's none)
+        return at;
+    }
+    return build::resolve(kReplacements, at);
+}
+
+}  // namespace mkdd

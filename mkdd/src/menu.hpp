@@ -113,6 +113,7 @@ private:
     std::string note_;           // said under the table (what moved where)
     bool restore_pending_ = false;
     std::string restore_note_;   // why a save couldn't be restored (the Game page's own)
+    std::string lan_note_;       // why the LAN peers typed in were not kept
     bool history_loaded_ = false;
     std::vector<SaveBackup> save_history_;
     std::vector<std::string> sound_devices_;

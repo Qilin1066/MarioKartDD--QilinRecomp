@@ -87,7 +87,7 @@ int32_t path_to_entry(std::string_view path) {
 constexpr uint32_t kCommand = 0x08, kState = 0x0C, kOffset = 0x10, kLength = 0x14, kAddr = 0x18, kTransferred = 0x20,
                    kCallback = 0x28;
 constexpr uint32_t kFileStart = 0x30, kFileLength = 0x34, kFileCallback = 0x38;
-enum : uint32_t { kEnd = 0, kBusy = 1, kWaiting = 2, kNoDisk = 4, kCancelled = 10, kFatal = 0xFFFFFFFFu };
+enum : uint32_t { kEnd = 0, kBusy = 1, kWaiting = 2, kNoDisk = 4, kCoverOpen = 5, kWrongDisk = 6, kCancelled = 10, kFatal = 0xFFFFFFFFu };
 constexpr uint32_t kSyncQueue = 0x00000200u;  // threads in DVDReadPrio (a key of our own)
 
 struct Command {
@@ -112,6 +112,19 @@ uint64_t g_head = 0;     // where the last read ended on the disc
 unsigned g_failures = 0;
 bool g_no_disk = false;
 constexpr unsigned kTriesBeforeNoDisk = 6;  // 0.1 s, doubling to 1 s: about 3 s
+// The drive's cover (os.hpp's g_disc_cover_open, the settings menu's): while it's open the drive
+// stops, the command it was running reports DVD_STATE_COVER_OPEN, and so does the drive, which
+// the game looks at every frame (System::run, 801D0B5C: its ErrorViewApp, "the Disc Cover is
+// open"). Closed, the drive reads the disc again: the image is opened afresh (it may have been
+// changed meanwhile); another game's disc there is DVD_STATE_WRONG_DISK, the game's "this isn't
+// the Mario Kart disc", until the right one is back. The command then goes on after the drive has
+// spun up.
+bool g_cover_seen_open = false;  // the guest's side of the flag, as last looked at
+bool g_wrong_disk = false;
+uint64_t g_wrong_check_at = 0;  // when the image is looked at again for the right disc
+constexpr double kSpinUpSeconds = 0.8;
+bool drive_stopped() { return g_cover_seen_open || g_wrong_disk; }
+uint32_t stopped_state() { return g_cover_seen_open ? kCoverOpen : kWrongDisk; }
 
 // How long a read takes. The drive turns at a constant rate, so data passes
 // faster towards the outer edge: 2 MiB/s at the start of the disc to 3.125
@@ -152,7 +165,7 @@ void start_next() {
     g_completion_posted = false;
     ++g_serial;
     const uint32_t b = g_executing.block;
-    rt::poke32(b + kState, kBusy);
+    rt::poke32(b + kState, drive_stopped() ? stopped_state() : kBusy);
     g_done_at = read_deadline(time_base(), rt::peek32(b + kOffset), rt::peek32(b + kLength));
     note_deadline(g_done_at);  // the poll clock
     wake_idle();
@@ -181,6 +194,7 @@ void finish(Cpu& c, const Command& cmd, uint32_t state, int32_t result, bool dri
 void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     if (!g_busy || serial != g_serial) return;  // cancelled since
     g_completion_posted = false;
+    if (drive_stopped()) return;  // the cover opened since it was posted: it goes on once the drive reads again
     const Command cmd = g_executing;
     const uint32_t b = cmd.block, offset = rt::peek32(b + kOffset), length = rt::peek32(b + kLength), given = rt::peek32(b + kAddr);
     // The drive's DMA takes a physical address: a buffer given cached (0x80...), uncached (0xC0...)
@@ -193,9 +207,21 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     auto read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
     if (!read && g_failures > 0 && g_failures % 3 == 0) {  // a drive that came back: its file must be opened again
         std::string why;
-        if (reopen_game_disc(&why)) {
+        bool another = false;
+        if (reopen_game_disc(&why, &another)) {
             rt::log("DVD: the disc image was opened again");
             read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
+        } else if (another) {
+            // Another game's image in its place: the wrong disc, as the drive would say, rather
+            // than a missing one, until the right one is back.
+            g_wrong_disk = true;
+            g_wrong_check_at = time_base() + 2 * kTimerHz;
+            note_deadline(g_wrong_check_at);
+            g_failures = 0;
+            g_no_disk = false;
+            rt::poke32(b + kState, kWrongDisk);
+            rt::log("DVD: the disc image is now another disc (%s): the game is told it's the wrong disc", why.c_str());
+            return;
         } else {
             rt::log("DVD: the disc image can't be opened again yet: %s", why.c_str());
         }
@@ -226,7 +252,53 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     finish(c, cmd, kEnd, static_cast<int32_t>(length), true);
 }
 
+// What is in the drive once its cover closes, or while it holds the wrong disc: the image opened
+// again. The guest's thread.
+void look_at_disc() {
+    std::string why;
+    bool another = false;
+    const bool same = reopen_game_disc(&why, &another);
+    const bool was_wrong = g_wrong_disk;
+    g_wrong_disk = !same && another;
+    if (g_wrong_disk) {
+        if (!was_wrong) rt::log("DVD: the drive holds another disc (%s): the game is told it's the wrong disc", why.c_str());
+        g_wrong_check_at = time_base() + 2 * kTimerHz;
+        note_deadline(g_wrong_check_at);
+    } else {
+        if (was_wrong) rt::log("DVD: the game's disc is back in the drive");
+        if (same) g_failures = 0, g_no_disk = false;
+    }
+}
+void restart_command() {  // the drive reads again: the command it holds goes on after the spin-up
+    if (!g_busy) return;
+    rt::poke32(g_executing.block + kState, drive_stopped() ? stopped_state() : kBusy);
+    if (drive_stopped()) return;
+    g_done_at = time_base() + static_cast<uint64_t>(kSpinUpSeconds / std::max(drive_speed(), 1e-9) * double(kTimerHz));
+    if (drive_speed() == 0.0) g_done_at = time_base();
+    note_deadline(g_done_at);
+    wake_idle();
+}
+void watch_cover() {
+    const bool open = g_disc_cover_open.load(std::memory_order_relaxed);
+    if (open != g_cover_seen_open) {
+        g_cover_seen_open = open;
+        if (open) {
+            rt::log("DVD: the disc cover is open: the drive stops");
+            if (g_busy) rt::poke32(g_executing.block + kState, kCoverOpen);
+        } else {
+            rt::log("DVD: the disc cover is closed: the drive reads the disc again");
+            look_at_disc();
+            restart_command();
+        }
+    } else if (g_wrong_disk && !open && time_base() >= g_wrong_check_at) {
+        look_at_disc();
+        if (!g_wrong_disk) restart_command();
+    }
+}
+
 void poll_drive() {
+    watch_cover();
+    if (drive_stopped()) return;
     if (g_busy && !g_completion_posted && time_base() >= g_done_at) {
         g_completion_posted = true;
         post_interrupt([serial = g_serial](Cpu& c) { complete(c, serial); });
@@ -267,7 +339,10 @@ void DVDInit(Cpu&) {  // OSInit calls it, and the game again
     static bool done = false;
     if (done) return;
     done = true;
-    add_timer_source(poll_drive, [] { return g_busy && !g_completion_posted ? g_done_at : UINT64_MAX; });
+    add_timer_source(poll_drive, [] {
+        if (g_wrong_disk && !g_cover_seen_open) return g_wrong_check_at;  // (looked at again for the right disc)
+        return g_busy && !g_completion_posted && !drive_stopped() ? g_done_at : UINT64_MAX;
+    });
 }
 
 void DVDConvertPathToEntrynum(Cpu& c) {
@@ -333,7 +408,7 @@ void cancel(Cpu& c, uint32_t block) {
                 finish(c, cmd, kCancelled, -3, false);
                 return;
             }
-    } else if ((state == kBusy || state == kNoDisk) && g_busy && g_executing.block == block) {
+    } else if ((state == kBusy || state == kNoDisk || state == kCoverOpen || state == kWrongDisk) && g_busy && g_executing.block == block) {
         const Command cmd = g_executing;
         g_busy = false;
         g_failures = 0;
@@ -390,11 +465,18 @@ void DVDGetCommandBlockStatus(Cpu& c) {
     c.r[3] = s == 3 ? 1 : s;  // DVD_STATE_COVER_CLOSED reads as busy
 }
 
+// The cover is reported open at once, the drive idle or not: the game looks every frame.
 void DVDGetDriveStatus(Cpu& c) {
     deliver_interrupts(c);
-    c.r[3] = g_no_disk ? kNoDisk : (g_busy || g_finishing) ? kBusy : kEnd;
+    watch_cover();
+    c.r[3] = g_cover_seen_open ? kCoverOpen : g_wrong_disk ? kWrongDisk : g_no_disk ? kNoDisk : (g_busy || g_finishing) ? kBusy : kEnd;
 }
-void DVDCheckDisk(Cpu& c) { c.r[3] = g_no_disk ? 0 : 1; }  // the game's disc is in the drive, unless its image can't be read
+// The game's disc is in the drive, unless its image can't be read, the cover is open or it holds
+// another disc. (ResetAgent::calc asks it before a reset: without the disc, the console's menu.)
+void DVDCheckDisk(Cpu& c) {
+    watch_cover();
+    c.r[3] = g_no_disk || g_cover_seen_open || g_wrong_disk ? 0 : 1;
+}
 void DVDGetCurrentDiskID(Cpu& c) { c.r[3] = 0x80000000u; }  // where the boot ROM read it to
 
 }  // namespace

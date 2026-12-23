@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- LAN play: the settings' new `[network]` section (and the Game page's LAN play box) fits the Broadband Adapter, and the game's own LAN mode runs between copies of the game on this computer, the local network, or computers named in `peers`, over UDP. Android asks for network access and holds Wi-Fi's multicast lock while the game is in front.
+- The Logitech Speed Force steering wheel: a player's `device = wheel` (the Controls page's Wheel box) makes their port the wheel the game supports, steered with the stick, A and B the pedals, its force feedback the rumble.
+- The Game page has a disc drive cover: opened, the game stops and shows its own "the Disc Cover is open" message; closed, the image is read again, and another game's disc there is reported as the wrong disc until the right one is back.
+- A tap on the reset button shorter than a frame now reaches the game, and the switch reads pressed for 40 ms after it is let go, as the console's does.
+- Split screen at a wide aspect: the cameras are widened on the game's own thread at the end of its drawing, so a frame's views no longer come out at two different shapes when the setting changes.
+- A wait made with the game's scheduler switched off (during a reset, for one) no longer lets another of its threads run, as on the console.
+- On Android phones with fast and slow cores, the shader compile threads are two at most and kept to the slow cores, leaving the fast ones to the game (issue #8).
+- A save backup interrupted by a crash no longer leaves its staging folder in the save history for good; the DSP's raw writes to audio RAM no longer stop the game at the first one; the Arcade GP launcher warns when Dolphin is older than the version the Triforce needs.
 - Formatting a memory card also removes the copies of saves its folder held beside the card's own, which came back at the next start.
 - The Arcade GP companion window keeps an error on screen until it is read, and names a Dolphin path that no longer exists.
 - At high frame rates, models drawn under the race camera with their own near and far planes move with the camera instead of sliding against the course.
