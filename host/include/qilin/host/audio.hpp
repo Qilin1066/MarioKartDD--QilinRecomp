@@ -256,9 +256,14 @@ public:
         rate_ = rate ? rate : 32000;
         delay_.assign(std::max(size_t{1}, size_t(rate_) / 100), 0.0f);  // 10 ms, at least one sample
         at_ = 0, low_ = 0.0f;
-        // One pole at 7 kHz.
-        const double x = 2.0 * 3.14159265358979323846 * 7000.0 / double(rate_);
-        k_ = float(x / (x + 1.0));
+        // One pole, 3 dB down at 7 kHz. (The RC form x / (x + 1) put that point at 4.7 kHz at
+        // 32 kHz, dulling the rear.) Solved from |H| at 7 kHz; at or past Nyquist, no filter.
+        if (2.0 * 7000.0 >= double(rate_)) {
+            k_ = 1.0f;
+        } else {
+            const double c = 2.0 - std::cos(2.0 * 3.14159265358979323846 * 7000.0 / double(rate_));
+            k_ = float(1.0 - (c - std::sqrt(c * c - 1.0)));
+        }
     }
     void decode(const int16_t* lr, size_t frames, int16_t* out) {
         if (delay_.empty()) set_rate(rate_);

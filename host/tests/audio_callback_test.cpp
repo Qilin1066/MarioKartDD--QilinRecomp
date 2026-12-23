@@ -84,6 +84,28 @@ int main(int argc, char** argv) {
         std::puts("concurrent audio queue snapshots: passed");
         return 0;
     }
+    // The surround decoder's rear band limit: 3 dB down at 7 kHz, at either of the game's rates.
+    for (const unsigned rate : {32000u, 48000u}) {
+        const auto rear_peak = [rate](double hz) {
+            qilin::host::SurroundDecoder dec;
+            dec.set_rate(rate);
+            const size_t n = rate / 10;
+            std::vector<int16_t> in(n * 2), out(n * 6);
+            for (size_t i = 0; i < n; ++i) {
+                const auto v = static_cast<int16_t>(std::lround(8000.0 * std::sin(2.0 * 3.14159265358979 * hz * double(i) / double(rate))));
+                in[2 * i] = v, in[2 * i + 1] = static_cast<int16_t>(-v);
+            }
+            dec.decode(in.data(), n, out.data());
+            int most = 0;
+            for (size_t i = n / 5; i < n; ++i) most = std::max(most, std::abs(int(out[i * 6 + 4])));
+            return double(most);
+        };
+        const double ratio = rear_peak(7000.0) / rear_peak(200.0);
+        if (ratio < 0.66 || ratio > 0.75) {
+            std::printf("FAIL the rear at 7 kHz is %.3f of its level at 200 Hz (%u Hz), not 3 dB down\n", ratio, rate);
+            return 1;
+        }
+    }
     for (int cycle = 0; cycle < 3; ++cycle) {
         AudioOut::Options options;
         if (cycle == 2) options.output = qilin::host::SoundOutput::surround;
