@@ -207,6 +207,13 @@ ivec4 sample_tex(uint map, ivec2 uv) {
     // as well, Vulkan adds the two, and a texture of several levels was drawn at twice its bias.)
     return iround(255.0 * texture(samp[map], coords));
 }
+// The same, its level of detail from another coordinate's change across pixels (an indirect stage
+// with utc_lod: the stage's unmodified coordinate).
+ivec4 sample_tex_lod(uint map, ivec2 uv, ivec2 lod_uv) {
+    vec2 size = vec2(S.texdims[map].xy * 128);
+    vec2 lod_coords = vec2(lod_uv) / size;
+    return iround(255.0 * textureGrad(samp[map], vec2(uv) / size, dFdx(lod_coords), dFdy(lod_coords)));
+}
 
 ivec2 tex_coord(uint i) {
     vec3 t = tex[i];
@@ -372,17 +379,19 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
                 indcoord.z += (bias & 4u) != 0u ? -128 : 0;
                 AlphaBump = AlphaBump & 0xf8;
                 break;
+            // The narrower formats: the offset is the low bits of each component, the bump alpha the
+            // bits above them (they were the other way round: coarse offsets, a wrong bump alpha).
             case 1u:
-                indcoord = (indcoord >> 3) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = (AlphaBump << 5) & 0xe0;  // (the bits the offset doesn't use, kept to 8)
+                indcoord = (indcoord & 0x1f) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
+                AlphaBump = AlphaBump & 0xe0;
                 break;
             case 2u:
-                indcoord = (indcoord >> 4) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = (AlphaBump << 4) & 0xf0;
+                indcoord = (indcoord & 0x0f) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
+                AlphaBump = AlphaBump & 0xf0;
                 break;
             default:
-                indcoord = (indcoord >> 5) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = (AlphaBump << 3) & 0xf8;
+                indcoord = (indcoord & 0x07) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
+                AlphaBump = AlphaBump & 0xf8;
                 break;
             }
             if (matrix_index != 0u) {
@@ -412,7 +421,9 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
     }
 
     if (texture_enabled) {
-        RawTexColor = sample_tex(bits(order, 0u, 3u), tevcoord.xy);
+        // GXSetTevIndirect's utc_lod: the level of detail from the stage's own coordinate, not the offset one.
+        if ((tevind & (1u << 19)) != 0u) RawTexColor = sample_tex_lod(bits(order, 0u, 3u), tevcoord.xy, fixedPoint_uv);
+        else RawTexColor = sample_tex(bits(order, 0u, 3u), tevcoord.xy);
         TexColor = swizzle(bits(ac, 2u, 2u), RawTexColor);
     } else {
         TexColor = ivec4(255);
