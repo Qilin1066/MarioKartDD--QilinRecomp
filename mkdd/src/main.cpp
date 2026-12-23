@@ -932,10 +932,10 @@ static int run(int argc, char** argv) {
             // The reset button, held while its input is; the game's own reset (ResetAgent) does the rest.
             // Reset is bound by pressing on any controller (the menu reads them all), so it is held from
             // any too: one on no player's port included.
-            qilin::host::PadState every[mkdd::kPlayers + 1];
-            std::copy(std::begin(states), std::end(states), every);
-            if (display) every[mkdd::kPlayers] = {true, display->buttons() & ~uint32_t(qilin::host::kPadClick), 0, 0, 0, 0, 0, 0};
-            bool reset = mkdd::reset_held(bound_reset, every, mkdd::kPlayers + 1, keys);
+            qilin::host::PadState reset_sources[mkdd::kPlayers + 1];
+            std::copy(std::begin(states), std::end(states), reset_sources);
+            if (display) reset_sources[mkdd::kPlayers] = {true, display->buttons() & ~uint32_t(qilin::host::kPadClick), 0, 0, 0, 0, 0, 0};
+            bool reset = mkdd::reset_held(bound_reset, reset_sources, mkdd::kPlayers + 1, keys);
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) reset = reset || mkdd::script_reset(scripts[p], now);
             any = any || reset;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).
