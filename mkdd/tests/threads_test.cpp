@@ -113,7 +113,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTa
                    kFnChainWaiter = 0x800040E0u, kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u,
                    kFnLoopingHandler = 0x80004110u, kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u;
 constexpr uint32_t kFnPeriodic = 0x80004140u, kFnWakeQuietly = 0x80004150u, kFnWhichAlarm = 0x80004160u;
-constexpr uint32_t kFnCancelSelf = 0x80004170u, kFnResumeCaller = 0x80004180u;
+constexpr uint32_t kFnCancelSelf = 0x80004170u, kFnResumeCaller = 0x80004180u, kFnAlarmSends = 0x80004190u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -264,6 +264,10 @@ void fn_resume_caller(Cpu& c) {
     note("resumer");
     os(c, kResumeThread, c.r[3]);
 }
+void fn_alarm_sends(Cpu& c) {  // an alarm handler that sends main its message
+    note("alarm-sends");
+    os(c, kSendMessage, kQueue, 7, 0);
+}
 
 // What qilin lift generates for a replaced function: a stub in the function
 // table that hands the call to the runtime's registry.
@@ -299,6 +303,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnWhichAlarm, fn_which_alarm},
     {kFnCancelSelf, fn_cancel_self},
     {kFnResumeCaller, fn_resume_caller},
+    {kFnAlarmSends, fn_alarm_sends},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
@@ -615,6 +620,27 @@ void test_scheduler_off_self(Cpu& c) {
     join(c, kThreadA);  // A runs only now, and wakes no one
     expect("woken or resumed while the scheduler is off, it keeps the CPU",
            {"woken 1/0", "stayed 2/0", "0 1/1", "1 1/0", "resumed 2/0", "alarm-wakes"});
+}
+
+// A wait in the replacements with the scheduler off (here OSReceiveMessage, blocking) keeps the
+// CPU, as on the OS, whose SelectThread switches to no one: the interrupt that ends it comes in
+// the idle loop, and a thread readied meanwhile, higher or not, runs only once the scheduler is on.
+void test_scheduler_off_wait(Cpu& c) {
+    const uint64_t ms = mkdd::kTimerHz / 1000;
+    os(c, kInitMessageQueue, kQueue, kQueueArray, 1);
+    create(c, kThreadA, kFnHigh, 6, kStackA, 8);
+    os(c, kCreateAlarm, kAlarm);
+    c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(5 * ms), c.r[7] = kFnAlarmSends;
+    rt::call(c, kSetAlarm);
+    os(c, kDisableScheduler);
+    os(c, kResumeThread, kThreadA);  // ready, and outranks main
+    const uint32_t got = os(c, kReceiveMessage, kQueue, kOut, 1);
+    note("received " + std::to_string(got) + " " + std::to_string(rt::peek32(kOut)));
+    os(c, kEnableScheduler);
+    os(c, kYieldThread);
+    join(c, kThreadA);
+    expect("a blocking wait with the scheduler off keeps the CPU until an interrupt ends it",
+           {"alarm-sends", "received 1 7", "high 6"});
 }
 
 void test_cancellation(Cpu& c) {
@@ -1265,6 +1291,7 @@ int main(int argc, char** argv) {
     test_cancel_ended(c);
     test_scheduler_off(c);
     test_scheduler_off_self(c);
+    test_scheduler_off_wait(c);
     test_cancellation(c);
     test_donation_withdrawal(c);
     test_thread_results(c);

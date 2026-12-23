@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -221,12 +222,36 @@ void switch_to(Thread* next, bool leaving = false) {
     set_interrupts_enabled(me->enabled);
 }
 
+// A wait inside the replacements (a full message queue, an empty one, the DVD's sync) made
+// with the scheduler off (OSDisableScheduler: the reset functions, a critical section of the
+// game's) keeps the CPU, as the OS's SelectThread would: no other thread runs, and the
+// interrupts it waits for (the drive's, a callback's message) come in the idle loop until it is
+// woken. One only another thread could end (a mutex's owner) can't end that way; nor can one
+// still waiting after a second of the game's time, which on the console would hang: those run
+// the other threads, as before, and the log says so once.
+bool g_wait_for_thread = false;  // the wait in progress is for another thread (lock_mutex)
+constexpr uint64_t kHeldWaitLimit = kTimerHz;
+
 // The running thread can't go on (it waits, is suspended, or has exited): run
 // another, or, with none ready, act as the OS's idle loop until an interrupt
 // readies one. Returns when this thread runs again (never if `leaving`).
 void block(Cpu& c, bool leaving = false) {
     Thread* me = g_current;
+    const bool for_thread = std::exchange(g_wait_for_thread, false);
+    bool hold = !leaving && g_scheduler_off > 0 && !for_thread && me->state == kWaiting;
+    const uint64_t hold_until = hold ? time_base() + kHeldWaitLimit : 0;
+    const auto let_go = [&](const char* why) {
+        static unsigned told = 0;
+        if (told < 4) ++told, rt::log("threads: a wait with the scheduler off %s: the other threads run meanwhile", why);
+        hold = false;
+    };
     for (;;) {
+        if (hold && me->state == kReady && me->suspend == 0) {  // woken by an interrupt: it never left
+            unready(me);
+            me->state = kRunning;
+            store(me);
+            return;
+        }
         if (Thread* next = best_ready()) {
             if (next == me) {  // woken while still on its own host thread
                 unready(me);
@@ -234,14 +259,23 @@ void block(Cpu& c, bool leaving = false) {
                 store(me);
                 return;
             }
-            switch_to(next, leaving);
-            return;
+            if (hold && time_base() >= hold_until) let_go("lasted a second");
+            if (!hold) {
+                switch_to(next, leaving);
+                return;
+            }
         }
         if (deliver_interrupts_idle(c)) continue;
         bool exact;
-        const uint64_t deadline = next_timer_deadline(exact);
-        if (deadline == UINT64_MAX && !has_pending_interrupts())
+        uint64_t deadline = next_timer_deadline(exact);
+        if (deadline == UINT64_MAX && !has_pending_interrupts()) {
+            if (hold && best_ready()) {
+                let_go("can't end by an interrupt");
+                continue;
+            }
             rt::fatal(&c, "every guest thread is waiting, and nothing is left to wake one (deadlock)");
+        }
+        if (hold && best_ready() && hold_until < deadline) deadline = hold_until, exact = false;
         const uint64_t now = time_base();
         if (deadline > now)  // (a second at most: no deadline, only an interrupt pending, mustn't overflow the product)
             idle_sleep(std::min<uint64_t>(deadline - now, kTimerHz) * 1000000000 / kTimerHz, exact && deadline - now <= kTimerHz);
@@ -638,6 +672,7 @@ void lock_mutex(Cpu& c, uint32_t m) {
             rt::poke32(m + 0xC, rt::peek32(m + 0xC) + 1);
             return;
         }
+        g_wait_for_thread = true;  // (its owner, another thread, ends it: the scheduler's state can't hold it back)
         sleep_on(c, m);
     }
 }
