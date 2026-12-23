@@ -192,6 +192,10 @@ void arithmetic() {
     c.acc_current |= 0x80000000u;       // enable writes through the raw port
     c.hw_write(0xFFD3, 0xCDEF);          // the mirrored address at the start
     CHECK(aram[0] == 0xCD && aram[1] == 0xEF);
+    c.acc_end = 0x00001000u;  // an end as the microcode sets one: the write-enable bit isn't past it
+    c.acc_current = 0x80000100u;
+    c.hw_write(0xFFD3, 0x5A5A);
+    CHECK(aram[0x200] == 0x5A && aram[0x201] == 0x5A && c.acc_current == 0x80000101u);
 
     c.dram[0x0100] = 1, c.dram[0x0120] = 2, c.dram[0x0500] = 3;
     CHECK_EQ(c.rd_second(0x0100, 0x0120), 1);

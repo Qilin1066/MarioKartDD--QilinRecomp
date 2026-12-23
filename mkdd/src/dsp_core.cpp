@@ -218,7 +218,10 @@ void Core::accelerator_write(uint16_t v) {
     const uint32_t a = acc_current, mask = static_cast<uint32_t>(kAramSize - 1);
     // A word always starts at an even byte, so both bytes lie within the mirror.
     store_be16(aram + ((a * 2) & mask), v);
-    if (++acc_current >= acc_end)
+    // The end is an address: compared without the write-enable bit the current address carries
+    // (with it, every write had passed any end at once, and the first one stopped the game).
+    ++acc_current;
+    if ((acc_current & ~kWriteEnable) >= (acc_end & ~kWriteEnable))
         die("the accelerator's raw port reached its end address %08X (at %04X): not handled", acc_end, pc);
 }
 
