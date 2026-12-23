@@ -1102,7 +1102,7 @@ add_test(NAME mkdd_lan_test COMMAND mkdd_lan_test)
 set_tests_properties(mkdd_lan_test PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
 
 # The DVD replacements over a small synthetic disc image.
-add_executable(mkdd_dvd_test mkdd/tests/dvd_test.cpp mkdd/src/dvd.cpp)
+add_executable(mkdd_dvd_test mkdd/tests/dvd_test.cpp mkdd/src/dvd.cpp mkdd/src/later.cpp)
 target_include_directories(mkdd_dvd_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_dvd_test PRIVATE qilin_dol qilin_rt qilin_disc qilin_warnings)
 qilin_tool(mkdd_dvd_test)

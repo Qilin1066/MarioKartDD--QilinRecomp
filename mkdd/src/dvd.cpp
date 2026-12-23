@@ -18,10 +18,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "boot.hpp"
+#include "later.hpp"
 #include "build.hpp"
 #include "qilin/disc/disc.hpp"
 #include "qilin/rt/options.hpp"
@@ -334,11 +337,41 @@ void check_bounds(Cpu& c, const char* who, uint32_t fi, uint32_t length, uint32_
     if (uint64_t{offset} + length >= uint64_t{size} + 32) rt::fatal(&c, "%s: %u bytes at %u run past the file's end (%u bytes)", who, length, offset, size);
 }
 
+// Development (MKDD_COVER_AT=<seconds>[:<seconds>]): the disc cover is opened that many seconds
+// of game time after start-up and, with the second figure, closed again that long after, as the
+// settings menu's button does: the game's own error screen and its way back, in a run without a
+// player.
+void schedule_cover() {
+    const char* option = std::getenv("MKDD_COVER_AT");
+    if (!option) return;
+    const std::string_view text(option);
+    const size_t colon = text.find(':');
+    const auto open = rt::parse_finite_real(text.substr(0, colon));
+    const auto shut = colon == text.npos ? std::optional<double>{} : rt::parse_finite_real(text.substr(colon + 1));
+    if (!open || *open < 0.0 || *open > 1e6 || (colon != text.npos && (!shut || *shut <= 0.0 || *shut > 1e6))) {
+        rt::log("MKDD_COVER_AT: expected the seconds until the cover opens, and optionally :the seconds it stays open");
+        return;
+    }
+    // On the drive's own clock, not as an interrupt: the game's error screen must see it close
+    // whatever its threads are doing then.
+    static uint64_t open_at = UINT64_MAX, shut_at = UINT64_MAX;
+    open_at = time_base() + ticks_from_us(static_cast<uint64_t>(*open * 1e6));
+    if (shut) shut_at = open_at + ticks_from_us(static_cast<uint64_t>(*shut * 1e6));
+    add_timer_source(
+        [] {
+            const uint64_t now = time_base();
+            if (now >= open_at) open_at = UINT64_MAX, g_disc_cover_open.store(true, std::memory_order_relaxed);
+            if (open_at == UINT64_MAX && now >= shut_at) shut_at = UINT64_MAX, g_disc_cover_open.store(false, std::memory_order_relaxed);
+        },
+        [] { return std::min(open_at, shut_at); });
+}
+
 // ---- the API
 void DVDInit(Cpu&) {  // OSInit calls it, and the game again
     static bool done = false;
     if (done) return;
     done = true;
+    schedule_cover();
     add_timer_source(poll_drive, [] {
         if (g_wrong_disk && !g_cover_seen_open) return g_wrong_check_at;  // (looked at again for the right disc)
         return g_busy && !g_completion_posted && !drive_stopped() ? g_done_at : UINT64_MAX;
