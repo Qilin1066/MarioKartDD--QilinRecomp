@@ -120,8 +120,8 @@ void main() {
     case 2u: ocol0 = vec4(R4, R4, R4, float(a8 & 0xF0u) / 240.0); break;             // RA4 / IA4
     case 3u:                                                                         // RA8 / IA8
         // Of depth this is Z16, the top sixteen bits: the middle byte where a
-        // texture's intensity is, the high byte where its alpha is (Dolphin's
-        // conversion; this game's heat shimmer reads the alpha).
+        // texture's intensity is, the high byte where its alpha is (this game's
+        // heat shimmer reads the alpha).
         if ((pc.flags & 2u) != 0u) ocol0 = vec4(c.g, c.g, c.g, c.r);
         else ocol0 = vec4(R, R, R, c.a);
         break;
@@ -133,7 +133,12 @@ void main() {
     case 7u: ocol0 = vec4(c.a); break;                                               // A8
     case 9u: ocol0 = vec4(c.g); break;                                               // G8
     case 10u: ocol0 = vec4(c.b); break;                                              // B8
-    case 11u: ocol0 = vec4(c.r, c.r, c.r, c.g); break;                               // RG8 (as IA8): intensity R, alpha G
+    case 11u:                                                                        // RG8 (as IA8): intensity R, alpha G
+        // Of depth this is how the SDK sends Z16 (GXSetTexCopyDst turns GX_TF_Z16 into 0xB): the
+        // high byte then the middle one, a texel IA8 reads as alpha then intensity, as format 3's.
+        if ((pc.flags & 2u) != 0u) ocol0 = vec4(c.g, c.g, c.g, c.r);
+        else ocol0 = vec4(c.r, c.r, c.r, c.g);
+        break;
     case 12u:                                                                        // GB8 (as IA8): intensity G, alpha B
         if ((pc.flags & 2u) != 0u) ocol0 = vec4(c.b, c.b, c.b, c.g);                 // of depth, Z16L: the low byte, alpha the middle
         else ocol0 = vec4(c.g, c.g, c.g, c.b);

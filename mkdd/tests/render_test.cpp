@@ -1111,7 +1111,7 @@ void depth_copies(Target& t, Stream& st) {
     stream_quad(st, 0, 200, 640, 528, -0.3f, 0x000000FFu);
     st.bp(0x43, 3);                                               // as GXCopyTex does for a Z format
     st.bp(0x49, 0u | (200u << 10)), st.bp(0x4A, 63u | (63u << 10)), st.bp(0x4B, kCopyTex >> 5), st.bp(0x4D, 32 / 16);
-    st.bp(0x52, (6u << 3) | (1u << 9));                           // Z16, half scale
+    st.bp(0x52, (7u << 3) | (1u << 9));                           // Z16 as GXSetTexCopyDst sends it (0xB), half scale
     st.bp(0x49, 100u | (200u << 10)), st.bp(0x4A, 1u | (1u << 10)), st.bp(0x4B, kZTile >> 5), st.bp(0x4D, 1);
     st.bp(0x52, 12u << 3);                                        // Z24X8, 2x2
     st.bp(0x43, 0);

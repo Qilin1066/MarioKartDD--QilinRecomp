@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Renderer: the game's Z16 depth copies (the heat shimmer's) have their two bytes the right way round; the SDK sends them as copy format 0xB, which had them swapped.
+
 - PC steering wheels (Logitech, Thrustmaster, Fanatec and others SDL knows as wheels) can be played: SDL gives a wheel no button layout, so it was ignored; one is now made from the wheel itself (the wheel steers, the pedals are the triggers, the paddles the shoulders). With `device = wheel` such a wheel is the game's own wheel: its steering the whole way without a dead zone, the pedals by their travel, and the game's force feedback turns the wheel through SDL's haptic constant force.
 - At high frame rates the HUD marks that follow karts (a player's mark, the alarm, a bomb's) move between frames with the karts under them instead of stepping at 60 a second.
 - Renderer: indirect texture matrices with a large scale exponent (the third register's two bits) are read whole; a mirrored viewport's pixel-centre offset goes the right way; a texgen count above eight no longer overruns the shader's arrays.

@@ -110,7 +110,7 @@ From the disc: 387 distinct models (all `J3D2bmd3`, no BDL), 1,039 materials, 2,
 |---|---|---|
 | `BlurScreen` scene and blur | RGB565, half scale, the first clearing | done |
 | `GhostScreen` scene (RGB565, clearing) and ghost (A8) | | done |
-| `ShimmerScreen` colour (RGB565, half) and depth (**Z16**, half, sampled as IA8) | | done: Z16 holds the depth's middle byte as intensity and the high byte as alpha (`depth_copies` test); the base had the high byte as intensity |
+| `ShimmerScreen` colour (RGB565, half) and depth (**Z16**, half, sampled as IA8) | | done: Z16 holds the depth's middle byte as intensity and the high byte as alpha (`depth_copies` test). `GXSetTexCopyDst` sends `GX_TF_Z16` as copy format 0xB, not 0x13's own code, and 0xB of depth had the two bytes the wrong way round until the fix; the test now copies with 0xB |
 | `ShadowScreen` | A8, half scale, from the EFB's alpha | done (`clear_by_z_texture` test) |
 | `MaskScreen` (20 of 30×32), `GeoVisionSupervisor` (200×120, the course's screens) | RGB565 | done |
 | `ZCaptureNode` | **Z24X8, 2×2, read by the CPU** (`getZValue`: is a player's mark or the sun hidden?) | done, on time: below (`depth_copies`, `z_on_time` tests) |
