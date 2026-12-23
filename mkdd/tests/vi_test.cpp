@@ -40,6 +40,9 @@ RecorderStats& recorder_stats() {
 void request_frame_end(int) {}
 PackStats texture_pack_stats() { return {}; }
 }  // namespace gx
+namespace enhance {
+float frame_drawn() { return 1.0f; }
+}  // namespace enhance
 const AudioStats& audio_stats() {
     static const AudioStats s{};
     return s;

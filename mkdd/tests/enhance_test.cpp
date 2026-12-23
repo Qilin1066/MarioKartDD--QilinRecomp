@@ -59,6 +59,20 @@ float getter(uint32_t address) {
     return 0;
 }
 
+// A frame: its drawing ends on the game's thread (endRender), then the GPU thread's recorder ends
+// it, and must see the shape it was drawn with, whatever the game does meanwhile.
+float frame() {
+    const float drawn = enhance::frame_drawn();
+    const bool race_on = enhance::in_race();
+    const uint32_t manager = rt::peek32(kRaceMgrPtr);
+    rt::poke32(kRaceMgrPtr, race_on ? 0 : kRaceMgr);  // the game moves on before the GPU thread gets there
+    const float ended = enhance::end_frame();
+    const bool ended_in_race = enhance::frame_in_race();
+    rt::poke32(kRaceMgrPtr, manager);
+    check(ended == drawn && ended_in_race == race_on, "the frame's end sees the shape its drawing ended with");
+    return ended;
+}
+
 void race(int cameras, std::initializer_list<float> aspects) {
     rt::poke32(kRaceMgrPtr, kRaceMgr);
     rt::poke32(kRaceMgr + 0x38, kRaceInfo);
@@ -74,40 +88,40 @@ void test_draw_distance() {
     pokef(cam(0) + far, 10000.0f);
     pokef(cam(1) + far, 5000.0f);
     enhance::set_draw_distance(16);
-    enhance::end_frame();
-    enhance::end_frame();
+    frame();
+    frame();
     check(peekf(cam(0) + far) == 160000.0f && peekf(cam(1) + far) == 80000.0f,
           "draw distance scales both race cameras once");
     pokef(cam(1) + far, 4000.0f);
-    enhance::end_frame();
+    frame();
     check(peekf(cam(1) + far) == 64000.0f, "game camera changes are scaled from their new original");
     enhance::set_draw_distance(1);
-    enhance::end_frame();
+    frame();
     check(peekf(cam(0) + far) == 10000.0f && peekf(cam(1) + far) == 4000.0f,
           "original draw distance restores each camera's value");
 
     enhance::set_draw_distance(4);
-    enhance::end_frame();
+    frame();
     rt::poke32(kKartCtrl + 0x200, cam(1));
     rt::poke32(kKartCtrl + 0x204, cam(0));
-    enhance::end_frame();
+    frame();
     check(peekf(cam(0) + far) == 40000.0f && peekf(cam(1) + far) == 16000.0f,
           "changing viewport slots keeps each camera's original draw distance");
     rt::poke32(kRaceMgrPtr, 0);
-    enhance::end_frame();
+    frame();
 
     race(2, {kWhole, kHalf});
     pokef(cam(0) + far, 10000.0f);
     pokef(cam(1) + far, 5000.0f);
-    enhance::end_frame();
+    frame();
     rt::poke16(kRaceInfo + 0x20, 1);
-    enhance::end_frame();
+    frame();
     enhance::set_draw_distance(1);
-    enhance::end_frame();
+    frame();
     check(peekf(cam(0) + far) == 10000.0f && peekf(cam(1) + far) == 20000.0f,
           "restoring draw distance only writes to the active cameras");
     rt::poke16(kRaceInfo + 0x20, 2);
-    enhance::end_frame();
+    frame();
     check(peekf(cam(1) + far) == 5000.0f, "a camera returning to the active views restores its original draw distance");
     rt::poke32(kRaceMgrPtr, 0);
 }
@@ -123,7 +137,7 @@ void test_game_side() {
     // 16:9 asked for outside a race: taken up at the frame's end, shown 4:3.
     enhance::set_aspect(16.0f / 9.0f, mkdd::Hud::edges);
     check(getter(0x801D0F50u) == kWhole, "a change waits for the end of the frame");
-    check(enhance::end_frame() == 1.0f, "outside a race a frame isn't widened");
+    check(frame() == 1.0f, "outside a race a frame isn't widened");
     const float w169 = (16.0f / 9.0f) / (4.0f / 3.0f);
     check(enhance::widening() == w169, "16:9 is 4/3 as wide");
     check(getter(0x801D0F50u) == kWhole * w169 && getter(0x801D0F60u) == kWhole * w169, "the whole screen's and a quarter's aspect widen");
@@ -134,50 +148,50 @@ void test_game_side() {
     // A race starts: DoPort copies the getters' values; frames are shown wide.
     race(4, {kWhole * w169, kWhole * w169, kHalf * w169, kHalf * w169});
     check(enhance::in_race(), "a race with RaceMgr");
-    check(enhance::end_frame() == w169, "a race's frame is widened");
+    check(frame() == w169, "a race's frame is widened");
     check(close(enhance::shown_aspect(), 16.0f / 9.0f, 1e-6f), "and shown 16:9");
     check(peekf(cam(0) + 0x168) == kWhole * w169, "cameras are left alone while nothing changes");
 
     // 21:9 during the race: this frame was drawn at 16:9, the cameras change for the next.
     enhance::set_aspect(64.0f / 27.0f, mkdd::Hud::middle);
     const float w219 = (64.0f / 27.0f) / (4.0f / 3.0f);
-    check(enhance::end_frame() == w169, "the frame a change arrives in keeps its own shape");
+    check(frame() == w169, "the frame a change arrives in keeps its own shape");
     check(close(peekf(cam(0) + 0x168), kWhole * w219, 1e-5f) && close(peekf(cam(1) + 0x168), kWhole * w219, 1e-5f),
           "live cameras are rescaled (whole screen)");
     check(close(peekf(cam(2) + 0x168), kHalf * w219, 1e-5f) && close(peekf(cam(3) + 0x168), kHalf * w219, 1e-5f),
           "live cameras are rescaled (halves)");
-    check(enhance::end_frame() == w219 && close(enhance::shown_aspect(), 64.0f / 27.0f, 1e-6f), "the next frame is 21:9");
+    check(frame() == w219 && close(enhance::shown_aspect(), 64.0f / 27.0f, 1e-6f), "the next frame is 21:9");
 
     // Two cameras: the others' slots aren't touched.
     race(2, {kHalf * w219, kHalf * w219});
     pokef(cam(2) + 0x168, 123.0f);
     enhance::set_aspect(32.0f / 9.0f, mkdd::Hud::edges);
-    enhance::end_frame();
+    frame();
     const float w329 = (32.0f / 9.0f) / (4.0f / 3.0f);
     check(close(peekf(cam(0) + 0x168), kHalf * w329, 1e-5f) && close(peekf(cam(1) + 0x168), kHalf * w329, 1e-5f), "two cameras rescaled to 32:9");
     check(peekf(cam(2) + 0x168) == 123.0f, "a camera past the count is left alone");
 
     // Back to 4:3 and the cameras hold the game's own values again.
     enhance::set_aspect(4.0f / 3.0f, mkdd::Hud::edges);
-    enhance::end_frame();
+    frame();
     check(close(peekf(cam(0) + 0x168), kHalf, 1e-5f) && enhance::widening() == 1.0f, "4:3 gives the cameras their own aspect back");
     check(getter(0x801D0F58u) == kHalf, "and the getters theirs, exactly");
 
     // The race ends (KartCtrl's pointer stays, stale): nothing of it is read.
     enhance::set_aspect(16.0f / 9.0f, mkdd::Hud::edges);
-    enhance::end_frame();
+    frame();
     rt::poke32(kRaceMgrPtr, 0);
     rt::poke32(kKartCtrlPtr, 0x12345678u);
     enhance::set_aspect(64.0f / 27.0f, mkdd::Hud::edges);
-    check(enhance::end_frame() == 1.0f && enhance::widening() == w219, "outside a race a change touches no camera");
+    check(frame() == 1.0f && enhance::widening() == w219, "outside a race a change touches no camera");
     check(close(enhance::shown_aspect(), 4.0f / 3.0f, 1e-6f), "and the picture is 4:3 again");
 
     // The limits: never narrower than 4:3, never past 4:1.
-    enhance::set_aspect(1.0f, mkdd::Hud::edges), enhance::end_frame();
+    enhance::set_aspect(1.0f, mkdd::Hud::edges), frame();
     check(enhance::widening() == 1.0f, "narrower than 4:3 is 4:3");
-    enhance::set_aspect(8.0f, mkdd::Hud::edges), enhance::end_frame();
+    enhance::set_aspect(8.0f, mkdd::Hud::edges), frame();
     check(enhance::widening() == 3.0f, "wider than 4:1 is 4:1");
-    enhance::set_aspect(4.0f / 3.0f, mkdd::Hud::edges), enhance::end_frame();
+    enhance::set_aspect(4.0f / 3.0f, mkdd::Hud::edges), frame();
 
     // LAN's draw skip.
     rt::poke32(kDisplayPtr, 0);

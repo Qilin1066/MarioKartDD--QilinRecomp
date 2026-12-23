@@ -40,10 +40,16 @@ inline void set_frame_rate(FrameRate rate, double display_hz) { interp::set_fram
 bool in_race();
 // How many times wider than 4:3 the cameras are set now.
 float widening();
-// The end of a frame (the recorder asks through hud.hpp): the widening the
-// frame was drawn with, 1 outside a race; then a change asked for meanwhile
-// is given to the cameras, for the next frame.
+// The end of a pass's drawing (JFWDisplay::endRender, vi.cpp; the game's
+// thread): the widening the frame was drawn with, 1 outside a race, published
+// for end_frame; then a change asked for meanwhile is given to the cameras,
+// for the next frame.
+float frame_drawn();
+// The end of a frame (the recorder asks through hud.hpp, on the GPU thread):
+// the widening the newest frame_drawn published. Reads no game memory.
 float end_frame();
+// Whether a race was on as the newest frame was drawn (hud.hpp's play source).
+bool frame_in_race();
 // Undo LAN play's draw-on-every-second-pass; once a pass of the main loop,
 // before JFWDisplay::beginRender counts it. (Nothing calls it yet.)
 void draw_every_tick();

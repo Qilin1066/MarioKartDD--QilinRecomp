@@ -35,6 +35,10 @@ using rt::Cpu;
 
 void set_pal50(bool on);  // (below: the field rate of a PAL console showing PAL)
 
+namespace enhance {
+float frame_drawn();  // enhance.hpp's (not included: it brings the host layer's headers, which vi_test has not)
+}
+
 namespace {
 std::atomic<bool> g_stuck_report{false};  // request_stuck_report: at the next retrace
 
@@ -360,6 +364,7 @@ void JFWDisplay_endRender(Cpu& c) {
             const uint8_t* t = rt::guest_ptr(mode + 0x32);
             vfilter = (t[0] + t[1]) | ((t[2] + t[3] + t[4]) << 8) | ((t[5] + t[6]) << 16);
         }
+    enhance::frame_drawn();  // the frame's shape, before the frame ends (the cameras: on this thread)
     gx::request_frame_end(vfilter);
     rt::wrapped(build::at("endRender__10JFWDisplayFv"))(c);
 }

@@ -17,8 +17,11 @@
 //
 // Threads: the settings arrive on the main thread (set_aspect) and the frame's
 // shape is read there (shown_aspect); the game's thread takes a change up at
-// the end of a frame (end_frame, called by the recorder through hud.cpp), so
-// the cameras never change under a frame being drawn.
+// the end of its pass's drawing (frame_drawn, from JFWDisplay::endRender in
+// vi.cpp), so the cameras never change under a frame being drawn, and only the
+// game's thread writes them. The shape the frame was drawn with is published
+// then for the GPU thread, whose recorder ends the frame a little later
+// (end_frame, through hud.cpp): it reads that and touches no game memory.
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -68,6 +71,10 @@ std::atomic<float> g_shown{1.0f};   // the newest finished frame's
 // (the GPU thread's decode): atomic, so the two never race on it.
 std::atomic<float> g_widening{1.0f};
 std::atomic<float> g_current{1.0f};  // the same value published for the renderer's thread
+// The newest frame's, as its drawing ended (frame_drawn, the game's thread): its shape, and
+// whether a race was on, for the GPU thread's end of it (end_frame, hud.cpp's sources).
+std::atomic<float> g_frame_shape{1.0f};
+std::atomic<bool> g_frame_race{false};
 
 std::atomic<unsigned> g_distance{1};
 struct CameraDistance {
@@ -146,7 +153,7 @@ void set_aspect(float aspect, Hud hud) {
     g_wanted.store(std::clamp(aspect / kOriginal, 1.0f, 3.0f), std::memory_order_relaxed);  // 4:1 over 4:3 is 3
     hud::set_place(hud == Hud::edges ? hud::Place::edges : hud == Hud::middle ? hud::Place::middle : hud::Place::stretched);
     hud::set_widening_source(end_frame);
-    hud::set_play_source(in_race);
+    hud::set_play_source(frame_in_race);
 }
 
 void set_draw_distance(unsigned multiplier) {
@@ -159,10 +166,18 @@ bool in_race() { return rt::peek32(places().race_manager) != 0; }
 float widening() { return g_current.load(std::memory_order_relaxed); }
 
 float end_frame() {
+    const float drawn = g_frame_shape.load(std::memory_order_acquire);
+    g_shown.store(drawn, std::memory_order_relaxed);
+    return drawn;
+}
+bool frame_in_race() { return g_frame_race.load(std::memory_order_relaxed); }
+
+float frame_drawn() {
     const bool race = in_race();
     const float widening = g_widening.load(std::memory_order_relaxed);
     const float drawn = race ? widening : 1.0f;
-    g_shown.store(drawn, std::memory_order_relaxed);
+    g_frame_race.store(race, std::memory_order_relaxed);
+    g_frame_shape.store(drawn, std::memory_order_release);
     const float wanted = g_wanted.load(std::memory_order_relaxed);
     const unsigned distance = g_distance.load(std::memory_order_relaxed);
     if (wanted != widening || distance != 1 || !g_camera_distances.empty())
