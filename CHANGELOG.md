@@ -5,7 +5,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ## [Unreleased]
 
 - With LAN play on, the log's five-second report counts the Broadband Adapter's frames sent, received and given to the game.
-- At a wide aspect the iris wipe at a race's start and end is round again (it was stretched into an ellipse).
+- At a wide aspect the iris wipe around a kart that Lakitu fishes back onto the course is round again (it was stretched into an ellipse).
 - Renderer: the game's Z16 depth copies (the heat shimmer's) have their two bytes the right way round; the SDK sends them as copy format 0xB, which had them swapped.
 
 - PC steering wheels (Logitech, Thrustmaster, Fanatec and others SDL knows as wheels) can be played: SDL gives a wheel no button layout, so it was ignored; one is now made from the wheel itself (the wheel steers, the pedals are the triggers, the paddles the shoulders). With `device = wheel` such a wheel is the game's own wheel: its steering the whole way without a dead zone, the pedals by their travel, and the game's force feedback turns the wheel through SDL's haptic constant force.
