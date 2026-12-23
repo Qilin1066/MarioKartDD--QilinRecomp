@@ -38,8 +38,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -115,6 +117,34 @@ bool accepted(const Adapter& a, const std::vector<uint8_t>& frame) {
     return std::find(a.types.begin(), a.types.end(), type) != a.types.end();
 }
 
+// Development (MKDD_LAN_LOG=1): a line for each frame sent and each given to the game, what it
+// carries (ARP, or IPv4's protocol with its addresses and ports), so a LAN session that goes
+// wrong can be followed; the first 4000 frames.
+const bool g_frame_log = [] {
+    const char* v = std::getenv("MKDD_LAN_LOG");
+    return v && *v && std::strcmp(v, "0") != 0;
+}();
+std::atomic<uint32_t> g_frames_logged{0};
+void log_frame(const char* way, const uint8_t* f, size_t n) {
+    if (!g_frame_log || n < 14 || g_frames_logged.fetch_add(1, std::memory_order_relaxed) >= 4000) return;
+    const unsigned type = unsigned(f[12] << 8 | f[13]);
+    char what[160];
+    if (type == 0x0806 && n >= 42) {
+        std::snprintf(what, sizeof what, "ARP %s %u.%u.%u.%u -> %u.%u.%u.%u", f[21] == 1 ? "who-has" : f[21] == 2 ? "is-at" : "?",
+                      f[28], f[29], f[30], f[31], f[38], f[39], f[40], f[41]);
+    } else if (type == 0x0800 && n >= 34) {
+        const size_t l4 = 14 + size_t(f[14] & 15) * 4;
+        const unsigned proto = f[23];
+        unsigned from_port = 0, to_port = 0;
+        if ((proto == 6 || proto == 17) && n >= l4 + 4) from_port = unsigned(f[l4] << 8 | f[l4 + 1]), to_port = unsigned(f[l4 + 2] << 8 | f[l4 + 3]);
+        std::snprintf(what, sizeof what, "%s %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u", proto == 6 ? "TCP" : proto == 17 ? "UDP" : proto == 1 ? "ICMP" : proto == 2 ? "IGMP" : "IP",
+                      f[26], f[27], f[28], f[29], from_port, f[30], f[31], f[32], f[33], to_port);
+    } else {
+        std::snprintf(what, sizeof what, "type %04X", type);
+    }
+    rt::log("LAN: %s %s, %zu bytes, to %02X:%02X:%02X:%02X:%02X:%02X", way, what, n, f[0], f[1], f[2], f[3], f[4], f[5]);
+}
+
 // The adapter's interrupt: each frame waiting, through the two callbacks.
 void deliver(Cpu& c) {
     Adapter& a = adapter();
@@ -147,6 +177,7 @@ void deliver(Cpu& c) {
         uint8_t* to = rt::guest_ptr(0x80000000u | physical);
         std::memcpy(to, frame.data(), frame.size());
         std::memset(to + frame.size(), 0, 4);  // (the checksum: the stack doesn't look at it)
+        log_frame("in", frame.data(), frame.size());
         guest_callback(c, a.on_frame, buffer, length);
         a.delivered.fetch_add(1, std::memory_order_relaxed);
     }
@@ -189,6 +220,18 @@ uint64_t wire_ticks(uint32_t length) {
     return std::max<uint64_t>(1, bits * kTimerHz / 100000000u);
 }
 
+// The five-second report's line: the traffic since the last one, so a LAN game that stops
+// hearing the other consoles shows in the log, not only on the settings menu's Game page.
+void report_traffic() {
+    const Adapter& a = adapter();
+    static uint64_t sent = 0, received = 0, delivered = 0, dropped = 0;
+    const uint64_t s = a.sent.load(), r = a.received.load(), d = a.delivered.load(), x = a.dropped.load();
+    rt::log("  LAN: %llu frames sent, %llu received, %llu given to the game, %llu dropped (last 5 s)",
+            static_cast<unsigned long long>(s - sent), static_cast<unsigned long long>(r - received),
+            static_cast<unsigned long long>(d - delivered), static_cast<unsigned long long>(x - dropped));
+    sent = s, received = r, delivered = d, dropped = x;
+}
+
 // ---- the driver's calls
 void ETHInit(Cpu& c) {  // (mode) -> 1
     Adapter& a = adapter();
@@ -211,6 +254,7 @@ void ETHInit(Cpu& c) {  // (mode) -> 1
             rt::log("LAN: the Broadband Adapter has no network (%s): the game sees its cable unplugged", why.c_str());
         }
         add_timer_source(poll_adapter, adapter_deadline);
+        g_device_report.store(report_traffic, std::memory_order_release);
         a.ready.store(true, std::memory_order_release);
     }
     c.r[3] = 1;
@@ -252,6 +296,7 @@ void ETHSendAsync(Cpu& c) {  // (frame, length, done)
     } else if (a.link) {
         uint8_t bytes[lan::kMaxFrame];
         for (uint32_t i = 0; i < length; ++i) bytes[i] = uint8_t(rt::read8(c, frame + i));
+        log_frame("out", bytes, length);
         if (a.link->send(bytes, length)) a.sent.fetch_add(1, std::memory_order_relaxed);
     }
     if (done) run_after(wire_ticks(length), [done, status](Cpu& cc) { guest_callback(cc, done, status, 0); });

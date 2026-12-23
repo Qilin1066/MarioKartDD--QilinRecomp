@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- With LAN play on, the log's five-second report counts the Broadband Adapter's frames sent, received and given to the game.
 - At a wide aspect the iris wipe at a race's start and end is round again (it was stretched into an ellipse).
 - Renderer: the game's Z16 depth copies (the heat shimmer's) have their two bytes the right way round; the SDK sends them as copy format 0xB, which had them swapped.
 

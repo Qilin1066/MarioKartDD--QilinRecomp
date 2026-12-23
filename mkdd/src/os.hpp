@@ -87,6 +87,9 @@ inline std::atomic<uint32_t> g_reset_presses{0};
 // The disc drive's cover, open or not: the settings menu opens and closes it; the drive (dvd.cpp)
 // stops while it's open, and the game shows its own "the Disc Cover is open" message.
 inline std::atomic<bool> g_disc_cover_open{false};
+// A line for the five-second report (vi.cpp) from a device that has one to give: the Broadband
+// Adapter's traffic while LAN play is on (eth.cpp). Set once, before the game runs.
+inline std::atomic<void (*)()> g_device_report{nullptr};
 
 // Pausing the game for the settings menu. The main thread asks; the guest's
 // running thread parks at the next retrace (vi.cpp), and since only one
