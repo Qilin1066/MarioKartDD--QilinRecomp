@@ -11,6 +11,7 @@
 #include "qilin/host/rumble.hpp"
 #include "qilin/host/controller_history.hpp"
 #include "qilin/host/analog.hpp"
+#include "qilin/host/wheel.hpp"
 #include <array>
 
 #include <SDL3/SDL.h>
@@ -185,10 +186,13 @@ void list_controllers() {
     if (n == 0) say("controllers: none found (keyboard and mouse only). One plugged in later is picked up.");
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetJoystickNameForID(ids[i]);
+        const bool wheel = SDL_GetJoystickTypeForID(ids[i]) == SDL_JOYSTICK_TYPE_WHEEL;
         say("controllers: \"%s\" (vendor %04x, product %04x)%s", name ? name : "?", SDL_GetJoystickVendorForID(ids[i]),
             SDL_GetJoystickProductForID(ids[i]),
-            SDL_IsGamepad(ids[i]) ? "" : ": SDL doesn't know its button layout, so it can't be used as a pad (its line in a "
-                                         "gamecontrollerdb.txt next to the program gives it one)");
+            SDL_IsGamepad(ids[i]) ? (wheel ? ": a steering wheel" : "")
+            : wheel ? ": a steering wheel, given a layout of its own when it is opened"
+                    : ": SDL doesn't know its button layout, so it can't be used as a pad (its line in a "
+                      "gamecontrollerdb.txt next to the program gives it one)");
     }
     SDL_free(ids);
 }
@@ -293,6 +297,12 @@ struct Display::Impl {
         uint32_t consumed_buttons = 0, consumed_axes = 0, menu_tapped = 0;
         uint32_t menu_buttons = 0;  // current inputs owned by the menu, as of the last focused poll
         std::array<uint32_t, 4> faces{kPadA, kPadB, kPadX, kPadY};  // south, east, west, north (pad_faces)
+        bool wheel = false;  // a steering wheel (wheel.hpp)
+        // Its force feedback (wheel_force): a constant force effect, made the first time it's asked.
+        SDL_Haptic* haptic = nullptr;
+        int effect = -1;
+        bool haptic_tried = false, effect_running = false;
+        Sint16 force = 0;
     };
     std::vector<Pad> pads;                // every controller, as opened
     std::array<Pad*, kPlayerPlaces> port_pads{};
@@ -309,6 +319,48 @@ struct Display::Impl {
     bool controller_history_warned = false;
     bool log_input = false;    // MKDD_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
+
+    // Wheels given a layout this run (wheel.hpp), by id: each is made once.
+    std::vector<SDL_JoystickID> mapped_wheels;
+    // A steering wheel SDL lists only as a joystick: its layout made from what it has, so that it
+    // is a pad like any other. True if it now is one.
+    bool map_wheel(SDL_JoystickID id) {
+        if (SDL_IsGamepad(id)) return true;
+        if (SDL_GetJoystickTypeForID(id) != SDL_JOYSTICK_TYPE_WHEEL) return false;
+        if (std::find(mapped_wheels.begin(), mapped_wheels.end(), id) != mapped_wheels.end()) return false;
+        mapped_wheels.push_back(id);
+        SDL_Joystick* j = SDL_OpenJoystick(id);
+        if (!j) {
+            say("controllers: can't open the steering wheel \"%s\": %s", SDL_GetJoystickNameForID(id) ? SDL_GetJoystickNameForID(id) : "?",
+                SDL_GetError());
+            return false;
+        }
+        const int axes = std::max(SDL_GetNumJoystickAxes(j), 0), button_count = std::max(SDL_GetNumJoystickButtons(j), 0);
+        const int hats = std::max(SDL_GetNumJoystickHats(j), 0);
+        std::vector<int16_t> rest(size_t(axes), 0);
+        for (int a = 0; a < axes; ++a) {
+            Sint16 v = 0;
+            rest[size_t(a)] = SDL_GetJoystickAxisInitialState(j, a, &v) ? v : SDL_GetJoystickAxis(j, a);
+        }
+        const char* name = SDL_GetJoystickName(j);
+        const std::string wheel_name = name ? name : "";
+        SDL_CloseJoystick(j);
+        char guid[33]{};
+        SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof guid);
+        const std::string line = wheel_mapping(guid, wheel_name, axes, button_count, hats, rest);
+        if (SDL_AddGamepadMapping(line.c_str()) < 0) {
+            say("controllers: the steering wheel \"%s\" can't be given a layout: %s", wheel_name.c_str(), SDL_GetError());
+            return false;
+        }
+        say("controllers: \"%s\" is a steering wheel (%d axes, %d buttons): the wheel steers, its pedals are the triggers "
+            "(the settings' device = wheel makes it the game's own wheel)", wheel_name.c_str(), axes, button_count);
+        return SDL_IsGamepad(id);
+    }
+    void stop_force(Pad& pad) {
+        if (pad.haptic && pad.effect >= 0 && pad.effect_running) SDL_StopHapticEffect(pad.haptic, pad.effect);
+        pad.effect_running = false;
+        pad.force = 0;
+    }
 
     // Every controller is played with: the first SDL lists can be a virtual pad or a wheel's base.
     void open_pad(SDL_JoystickID id) {
@@ -342,6 +394,7 @@ struct Display::Impl {
         Pad entry;
         entry.pad = pad; entry.id = id; entry.key = key;
         entry.faces = pad_faces(pad);
+        entry.wheel = SDL_GetJoystickTypeForID(id) == SDL_JOYSTICK_TYPE_WHEEL;
         entry.pressed = std::find(joined.begin(), joined.end(), key) != joined.end();
         pads.push_back(std::move(entry));
         port_pads_current = false;
@@ -356,6 +409,8 @@ struct Display::Impl {
                 const char* name = SDL_GetGamepadName(pads[i].pad);
                 say("controllers: \"%s\" disconnected", name ? name : "the controller");
                 SDL_RumbleGamepad(pads[i].pad, 0, 0, 0);
+                stop_force(pads[i]);
+                if (pads[i].haptic) SDL_CloseHaptic(pads[i].haptic);
                 SDL_CloseGamepad(pads[i].pad);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
                 port_pads_current = false;
@@ -403,6 +458,13 @@ struct Display::Impl {
             std::erase_if(unopenable, [&](SDL_JoystickID id) { return std::find(ids, ids + n, id) == ids + n; });
             for (int i = 0; i < n; ++i) open_pad(ids[i]);
             SDL_free(ids);
+        }
+        // Wheels plugged in before the start, or whose added event was missed: given their layout
+        // (each then comes as a gamepad of its own).
+        if (SDL_JoystickID* sticks = SDL_GetJoysticks(&n)) {
+            for (int i = 0; i < n; ++i)
+                if (!SDL_IsGamepad(sticks[i]) && map_wheel(sticks[i])) open_pad(sticks[i]);
+            SDL_free(sticks);
         }
     }
     // The controller at a place (display.hpp, set_player_controllers).
@@ -1194,7 +1256,10 @@ bool Display::poll() {
             say("the app is in front again: the game goes on");
         }
 #endif
-        if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
+        if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) {
+            if (d.map_wheel(e.jdevice.which)) d.open_pad(e.jdevice.which);  // a steering wheel: a pad now
+            else list_controllers();  // say why it isn't used
+        }
         if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
             accepts_keys = accepts_presses = focused();  // the background flag has been updated
         if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMAPPED) {
@@ -1366,6 +1431,7 @@ bool Display::poll() {
         pad.state.ry = -unit(gameplay_axis(ry, kPadRSUp | kPadRSDown));
         pad.state.lt = std::max(unit(gameplay_axis(trigger_l, kPadLT)), 0.0f);
         pad.state.rt = std::max(unit(gameplay_axis(trigger_r, kPadRT)), 0.0f);
+        pad.state.wheel = pad.wheel;
         b |= held;
         // Taking a button for the menu suppresses gameplay, but it still joins the pad.
         const uint32_t join_buttons = held | pad.menu_buttons;
@@ -1483,10 +1549,70 @@ void Display::rumble_pad(int place, bool on) {
 }
 void Display::rumble_off() {
     const auto now = SDL_GetTicks();
-    for (auto& pad : impl_->pads)
+    for (auto& pad : impl_->pads) {
         pad.rumble.update(now, 0, 0, [&](Uint16 low, Uint16 high) {
             return SDL_RumbleGamepad(pad.pad, low, high, 0);
         });
+        impl_->stop_force(pad);
+    }
+}
+
+// A wheel's force feedback is a constant force along its steering axis (SDL's haptic API: a
+// wheel's motor isn't a rumble, and SDL_RumbleGamepad does nothing on most of them), changed in
+// place as the game asks for another level.
+bool Display::wheel_force(int place, float level) {
+    auto* pad = impl_->pad_at(place);
+    if (!pad || !pad->wheel) return false;
+    if (!pad->haptic_tried) {
+        pad->haptic_tried = true;
+        SDL_Joystick* j = SDL_GetGamepadJoystick(pad->pad);
+        if (!SDL_WasInit(SDL_INIT_HAPTIC)) SDL_InitSubSystem(SDL_INIT_HAPTIC);  // (only once a wheel asks)
+        if (j && SDL_WasInit(SDL_INIT_HAPTIC) && SDL_IsJoystickHaptic(j)) pad->haptic = SDL_OpenHapticFromJoystick(j);
+        if (pad->haptic && !(SDL_GetHapticFeatures(pad->haptic) & SDL_HAPTIC_CONSTANT)) {
+            SDL_CloseHaptic(pad->haptic);
+            pad->haptic = nullptr;
+        }
+        const char* name = SDL_GetGamepadName(pad->pad);
+        say("controllers: the steering wheel \"%s\" %s", name ? name : "?",
+            pad->haptic ? "has force feedback: the game's own forces turn it" : "has no force feedback SDL can drive: it rumbles, if it can");
+    }
+    if (!pad->haptic) return false;
+    const float scaled = focused() ? std::clamp(level, -1.0f, 1.0f) * float(impl_->rumble_strength) / 100.0f : 0.0f;
+    const auto force = static_cast<Sint16>(std::lround(scaled * 32767.0f));
+    if (force == 0) {
+        impl_->stop_force(*pad);
+        return true;
+    }
+    if (force == pad->force && pad->effect_running) return true;
+    SDL_HapticEffect e{};
+    e.type = SDL_HAPTIC_CONSTANT;
+    e.constant.direction.type = SDL_HAPTIC_STEERING_AXIS;
+    e.constant.length = SDL_HAPTIC_INFINITY;
+    e.constant.level = force;
+    if (pad->effect < 0) {
+        pad->effect = SDL_CreateHapticEffect(pad->haptic, &e);
+        if (pad->effect < 0) {  // (a driver without the steering axis: along x)
+            e.constant.direction.type = SDL_HAPTIC_CARTESIAN;
+            e.constant.direction.dir[0] = 1;
+            pad->effect = SDL_CreateHapticEffect(pad->haptic, &e);
+        }
+        if (pad->effect < 0) {
+            say("controllers: the steering wheel's force can't be made: %s", SDL_GetError());
+            SDL_CloseHaptic(pad->haptic);
+            pad->haptic = nullptr;
+            return false;
+        }
+    } else {
+        SDL_HapticEffect now = e;
+        if (!SDL_UpdateHapticEffect(pad->haptic, pad->effect, &now)) {
+            now.constant.direction.type = SDL_HAPTIC_CARTESIAN;
+            now.constant.direction.dir[0] = 1;
+            SDL_UpdateHapticEffect(pad->haptic, pad->effect, &now);
+        }
+    }
+    if (!pad->effect_running) pad->effect_running = SDL_RunHapticEffect(pad->haptic, pad->effect, 1);
+    pad->force = force;
+    return true;
 }
 
 bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines) {

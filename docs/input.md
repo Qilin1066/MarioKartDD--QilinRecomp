@@ -89,9 +89,31 @@ a constant force with its level, or off) is the controller's rumble while
 the force is strong enough to feel. The library's sampling callback runs
 twice a field while a controller or a wheel is polled, as on the console.
 
+**A PC steering wheel** (a Logitech, Thrustmaster or Fanatec wheel: one SDL
+knows as a wheel by its maker's ids) is a controller of its own. SDL gives a
+wheel no button layout, so `host/include/qilin/host/wheel.hpp` makes one when
+the wheel is opened, from what it has and where its axes rest: the wheel is
+the left stick's left and right, the first pedal (gas) the right trigger, the
+second (brake) the left trigger, buttons 0 to 3 the face buttons, 4 and 5
+(the paddles) the shoulders, 8 and 9 back and start, the first hat the D-pad.
+A pedal resting at the top of its axis is read the other way up; pedals that
+share one axis, resting in the middle, are its two halves; a third pedal (a
+clutch) is left out. Its inputs can be bound again like any pad's.
+
+On a port set to `device = wheel` such a wheel is the game's wheel itself:
+the steering is the wheel's own, the whole way and without the sticks' dead
+zone, the gas and brake are the pedals by their travel (A and B still press
+them all the way), and the paddles are the wheel's. Its force feedback turns
+the wheel: the game's constant force, with its direction, as an SDL haptic
+constant force along the steering axis, scaled by the rumble strength, let go
+when the menu opens or the window loses the focus. A wheel SDL can't drive
+that way rumbles instead, if it can. On a port set to `controller` the wheel
+plays as a pad (the wheel as the stick).
+
 Unchecked: whether every menu reads the wheel's buttons as the controller's
-(the game's own wheel support was made for its races); a joystick-class
-wheel on the PC is read as a controller, through SDL, as before.
+(the game's own wheel support was made for its races); the force's direction
+(positive as to the right) and the pedal layouts on real wheels: no wheel was
+at hand. `qilin_wheel_test` checks the layouts made.
 
 ## Audio RAM
 

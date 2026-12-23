@@ -29,6 +29,8 @@ struct PadPort {
 PadPort g_ports[kGcPorts];
 std::atomic<bool> g_motor[kGcPorts];
 std::atomic<bool> g_wheel[kGcPorts];
+std::atomic<uint64_t> g_wheel_axes[kGcPorts];  // a GcWheel in one word (bit 32: real; 33, 34: the paddles)
+std::atomic<int> g_wheel_force[kGcPorts];
 
 uint64_t pack(const GcPad& p) {
     return uint64_t((p.buttons & 0x7FFFu) | (p.connected ? 0x8000u : 0u)) | uint64_t(uint8_t(p.stick_x)) << 16 |
@@ -130,6 +132,26 @@ bool gc_wheel(int port) { return port >= 0 && port < kGcPorts && g_wheel[port].l
 void set_gc_wheel(int port, bool wheel) {
     if (port >= 0 && port < kGcPorts) g_wheel[port].store(wheel, std::memory_order_relaxed);
 }
+void set_gc_wheel_axes(int port, const GcWheel& w) {
+    if (port < 0 || port >= kGcPorts) return;
+    const uint64_t v = !w.real ? 0
+                               : uint64_t(uint8_t(w.steer)) | uint64_t(w.gas) << 8 | uint64_t(w.brake) << 16 | uint64_t(1) << 32 |
+                                     uint64_t(w.paddle_l) << 33 | uint64_t(w.paddle_r) << 34;
+    g_wheel_axes[port].store(v, std::memory_order_relaxed);
+}
+GcWheel gc_wheel_axes(int port) {
+    GcWheel w;
+    if (port < 0 || port >= kGcPorts) return w;
+    const uint64_t v = g_wheel_axes[port].load(std::memory_order_relaxed);
+    w.real = (v >> 32 & 1) != 0;
+    w.steer = int8_t(uint8_t(v)), w.gas = uint8_t(v >> 8), w.brake = uint8_t(v >> 16);
+    w.paddle_l = (v >> 33 & 1) != 0, w.paddle_r = (v >> 34 & 1) != 0;
+    return w;
+}
+void set_gc_wheel_force(int port, int level) {
+    if (port >= 0 && port < kGcPorts) g_wheel_force[port].store(std::clamp(level, -128, 127), std::memory_order_relaxed);
+}
+int gc_wheel_force(int port) { return port >= 0 && port < kGcPorts ? g_wheel_force[port].load(std::memory_order_relaxed) : 0; }
 
 GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const KeySource& keys, unsigned stick_deadzone,
                  unsigned trigger_threshold, uint8_t& clicks) {

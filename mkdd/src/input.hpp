@@ -6,6 +6,13 @@ GcPad gc_pad(int port);            // a consistent snapshot
 GcPad consume_gc_pad(int port);    // PADRead also receives button presses since the previous read
 void gc_rumble(int port, bool on); // PADControlMotor, and the wheel's force feedback
 bool gc_wheel(int port);           // the port holds the steering wheel (the settings' device = wheel)
+// A real steering wheel on a wheel port (a PC wheel, qilin/host/wheel.hpp): its own steering, the whole
+// way and without a stick's dead zone, its pedals by their travel and its paddles. `real` false: the
+// port's wheel is played with a controller's stick and buttons.
+struct GcWheel { bool real = false; int8_t steer = 0; uint8_t gas = 0, brake = 0; bool paddle_l = false, paddle_r = false; };
+GcWheel gc_wheel_axes(int port);
+// The wheel's motor as the game last set it (SIControlSteering): -128 to 127, 0 off.
+void set_gc_wheel_force(int port, int level);
 }
 
 // The four controller ports between the window's thread and the guest
@@ -30,5 +37,7 @@ void set_gc_pad(int port, const GcPad& pad, const GcPad* live = nullptr);
 bool gc_rumble_wanted(int port);
 // The settings' device for a port: the steering wheel, or a controller (the main thread, at any time).
 void set_gc_wheel(int port, bool wheel);
+void set_gc_wheel_axes(int port, const GcWheel& wheel);
+int gc_wheel_force(int port);
 
 }  // namespace mkdd

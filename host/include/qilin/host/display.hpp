@@ -94,6 +94,10 @@ public:
     // Rumble, on or off: on the controller at a place, or off on every one.
     void rumble_pad(int place, bool on);
     void rumble_off();
+    // A steering wheel's motor at a place: a constant force, -1 (to the left) to 1 (to the
+    // right), 0 off, scaled by the rumble strength. False if the controller there is no wheel
+    // with force feedback (the caller rumbles instead); its force is then left off.
+    bool wheel_force(int place, float level);
     // Show a frame of RGBA8 pixels, at `aspect` (displayed width / height);
     // `lines`: the console picture's height in its own pixels (whole
     // multiples and the CRT's raster go by it). Black around it.

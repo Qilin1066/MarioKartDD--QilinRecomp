@@ -294,17 +294,23 @@ void SIReadSteering(Cpu& c) {  // (port, status*) -> err; the status's err is it
         g_steering_on &= ~bit(port);  // unplugged, or made a controller again
         if (!any_polled()) g_sampling_pending = false;
         gc_rumble(static_cast<int>(port), false);
+        set_gc_wheel_force(static_cast<int>(port), 0);
         err = kErrNoController;
     } else if (s) {
         const GcPad p = gc_pad(static_cast<int>(port));
-        const int steer = std::clamp(int(p.stick_x) * 127 / kStickFull, -128, 127);
+        // A real wheel (a PC wheel on the port) gives its own steering, pedals and paddles; a
+        // controller's stick, A and B, and L and R stand in for them.
+        const GcWheel w = gc_wheel_axes(static_cast<int>(port));
+        const int steer = w.real ? w.steer : std::clamp(int(p.stick_x) * 127 / kStickFull, -128, 127);
+        const uint8_t gas = std::max<uint8_t>(w.real ? w.gas : 0, (p.buttons & 0x0100) ? 0xFF : 0x00);    // A
+        const uint8_t brake = std::max<uint8_t>(w.real ? w.brake : 0, (p.buttons & 0x0200) ? 0xFF : 0x00);  // B
         rt::write16(c, s, p.buttons & kButtons);
         rt::write8(c, s + 2, 0x08);  // the pedals plugged in
         rt::write8(c, s + 3, static_cast<uint8_t>(static_cast<int8_t>(steer)));
-        rt::write8(c, s + 4, (p.buttons & 0x0100) ? 0xFF : 0x00);  // gas: A
-        rt::write8(c, s + 5, (p.buttons & 0x0200) ? 0xFF : 0x00);  // brake: B
-        rt::write8(c, s + 6, p.l);  // the left paddle
-        rt::write8(c, s + 7, p.r);  // the right paddle
+        rt::write8(c, s + 4, gas);
+        rt::write8(c, s + 5, brake);
+        rt::write8(c, s + 6, w.real ? (w.paddle_l ? 0xFF : 0x00) : p.l);  // the left paddle
+        rt::write8(c, s + 7, w.real ? (w.paddle_r ? 0xFF : 0x00) : p.r);  // the right paddle
     }
     if (s) rt::write8(c, s + 8, static_cast<uint8_t>(err));
     c.r[3] = static_cast<uint32_t>(static_cast<int32_t>(err));
@@ -334,6 +340,7 @@ void SIControlSteering(Cpu& c) {
         last[port] = on;
     }
     gc_rumble(static_cast<int>(port), on);
+    set_gc_wheel_force(static_cast<int>(port), (control & 0x600u) == 0x600u ? level : 0);  // (a real wheel's motor: main.cpp)
 }
 
 const build::Native kReplacements[] = {

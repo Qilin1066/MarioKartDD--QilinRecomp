@@ -62,6 +62,9 @@ struct PadState {
     bool connected = false;
     uint32_t buttons = 0;
     float lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
+    // A steering wheel (wheel.hpp): lx is the wheel, the whole way; rt and lt its gas and brake
+    // pedals; LB and RB its paddles.
+    bool wheel = false;
 };
 
 }  // namespace qilin::host

@@ -883,6 +883,9 @@ static int run(int argc, char** argv) {
                     mkdd::GcPad rest = mkdd::gc_pad(int(p));
                     rest = mkdd::GcPad{rest.connected, 0, 0, 0, 0, 0, 0, 0};
                     mkdd::set_gc_pad(int(p), rest);
+                    mkdd::GcWheel wheel = mkdd::gc_wheel_axes(int(p));  // a real wheel centred, its pedals up
+                    wheel.steer = 0, wheel.gas = wheel.brake = 0, wheel.paddle_l = wheel.paddle_r = false;
+                    mkdd::set_gc_wheel_axes(int(p), wheel);
                 }
                 display->rumble_off();
                 display->present_again();
@@ -939,6 +942,18 @@ static int run(int argc, char** argv) {
                 const qilin::host::PadState pad = states[p] = display ? display->pad_state(int(p)) : qilin::host::PadState{};
                 pads[p] = mkdd::map_gc_pad(bound[p], pad, keys, settings.stick_deadzone, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
+                // A PC wheel on a wheel port is the game's wheel itself: its steering the whole way,
+                // its pedals by their travel (input.hpp's GcWheel).
+                mkdd::GcWheel wheel;
+                if (pad.connected && pad.wheel && settings.players[p].wheel) {
+                    wheel.real = true;
+                    wheel.steer = static_cast<int8_t>(std::clamp(std::lround(pad.lx * 127.0f), -128L, 127L));
+                    wheel.gas = static_cast<uint8_t>(std::clamp(std::lround(pad.rt * 255.0f), 0L, 255L));
+                    wheel.brake = static_cast<uint8_t>(std::clamp(std::lround(pad.lt * 255.0f), 0L, 255L));
+                    wheel.paddle_l = (pad.buttons & qilin::host::kPadLB) != 0;
+                    wheel.paddle_r = (pad.buttons & qilin::host::kPadRB) != 0;
+                }
+                mkdd::set_gc_wheel_axes(int(p), wheel);
                 any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l > 25 || pads[p].r > 25;
             }
 #if defined(QILIN_ANDROID)
@@ -965,12 +980,24 @@ static int run(int argc, char** argv) {
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
             }
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
-                if (block_controls) pads[p] = mkdd::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
+                if (block_controls) {
+                    pads[p] = mkdd::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
+                    mkdd::GcWheel rest = mkdd::gc_wheel_axes(int(p));  // a real wheel at rest too, pedals up
+                    rest.steer = 0, rest.gas = rest.brake = 0, rest.paddle_l = rest.paddle_r = false;
+                    mkdd::set_gc_wheel_axes(int(p), rest);
+                }
                 const mkdd::GcPad live = pads[p];
                 mkdd::apply_input_script(scripts[p], now, pads[p]);
                 if (p == 0) mkdd::latency::sample(pads[p], now);  // MKDD_LATENCY: the probe's press
                 mkdd::set_gc_pad(int(p), pads[p], block_controls ? nullptr : &live);
-                if (display) display->rumble_pad(int(p), !block_controls && settings.players[p].rumble && mkdd::gc_rumble_wanted(int(p)));
+                if (display) {
+                    // A wheel's motor turns the wheel itself where it can; otherwise it rumbles.
+                    const bool felt = !block_controls && settings.players[p].rumble;
+                    const bool as_wheel = settings.players[p].wheel && states[p].wheel;
+                    const float force = as_wheel && felt ? float(mkdd::gc_wheel_force(int(p))) / 127.0f : 0.0f;
+                    const bool turned = states[p].wheel && display->wheel_force(int(p), force) && as_wheel;  // (0: let go)
+                    display->rumble_pad(int(p), !turned && felt && mkdd::gc_rumble_wanted(int(p)));
+                }
             }
         };
         sample_input();

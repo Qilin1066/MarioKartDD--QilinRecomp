@@ -15,6 +15,8 @@ namespace {
 mkdd::GcPad pads[4] = {};
 bool rumble[4] = {};
 bool wheel[4] = {};
+mkdd::GcWheel real[4] = {};
+int force[4] = {};
 bool pal50 = false;
 }
 namespace mkdd {
@@ -22,6 +24,8 @@ GcPad gc_pad(int port) { return pads[port]; }
 GcPad consume_gc_pad(int port) { return gc_pad(port); }
 void gc_rumble(int port, bool on) { rumble[port] = on; }
 bool gc_wheel(int port) { return wheel[port]; }
+GcWheel gc_wheel_axes(int port) { return real[port]; }
+void set_gc_wheel_force(int port, int level) { force[port] = level; }
 void pilot_frame() {}  // (pilot.hpp: no pilot here)
 bool pilot_pad(GcPad&) { return false; }
 void pilot_status(uint32_t) {}
@@ -243,13 +247,20 @@ int main() {
     check(*rt::guest_ptr(steering + 6) == 200 && *rt::guest_ptr(steering + 7) == 30, "L and R are the paddles");
     advance(cpu, ms(50));
     check(!callbacks.empty(), "the steering sampling runs while only the wheel is polled");
+    // A PC wheel on the port: its own steering, its pedals by their travel, its paddles.
+    real[3] = {true, 64, 0x80, 0x20, true, false};
+    call("SIReadSteering", 3, steering);
+    check(static_cast<int8_t>(*rt::guest_ptr(steering + 3)) == 64 && *rt::guest_ptr(steering + 4) == 0xFF && *rt::guest_ptr(steering + 5) == 0x20,
+          "a real wheel steers itself; A still presses the gas all the way, the brake pedal by its travel");
+    check(*rt::guest_ptr(steering + 6) == 0xFF && *rt::guest_ptr(steering + 7) == 0, "a real wheel's paddles are its own");
+    real[3] = {};
     call("SIControlSteering", 3, 0x600, static_cast<uint32_t>(-90));
-    check(rumble[3], "a strong constant force is the rumble");
+    check(rumble[3] && force[3] == -90, "a strong constant force is the rumble, and the force's level for a real wheel");
     call("SIControlSteering", 3, 0x600, 10);
     check(!rumble[3], "a faint one isn't felt");
     call("SIControlSteering", 3, 0x600, 100);
     call("SIControlSteering", 3, 0x400, 0);
-    check(!rumble[3], "the motor stopped stops it");
+    check(!rumble[3] && force[3] == 0, "the motor stopped stops it");
     wheel[3] = false;
     check(static_cast<int32_t>(call("SIReadSteering", 3, steering)) == -1, "made a controller again, the port has no wheel");
     check(call("SIProbe", 3) == 0x09000000u, "and SIProbe names the controller");
