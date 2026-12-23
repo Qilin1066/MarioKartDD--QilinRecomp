@@ -4,6 +4,15 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- PC steering wheels (Logitech, Thrustmaster, Fanatec and others SDL knows as wheels) can be played: SDL gives a wheel no button layout, so it was ignored; one is now made from the wheel itself (the wheel steers, the pedals are the triggers, the paddles the shoulders). With `device = wheel` such a wheel is the game's own wheel: its steering the whole way without a dead zone, the pedals by their travel, and the game's force feedback turns the wheel through SDL's haptic constant force.
+- At high frame rates the HUD marks that follow karts (a player's mark, the alarm, a bomb's) move between frames with the karts under them instead of stepping at 60 a second.
+- Renderer: indirect texture matrices with a large scale exponent (the third register's two bits) are read whole; a mirrored viewport's pixel-centre offset goes the right way; a texgen count above eight no longer overruns the shader's arrays.
+- The 5.1 surround decode's rear filter is 3 dB down at 7 kHz as intended (it was at about 4.7 kHz, muffling the rear speakers).
+- Memory card status offsets are laid out from the file's own formats when it has no icon address, as the SDK does.
+- After the game's own reset, OSGetResetCode gives the restarted game the code it reset with, instead of a cold boot's 0.
+- LAN play: copies on a computer with no network connection find each other over the loopback interface, and a socket in error no longer spins a core.
+- A disc read starting exactly at a file's end no longer stops the game.
+
 - LAN play: the settings' new `[network]` section (and the Game page's LAN play box) fits the Broadband Adapter, and the game's own LAN mode runs between copies of the game on this computer, the local network, or computers named in `peers`, over UDP. Android asks for network access and holds Wi-Fi's multicast lock while the game is in front.
 - The Logitech Speed Force steering wheel: a player's `device = wheel` (the Controls page's Wheel box) makes their port the wheel the game supports, steered with the stick, A and B the pedals, its force feedback the rumble.
 - The Game page has a disc drive cover: opened, the game stops and shows its own "the Disc Cover is open" message; closed, the image is read again, and another game's disc there is reported as the wrong disc until the right one is back.
