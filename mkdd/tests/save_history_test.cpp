@@ -295,6 +295,21 @@ int main() {
         check(fs::exists(folder / "save-backups" / "card-a/GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp"), "a new snapshot leaves a recent legacy temporary alone");
     }
     {
+        // A backup's staging directory left by a run that ended inside it goes at a later save once
+        // it is an hour old; a newer one (a copy perhaps still being made) stays.
+        const fs::path history = folder / "save-backups/card-a/GM4E01-save.gci.history";
+        const fs::path stale = history / ".qilin-backup-1-0", fresh = history / ".qilin-backup-2-0";
+        fs::create_directories(stale), fs::create_directories(fresh);
+        std::ofstream(stale / "save", std::ios::binary) << "left by a crash";
+        std::ofstream(fresh / "save", std::ios::binary) << "being made";
+        std::error_code ec;
+        fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(3), ec);
+        write("after a crash left a stage");
+        check(!ec && mkdd::backup_save(folder, save, error), "a backup where a crash left a staging directory");
+        check(!fs::exists(stale) && fs::exists(fresh / "save"), "the stale stage is swept, a recent one left alone");
+        fs::remove_all(fresh, ec);
+    }
+    {
         const fs::path before = folder / "card-a" / "GM4E01-merge-before.gci";
         const fs::path after = folder / "card-a" / "GM4E01-merge-after.gci";
         const fs::path old_history = folder / "save-backups/card-a/GM4E01-merge-before.gci.history";

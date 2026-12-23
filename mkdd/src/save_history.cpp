@@ -221,10 +221,27 @@ bool prune(const fs::path& folder, const fs::path& dir, std::string& error) {
     // The copies past the newest five go, as far as they can: the new copy is kept (or moved) already,
     // and an old one that can't be removed (held open by another program, say) mustn't refuse the
     // save it was made for (and every later one); it is tried again at the next.
+    // A backup's staging directory (.qilin-backup-*) left by a run that ended inside one (a crash,
+    // the power going) goes too, once it is an hour old: no copy still being made is that old.
+    // Only the files a stage holds are removed, and then the directory if that left it empty.
     std::error_code ec;
-    std::vector<fs::path> backups;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
-        if (is_backup_entry(*it)) backups.push_back(it->path());
+    std::vector<fs::path> backups, stale_stages;
+    const auto now = fs::file_time_type::clock::now();
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (is_backup_entry(*it)) {
+            backups.push_back(it->path());
+            continue;
+        }
+        std::error_code entry_ec;
+        if (!it->path().filename().string().starts_with(".qilin-backup-") || !fs::is_directory(it->symlink_status(entry_ec))) continue;
+        const auto written = fs::last_write_time(it->path(), entry_ec);
+        if (!entry_ec && now - written > std::chrono::hours(1)) stale_stages.push_back(it->path());
+    }
+    for (const fs::path& stage : stale_stages) {
+        std::error_code stage_ec;
+        for (const char* name : {"save", "before", "expected"}) fs::remove(stage / name, stage_ec);
+        fs::remove(stage, stage_ec);  // (not empty: something else's, left alone)
+    }
     std::sort(backups.begin(), backups.end(), backup_before);
     if (backups.size() > kKeep) {
         // A save can rotate history between selection and the next startup.
