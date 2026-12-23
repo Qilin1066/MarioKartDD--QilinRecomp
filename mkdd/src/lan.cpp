@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -38,6 +40,11 @@ constexpr uint8_t kMagic[4] = {'Q', 'B', 'A', '1'};
 
 #if defined(_WIN32)
 using Socket = SOCKET;
+// The last send failed for want of a network to send on.
+bool unreachable() {
+    const int e = WSAGetLastError();
+    return e == WSAENETUNREACH || e == WSAEHOSTUNREACH || e == WSAEADDRNOTAVAIL || e == WSAENETDOWN;
+}
 constexpr Socket kNoSocket = INVALID_SOCKET;
 void close_socket(Socket s) { closesocket(s); }
 std::string socket_error() {
@@ -61,6 +68,7 @@ bool start_sockets(std::string& why) {
 }
 #else
 using Socket = int;
+bool unreachable() { return errno == ENETUNREACH || errno == EHOSTUNREACH || errno == EADDRNOTAVAIL || errno == ENETDOWN; }
 constexpr Socket kNoSocket = -1;
 void close_socket(Socket s) { ::close(s); }
 std::string socket_error() { return std::strerror(errno); }
@@ -131,6 +139,7 @@ struct Link::Impl {
     bool multicast = false;
     std::vector<sockaddr_in> peers;
     std::vector<uint8_t> datagram = std::vector<uint8_t>(sizeof kMagic + kMaxFrame + 64);
+    bool group_on_loopback = false;  // the group is sent on the loopback interface (send)
     ~Impl() {
         if (s != kNoSocket) close_socket(s);
     }
@@ -186,6 +195,11 @@ std::unique_ptr<Link> Link::open(const Options& options, std::string& why) {
             setsockopt(d.s, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof loop);
             d.multicast = true;
             link->description_ += std::string(", the local network's group ") + kGroup;
+            // Also on the loopback interface, where the group is sent once there is no network to
+            // send it on (send): copies on a computer with no network still find each other.
+            ip_mreq local = join;
+            local.imr_interface.s_addr = htonl(INADDR_LOOPBACK);
+            setsockopt(d.s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&local), sizeof local);  // (may be the same one)
         } else {
             why = "the local network's group can't be joined (" + socket_error() + "): only the peers are reached";
         }
@@ -235,7 +249,17 @@ bool Link::send(const uint8_t* frame, size_t size) {
     const auto to = [&](const sockaddr_in& a) {
         any = ::sendto(d.s, reinterpret_cast<const char*>(out), n, 0, reinterpret_cast<const sockaddr*>(&a), sizeof a) == n || any;
     };
-    if (d.multicast) to(d.group);
+    if (d.multicast) {
+        to(d.group);
+        if (!any && !d.group_on_loopback && unreachable()) {
+            // No network to send the group on (no adapter connected, no default route): the
+            // loopback interface carries it to the copies on this computer.
+            in_addr loopback{};
+            loopback.s_addr = htonl(INADDR_LOOPBACK);
+            d.group_on_loopback = setsockopt(d.s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&loopback), sizeof loopback) == 0;
+            if (d.group_on_loopback) to(d.group);
+        }
+    }
     for (const sockaddr_in& peer : d.peers) to(peer);
     return any;
 }
@@ -243,19 +267,34 @@ bool Link::send(const uint8_t* frame, size_t size) {
 bool Link::receive(std::vector<uint8_t>& frame, int timeout_ms) {
     if (!impl_) return false;
     Impl& d = *impl_;
+    // A socket in error (the network adapter switched off, the interface gone) answers at once,
+    // every time: without a pause the receiver thread would spin a core until it came back.
+    const auto failed = [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp(timeout_ms, 1, 200)));
+        return false;
+    };
 #if defined(_WIN32)
     WSAPOLLFD p{};
     p.fd = d.s;
     p.events = POLLRDNORM;
-    if (WSAPoll(&p, 1, timeout_ms) <= 0) return false;
+    const int ready = WSAPoll(&p, 1, timeout_ms);
 #else
     pollfd p{};
     p.fd = d.s;
     p.events = POLLIN;
-    if (::poll(&p, 1, timeout_ms) <= 0) return false;
+    const int ready = ::poll(&p, 1, timeout_ms);
 #endif
+    if (ready == 0) return false;
+    if (ready < 0) return failed();
     const auto got = ::recvfrom(d.s, reinterpret_cast<char*>(d.datagram.data()), int(d.datagram.size()), 0, nullptr, nullptr);
-    if (got < 0) return false;
+    if (got < 0) {
+#if defined(_WIN32)
+        if (WSAGetLastError() == WSAEMSGSIZE) return false;  // a datagram too large for a frame: skipped
+#else
+        if (errno == EINTR) return false;
+#endif
+        return failed();
+    }
     const size_t n = size_t(got);
     if (n < sizeof kMagic + kMinFrame || n > sizeof kMagic + kMaxFrame || std::memcmp(d.datagram.data(), kMagic, sizeof kMagic) != 0)
         return false;

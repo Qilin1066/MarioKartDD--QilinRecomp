@@ -521,10 +521,26 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
     if (reset == 2) leave("shutdown");
     if (reset == 1 && menu) leave("the console's menu");
     rt::log("the game chose to reset (code %08X): starting again", code);
+    // The program started next reads the reset's code (OSGetResetCode): a hot reset's through the
+    // reset register as given, a restart's from the reboot parameters with bit 31 set.
+    char value[16];
+    std::snprintf(value, sizeof value, "%08X", reset == 1 ? code : 0x80000000u | code);
+#if defined(_WIN32)
+    _putenv_s("MKDD_RESET_CODE", value);
+#else
+    setenv("MKDD_RESET_CODE", value, 1);
+#endif
     std::fflush(nullptr);
     restart_program();
 }
-void OSGetResetCode(Cpu& c) { c.r[3] = 0; }  // a cold boot
+// 0 after a cold boot; after the game's own reset, the code it gave (OSResetSystem, above).
+void OSGetResetCode(Cpu& c) {
+    static const uint32_t code = [] {
+        const char* given = std::getenv("MKDD_RESET_CODE");
+        return given && *given ? static_cast<uint32_t>(std::strtoul(given, nullptr, 16)) : 0u;
+    }();
+    c.r[3] = code;
+}
 // The reset switch: the host says when it's held (os.hpp's g_reset_button).
 void OSGetResetButtonState(Cpu& c) { c.r[3] = g_reset_button.load(std::memory_order_relaxed) ? 1 : 0; }
 // OSGetResetSwitchState, as the SDK's: the switch reads pressed while held, and for 40 ms after it

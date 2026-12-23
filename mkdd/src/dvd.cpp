@@ -326,11 +326,11 @@ void queue_read(uint32_t block, uint32_t addr, uint32_t length, uint32_t offset,
 }
 
 // The bounds DVDReadPrio and DVDReadAsyncPrio check (they panic outside them):
-// the offset inside the file, the end within the file rounded up to the
-// drive's 32 bytes.
+// the offset no further than the file's end (at its end is allowed), the end
+// within the file rounded up to the drive's 32 bytes.
 void check_bounds(Cpu& c, const char* who, uint32_t fi, uint32_t length, uint32_t offset) {
     const uint32_t size = rt::peek32(fi + kFileLength);
-    if (offset >= size) rt::fatal(&c, "%s: offset %u is outside the file (%u bytes)", who, offset, size);
+    if (offset > size) rt::fatal(&c, "%s: offset %u is outside the file (%u bytes)", who, offset, size);
     if (uint64_t{offset} + length >= uint64_t{size} + 32) rt::fatal(&c, "%s: %u bytes at %u run past the file's end (%u bytes)", who, length, offset, size);
 }
 
