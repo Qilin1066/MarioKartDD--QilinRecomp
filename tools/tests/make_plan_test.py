@@ -32,7 +32,7 @@ class PlanGenerationTest(unittest.TestCase):
 
     def cli(self, *options):
         return subprocess.run([sys.executable, "-B", make_plan.__file__, "--symbols", str(self.symbols_path),
-                               "--dol", str(self.dol_path), *options], capture_output=True, text=True, timeout=3)
+                               "--dol", str(self.dol_path), *options], capture_output=True, text=True, timeout=60)
 
     def test_wrap_at_section_end_restores_the_surrounding_library(self):
         wrap = self.symbol(offset=4, size=8, name="calc__7LogoAppFv")

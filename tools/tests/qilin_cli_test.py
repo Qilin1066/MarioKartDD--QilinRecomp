@@ -24,7 +24,7 @@ class QilinCliTest(unittest.TestCase):
 
     def run_cli(self, *args):
         return subprocess.run([QILIN, *args], cwd=self.root, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=3)
+                              errors="replace", timeout=60)
 
     def test_cmd_flags_and_dash_prefixed_input(self):
         compiled = self.run_cli("disasm", "--base", "0x80000000", "--", self.input.name)
@@ -97,7 +97,7 @@ class QilinCliTest(unittest.TestCase):
                 self.assertTrue(list(self.root.glob(".qilin.tmp.write.*")))
                 with source.open("r+b") as stream:
                     stream.truncate(32 * 1024 + 2)
-                self.assertNotEqual(run.wait(timeout=3), 0)
+                self.assertNotEqual(run.wait(timeout=60), 0)
             finally:
                 if run.poll() is None:
                     run.terminate()

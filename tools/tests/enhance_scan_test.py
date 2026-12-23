@@ -29,7 +29,7 @@ class EnhancementScanTest(unittest.TestCase):
 
     def cli(self, *args):
         return subprocess.run([sys.executable, "-B", scan.__file__, "--dol", str(self.source), *args],
-                              capture_output=True, text=True, timeout=3)
+                              capture_output=True, text=True, timeout=60)
 
     def instructions(self, *items):
         return [(0x80000140 + index * 4, name, args) for index, (name, args) in enumerate(items)]

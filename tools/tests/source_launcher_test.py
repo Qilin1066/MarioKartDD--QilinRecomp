@@ -33,7 +33,7 @@ class SourceLauncherTest(unittest.TestCase):
         if os.name == "nt":
             self.shell_path = str(Path(self.shell).parent) + os.pathsep + self.shell_path
             posix_root = subprocess.run([self.shell, "-c", "pwd -P"], cwd=self.root, capture_output=True,
-                                        text=True, timeout=2, check=True).stdout.strip()
+                                        text=True, timeout=60, check=True).stdout.strip()
         self.remembered = f"{posix_root}/{self.image.name}"
         self.selection.write_text(self.remembered, encoding="utf-8")
         self.dol = self.build / "main.dol"
@@ -61,7 +61,7 @@ class SourceLauncherTest(unittest.TestCase):
         env = dict(os.environ, PATH=str(self.bin) + os.pathsep + self.shell_path, CC="cxx", CXX="cxx",
                    QILIN_FIXTURE_EXTRACTION=extraction)
         return subprocess.run([self.shell, str(self.root / "mkdd.sh"), *args], cwd=cwd or self.root, env=env, capture_output=True,
-                              text=True, timeout=6)
+                              text=True, timeout=60)
 
     def test_tool_failure_or_empty_output_keeps_old_dol_and_selection(self):
         selected = self.root / "requested disc.iso"

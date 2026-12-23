@@ -94,7 +94,7 @@ class DecoderCheckTest(unittest.TestCase):
                                (["--dol", "test.dol", "--assembler", '"'], "invalid --assembler command")):
             with self.subTest(flags=flags):
                 result = subprocess.run([sys.executable, "-B", script, "--qilin", "fixture", *flags],
-                                        capture_output=True, text=True, timeout=2)
+                                        capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
 

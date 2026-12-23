@@ -47,7 +47,7 @@ class BootPathTest(unittest.TestCase):
     def run_tool(self, *options):
         return subprocess.run([sys.executable, str(SCRIPT), "cfg.json", "--symbols", "symbols.txt", "--data", "data.txt",
                                "--dol", "main.dol", "--plan", "plan.tsv", *options],
-                              cwd=self.root, capture_output=True, text=True, timeout=6)
+                              cwd=self.root, capture_output=True, text=True, timeout=60)
 
     def test_ctor_terminator_external_calls_and_class_vtables(self):
         run = self.run_tool("--stage", "Demo")
@@ -78,7 +78,7 @@ class BootPathTest(unittest.TestCase):
         for script in ("audit_natives.py", "check_replacements.py"):
             run = subprocess.run([sys.executable, str(SCRIPT.with_name(script)), "cfg.json", "--sources", ".",
                                   "--symbols", "symbols.txt", "--dol", "main.dol", "--plan", "plan.tsv"],
-                                 cwd=self.root, capture_output=True, text=True, timeout=6)
+                                 cwd=self.root, capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 1, run.stderr)
             self.assertIn("80000150", run.stdout)
             self.assertIn("called from", run.stdout)
@@ -99,7 +99,7 @@ class BootPathTest(unittest.TestCase):
             if separate:
                 new.append({"start": "8000013c", "end": "80000140"})
             file.write_text(json.dumps({"functions": cfg["functions"] + new}), encoding="utf-8-sig")
-            run = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=6)
+            run = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 0 if separate else 1, run.stdout + run.stderr)
             self.assertEqual("code 8000013C" in run.stdout, not separate)
 

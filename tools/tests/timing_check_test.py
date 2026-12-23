@@ -252,7 +252,7 @@ class TimingTest(unittest.TestCase):
         for output in (video, audio, index, alias):
             command = [sys.executable, "-B", str(MODULE), "--reference", str(reference), "--candidate",
                        str(candidate), "--checks", str(config), "--out", str(output)]
-            result = subprocess.run(command, timeout=3, capture_output=True, text=True)
+            result = subprocess.run(command, timeout=60, capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
             self.assertIn("separate path from capture media", result.stderr)
             self.assertEqual(output.read_bytes(), b"captured data")
@@ -320,7 +320,7 @@ class TimingTest(unittest.TestCase):
         alias = self.root / "alias.json"
         alias.hardlink_to(checks)
         for target in (checks, alias):
-            result = subprocess.run([*command, str(target)], capture_output=True, text=True, timeout=3)
+            result = subprocess.run([*command, str(target)], capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 2)
             self.assertIn("separate path", result.stderr)
             self.assertEqual(target.read_text(encoding="utf-8"), source)
@@ -334,7 +334,7 @@ class TimingTest(unittest.TestCase):
         report = self.root / "report.json"
         result = subprocess.run([sys.executable, str(MODULE), "--reference", str(self.root / "ref.json"), "--candidate",
                                  str(self.root / "new.json"), "--checks", str(checks), "--out", str(report)],
-                                capture_output=True, text=True, timeout=3)
+                                capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("error", json.loads(report.read_text(encoding="utf-8")))

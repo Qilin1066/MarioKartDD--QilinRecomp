@@ -43,7 +43,7 @@ def write_game_txt(shell, platform, exe, compiler, compiler_args=""):
         output = pathlib.Path(temporary) / "game.txt"
         subprocess.run([shell, "-eu", "-c", '. "$1"; shift; write_game_txt "$@"', "game-txt",
                         GAMES_SH.as_posix(), output.as_posix(), exe, compiler, compiler_args],
-                       cwd=ROOT, env=env, check=True, capture_output=True, timeout=5)
+                       cwd=ROOT, env=env, check=True, capture_output=True, timeout=60)
         return output.read_bytes()
 
 

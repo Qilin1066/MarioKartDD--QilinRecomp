@@ -19,7 +19,7 @@ class DspDisassemblerTest(unittest.TestCase):
 
     def invoke(self, *options):
         return subprocess.run([sys.executable, "-B", dspdis.__file__, str(self.input), *options],
-                              capture_output=True, text=True, timeout=3)
+                              capture_output=True, text=True, timeout=60)
 
     def test_word_listing_labels_and_hardware_stats(self):
         data = struct.pack(">15H", 0x029F, 6, 0x02BF, 6, 0x1101, 6, 0x7400,

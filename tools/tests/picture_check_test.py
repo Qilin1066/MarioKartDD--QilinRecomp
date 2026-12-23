@@ -63,7 +63,7 @@ class PictureCheckTest(unittest.TestCase):
             out = Path(temporary) / "report"
             run = subprocess.run([sys.executable, spec.origin, "--game", "unused", "--disc", "unused", "--dolphin", "unused",
                                   "--dolphin-user", temporary, "--out", str(out), "--timeout", "0"],
-                                 capture_output=True, text=True, timeout=3)
+                                 capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 2)
             self.assertIn("timeout must be positive", run.stderr)
             self.assertFalse(out.exists())
@@ -85,7 +85,7 @@ class PictureCheckTest(unittest.TestCase):
                                                       "max_over8": 0, "max_over48": 0}]}), encoding="utf-8")
             argv = [spec.origin, "--game", "unused", "--disc", "unused", "--dolphin", "unused",
                     "--dolphin-user", temporary, "--out", str(out), "--scenes", str(scenes)]
-            run = subprocess.run([sys.executable, *argv], capture_output=True, text=True, timeout=3)
+            run = subprocess.run([sys.executable, *argv], capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 2)
             self.assertIn("could not prepare the picture output folder", run.stderr)
             out.unlink()

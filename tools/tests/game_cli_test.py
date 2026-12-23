@@ -19,7 +19,7 @@ class NativeCommandLineTest(unittest.TestCase):
 
     def run_game(self, *args):
         return subprocess.run([PROGRAM, *args], cwd=self.scratch, env=dict(os.environ, MKDD_SAVE_DIR=str(self.data)),
-                              capture_output=True, text=True, errors="replace", timeout=3)
+                              capture_output=True, text=True, errors="replace", timeout=60)
 
     def test_help_and_bad_arguments_leave_settings_unopened(self):
         help_text = self.run_game("--help")

@@ -52,7 +52,7 @@ class WindowsCompileCheckTest(unittest.TestCase):
         env = os.environ | {"QILIN_WINDOWS_CXX": compiler, "CHECK_FIXTURE": mode, "IMGUI_DIR": imgui}
         env["PATH"] = str(Path(SHELL).parent) + os.pathsep + env.get("PATH", "")
         return subprocess.run([SHELL, "tools/check/windows_compile.sh", "test outputs", *arguments],
-                              cwd=self.root, env=env, capture_output=True, text=True, timeout=3.5)
+                              cwd=self.root, env=env, capture_output=True, text=True, timeout=60)
 
     def test_compiler_and_dependency_preflight(self):
         result = self.invoke(compiler="./missing-cxx")

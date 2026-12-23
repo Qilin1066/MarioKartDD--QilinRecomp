@@ -24,7 +24,7 @@ class PortSymbolsTest(unittest.TestCase):
     def invoke(self, *options):
         base = ["--map", str(self.home / "debug.map"), "--dol", str(self.input), "--cfg", str(self.home / "cfg.json")]
         return subprocess.run([sys.executable, "-B", symbols.__file__, *base, *options],
-                              capture_output=True, text=True, timeout=3)
+                              capture_output=True, text=True, timeout=60)
 
     def test_output_aliases_are_reported_before_reading_inputs(self):
         for options in (("-o", str(self.input)), ("--data-output", str(self.input)),

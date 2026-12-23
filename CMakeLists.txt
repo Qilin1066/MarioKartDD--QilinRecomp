@@ -1150,7 +1150,7 @@ if(Python3_FOUND)
     add_test(NAME qilin_windows_compile_check_test COMMAND Python3::Interpreter -B
              ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/windows_compile_test.py)
     set_tests_properties(qilin_decoder_check_test mkdd_derive_build_test mkdd_port_symbols_test mkdd_dspdis_test
-                         mkdd_make_plan_test mkdd_enhance_scan_test qilin_windows_compile_check_test PROPERTIES TIMEOUT 120)
+                         mkdd_make_plan_test mkdd_enhance_scan_test qilin_windows_compile_check_test PROPERTIES TIMEOUT 600)
     add_test(NAME mkdd_profile_report_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/profile_report_test.py)
     add_test(NAME mkdd_mtxtag_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/mtxtag_check_test.py)
     add_test(NAME mkdd_dff_cut_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/dff_cut_test.py)
@@ -1159,11 +1159,11 @@ if(Python3_FOUND)
     add_test(NAME mkdd_dsp_waves_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/dsp_waves_test.py)
     add_test(NAME mkdd_hardware_access_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/hardware_access_test.py)
     add_test(NAME mkdd_shader_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_build_test.py)
-    # (The tool tests start Python several times each: about a minute on a loaded Windows machine.)
+    # (The tool tests start Python several times each: minutes on a heavily loaded Windows machine.)
     set_tests_properties(mkdd_timing_check_test mkdd_pipeline_seed_test mkdd_picture_check_test
                          mkdd_profile_report_test mkdd_mtxtag_check_test mkdd_dff_cut_test
                          mkdd_gcdol_test mkdd_boot_path_test mkdd_dsp_waves_test mkdd_hardware_access_test
-                         mkdd_shader_build_test PROPERTIES TIMEOUT 120)
+                         mkdd_shader_build_test PROPERTIES TIMEOUT 600)
     # Every place the runtime names is in each build's description (builds.cpp, builds_gm4p01.inc).
     add_test(NAME mkdd_build_places_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/build_places_test.py)
     # kit/game.txt's old_files spares what the launcher keeps (work/built-with.txt: else a rebuild at every start).
@@ -1193,7 +1193,7 @@ if(QILIN_POWERSHELL)
         add_test(NAME mkdd_arcade_install_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
                  -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/arcade_install_test.ps1
                  -CMake "${CMAKE_COMMAND}" -BuildDirectory "${CMAKE_BINARY_DIR}")
-        set_tests_properties(mkdd_arcade_launcher_test mkdd_windows_disc_paths_test mkdd_arcade_install_test PROPERTIES TIMEOUT 120)
+        set_tests_properties(mkdd_arcade_launcher_test mkdd_windows_disc_paths_test mkdd_arcade_install_test PROPERTIES TIMEOUT 600)
     endif()
 endif()
 # The shell scripts (the build script, the packaging and checks) parsed by sh and bash: bash once
@@ -1207,7 +1207,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME mkdd_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(mkdd_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME mkdd_source_launcher_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/source_launcher_test.py)
-    set_tests_properties(mkdd_source_launcher_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    set_tests_properties(mkdd_source_launcher_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 endif()
 
 

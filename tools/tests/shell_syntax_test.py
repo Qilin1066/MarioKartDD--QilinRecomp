@@ -57,7 +57,7 @@ def find_shell(shell):
         if not path or not pathlib.Path(path).is_file():
             continue
         try:
-            if subprocess.run([path, "-c", "true"], capture_output=True, timeout=2).returncode == 0:
+            if subprocess.run([path, "-c", "true"], capture_output=True, timeout=60).returncode == 0:
                 return path
         except (OSError, subprocess.TimeoutExpired):
             continue

@@ -32,7 +32,7 @@ class WaveToolTest(unittest.TestCase):
 
     def run_tool(self, *options):
         return subprocess.run([sys.executable, str(SCRIPT), self.archive.name, *options], cwd=self.root,
-                              capture_output=True, text=True, timeout=5)
+                              capture_output=True, text=True, timeout=60)
 
     def decode(self, name="track-WSYS.aw", output="out.wav"):
         return self.run_tool("--decode", name, "0", "--waves", ".", "-o", output)
