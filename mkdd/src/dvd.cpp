@@ -33,6 +33,7 @@
 #include "qilin/disc/disc.hpp"
 #include "qilin/rt/options.hpp"
 #include "os.hpp"
+#include "priority.hpp"
 #include "threads.hpp"
 
 namespace mkdd {
@@ -136,6 +137,7 @@ Reader& reader() {
     static Reader& r = []() -> Reader& {
         Reader& made = *new Reader;
         std::thread([&made] {
+            run_on_any_core();
             for (;;) {
                 std::shared_ptr<Fetch> f;
                 {

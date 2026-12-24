@@ -16,6 +16,7 @@
 // 0x800000DC, a mutex's owner and count, a message queue's ring. Who waits on
 // what is kept here, by the guest address of the queue waited on.
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -911,6 +912,10 @@ void run_on_host_thread(void (*fn)(void*), void* arg) {
     if (pthread_create(&id, &a, [](void* p) -> void* {
             std::unique_ptr<Start> st(static_cast<Start*>(p));
             set_this_thread_priority(Priority::high);  // the game's threads pace its frames
+            if (keep_on_fast_cores()) {
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true)) rt::log("threads: the game's run on this phone's faster cores");
+            }
             rt::prepare_crash_stack();                 // lifted calls nest deep: an overflow is reported too
             st->fn(st->arg);
             return nullptr;
