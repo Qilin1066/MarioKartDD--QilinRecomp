@@ -227,7 +227,7 @@ Offscreen, `frame_rate = display` with `MKDD_PRESENT_HZ` 120 and 240, through th
 
 1. Pairing in a played race (the demos are checked above): items thrown and held, Lakitu, the award scene.
 2. The thresholds on what the demos don't have: Lakitu's rescue, cannons, replays; a false cut shows as one tick without smoothing, a missed one as a smear. A particle's address is reused by the pool: one that dies and one born at the same address in the same tick pair wrongly unless they are far enough apart to count as a jump.
-3. Wheels: slerp takes the short way round, so a wheel turning more than half a revolution a tick appears to turn backwards between frames (as it would on film).
+3. Wheels: slerp takes the short way round, so where the game resets a wheel's angle (past 2.14 radians, back to 0: `SetTireDispRound`, `802B1608`) the wheel turns back 125 degrees within that tick instead of on. Its size holds (`mkdd_interp_test`).
 4. Skinned models (`driver.bmd`: several slots a packet; indexed loads tagged by address): limbs between frames, and whether the matrices at one address really are one bone from frame to frame.
 5. Geometry the CPU places (particle stripes, water, tyre marks: the matrix is the bare view): steps at the tick rate under a smooth camera; look for judder against the course.
 6. Texture matrices (scrolls, env maps: now blended; that a race's water and arrows pair, and the wrap threshold) and the effects sampled from the newer frame's copies (shadows a tick ahead of their karts, the shimmer, the blur): visible or not at 120 and 240 Hz.
