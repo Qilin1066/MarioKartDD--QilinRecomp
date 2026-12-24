@@ -643,6 +643,13 @@ set_tests_properties(mkdd_threads_test_poweroff PROPERTIES TIMEOUT 10 ENVIRONMEN
 add_test(NAME mkdd_threads_test_restart COMMAND mkdd_threads_test)
 set_tests_properties(mkdd_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
                      PASS_REGULAR_EXPRESSION "OSResetSystem started the program again(.|\n)*all passed" FAIL_REGULAR_EXPRESSION "FAIL")
+# The GPU command stream's scan (the display lists copied as called): in pieces as a byte at a time.
+add_executable(mkdd_command_scan_test mkdd/tests/command_scan_test.cpp)
+target_include_directories(mkdd_command_scan_test PRIVATE mkdd/src)
+target_link_libraries(mkdd_command_scan_test PRIVATE qilin_warnings)
+qilin_tool(mkdd_command_scan_test)
+add_test(NAME mkdd_command_scan_test COMMAND mkdd_command_scan_test)
+set_tests_properties(mkdd_command_scan_test PROPERTIES TIMEOUT 30)
 # The guest's clock: pauses and host stops (sleep, a debugger) left out of the time base.
 add_executable(mkdd_guest_clock_test mkdd/tests/guest_clock_test.cpp)
 target_include_directories(mkdd_guest_clock_test PRIVATE mkdd/src)
