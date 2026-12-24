@@ -234,5 +234,49 @@ class ProfileReportTest(unittest.TestCase):
             self.assertIn("50.00%  [outside every module: generated code]", report.getvalue())
 
 
+    def test_lifted_functions_named_from_the_executables_table_without_a_pdb(self):
+        # A PE image with the lifted code's table ({guest, 0, host} entries, guest addresses rising) in .rdata
+        # and the host functions' extents in .pdata: each extent is named by the function it starts, a part
+        # split off a function by the one before it, and an extent past the last function by none.
+        import ast
+        import bisect
+        import struct
+        tree = ast.parse(TOOL.read_text(encoding="utf-8"))
+        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "lifted_functions")
+        namespace = {"bisect": bisect}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(TOOL), "exec"), namespace)
+        image_base, count = 0x140000000, 20
+        pe, optional = 0x80, 0xF0
+        headers = pe + 24 + optional + 2 * 40
+        rdata_raw, pdata_raw = 0x400, 0x800
+        table = b"".join(struct.pack("<IIQ", 0x80003000 + 0x10 * i, 0, image_base + 0x1000 + 0x40 * i) for i in range(count))
+        extents = [(0x1000 + 0x40 * i, 0x1000 + 0x40 * i + 0x30) for i in range(count)]
+        extents += [(0x1000 + 0x40 * 3 + 0x30, 0x1000 + 0x40 * 4), (0x1000 + 0x40 * (count - 1) + 0x30000, 0x31000 + 0x40 * count)]
+        pdata = b"".join(struct.pack("<III", begin, end, 0) for begin, end in extents)
+        data = bytearray(pdata_raw + len(pdata))
+        data[0:2] = b"MZ"
+        struct.pack_into("<I", data, 0x3C, pe)
+        data[pe:pe + 4] = b"PE\0\0"
+        struct.pack_into("<HH", data, pe + 4, 0x8664, 2)
+        struct.pack_into("<H", data, pe + 20, optional)
+        struct.pack_into("<Q", data, pe + 24 + 24, image_base)
+        for i, (name, raw, size) in enumerate(((b".rdata", rdata_raw, 0x300), (b".pdata", pdata_raw, len(pdata)))):
+            h = pe + 24 + optional + 40 * i
+            data[h:h + 8] = name.ljust(8, b"\0")
+            struct.pack_into("<IIII", data, h + 8, size, raw + 0x10000, size, raw)
+        self.assertLess(headers, rdata_raw)
+        data[rdata_raw + 0x20:rdata_raw + 0x20 + len(table)] = table
+        data[pdata_raw:] = pdata
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "game.exe"
+            image.write_bytes(bytes(data))
+            found = namespace["lifted_functions"](str(image))
+            (Path(temporary) / "other.exe").write_bytes(b"MZ" + bytes(0x100))
+            self.assertEqual(namespace["lifted_functions"](str(Path(temporary) / "other.exe")), [])
+        self.assertEqual(len(found), count + 1)
+        self.assertIn((0x1000, 0x1030, 0x80003000), found)
+        self.assertIn((0x10F0, 0x1100, 0x80003030), found)
+        self.assertNotIn(0x1000 + 0x40 * (count - 1) + 0x30000, [begin for begin, _, _ in found])
+
 if __name__ == "__main__":
     unittest.main()
