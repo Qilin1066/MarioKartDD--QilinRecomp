@@ -55,7 +55,7 @@ jobs:
   # Xcode project (unsigned), with qilin-dsp's output among the stand-ins
   # for the lifted code, and the Simulator's run there in its self test.
   ios-kit:
-    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'avrea-macos-latest-8-vcpu' }} # Apple silicon
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'avrea-macos-26-8-vcpu' || 'avrea-macos-latest-8-vcpu' }} # Apple silicon
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -98,7 +98,7 @@ jobs:
 
   package:
     needs: ios-kit
-    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'avrea-macos-latest-8-vcpu' }} # Apple silicon
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'avrea-macos-26-8-vcpu' || 'avrea-macos-latest-8-vcpu' }} # Apple silicon
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
@@ -153,10 +153,17 @@ jobs:
   # -march=native there.
   check-intel:
     needs: package
-    runs-on: macos-15-intel
+    runs-on: avrea-macos-latest-8-vcpu
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+      # Avrea has Apple-silicon Macs only: the Intel build runs there through Rosetta 2, and
+      # CMake (this build's and the tests' own) takes the processor for an Intel one.
+      - name: Intel code through Rosetta
+        run: |
+          arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+          arch -x86_64 /usr/bin/uname -m
+          echo "CMAKE_APPLE_SILICON_PROCESSOR=x86_64" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           pattern: ${{ env.PACKAGE }}-*-macos
@@ -170,7 +177,7 @@ jobs:
       - name: Check (Intel)
         run: |
           clang++ --version
-          tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
+          arch -x86_64 /bin/bash tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
 
   # On a version tag: attached to its release, after both checks.
   release:
