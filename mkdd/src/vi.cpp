@@ -128,7 +128,7 @@ void report() {
     const gx::RecorderStats& g = gx::recorder_stats();
     const auto rd = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
     const Drawing now{rd(g.frames),   rd(g.record_ns), rd(g.wait_ns), rd(g.texture_lookups), rd(g.hash_ns),
-                      rd(g.textures_decoded), rd(g.texture_bytes), rd(g.decode_ns), rd(g.rendered), rd(g.render_ns), rd(g.gpu_wait_ns), rd(g.images_made),
+                      rd(g.textures_decoded), rd(g.texture_bytes), rd(g.decode_ns), rd(g.rendered) - rd(g.confirmed), rd(g.render_ns), rd(g.gpu_wait_ns), rd(g.images_made),
                       rd(g.gpu_ns), rd(g.gpu_timed)};
     static Drawing d_last{};
     if (now.frames != d_last.frames) {

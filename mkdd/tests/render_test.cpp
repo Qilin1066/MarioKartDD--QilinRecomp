@@ -1742,6 +1742,85 @@ void between_real_copy(Target& t, Stream& st) {
               " | between " + lines(half) + " | as foretold " + lines(foretold));
 }
 
+// The EFB's passes (renderer.cpp's begin_planned): one covers only what is drawn, starts from the
+// clear before it, and leaves unwritten what the next clear wipes. What is outside, or not
+// cleared, must be there afterwards all the same, from one frame to the next.
+void planned_passes(Target& t, Gx& g) {
+    const auto copy = [&](uint32_t dest, uint32_t height, uint32_t cmd) {
+        g.BP(0x49, 0), g.BP(0x4A, 639u | ((height - 1) << 10));
+        g.BP(0x4B, dest >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256);
+        g.BP(0x52, cmd);
+        gx::record_copy(g.regs(), cmd);
+    };
+    const auto scissor = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        g.BP(0x20, (342u + y0) | ((342u + x0) << 12)), g.BP(0x21, (342u + y1 - 1) | ((342u + x1 - 1) << 12));
+    };
+    constexpr uint32_t kToXfb = 1u << 14, kClears = 1u << 11, kTexture = 3u << 3;
+    g.BP(0x4F, 0), g.BP(0x50, 0), g.BP(0x51, 0xFFFFFF);
+    // A frame of white at half depth, whose copy clears the first 448 lines (black, far); then one that
+    // draws a small square in them, further away than the white.
+    quad(g, 0, 0, 640, 528, -0.5f, 255, 255, 255);
+    copy(kXfb, 448, kToXfb | kClears);
+    scissor(100, 100, 200, 200);
+    quad(g, 0, 0, 640, 528, -0.8f, 200, 0, 0);
+    scissor(0, 0, 640, 528);
+    copy(kXfb, 528, kToXfb);
+    auto px = t.shown();
+    check(near(at(px, 150, 150), 200, 0, 0) && near(at(px, 50, 50), 0, 0, 0) && near(at(px, 400, 440), 0, 0, 0) && near(at(px, 400, 480), 255, 255, 255),
+          "a clear of part of the EFB, carried into the next frame: drawn " + rgb(at(px, 150, 150)) + ", cleared " + rgb(at(px, 50, 50)) +
+              ", below it as it was " + rgb(at(px, 400, 480)));
+    // Two copies with nothing drawn between: the second reads what the first cleared, and the one after
+    // finds only the colour cleared (BP 0x40's update bit: the depth), so a quad behind stays hidden.
+    g.clear();
+    quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 255);
+    const uint32_t zmode = g.bp[0x40];
+    g.BP(0x40, zmode & ~(1u << 4));
+    copy(g.scratch, 528, kTexture | kClears);
+    copy(g.scratch, 528, kTexture);
+    g.BP(0x40, zmode);
+    quad(g, 0, 0, 320, 528, -0.8f, 0, 255, 0);  // (behind the blue's depth)
+    quad(g, 320, 0, 640, 528, -0.2f, 0, 255, 0);
+    copy(kXfb, 528, kToXfb);
+    px = t.shown();
+    check(near(at(px, 160, 264), 0, 0, 0) && near(at(px, 480, 264), 0, 255, 0),
+          "a clear of the colour alone keeps the depth for the next pass: behind " + rgb(at(px, 160, 264)) + ", in front " + rgb(at(px, 480, 264)));
+    g.clear();
+}
+
+// The real copy after a foretold one, at the game's own frame rate (recorder.hpp): as foretold, its
+// picture isn't made again, but the EFB is cleared for the next frame; another one is made.
+void confirmed_copy(Target& t, Stream& st) {
+    gx::set_copy_kept(true);
+    const auto square = [&](float x) {
+        stream_begin(st);
+        stream_quad(st, x, 100, x + 100, 200, -0.5f, 0xFFFFFFFFu);
+    };
+    for (int i = 0; i < 4; ++i) square(100), st.end_frame(), st.send(), t.shown();  // (the frame buffers' rotation: one)
+    const auto count = [] { return gx::recorder_stats().confirmed.load(); };
+    const auto early = [&](float x) {
+        square(x);
+        gx::request_frame_end(64 << 8);
+        st.bp(0x45, 2);
+        st.send();
+        return t.shown();
+    };
+    const uint64_t before = count();
+    const auto told = early(200);
+    st.end_frame(), st.send();
+    const auto real = t.shown();
+    const uint64_t same = count() - before;
+    const auto next = early(400);
+    check(same == 1 && told == real && lit(real, 200, 100, 300, 200) == 10000, "a copy as foretold isn't made twice (" + std::to_string(same) + ")");
+    check(lit(next, 0, 0, 640, 528) == 10000 && lit(next, 400, 100, 500, 200) == 10000,
+          "... and the next frame starts from what it cleared: " + std::to_string(lit(next, 0, 0, 640, 528)) + " pixels lit of 10000");
+    st.bp(0x53, 8u | (8u << 6) | (10u << 12) | (12u << 18)), st.bp(0x54, 10u | (8u << 6) | (8u << 12));
+    st.end_frame(), st.send();
+    const auto filtered = t.shown();
+    st.bp(0x53, 0x595000), st.bp(0x54, 0x15), st.send();
+    check(count() - before == 1 && filtered != next, "... and one not as foretold is made");
+    gx::set_copy_kept(false);
+}
+
 // A scrolling texture between frames (water, conveyor arrows): its texture matrix (row 30,
 // GX_TEXMTX0) is blended like the model's position matrix, so the texture moves part of the way
 // too; one whose scroll wrapped (0.9 to 0.05) is drawn as the newer frame has it. A model 256
@@ -3027,6 +3106,7 @@ int main(int argc, char** argv) {
         rg8_gb8(t, g);
         range_fog(t, g);
         indirect(t, g);
+        planned_passes(t, g);
         t.finish(g, false);  // everything this renderer's textures are in, drawn by it
         Stream st;
         joined_primitives(t, st);
@@ -3050,6 +3130,7 @@ int main(int argc, char** argv) {
         between_four_views(t, st);
         between_textures(t, st);
         between_real_copy(t, st);
+        if (env_msaa() == 1) confirmed_copy(t, st);
         widened(t, st);
         marks_follow(t, st);
         clip_off(t, st, gpu.depth_clamp);

@@ -15,6 +15,12 @@
 // in the pass (a tiled GPU writes the resolved pixels from its tile memory): colour averaged,
 // depth from sample 0. Every reader reads those as without.
 //
+// A tiled GPU (every phone's) reads a pass's area into its tile memory as the pass begins and
+// writes it back as it ends, so what a frame costs one has as much to do with its passes as with its
+// draws. The EFB's passes are therefore planned (begin_planned): one begins only when something
+// is drawn, covers no more than that, starts from the clear before it instead of from memory, and
+// doesn't write back a depth that is cleared before anything reads it.
+//
 // Two frames are in flight at most: each has its own command buffer, fence,
 // buffers and descriptor pool, and frees what the guest released once its
 // fence says the GPU is done with it.
@@ -45,6 +51,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <thread>
@@ -349,6 +356,14 @@ struct Renderer::Impl {
     VkImageView efb_depth_ms_rt = VK_NULL_HANDLE, efb_depth_ms_between_rt = VK_NULL_HANDLE;
     unsigned efb_resolve = 0;
     std::vector<uint8_t> resolve_need;  // render(): what each pass resolves (its own comment there)
+    // The EFB's passes (begin_planned). `lazy`: this frame's are planned; if not (multisampling, FSR 3's
+    // scenes, MKDD_PROBE, MKDD_EFB_PASSES=whole) each takes in the whole EFB, begun as soon as the
+    // last one ends. `owed`: what a copy clears, not done yet: the next pass begins with it, in the
+    // next frame if this one has none left. settle() does it without waiting for one.
+    bool lazy = false, in_pass = false, efb_done = false;
+    std::optional<gx::Copy> owed;
+    VkRect2D pass_area{};
+    uint64_t pass_count = 0, pass_read = 0, pass_written = 0, pass_frames = 0;  // since the last log line: passes, and bytes in and out of memory
     // The most samples at or below `n` the device has for the EFB's colour, depth and stencil.
     uint32_t supported_samples(unsigned n) const {
         uint32_t s = 1;
@@ -671,7 +686,7 @@ struct Renderer::Impl {
     // the motion vectors, the upscaler into the whole EFB, and upscaling, the depth scaled up.
     void finish_scene(VkCommandBuffer cmd, Slot& s, const gx::Frame& f, VkDescriptorSet states_set) {
         const uint32_t w = scene.width, h = scene.height;
-        vkCmdEndRendering(cmd);
+        end_efb(cmd);
         barrier(cmd);
         if (fsr3_inputs.needs_images(w, h, efb.width, efb.height) || scene_depth.width != w || scene_depth.height != h) {
             vkDeviceWaitIdle(gpu.device);  // (the old images may be in use by a frame on its way)
@@ -760,7 +775,7 @@ struct Renderer::Impl {
             if (!fg_ready) rt::log("render: FSR 3 frame generation is off: %s", why.c_str());
         }
         if (fg_ready != 1 || !fg_hudless.image) return;
-        vkCmdEndRendering(cmd);
+        end_efb(cmd);
         barrier(cmd);
         VkImageCopy ic{};
         ic.srcSubresource = ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -818,6 +833,8 @@ struct Renderer::Impl {
     double ns_per_tick = 0;
     uint64_t tick_mask = 0;
     bool timed[2] = {};
+    uint64_t last_end = 0;  // the timestamp the last frame timed ended at
+    bool last_end_known = false;
     uint64_t frames = 0;
 
     VkShaderModule gx_vert, gx_frag, gx_frag_depth, fs_vert, clear_frag, copy_frag;
@@ -1622,8 +1639,23 @@ struct Renderer::Impl {
         // The ubershader's now, before the first frame (a draw can't do without
         // one): a dozen or so, milliseconds each from the driver's cache after
         // the first run. The specialised ones go to the workers.
+        // Several at once: on a phone's first run they are made from nothing, each the whole of the
+        // TEV, and the screen is black until the last one is done.
         const auto t0 = std::chrono::steady_clock::now();
-        for (const Job& j : uber) pipelines[{j.key.k, j.key.samples}] = build_gx(j.key.k, nullptr, j.key.samples);
+        std::vector<VkPipeline> built(uber.size(), VK_NULL_HANDLE);
+        std::atomic<size_t> next_uber{0};
+        const auto build_some = [&] {
+            for (size_t i; (i = next_uber.fetch_add(1, std::memory_order_relaxed)) < uber.size();)
+                built[i] = build_gx(uber[i].key.k, nullptr, uber[i].key.samples);
+        };
+        {
+            std::vector<std::thread> helpers;
+            const size_t most = std::min<size_t>(uber.size(), std::min(4u, std::max(1u, std::thread::hardware_concurrency())));
+            for (size_t i = 1; i < most; ++i) helpers.emplace_back(build_some);
+            build_some();
+            for (std::thread& t : helpers) t.join();
+        }
+        for (size_t i = 0; i < uber.size(); ++i) pipelines[{uber[i].key.k, uber[i].key.samples}] = built[i];
         if (!uber.empty())
             rt::log("pipelines: the ubershader's %llu built in %.0f ms before the first frame", static_cast<unsigned long long>(uber.size()),
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -1710,7 +1742,11 @@ struct Renderer::Impl {
     }
 
     // A worker: compiles queued pipelines, in order.
-    void compile_specialized() {
+    // `urgent_only`: a worker that leaves the remembered ones to the others. With a phone's two
+    // workers and hundreds of them on a first run, a second or so each on its slow cores, a shape on
+    // screen waited for both to finish one before its own was begun, drawn by the ubershader meanwhile
+    // (several times a specialised pipeline's work for the GPU).
+    void compile_specialized(bool urgent_only) {
         set_this_thread_priority(Priority::background);  // the ubershaders cover it meanwhile
         keep_off_fastest_cores();                         // (a phone's slower cores only)
         for (;;) {
@@ -1719,7 +1755,7 @@ struct Renderer::Impl {
                 std::unique_lock lock(spec_lock);
                 bool found = false;
                 while (!found) {
-                    spec_wake.wait(lock, [&] { return spec_quit || !spec_queue.empty() || !spec_urgent.empty(); });
+                    spec_wake.wait(lock, [&] { return spec_quit || (!urgent_only && !spec_queue.empty()) || !spec_urgent.empty(); });
                     if (spec_quit) return;
                     if (!spec_urgent.empty()) {
                         job = {false, spec_urgent.front()};
@@ -1884,7 +1920,7 @@ struct Renderer::Impl {
             const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
             const unsigned n = std::max(1u, background_workers(cores));
             rt::log("render: %u pipeline compile thread%s", n, n == 1 ? "" : "s");
-            for (unsigned i = 0; i < n; ++i) spec_workers.emplace_back([this] { compile_specialized(); });
+            for (unsigned i = 0; i < n; ++i) spec_workers.emplace_back([this, first = i == 0 && n == 2] { compile_specialized(first); });
         }
         if (specialize != Specialize::kOff) saver = std::thread([this] { save_loop(); });
     }
@@ -1976,16 +2012,38 @@ struct Renderer::Impl {
 
     // ---- a frame
 
-    // With multisampling, into the samples, and what efb_resolve says is resolved at the end.
-    void begin_efb(VkCommandBuffer cmd) {
+    static constexpr VkRect2D joined(const VkRect2D& a, const VkRect2D& b) {
+        if (!a.extent.width || !a.extent.height) return b;
+        if (!b.extent.width || !b.extent.height) return a;
+        const int32_t x0 = std::min(a.offset.x, b.offset.x), y0 = std::min(a.offset.y, b.offset.y);
+        const int32_t x1 = std::max(a.offset.x + int32_t(a.extent.width), b.offset.x + int32_t(b.extent.width));
+        const int32_t y1 = std::max(a.offset.y + int32_t(a.extent.height), b.offset.y + int32_t(b.extent.height));
+        return {{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
+    }
+    static constexpr bool covers(const VkRect2D& outer, const VkRect2D& inner) {
+        const VkRect2D both = joined(outer, inner);
+        return both.offset.x == outer.offset.x && both.offset.y == outer.offset.y && both.extent.width == outer.extent.width &&
+               both.extent.height == outer.extent.height;
+    }
+    // A pass into the EFB over `area`. The clears: that attachment starts as the value, not from memory;
+    // the keeps: it is written back. With multisampling, into the samples, and what efb_resolve
+    // says is resolved at the end.
+    void begin_pass(VkCommandBuffer cmd, const VkRect2D& area, const gx::Copy* clear_color, const gx::Copy* clear_depth, bool keep_color,
+                    bool keep_depth) {
         const bool ms = samples > 1;
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = ms ? efb_ms.view : efb.view;
         color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        VkRenderingAttachmentInfo depth = color;
+        color.loadOp = clear_color ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        color.storeOp = keep_color ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        if (clear_color)
+            for (int i = 0; i < 4; ++i) color.clearValue.color.float32[i] = float(clear_color->clear_rgba[i]) / 255.0f;
+        VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         depth.imageView = ms ? (stencil ? efb_depth_ms_rt : efb_depth_ms.view) : stencil ? efb_depth_rt : efb_depth.view;
+        depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        depth.loadOp = clear_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        depth.storeOp = keep_depth ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        if (clear_depth) depth.clearValue.depthStencil.depth = float(clear_depth->clear_z) / 16777216.0f;
         if (ms && (efb_resolve & kResolveColor)) {
             color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
             color.resolveImageView = efb.view;
@@ -1996,15 +2054,72 @@ struct Renderer::Impl {
             depth.resolveImageView = stencil ? efb_depth_rt : efb_depth.view;
             depth.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
+        // The stencil's marks (begin_mark) are for one draw each: none outlives its pass.
+        VkRenderingAttachmentInfo marks = depth;
+        marks.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        marks.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        marks.clearValue.depthStencil.stencil = 0;
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        ri.renderArea = {{0, 0}, {efb.width, efb.height}};
+        ri.renderArea = area;
         ri.layerCount = 1;
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         ri.pDepthAttachment = &depth;
-        if (stencil) ri.pStencilAttachment = &depth;
+        if (stencil) ri.pStencilAttachment = &marks;
         vkCmdBeginRendering(cmd, &ri);
         stencil_valid = false;
+        stencil_ref = 0;
+        pass_area = area;
+        in_pass = true;
+        const uint64_t bytes = uint64_t{area.extent.width} * area.extent.height * 4 * samples;  // (colour or depth)
+        ++pass_count;
+        pass_read += bytes * ((clear_color ? 0u : 1u) + (clear_depth ? 0u : 1u));
+        pass_written += bytes * ((keep_color ? 1u : 0u) + (keep_depth ? 1u : 0u));
+    }
+    void begin_efb(VkCommandBuffer cmd) { begin_pass(cmd, {{0, 0}, {efb.width, efb.height}}, nullptr, nullptr, true, true); }
+    void end_efb(VkCommandBuffer cmd) {
+        if (in_pass) vkCmdEndRendering(cmd);
+        in_pass = false;
+    }
+    // The pass for the draws from packet `at` of `f` to the next copy or conversion (none: only
+    // for what is owed), over their scissors and what is owed. (Its state is all still to be set.)
+    void begin_planned(VkCommandBuffer cmd, const gx::Frame* f, size_t at) {
+        const VkRect2D cleared = owed ? efb_rect(owed->src) : VkRect2D{};
+        VkRect2D area = cleared;
+        const gx::Copy* next = nullptr;  // the copy that ends it
+        for (size_t i = at; f && i < f->packets.size(); ++i) {
+            const gx::Packet& pk = f->packets[i];
+            if (pk.kind == gx::Packet::kDraw) {
+                const gx::Draw& d = f->draws[pk.index];
+                if (d.scissor[2] > 0 && d.scissor[3] > 0) area = joined(area, efb_rect(d.scissor));
+                continue;
+            }
+            if (pk.kind == gx::Packet::kCopy) next = &f->copies[pk.index];
+            break;
+        }
+        if (!area.extent.width || !area.extent.height) area = {{0, 0}, {1, 1}};  // (draws of no pixels: a pass takes one at least)
+        const bool whole = owed && covers(cleared, area);
+        const gx::Copy* const color = whole && owed->clear_color && owed->clear_alpha ? &*owed : nullptr;
+        const gx::Copy* const depth = whole && owed->clear_depth ? &*owed : nullptr;
+        // What the next copy clears before anything else reads it needn't be written back, but
+        // for what the copy itself reads.
+        const bool ends = next && next->clear && covers(efb_rect(next->src), area), reads_depth = next && next->from_depth && !next->to_xfb;
+        begin_pass(cmd, area, color, depth, !(ends && next->clear_color && next->clear_alpha && reads_depth),
+                   !(ends && next->clear_depth && !reads_depth));
+        if (!owed) return;
+        gx::Copy rest = *owed;  // what the pass couldn't begin with
+        if (color) rest.clear_color = rest.clear_alpha = false;
+        if (depth) rest.clear_depth = false;
+        owed.reset();
+        clear_now(cmd, rest);
+    }
+    // The clear owed, done: before something other than a planned pass reads the EFB.
+    void settle(VkCommandBuffer cmd) {
+        if (!owed) return;
+        end_efb(cmd);
+        begin_planned(cmd, nullptr, 0);
+        end_efb(cmd);
+        pixel_barrier(cmd);
     }
     // The stencil's state for the draws that follow (GX pipelines and clears, where the EFB has
     // a stencil): off, or a draw marking the pixels it writes with `ref`, or the second pass
@@ -2026,10 +2141,10 @@ struct Renderer::Impl {
     // its constant alpha goes into exactly those, over the alpha the blend left. Rounded as the
     // shader rounds it. (Inside the EFB's rendering; the state after is for set_stencil.)
     uint32_t begin_mark(VkCommandBuffer cmd) {
-        if (stencil_ref == 0 || stencil_ref == 255) {  // the frame's first, or the marks have run out: start again
+        if (stencil_ref == 255) {  // the pass's marks have run out: start again (it began with none)
             VkClearAttachment a{VK_IMAGE_ASPECT_STENCIL_BIT, 0, {}};
             a.clearValue.depthStencil = {0.0f, 0};
-            const VkClearRect r{{{0, 0}, {efb.width, efb.height}}, 0, 1};
+            const VkClearRect r{pass_area, 0, 1};
             vkCmdClearAttachments(cmd, 1, &a, 1, &r);
             stencil_ref = 0;
         }
@@ -2104,6 +2219,31 @@ struct Renderer::Impl {
         d.pImageMemoryBarriers = images.data();
         vkCmdPipelineBarrier2(cmd, &d);
     }
+    // The same between passes, where only pixels wait for pixels: nothing a vertex shader reads is
+    // written by the GPU. A tiled GPU works on a pass's vertices while it still draws the pixels of
+    // the ones before; a barrier that also holds back the vertices (ALL_COMMANDS) makes it stop for
+    // each, and leaves it idle between them. `also_from`, `also_to`: other stages on either side.
+    static constexpr VkPipelineStageFlags2 kPixels = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                                     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    static constexpr VkPipelineStageFlags2 kCopies = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    static VkImageMemoryBarrier2 between_stages(VkImageMemoryBarrier2 b, VkPipelineStageFlags2 from, VkPipelineStageFlags2 to) {
+        b.srcStageMask = from, b.dstStageMask = to;
+        return b;
+    }
+    static void pixel_barrier(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> images = {}, VkPipelineStageFlags2 also_from = 0,
+                              VkPipelineStageFlags2 also_to = 0) {
+        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = kPixels | also_from;
+        mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        mb.dstStageMask = kPixels | also_to;
+        mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        d.memoryBarrierCount = 1;
+        d.pMemoryBarriers = &mb;
+        d.imageMemoryBarrierCount = static_cast<uint32_t>(images.size());
+        d.pImageMemoryBarriers = images.data();
+        vkCmdPipelineBarrier2(cmd, &d);
+    }
 
     std::span<const VkImageMemoryBarrier2> upload(VkCommandBuffer cmd, Slot& s, const std::vector<gx::Texture>& list) {
         VkDeviceSize total = 0;
@@ -2117,7 +2257,8 @@ struct Renderer::Impl {
             std::memcpy(static_cast<uint8_t*>(s.staging.mapped) + at, t.rgba.data(), t.rgba.size());
             at += t.rgba.size();
             const Image im = obtain(t.width, t.height, t.levels, kUploaded);
-            upload_barriers.push_back(host::image_barrier(im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+            upload_barriers.push_back(between_stages(host::image_barrier(im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                                                     kPixels | kCopies, kCopies));
             const Spare fresh{im, kUploaded, 0, t.lod_shift};
             const auto [it, inserted] = textures.try_emplace(t.id, fresh);
             if (!inserted) {
@@ -2148,6 +2289,7 @@ struct Renderer::Impl {
             vkCmdCopyBufferToImage(cmd, s.staging.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t.levels, regions.data());
             b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b = between_stages(b, kCopies, kPixels);
             at += t.rgba.size();
         }
         return upload_barriers;
@@ -2194,8 +2336,9 @@ struct Renderer::Impl {
     // then on. (In the middle of the EFB's rendering, like a copy.) With multisampling, from
     // the resolved EFB into every sample of efb_ms (each pixel's converted average).
     void convert(VkCommandBuffer cmd, Slot& s, uint32_t kind) {
-        vkCmdEndRendering(cmd);
-        barrier(cmd);
+        settle(cmd);
+        end_efb(cmd);
+        pixel_barrier(cmd);
         const bool ms = samples > 1;
         if (!ms && !efb_other.image) {
             efb_other = Image::create(gpu, efb.width, efb.height, kColor, kEfbUsage);
@@ -2224,8 +2367,8 @@ struct Renderer::Impl {
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         if (!ms) std::swap(efb, efb_other);  // (with: the next pass that resolves makes efb anew)
-        barrier(cmd);
-        begin_efb(cmd);
+        pixel_barrier(cmd);
+        if (!lazy) begin_efb(cmd);
     }
 
     // The copy shader bound to read `ii` (inside the copy's rendering, into `n` samples a pixel).
@@ -2265,7 +2408,8 @@ struct Renderer::Impl {
     // `from`: FSR 3's frame generation: the frame made, in the EFB's place (nothing cleared after).
     void copy(VkCommandBuffer cmd, Slot& s, const gx::Copy& c, Image* picture = nullptr, VkImageView from = VK_NULL_HANDLE) {
         if (picture && !c.to_xfb) return clear_after(cmd, c);
-        vkCmdEndRendering(cmd);
+        settle(cmd);
+        end_efb(cmd);
         const uint32_t w = std::max(1u, c.dest_width * xscale), h = std::max(1u, c.dest_height * scale);
         Image* target;
         if (c.to_xfb) {
@@ -2285,9 +2429,9 @@ struct Renderer::Impl {
             }
             target = &it->second.image;
         }
-        const VkImageMemoryBarrier2 prepare_target = host::image_barrier(target->image, VK_IMAGE_LAYOUT_UNDEFINED,
-                                                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        barrier(cmd, {&prepare_target, 1});  // the copy also samples the EFB just drawn
+        const VkImageMemoryBarrier2 prepare_target = between_stages(
+            host::image_barrier(target->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), kPixels | kCopies, kPixels);
+        pixel_barrier(cmd, {&prepare_target, 1}, kCopies);  // the copy also samples the EFB just drawn
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = target->view;
         color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -2333,12 +2477,11 @@ struct Renderer::Impl {
         const VkImageLayout final_layout = c.to_xfb ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         const bool dump_copy = copy_dumps && !c.to_xfb;
         const bool cpu_read = c.to_memory && !c.to_xfb;
-        if (dump_copy || cpu_read) {
-            host::transition(cmd, target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
-        } else {
-            const VkImageMemoryBarrier2 finish_target = host::image_barrier(target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
-            barrier(cmd, {&finish_target, 1});
-        }
+        // (A picture's next reader is the display: a pixel shader, or a compute pass or a copy.)
+        constexpr VkPipelineStageFlags2 kReaders = kCopies | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        const VkImageMemoryBarrier2 finish_target = between_stages(
+            host::image_barrier(target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout), kPixels, kPixels | kReaders);
+        pixel_barrier(cmd, {&finish_target, 1}, 0, kReaders);
         if (dump_copy) {  // MKDD_PROBE: this copy's texture, as the draws after it sample it
             CopyDump dmp{Buffer::host_visible(gpu, VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT), w, h, c.format};
             host::transition(cmd, target->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -2350,12 +2493,19 @@ struct Renderer::Impl {
             copy_dumps->push_back(std::move(dmp));
         }
         if (cpu_read) read_back(cmd, s, c, *target);
-        if (dump_copy || cpu_read) barrier(cmd);
-        begin_efb(cmd);
+        if (dump_copy || cpu_read) pixel_barrier(cmd, {}, kCopies);
+        if (picture && efb_done) return;  // (a picture between frames: nothing reads its EFB after its last copy)
+        if (!lazy) begin_efb(cmd);
         if (!from) clear_after(cmd, c);
     }
-    // What a copy clears of the EFB once it is made (inside the EFB's rendering).
+    // What a copy clears of the EFB once it is made: now, inside the EFB's rendering, or else owed
+    // to the next pass.
     void clear_after(VkCommandBuffer cmd, const gx::Copy& c) {
+        if (in_pass) return clear_now(cmd, c);
+        const VkRect2D r = efb_rect(c.src);
+        if (c.clear && (c.clear_color || c.clear_alpha || c.clear_depth) && r.extent.width && r.extent.height) owed = c;
+    }
+    void clear_now(VkCommandBuffer cmd, const gx::Copy& c) {
         if (c.clear && (c.clear_color || c.clear_alpha || c.clear_depth)) {
             const unsigned mask = (c.clear_color ? 7u : 0u) | (c.clear_alpha ? 8u : 0u);
             if (mask == 15u || mask == 0u) {
@@ -2441,9 +2591,13 @@ struct Renderer::Impl {
                     r.imageExtent = {1, 1, 1};
                 }
         }
-        host::transition(cmd, target.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        const VkImageMemoryBarrier2 to_copy = between_stages(
+            host::image_barrier(target.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), kPixels | kCopies, kCopies);
+        pixel_barrier(cmd, {&to_copy, 1}, 0, kCopies);
         vkCmdCopyImageToBuffer(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.readback.buffer, n, regions);
-        host::transition(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        const VkImageMemoryBarrier2 to_sample = between_stages(
+            host::image_barrier(target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), kCopies, kPixels);
+        pixel_barrier(cmd, {&to_sample, 1}, kCopies);
         s.readbacks.push_back({at, c.dest & 0x1FFFFFFFu, c.dest_width, c.dest_height});
     }
     // The copies for the CPU recorded since the last of them were handed over go to the GPU
@@ -2452,7 +2606,7 @@ struct Renderer::Impl {
     // which the next command buffer of the slot records. Inside the EFB's rendering; returns
     // the command buffer to go on with.
     VkCommandBuffer submit_cpu_copies(VkCommandBuffer cmd, Slot& s) {
-        vkCmdEndRendering(cmd);
+        end_efb(cmd);
         VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};  // the read-back buffer, for the host
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -2478,8 +2632,8 @@ struct Renderer::Impl {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(vkBeginCommandBuffer(next, &bi), "vkBeginCommandBuffer");  // (the pool resets it)
-        barrier(next);
-        begin_efb(next);
+        pixel_barrier(next, {}, kCopies);
+        if (!lazy) begin_efb(next);
         return next;
     }
     // The slot's copies for the CPU not yet handed over: ready at the current ticket.
@@ -2617,6 +2771,8 @@ struct Renderer::Impl {
         // Across: enough whole columns for the widened picture (16:9 on the game's 4:3 is 1.33 times: 2 at 1x, 3 at 2x).
         const unsigned to_x = columns(to);
         if (to == scale && to_x == xscale && wanted_samples == samples) return;
+        if (owed) one_time([&](VkCommandBuffer cmd) { settle(cmd); });  // (the picture goes on into the new EFB)
+        foretold_picture = 0;
         vkDeviceWaitIdle(gpu.device);
         poll_readbacks();  // (made at the old scale: finished with it)
         // The EFB for pictures between frames is made again at the new size when next needed; the
@@ -2696,6 +2852,7 @@ struct Renderer::Impl {
     void render(gx::Frame& f) {
         if (!keep_replay) discard_held();  // returning to real frames ends the old interpolation history
         apply_scale();
+        if (confirmed(f)) return;
         collect_specialized();
         poll_readbacks();  // the last frame's, if the GPU is done with it
         // Pictures between frames read the slots' buffers, sets and images: none may be left drawing.
@@ -2715,8 +2872,11 @@ struct Renderer::Impl {
             uint64_t t[2];
             if (vkGetQueryPoolResults(gpu.device, timestamps, slot * 2, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) ==
                 VK_SUCCESS) {
-                gx::recorder_stats().gpu_ns.fetch_add(static_cast<uint64_t>(double((t[1] - t[0]) & tick_mask) * ns_per_tick),
-                                                      std::memory_order_relaxed);
+                // From its start, or from the end of the frame before where the GPU was still on that one.
+                uint64_t ticks = (t[1] - t[0]) & tick_mask;
+                if (last_end_known) ticks = std::min(ticks, (t[1] - last_end) & tick_mask);
+                last_end = t[1], last_end_known = true;
+                gx::recorder_stats().gpu_ns.fetch_add(static_cast<uint64_t>(double(ticks) * ns_per_tick), std::memory_order_relaxed);
                 gx::recorder_stats().gpu_timed.fetch_add(1, std::memory_order_relaxed);
             }
             timed[slot] = false;
@@ -2753,7 +2913,11 @@ struct Renderer::Impl {
             vkCmdResetQueryPool(cmd, timestamps, slot * 2, 2);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestamps, slot * 2);
         }
-        barrier(cmd, upload(cmd, s, f.textures));
+        {
+            const auto uploaded = upload(cmd, s, f.textures);
+            if (scene.on) barrier(cmd, uploaded);  // (FSR 3's compute passes)
+            else pixel_barrier(cmd, uploaded, kCopies, kCopies);
+        }
 
         VkDescriptorSet states_set = allocate(s, states_layout);
         VkDescriptorBufferInfo bufi{s.states.buffer, 0, VK_WHOLE_SIZE};
@@ -2794,9 +2958,15 @@ struct Renderer::Impl {
             if (samples == 1) return;
             efb_resolve = probing || resolve_all ? kResolveAll : resolve_need[std::min(i, n_packets)];
         };
-        stencil_ref = 0;
+        static const bool whole_passes = [] { const char* e = std::getenv("MKDD_EFB_PASSES"); return e && std::strcmp(e, "whole") == 0; }();
+        lazy = samples == 1 && !scene.drawing && !probing && !whole_passes;
         resolve_from(0);
-        begin_efb(cmd);
+        if (!lazy) {
+            const bool drawing = std::exchange(scene.drawing, false);  // (what is owed is the last frame's, at the EFB's own size)
+            settle(cmd);
+            scene.drawing = drawing;
+            begin_efb(cmd);
+        }
         VkPipeline bound = VK_NULL_HANDLE;
         gx::PipelineKey blend_key{};  // the blend state last set (dynamic blend)
         bool blend_set = false;
@@ -2846,7 +3016,7 @@ struct Renderer::Impl {
         if (probing) probe_buf = Buffer::host_visible(gpu, VkDeviceSize(f.packets.size() + 1) * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         size_t probe_i = 0;
         const auto probe = [&](size_t at_slot) {
-            vkCmdEndRendering(cmd);
+            end_efb(cmd);
             barrier(cmd);
             VkBufferImageCopy r{};
             r.bufferOffset = VkDeviceSize(at_slot) * 8;
@@ -2895,6 +3065,7 @@ struct Renderer::Impl {
             const gx::Draw& d = f.draws[pk.index];
             VkViewport vp;
             if (!scene_viewport(d, vp) || d.scissor[2] <= 0 || d.scissor[3] <= 0) continue;
+            if (!in_pass) begin_planned(cmd, &f, pi);  // (the first draw since a copy, or of the frame)
             const DrawBlend db = draw_blend(static_cast<const gx::State*>(s.states.mapped), d);
             VkPipeline p = gx_pipeline(db.key, d.shape);
             if (p != bound) {
@@ -3018,7 +3189,7 @@ struct Renderer::Impl {
         }
         if (scene.drawing) finish_scene(cmd, s, f, states_set);
         if (probing) probe(probe_i);
-        vkCmdEndRendering(cmd);
+        end_efb(cmd);
         efb_resolve = 0;
         if (timestamps) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamps, slot * 2 + 1);
@@ -3061,6 +3232,33 @@ struct Renderer::Impl {
         gx::recorder_stats().gpu_textures.store(textures.size(), std::memory_order_relaxed);
         gx::recorder_stats().gpu_spares.store(spares.size(), std::memory_order_relaxed);
         ++frames;
+        const gx::Copy* const told = f.foretold && !f.copies.empty() ? &f.copies.back() : nullptr;
+        foretold_picture = told && told->to_xfb ? f.serial : 0;
+        if (++pass_frames == 1200) {
+            const double n = double(pass_frames);
+            rt::log("render: the EFB's passes (last 1200 frames): %.1f a frame, %.1f MB read from memory to begin them and %.1f MB written back; "
+                    "%llu copies to the screen already made by the early frame end", double(pass_count) / n, double(pass_read) / n / 1048576.0,
+                    double(pass_written) / n / 1048576.0, static_cast<unsigned long long>(confirmed_frames));
+            pass_count = pass_read = pass_written = pass_frames = confirmed_frames = 0;
+        }
+    }
+    // The real copy of the frame before, when it came out as the early frame end foretold (recorder.hpp):
+    // its picture is made already, from the same EFB. Only what it clears is left to do. (At the
+    // game's own frame rate that is every frame: made again, it was a second copy of the whole
+    // picture, and two passes over the whole EFB to begin and end with.)
+    uint64_t foretold_picture = 0;  // the frame drawn last, if its last copy was foretold (Frame::serial)
+    uint64_t confirmed_frames = 0;
+    bool confirmed(const gx::Frame& f) {
+        const uint64_t before = std::exchange(foretold_picture, 0);
+        if (!f.confirming || !f.as_foretold || !before || f.serial != before + 1 || samples > 1 || f.captured || keep_replay) return false;
+        if (f.packets.size() != 1 || f.copies.size() != 1 || !f.textures.empty() || !f.released.empty()) return false;
+        const gx::Copy& c = f.copies[0];
+        if (!c.to_xfb || !xfbs.contains(c.dest & 0x1FFFFFFFu)) return false;
+        watch_xfb(c);
+        clear_after(VK_NULL_HANDLE, c);  // (outside a pass: owed)
+        ++confirmed_frames;
+        gx::recorder_stats().confirmed.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
     // ---- pictures between frames (interp.hpp)
@@ -3212,21 +3410,17 @@ struct Renderer::Impl {
         // The frame's vertices and indices are where its own drawing left them.
         const Slot& drawn = slots[slot];
         swap_between();  // (copies and clears go by these)
-        barrier(cmd);
+        const std::optional<gx::Copy> frames_own = std::exchange(owed, std::nullopt);  // (what the frame's own EFB is owed)
+        lazy = false;
+        pixel_barrier(cmd, {}, kCopies);
         // With multisampling, only the copies to the frame buffer read the EFB: each pass before one
         // resolves its colour.
         size_t xfb_left = 0;
         for (const gx::Packet& pk : f.packets) xfb_left += pk.kind == gx::Packet::kCopy && f.copies[pk.index].to_xfb;
         efb_resolve = xfb_left ? kResolveColor : 0;
-        stencil_ref = 0;
-        begin_efb(cmd);
-        {
-            VkClearAttachment a[2] = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}}};
-            for (int i = 0; i < 4; ++i) a[0].clearValue.color.float32[i] = float(between_clear.clear_rgba[i]) / 255.0f;
-            a[1].clearValue.depthStencil = {float(between_clear.clear_z) / 16777216.0f, 0};
-            const VkClearRect r{{{0, 0}, {efb.width, efb.height}}, 0, 1};
-            vkCmdClearAttachments(cmd, 2, a, 1, &r);
-        }
+        efb_done = false;
+        // (Its depth is read by nothing after the pass, unless a copy to the frame buffer splits it.)
+        begin_pass(cmd, {{0, 0}, {efb.width, efb.height}}, &between_clear, &between_clear, true, xfb_left > 1);
         VkPipeline bound = VK_NULL_HANDLE;
         VkDescriptorSet bound_textures = VK_NULL_HANDLE;
         bool fresh = true;  // nothing set since the pass began or a copy
@@ -3235,8 +3429,9 @@ struct Renderer::Impl {
         const float sc = float(scale);
         for (const gx::Packet& pk : f.packets) {
             if (pk.kind == gx::Packet::kCopy) {
-                if (f.copies[pk.index].to_xfb) efb_resolve = --xfb_left ? kResolveColor : 0;  // (for the pass the copy begins)
+                if (f.copies[pk.index].to_xfb) efb_resolve = --xfb_left ? kResolveColor : 0, efb_done = !xfb_left;  // (for the pass the copy begins)
                 copy(cmd, s, f.copies[pk.index], &picture);
+                if (efb_done) break;  // (what follows its last copy isn't in the picture)
                 bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
                 continue;
             }
@@ -3287,8 +3482,10 @@ struct Renderer::Impl {
             fresh = false;
             if (db.second_pass) constant_alpha_pass(cmd, static_cast<const gx::State*>(s.states.mapped), d, r), bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
         }
-        vkCmdEndRendering(cmd);
+        end_efb(cmd);
         efb_resolve = 0;
+        efb_done = false;
+        owed = frames_own;
         swap_between();
         if (timestamps) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamps, q + 1);
@@ -3416,6 +3613,7 @@ const interp::Blender::Counts& Renderer::pairing() const { return impl_->blender
 double Renderer::between_gpu_ms() const {
     return impl_->between_gpu_timed ? double(impl_->between_gpu_ns) / 1e6 / double(impl_->between_gpu_timed) : 0.0;
 }
+uint64_t Renderer::between_gpu_ns() const { return impl_->between_gpu_ns; }
 void Renderer::finish_copies() {
     vkDeviceWaitIdle(impl_->gpu.device);
     impl_->poll_readbacks();
