@@ -31,7 +31,7 @@ env:
 
 jobs:
   package:
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
       version: ${{ steps.package.outputs.version }}
@@ -108,7 +108,7 @@ jobs:
   # compiler starts and links the kit, and what it makes starts.
   check:
     needs: package
-    runs-on: avrea-windows-2025-8-vcpu
+    runs-on: windows-2022
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -130,7 +130,7 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [package, check]
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       VERSION: ${{ needs.package.outputs.version }}

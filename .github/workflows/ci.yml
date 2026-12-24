@@ -18,7 +18,7 @@ jobs:
   # files, lifted code, or a binary nobody listed. The history is checked too, as a file deleted
   # by a later commit is still published.
   no-game-data:
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -33,25 +33,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64-gcc14,   os: avrea-ubuntu-24.04-2-vcpu,     cc: gcc-14,   cxx: g++-14, sweep: true }
-          - { name: linux-x64-clang19, os: avrea-ubuntu-24.04-2-vcpu,     cc: clang-19, cxx: clang++-19 }
-          - { name: linux-arm64-gcc14, os: avrea-ubuntu-24.04-arm-2-vcpu, cc: gcc-14,   cxx: g++-14 }
+          - { name: linux-x64-gcc14,   os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14, sweep: true }
+          - { name: linux-x64-clang19, os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19 }
+          - { name: linux-arm64-gcc14, os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14 }
           # macOS: the runtime is built for 10.15 (CMakeLists.txt's default), the tools for 13.3, on Apple Silicon and Intel.
-          - { name: macos-arm64,       os: avrea-macos-latest-8-vcpu }   # (as the macOS download's workflow)
-          - { name: macos-x64,         os: avrea-macos-latest-8-vcpu }
-          - { name: windows-x64,       os: avrea-windows-2025-8-vcpu }
+          - { name: macos-arm64,       os: macos-15 }   # (as the macOS download's workflow)
+          - { name: macos-x64,         os: macos-15-intel }
+          - { name: windows-x64,       os: windows-2022 }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      # Avrea has Apple-silicon Macs only: the Intel build runs there through Rosetta 2, and
-      # CMake (this build's and the tests' own) takes the processor for an Intel one.
-      - name: Intel code through Rosetta
-        if: matrix.name == 'macos-x64'
-        run: |
-          arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
-          arch -x86_64 /usr/bin/uname -m
-          echo "CMAKE_APPLE_SILICON_PROCESSOR=x86_64" >> "$GITHUB_ENV"
       - name: Set up Java for Android JVM tests
         if: runner.os == 'Windows'
         uses: actions/setup-java@v4
@@ -157,7 +149,7 @@ jobs:
   # build job's do; what the graphics stack and SDL keep until exit is suppressed (tools/check/lsan.supp).
   sanitize:
     name: linux-x64-asan-ubsan
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 120   # (about 40 as of 0.2.1)
     steps:
       - uses: actions/checkout@v5
@@ -207,7 +199,7 @@ jobs:
       matrix:
         opt: [O2, O3]
     name: lifted-avx2-clang19-${{ matrix.opt }}
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -229,7 +221,7 @@ jobs:
 
   tsan:
     name: linux-x64-tsan
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
