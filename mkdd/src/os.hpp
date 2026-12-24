@@ -20,8 +20,12 @@ namespace mkdd {
 // Run just before the program ends without destructors (the game leaving,
 // a reset, the window closing): main.cpp saves the pipeline cache there.
 inline void (*g_before_exit)() = nullptr;
+// The same for the files written in play on the file thread (the settings, an F9 capture): main.cpp
+// waits for them there, so a change or a capture asked for just before isn't lost.
+inline void (*g_before_exit_files)() = nullptr;
 inline void before_exit() {
     if (g_before_exit) g_before_exit();
+    if (g_before_exit_files) g_before_exit_files();
 }
 
 // The refresh of the display the window is on, in Hz (0 when unknown or

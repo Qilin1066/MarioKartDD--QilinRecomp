@@ -664,6 +664,14 @@ target_include_directories(mkdd_settings_test PRIVATE mkdd/src host/include)
 target_link_libraries(mkdd_settings_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_settings_test)
 add_test(NAME mkdd_settings_test COMMAND mkdd_settings_test)
+# The file thread the settings and F9 captures are written on in play (host/include/qilin/host/file_worker.hpp).
+find_package(Threads REQUIRED)
+add_executable(qilin_file_worker_test host/tests/file_worker_test.cpp)
+target_include_directories(qilin_file_worker_test PRIVATE host/include)
+target_link_libraries(qilin_file_worker_test PRIVATE qilin_warnings Threads::Threads)
+qilin_tool(qilin_file_worker_test)
+add_test(NAME qilin_file_worker_test COMMAND qilin_file_worker_test)
+set_tests_properties(qilin_file_worker_test PROPERTIES TIMEOUT 60)
 # The widened picture without the game: the aspect getters and the cameras over
 # guest memory, the HUD's placing through the recorder (no window, no GPU). With the host layer:
 # texture.cpp's texture packs read and write PNG files through it (SDL).

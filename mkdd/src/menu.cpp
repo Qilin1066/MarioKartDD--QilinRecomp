@@ -24,6 +24,7 @@
 #include "save_history.hpp"
 #include "video.hpp"
 #include "qilin/host/capture.hpp"
+#include "qilin/host/file_worker.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -215,10 +216,11 @@ bool Menu::take_reload_textures() {
     return was;
 }
 
+// Written on the file thread: this one reads input and presents the picture, and the write's sync
+// (10-150 ms on a hard disk) stopped the game each time F3 or closing the menu saved.
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (std::string why; !save_settings(folder_, s_, &why))
-        qilin::rt::log("the settings can't be saved to %s: %s", qilin::utf8_path(settings_file(folder_)).c_str(), why.c_str());
+    save_settings_later(folder_, s_);
 }
 
 bool Menu::handle(const void* event) {
@@ -430,6 +432,7 @@ void Menu::bind(const Binding& b) {
 
 void Menu::tick() {
     if (!ok_) return;
+    for (const std::string& note : qilin::host::file_writes().take_notes()) notify(note, kBannerMs);  // (a write that failed, a capture made)
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_until_ = 0;
         focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
@@ -531,18 +534,9 @@ void Menu::finish_pending_capture() {
 void Menu::finish_capture(bool exiting) {
     frames_wanted_ = 0;
     std::fflush(nullptr);  // the log, as far as it has got
-    const std::filesystem::path dir = folder_ / "captures";
-    std::error_code ec;
-    std::filesystem::create_directories(qilin::rt::storage_path(dir), ec);  // (a long path on Windows, as the archive is opened)
-    if (ec) qilin::rt::log("capture: the folder %s can't be made: %s", qilin::utf8_path(dir).c_str(), ec.message().c_str());
-    const std::string name = qilin::host::capture_archive_name();
-    const std::filesystem::path file = dir / (name + ".tar");
-    host::TarWriter tar(file);
-    for (size_t i = 0; i < frames_.size(); ++i)
-        tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
-    const std::string settings = settings_text(s_);
-    tar.add_text(name + "/mkdd.ini", settings);
-    tar.add_text_file(name + "/mkdd.log", folder_ / "mkdd.log");  // (a run with MKDD_SAVE_DIR elsewhere has none here: left out)
+    // What only this thread knows is gathered here; the archive (megabytes, synced) is written on the
+    // file thread, as the game goes on: it stopped the picture for the write. Its banner comes back
+    // through the worker's notes (tick).
     std::string info = std::string("Mario Kart: Double Dash!! QilinRecomp ") + MKDD_VERSION + " (" + qilin::rt::platform() + ")\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "render resolution: " + std::to_string(running_scale_) + "x\n";
@@ -560,12 +554,25 @@ void Menu::finish_capture(bool exiting) {
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "game frames so far: " + std::to_string(frame_count()) + "\n";
-    tar.add_text(name + "/info.txt", info);
-    const bool ok = tar.close();
+    qilin::host::file_writes().post([folder = folder_, frames = std::move(frames_), ini = settings_text(s_), text = std::move(info)]() -> std::string {
+        const std::filesystem::path dir = folder / "captures";
+        std::error_code ec;
+        std::filesystem::create_directories(qilin::rt::storage_path(dir), ec);  // (a long path on Windows, as the archive is opened)
+        if (ec) qilin::rt::log("capture: the folder %s can't be made: %s", qilin::utf8_path(dir).c_str(), ec.message().c_str());
+        const std::string name = qilin::host::capture_archive_name();
+        const std::filesystem::path file = dir / (name + ".tar");
+        host::TarWriter tar(file);
+        for (size_t i = 0; i < frames.size(); ++i)
+            tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames[i].data(), frames[i].size());
+        tar.add_text(name + "/mkdd.ini", ini);
+        tar.add_text_file(name + "/mkdd.log", folder / "mkdd.log");  // (a run with MKDD_SAVE_DIR elsewhere has none here: left out)
+        tar.add_text(name + "/info.txt", text);
+        const bool ok = tar.close();
+        std::string banner = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
+        qilin::rt::log("%s", banner.c_str());
+        return banner;
+    });
     frames_.clear();
-    banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
-    banner_until_ = SDL_GetTicks() + kBannerMs;
-    qilin::rt::log("%s", banner_.c_str());
 }
 
 // F3: how evenly frames reach the screen, top left. The lows are the frame
@@ -1237,7 +1244,7 @@ void Menu::game_page() {
                 // couldn't be read, and is kept as it was) there is nothing to keep, and the restore, which
                 // doesn't need them, goes ahead.
                 std::string why;
-                if (s_.save_allowed && !save_settings(folder_, s_, &why))
+                if (s_.save_allowed && !save_settings_after_others(folder_, s_, &why))
                     restore_note_ = "Settings could not be saved (" + why + "); restore was not queued.";
                 else if (request_save_restore(folder_, backups[i].file, restore_note_)) {
                     restore_pending_ = true;

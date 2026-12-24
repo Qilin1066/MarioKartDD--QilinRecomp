@@ -59,6 +59,7 @@
 #include "settings.hpp"
 #include "save_history.hpp"
 #include "build.hpp"
+#include "qilin/host/file_worker.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -568,6 +569,9 @@ static int run(int argc, char** argv) {
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems;
     mkdd::Settings settings = mkdd::load_settings(data, &settings_problems);
+    // The files written in play on the file thread (the settings, F9 captures) are waited for at every way out.
+    mkdd::g_before_exit_files = [] { (void)qilin::host::file_writes().wait(std::chrono::seconds(10)); };
+    rt::on_fatal_exit([] { (void)qilin::host::file_writes().wait(std::chrono::seconds(5)); });
     mkdd::enhance::set_draw_distance(settings.draw_distance);
     // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
     mkdd::set_console(settings.language, settings.sound != 0, settings.progressive, settings.eu_rgb60);
@@ -813,7 +817,7 @@ static int run(int argc, char** argv) {
             if (sound_changed || progressive_changed || pal60_changed) {
                 rt::log("the game changed the console's settings: sound %s, progressive scan %s, PAL 60 Hz %s (saved)",
                         settings.sound ? "stereo" : "mono", settings.progressive ? "on" : "off", settings.eu_rgb60 ? "on" : "off");
-                if (std::string why; !mkdd::save_settings(data, settings, &why)) rt::log("the settings can't be saved: %s", why.c_str());
+                mkdd::save_settings_later(data, settings);  // (on the file thread: this one presents)
             }
         }
         for (unsigned p = 0; p < mkdd::kPlayers; ++p) mkdd::set_gc_wheel(int(p), settings.players[p].wheel);  // (the menu's choice, live)
@@ -869,7 +873,7 @@ static int run(int argc, char** argv) {
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
         if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
             settings.fullscreen = display->fullscreen();
-            if (std::string why; !mkdd::save_settings(data, settings, &why)) rt::log("the settings can't be saved: %s", why.c_str());
+            mkdd::save_settings_later(data, settings);  // (on the file thread: this one presents)
         }
         if (menu) {
 #if defined(QILIN_ANDROID)

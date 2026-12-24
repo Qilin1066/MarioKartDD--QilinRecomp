@@ -211,6 +211,13 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
 // false if it isn't written, with the reason in `why` if given (the system's,
 // or that saving is off this run).
 bool save_settings(const std::filesystem::path& folder, const Settings& s, std::string* why = nullptr);
+// The same on the file thread (qilin/host/file_worker.hpp), for a save asked for in play (F3, F11,
+// closing the menu, the game's own console settings): a copy of `s` now; of several waiting, only
+// the newest is written. A failure is logged and said on screen (the worker's notes, shown by the
+// menu); with saving off this run it is only logged, as before.
+void save_settings_later(const std::filesystem::path& folder, const Settings& s);
+// Waits for those, then saves here: for a caller that must know the file was written (a restart).
+bool save_settings_after_others(const std::filesystem::path& folder, const Settings& s, std::string* why = nullptr);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 
 }  // namespace mkdd

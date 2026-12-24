@@ -13,6 +13,7 @@
 #include <system_error>
 #include <utility>
 
+#include "qilin/host/file_worker.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -1008,6 +1009,29 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s, std::
     if (!qilin::rt::write_file_atomically(settings_file(folder), text, &ec)) return fail(ec ? ec.message() : "an unknown error");
     if (why) why->clear();
     return true;
+}
+
+void save_settings_later(const std::filesystem::path& folder, const Settings& s) {
+    if (!s.save_allowed) {
+        std::string reason;
+        (void)save_settings(folder, s, &reason);  // (no write: only the reason)
+        qilin::rt::log("the settings can't be saved to %s: %s", qilin::utf8_path(settings_file(folder)).c_str(), reason.c_str());
+        return;
+    }
+    qilin::host::file_writes().post(
+        [folder, copy = s]() -> std::string {
+            std::string reason;
+            if (save_settings(folder, copy, &reason)) return {};
+            const std::string where = qilin::utf8_path(settings_file(folder));
+            qilin::rt::log("the settings can't be saved to %s: %s", where.c_str(), reason.c_str());
+            return "The settings couldn't be saved to " + where + " (" + reason + "): they last until the game closes. Change one again to retry.";
+        },
+        qilin::host::kSettingsFileSlot);
+}
+
+bool save_settings_after_others(const std::filesystem::path& folder, const Settings& s, std::string* why) {
+    qilin::host::file_writes().wait();  // (an older copy waiting isn't written after this one)
+    return save_settings(folder, s, why);
 }
 
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
