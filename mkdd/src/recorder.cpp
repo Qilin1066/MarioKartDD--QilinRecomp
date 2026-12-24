@@ -92,6 +92,12 @@ uint32_t be32(const uint8_t* p) {
 #else
 #define QILIN_RECORDER_INLINE [[gnu::always_inline]] inline
 #endif
+// Kept out of the per-primitive path (its stack frame, its unwinding set-up, its locals' probes).
+#if defined(_MSC_VER) && !defined(__clang__)
+#define QILIN_RECORDER_OUT_OF_LINE __declspec(noinline)
+#else
+#define QILIN_RECORDER_OUT_OF_LINE [[gnu::noinline]]
+#endif
 
 unsigned component_size(unsigned fmt) { return fmt <= 1 ? 1 : fmt <= 3 ? 2 : 4; }
 QILIN_RECORDER_INLINE float component(const uint8_t* p, unsigned fmt, float scale, bool scale_bytes) {
@@ -188,6 +194,7 @@ Array resolve_array(const Registers& r, unsigned array, uint32_t bytes) {
     a.any = true;
     return a;
 }
+void resolve_arrays(const Registers& r, Format& f);
 Format format_of(const Registers& r, unsigned vat) {
     Format f{};
     f.vcd_lo = r.cp[0x50];
@@ -212,7 +219,13 @@ Format format_of(const Registers& r, unsigned vat) {
         f.tc_fmt[i] = fm[i];
         f.tc_scale[i] = 1.0f / float(1u << fr[i]);
     }
-    // The indexed arrays the format reads, with the bytes an element takes.
+    resolve_arrays(r, f);
+    return f;
+}
+// The indexed arrays the format reads, with the bytes an element takes (the others none): again on
+// their own when only the arrays' registers change (cp_arrays_changed).
+void resolve_arrays(const Registers& r, Format& f) {
+    for (Array& a : f.arrays) a = Array{};
     const auto indexed = [](unsigned how) { return how >= 2; };
     if (indexed((f.vcd_lo >> 9) & 3)) f.arrays[0] = resolve_array(r, 0, component_size(f.pos_fmt) * f.pos_n);
     if (indexed((f.vcd_lo >> 11) & 3) && !(f.nbt && f.nbt3))
@@ -221,7 +234,6 @@ Format format_of(const Registers& r, unsigned vat) {
         if (indexed((f.vcd_lo >> (13 + 2 * c)) & 3)) f.arrays[2 + c] = resolve_array(r, 2 + c, color_size(f.col_fmt[c]));
     for (unsigned t = 0; t < 8; ++t)
         if (indexed((f.vcd_hi >> (2 * t)) & 3)) f.arrays[4 + t] = resolve_array(r, 4 + t, component_size(f.tc_fmt[t]) * f.tc_n[t]);
-    return f;
 }
 
 // Read one vertex; returns the bytes it took.
@@ -331,6 +343,7 @@ struct Step {
     uint8_t how, fmt, n, slot, cs;  // n: components (or normal vectors); slot: matrix, colour or UV number
     float scale;
 };
+struct Fused;
 struct Plan {
     Step steps[24];
     unsigned count = 0;
@@ -341,8 +354,10 @@ struct Plan {
     size_t (*fused_small)(const Registers&, const Format&, const Plan&, const uint8_t*, uint32_t, SmallVertex*) = nullptr;
     size_t (*fused_tiny)(const Registers&, const Format&, const Plan&, const uint8_t*, uint32_t, TinyVertex*) = nullptr;
     size_t (*fused_full)(const Registers&, const Format&, const Plan&, const uint8_t*, uint32_t, Vertex*) = nullptr;
+    const Fused* layout = nullptr;  // its entry in kFused (its decoders with and without index checks; pick_fused)
 };
-void choose_fused(Plan& pl);
+void choose_fused(Plan& pl, const Format& f);
+void pick_fused(Plan& pl, const Format& f);
 void set_default_matrices(Plan& pl, const Registers& r) {
     const uint32_t ia = r.cp[0x30], ib = r.cp[0x40];
     pl.mtx[0] = uint8_t(ia & 63);
@@ -374,7 +389,7 @@ Plan plan_of(const Registers& r, const Format& f) {
             add({Step::kUv, uint8_t(how), uint8_t(f.tc_fmt[t]), uint8_t(f.tc_n[t]), t, uint8_t(component_size(f.tc_fmt[t])), f.tc_scale[t]});
             pl.has |= kHasUv0 << t;
         }
-    choose_fused(pl);
+    choose_fused(pl, f);
     return pl;
 }
 
@@ -642,6 +657,9 @@ constexpr std::array<unsigned, sizeof...(C)> code_offsets() {
     ((at[i++] = o, o += code_bytes(C)), ...);
     return at;
 }
+// kWide: every array the layout reads holds as many elements as its 16-bit index can number
+// (pick_fused), so no index needs checking.
+template <bool kWide>
 struct FusedIn {
     const Registers& r;
     const Format& f;
@@ -649,12 +667,14 @@ struct FusedIn {
     QILIN_RECORDER_INLINE const uint8_t* element(unsigned array, uint32_t bytes, const uint8_t* p) const {
         const Array& a = f.arrays[array];
         const uint32_t index = be16(p);
+        if constexpr (kWide) return a.host + size_t(index) * a.stride;
         if (a.any && index <= a.last) [[likely]] return a.host + size_t(index) * a.stride;
         return array_data(r, array, index, bytes);
     }
 };
-template <Code C, unsigned At, class V>
-QILIN_RECORDER_INLINE void fused_step(const FusedIn& in, const uint8_t* p, V& v) {
+// (`in` is unused by a matrix index's step: maybe_unused, as GCC may count a use only in a discarded branch as none.)
+template <Code C, unsigned At, class In, class V>
+QILIN_RECORDER_INLINE void fused_step([[maybe_unused]] const In& in, const uint8_t* p, V& v) {
     if constexpr (C == kCPosMtx) {
         v.matrices[0] = (v.matrices[0] & ~0xFFu) | (p[At] & 63u);
     } else if constexpr (C == kCTexMtx0) {
@@ -682,12 +702,12 @@ QILIN_RECORDER_INLINE void fused_step(const FusedIn& in, const uint8_t* p, V& v)
     }
 }
 // A vertex's steps, forced inline (as a lambda over the index sequence, MSVC called it for every vertex).
-template <class V, Code... C, size_t... I>
-QILIN_RECORDER_INLINE void fused_vertex(const FusedIn& in, const uint8_t* p, V& v, std::index_sequence<I...>) {
+template <class V, class In, Code... C, size_t... I>
+QILIN_RECORDER_INLINE void fused_vertex(const In& in, const uint8_t* p, V& v, std::index_sequence<I...>) {
     static constexpr auto kAt = code_offsets<C...>();
     (fused_step<C, kAt[I]>(in, p, v), ...);
 }
-template <class V, Code... C>
+template <class V, bool kWide, Code... C>
 size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
     constexpr bool kFull = std::is_same_v<V, Vertex>;
     constexpr unsigned kSize = (code_bytes(C) + ...);
@@ -695,7 +715,7 @@ size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const u
     uint32_t m0 = 0, m1 = 0;
     for (int k = 0; k < 4; ++k) m0 |= uint32_t(pl.mtx[k]) << (8 * k), m1 |= uint32_t(pl.mtx[4 + k]) << (8 * k);
     const uint32_t m2 = pl.mtx[8];
-    const FusedIn in{r, f};
+    const FusedIn<kWide> in{r, f};
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* const p = data + size_t(i) * kSize;
         V& v = out[i];
@@ -704,7 +724,7 @@ size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const u
         if constexpr (!kColor) std::memset(v.color0, 255, 4), std::memset(v.color1, 255, 4);
         std::memset(v.uv, 0, sizeof v.uv);
         v.matrices[0] = m0, v.matrices[1] = m1, v.matrices[2] = m2;
-        fused_vertex<V, C...>(in, p, v, std::make_index_sequence<sizeof...(C)>{});
+        fused_vertex<V, FusedIn<kWide>, C...>(in, p, v, std::make_index_sequence<sizeof...(C)>{});
     }
     if constexpr (kNormal) std::memcpy(g_last_normal, out[count - 1].normal, 12);
     return size_t(kSize) * count;
@@ -712,12 +732,16 @@ size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const u
 struct Fused {
     Code codes[6];
     unsigned n;
-    decltype(Plan::fused_small) small;
-    decltype(Plan::fused_tiny) tiny;
-    decltype(Plan::fused_full) full;
+    decltype(Plan::fused_small) small, small_wide;
+    decltype(Plan::fused_tiny) tiny, tiny_wide;
+    decltype(Plan::fused_full) full, full_wide;
 };
 template <Code... C>
-constexpr Fused fused() { return {{C...}, sizeof...(C), &decode_fused<SmallVertex, C...>, &decode_fused<TinyVertex, C...>, &decode_fused<Vertex, C...>}; }
+constexpr Fused fused() {
+    return {{C...}, sizeof...(C), &decode_fused<SmallVertex, false, C...>, &decode_fused<SmallVertex, true, C...>,
+            &decode_fused<TinyVertex, false, C...>, &decode_fused<TinyVertex, true, C...>,
+            &decode_fused<Vertex, false, C...>, &decode_fused<Vertex, true, C...>};
+}
 // The layouts, as counted in race frames (one view and four) and the menus.
 constexpr Fused kFused[] = {
     fused<kCPosF3, kCColRGBA8, kCUv0S16>(),
@@ -731,7 +755,7 @@ constexpr Fused kFused[] = {
     fused<kCPosF3, kCUv0S16>(),
     fused<kCPosMtx, kCTexMtx1, kCPosF3, kCNrmS16, kCUv0S16>(),  // (an eighth of a race frame's primitives)
 };
-void choose_fused(Plan& pl) {
+void choose_fused(Plan& pl, const Format& f) {
     if (!pl.usable || pl.count > 6) return;
     Code codes[6];
     for (unsigned i = 0; i < pl.count; ++i) {
@@ -757,9 +781,28 @@ void choose_fused(Plan& pl) {
     }
     for (const Fused& k : kFused)
         if (k.n == pl.count && std::equal(codes, codes + pl.count, k.codes)) {
-            pl.fused_small = k.small, pl.fused_tiny = k.tiny, pl.fused_full = k.full;
+            pl.layout = &k;
+            pick_fused(pl, f);
             return;
         }
+}
+// The layout's decoders without index checks where every array its indices read is that wide (each
+// index then lies in memory: array_data is never needed), else the checked ones. Worked out when the
+// arrays are resolved, from the CP registers they are kept for (checking each index was two compares
+// and two branches an attribute of every vertex).
+void pick_fused(Plan& pl, const Format& f) {
+    const Fused* k = pl.layout;
+    if (!k) return;
+    bool wide = true;
+    for (unsigned i = 0; i < pl.count; ++i) {
+        const Step& st = pl.steps[i];
+        if (st.kind == Step::kPosMtx || st.kind == Step::kTexMtx) continue;
+        const unsigned array = st.kind == Step::kPos ? 0u : st.kind == Step::kNormal ? 1u : st.kind == Step::kColor ? 2u + st.slot : 4u + st.slot;
+        const Array& a = f.arrays[array];
+        wide = wide && a.any && a.last >= 65535u;  // (every attribute of a kFused layout has a 16-bit index)
+    }
+    pl.fused_small = wide ? k->small_wide : k->small, pl.fused_tiny = wide ? k->tiny_wide : k->tiny;
+    pl.fused_full = wide ? k->full_wide : k->full;
 }
 template <class V>
 size_t decode_best(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
@@ -779,8 +822,15 @@ size_t decode_best(const Registers& r, const Format& f, const Plan& pl, const ui
 // decode_vertex vertex by vertex (byte for byte, the last normals too): a
 // fatal error at the first difference. For tests and after changing either.
 template <class V>
+QILIN_RECORDER_OUT_OF_LINE size_t decode_and_check(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out);
+// (The check out of line: its vector had every primitive's decode set up for unwinding.)
+template <class V>
 size_t decode_checked(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
     if (!g_check_decode) [[likely]] return decode_best(r, f, pl, data, count, out);
+    return decode_and_check(r, f, pl, data, count, out);
+}
+template <class V>
+size_t decode_and_check(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
     float last[3][3];
     std::memcpy(last[0], g_last_normal, 12), std::memcpy(last[1], g_last_tangent, 12), std::memcpy(last[2], g_last_binormal, 12);
     const size_t used = decode_best(r, f, pl, data, count, out);
@@ -1359,7 +1409,6 @@ void xf_changed(uint32_t address, uint32_t count) {
     if (parts) g_dirty = true, g_parts |= parts;  // the rest of XF memory isn't in the state
 }
 
-static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count);
 // The frame's last packet is a draw of triangles that the next primitive may
 // join (record_primitive_timed): its place in the frame's draws, and what the
 // vertices of a primitive joining it must be like.
@@ -1374,10 +1423,12 @@ static struct {
     Format fmt;
     Plan plan;
 } g_kept[8];
-static unsigned g_format_known = 0, g_matrices_known = 0;
+// (A bit a table each: its format and plan, its default matrix indices, its arrays known.)
+static unsigned g_format_known = 0, g_matrices_known = 0, g_arrays_known = 0;
 void cp_changed() { g_format_known = 0; }
 void cp_vat_changed(unsigned vat) { g_format_known &= ~(1u << vat); }
 void cp_matrices_changed() { g_matrices_known = 0; }
+void cp_arrays_changed() { g_arrays_known = 0; }
 static bool g_capture_next = false;
 void mark_captured_frame() { g_capture_next = true; }
 static uint32_t g_primitive_serial = 0;
@@ -1388,14 +1439,121 @@ bool g_dff_use = false;
 void (*g_dff_use_hook)(uint32_t, uint32_t) = nullptr;
 static void record_copy_timed(const Registers& r, uint32_t command);
 
-// (Timed by the decoder, a batch of commands at a time: two clock readings a
-// primitive cost as much as a five-vertex strip.)
-void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
-    record_primitive_timed(r, opcode, data, count);
-}
 void record_copy(const Registers& r, uint32_t command) { record_copy_timed(r, command); }
 
-static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
+// MKDD_CHECK_DECODE: the state built from the one before is the same as one built whole. (Out of line: its
+// two 5 KB states on record_primitive_timed's stack had every primitive probe the stack.)
+QILIN_RECORDER_OUT_OF_LINE static void check_state_built(const Registers& r, const Frame& f, uint32_t parts) {
+    State whole, kept;
+    build_state(r, whole, kPartAll);
+    f.states.resolve(f.states.size() - 1, kept);
+    if (std::memcmp(&whole, &kept, sizeof whole) != 0)
+        rt::fatal(nullptr, "MKDD_CHECK_DECODE: a state built from the one before differs (parts %X)", parts);
+}
+
+// A compact layout when nothing needs the rest: no tangents or binormals in the format, and
+// none sent before (emboss texgen reads the last ones), and no texture coordinates past the
+// second (TinyVertex: a race's every draw) or the fourth (SmallVertex: the menus' models).
+// Decoding can't change the answer: the last tangents only change in a format that has them.
+constexpr uint32_t uvs_beyond(unsigned uvs) { return kHasTangent | kHasBinormal | (((1u << (8 - uvs)) - 1) * (kHasUv0 << uvs)); }
+constexpr uint32_t kBig = kHasTangent | kHasBinormal | (((1u << (8 - kSmallUvs)) - 1) * (kHasUv0 << kSmallUvs));
+static_assert(kBig == (kHasTangent | kHasBinormal | (kHasUv0 << 4) | (kHasUv0 << 5) | (kHasUv0 << 6) | (kHasUv0 << 7)));
+QILIN_RECORDER_INLINE uint8_t layout_for(uint32_t what, bool no_nbt) {
+    if (g_force_full || !no_nbt || (what & kBig)) return kLayoutFull;
+    return (what & uvs_beyond(kTinyUvs)) ? kLayoutSmall : kLayoutTiny;
+}
+static constexpr float kZero3[3] = {};
+
+// A primitive of a format the plans can't decode, by the general reader into the frame's vertices of
+// its layout (`small`): where they begin. (Out of line, with its thread_local: the usual path pays for neither.)
+QILIN_RECORDER_OUT_OF_LINE static uint32_t read_general(const Registers& r, const Format& fmt, const uint8_t* data, uint32_t count,
+                                                        Frame& f, uint32_t& has, uint8_t& small) {
+    thread_local std::vector<Vertex> decoded;
+    decoded.resize(count);
+    for (uint32_t i = 0; i < count; ++i) data += read_vertex(r, fmt, data, decoded[i], has);
+    small = layout_for(has, std::memcmp(g_last_tangent, kZero3, 12) == 0 && std::memcmp(g_last_binormal, kZero3, 12) == 0);
+    uint32_t first;
+    const auto compact = [&](auto& vertices) {
+        first = uint32_t(vertices.size());
+        vertices.resize(first + count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const Vertex& v = decoded[i];
+            auto& o = vertices[first + i];
+            std::memcpy(o.pos, v.pos, 12);
+            std::memcpy(o.normal, v.normal, 12);
+            std::memcpy(o.color0, v.color0, 4);
+            std::memcpy(o.color1, v.color1, 4);
+            std::memcpy(o.uv, v.uv, sizeof o.uv);
+            std::memcpy(o.matrices, v.matrices, 12);
+        }
+    };
+    if (small == kLayoutTiny) {
+        compact(f.tiny);
+    } else if (small == kLayoutSmall) {
+        compact(f.small);
+    } else {
+        first = uint32_t(f.vertices.size());
+        f.vertices.append(decoded.data(), count);
+    }
+    return first;
+}
+
+// A primitive's vertices decoded onto the end of `vertices`: where they start.
+template <class Vec>
+QILIN_RECORDER_INLINE uint32_t decode_into(Vec& vertices, const Registers& r, const Format& f, const Plan& pl, const uint8_t*& data,
+                                           uint32_t count) {
+    const uint32_t first = uint32_t(vertices.size());
+    vertices.resize(first + count);
+    data += decode_checked(r, f, pl, data, count, vertices.data() + first);
+    return first;
+}
+
+// The indices that draw vertices [base, base + n) of triangle type `kind` as a list (0, 1 quads,
+// 2 triangles, 3 a strip, 4 a fan): how many, and written at o.
+QILIN_RECORDER_INLINE size_t triangle_indices(unsigned kind, uint32_t n) {
+    switch (kind) {
+        case 0: case 1: return size_t(n / 4) * 6;
+        case 2: return size_t(n / 3) * 3;
+        default: return n < 3 ? 0 : size_t(n - 2) * 3;
+    }
+}
+QILIN_RECORDER_INLINE void write_triangles(uint32_t* o, unsigned kind, uint32_t base, uint32_t n) {
+    switch (kind) {
+        case 0: case 1: {  // quads (and the second quad kind)
+            for (uint32_t i = 0; i + 3 < n; i += 4, o += 6) {
+                const uint32_t v = base + i;
+                o[0] = v, o[1] = v + 1, o[2] = v + 2, o[3] = v, o[4] = v + 2, o[5] = v + 3;
+            }
+            break;
+        }
+        case 2: {  // triangles
+            for (uint32_t i = 0; i < n / 3 * 3; ++i) o[i] = base + i;
+            break;
+        }
+        case 3: {  // strip: every other triangle's base two vertices swapped, so all wind alike
+            for (uint32_t i = 0; i + 2 < n; ++i, o += 3) {
+                const uint32_t v = base + i;
+                if (i & 1) o[0] = v + 1, o[1] = v, o[2] = v + 2;
+                else o[0] = v, o[1] = v + 1, o[2] = v + 2;
+            }
+            break;
+        }
+        default: {  // fan
+            for (uint32_t i = 1; i + 1 < n; ++i, o += 3) o[0] = base, o[1] = base + i, o[2] = base + i + 1;
+            break;
+        }
+    }
+}
+// The same, added to the frame's.
+static void add_triangles(PodBuffer<uint32_t>& ix, unsigned kind, uint32_t base, uint32_t n) {
+    write_triangles(ix.grow(triangle_indices(kind, n)), kind, base, n);
+}
+
+QILIN_RECORDER_OUT_OF_LINE static void new_draw(const Registers& r, Frame& f, unsigned type, uint32_t first, uint32_t count, uint32_t has,
+                                                uint8_t small);
+
+// (Forced inline into record_primitive: the two calls a primitive, and their frames, cost more than a short strip's decode.)
+QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
     if (count == 0) return;
     Frame& f = *g_frame;
     const unsigned vat = opcode & 7, bit = 1u << vat;
@@ -1405,120 +1563,47 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
         cached_layout.plan = plan_of(r, cached_layout.fmt);
         g_format_known |= bit;
         g_matrices_known |= bit;
-    } else if (!(g_matrices_known & bit)) {
-        set_default_matrices(cached_layout.plan, r);
-        g_matrices_known |= bit;
+        g_arrays_known |= bit;
+    } else {
+        // Only the arrays' bases or strides changed (a model's own arrays in the same format, the
+        // common case): the plan holds, the arrays and the choice of decoder are worked out again.
+        if (!(g_arrays_known & bit)) {
+            resolve_arrays(r, cached_layout.fmt);
+            pick_fused(cached_layout.plan, cached_layout.fmt);
+            g_arrays_known |= bit;
+        }
+        if (!(g_matrices_known & bit)) {
+            set_default_matrices(cached_layout.plan, r);
+            g_matrices_known |= bit;
+        }
     }
     const Format& fmt = cached_layout.fmt;
     uint32_t has = 0;
     const Plan& plan = cached_layout.plan;
     if (g_dff_use) [[unlikely]]
         std::fill(std::begin(g_use_lo), std::end(g_use_lo), ~0u), std::fill(std::begin(g_use_hi), std::end(g_use_hi), 0u);
-    // A compact layout when nothing needs the rest: no tangents or binormals in the format, and
-    // none sent before (emboss texgen reads the last ones), and no texture coordinates past the
-    // second (TinyVertex: a race's every draw) or the fourth (SmallVertex: the menus' models).
-    // Decoding can't change the answer: the last tangents only change in a format that has them.
-    const auto beyond = [](unsigned uvs) { return kHasTangent | kHasBinormal | (((1u << (8 - uvs)) - 1) * (kHasUv0 << uvs)); };
-    constexpr uint32_t kBig = kHasTangent | kHasBinormal | (((1u << (8 - kSmallUvs)) - 1) * (kHasUv0 << kSmallUvs));
-    static_assert(kBig == (kHasTangent | kHasBinormal | (kHasUv0 << 4) | (kHasUv0 << 5) | (kHasUv0 << 6) | (kHasUv0 << 7)));
-    static constexpr float kZero3[3] = {};
-    const bool force_full = g_force_full;
     const auto zero_bytes = [](const float* v) {  // (all 12 bytes: -0 isn't zero here)
         uint32_t w[3];
         std::memcpy(w, v, 12);
         return (w[0] | w[1] | w[2]) == 0;
     };
     const bool no_last_nbt = zero_bytes(g_last_tangent) && zero_bytes(g_last_binormal);
-    const auto layout_of = [&](uint32_t what, bool no_nbt) {
-        if (force_full || !no_nbt || (what & kBig)) return kLayoutFull;
-        return (what & beyond(kTinyUvs)) ? kLayoutSmall : kLayoutTiny;
-    };
     uint8_t small;
     uint32_t first;
-    const auto decode_into = [&](auto& vertices) {
-        first = uint32_t(vertices.size());
-        vertices.resize(first + count);
-        data += decode_checked(r, fmt, plan, data, count, vertices.data() + first);
-    };
     if (plan.usable) {  // straight into the frame's vertices
         has = plan.has;
-        small = layout_of(has, no_last_nbt);
-        if (small == kLayoutTiny) decode_into(f.tiny);
-        else if (small == kLayoutSmall) decode_into(f.small);
-        else decode_into(f.vertices);
+        small = layout_for(has, no_last_nbt);
+        if (small == kLayoutTiny) first = decode_into(f.tiny, r, fmt, plan, data, count);
+        else if (small == kLayoutSmall) first = decode_into(f.small, r, fmt, plan, data, count);
+        else first = decode_into(f.vertices, r, fmt, plan, data, count);
     } else {  // the general reader (rare formats), then the layout
-        thread_local std::vector<Vertex> decoded;
-        decoded.resize(count);
-        for (uint32_t i = 0; i < count; ++i) data += read_vertex(r, fmt, data, decoded[i], has);
-        small = layout_of(has, std::memcmp(g_last_tangent, kZero3, 12) == 0 && std::memcmp(g_last_binormal, kZero3, 12) == 0);
-        const auto compact = [&](auto& vertices) {
-            first = uint32_t(vertices.size());
-            vertices.resize(first + count);
-            for (uint32_t i = 0; i < count; ++i) {
-                const Vertex& v = decoded[i];
-                auto& o = vertices[first + i];
-                std::memcpy(o.pos, v.pos, 12);
-                std::memcpy(o.normal, v.normal, 12);
-                std::memcpy(o.color0, v.color0, 4);
-                std::memcpy(o.color1, v.color1, 4);
-                std::memcpy(o.uv, v.uv, sizeof o.uv);
-                std::memcpy(o.matrices, v.matrices, 12);
-            }
-        };
-        if (small == kLayoutTiny) {
-            compact(f.tiny);
-        } else if (small == kLayoutSmall) {
-            compact(f.small);
-        } else {
-            first = uint32_t(f.vertices.size());
-            f.vertices.insert(f.vertices.end(), decoded.begin(), decoded.end());
-        }
+        first = read_general(r, fmt, data, count, f, has, small);
     }
     if (g_dff_use) [[unlikely]]
         for (unsigned a = 0; a < 16; ++a)
             if (g_use_lo[a] < g_use_hi[a]) dff_use_memory(r.cp[0xA0 + a] + g_use_lo[a], g_use_hi[a] - g_use_lo[a]);
     auto& ix = f.indices;
     const unsigned type = (opcode >> 3) & 7;
-    // Sized once, then written through a pointer.
-    const auto grow = [&](size_t n) {
-        const size_t at = ix.size();
-        ix.resize(at + n);
-        return ix.data() + at;
-    };
-    // The indices that draw vertices [base, base + n) of triangle type `kind` as a list.
-    const auto triangles = [&](unsigned kind, uint32_t base, uint32_t n) {
-        switch (kind) {
-            case 0: case 1: {  // quads (and the second quad kind)
-                uint32_t* o = grow(size_t(n / 4) * 6);
-                for (uint32_t i = 0; i + 3 < n; i += 4, o += 6) {
-                    const uint32_t v = base + i;
-                    o[0] = v, o[1] = v + 1, o[2] = v + 2, o[3] = v, o[4] = v + 2, o[5] = v + 3;
-                }
-                break;
-            }
-            case 2: {  // triangles
-                uint32_t* o = grow(size_t(n / 3) * 3);
-                for (uint32_t i = 0; i < n / 3 * 3; ++i) o[i] = base + i;
-                break;
-            }
-            case 3: {  // strip: every other triangle's base two vertices swapped, so all wind alike
-                if (n < 3) break;
-                uint32_t* o = grow(size_t(n - 2) * 3);
-                for (uint32_t i = 0; i + 2 < n; ++i, o += 3) {
-                    const uint32_t v = base + i;
-                    if (i & 1) o[0] = v + 1, o[1] = v, o[2] = v + 2;
-                    else o[0] = v, o[1] = v + 1, o[2] = v + 2;
-                }
-                break;
-            }
-            default: {  // fan
-                if (n < 3) break;
-                uint32_t* o = grow(size_t(n - 2) * 3);
-                for (uint32_t i = 1; i + 1 < n; ++i, o += 3) o[0] = base, o[1] = base + i, o[2] = base + i + 1;
-                break;
-            }
-        }
-    };
     // A primitive drawn with exactly the state of the draw before it joins that
     // draw: no register the state reads was written in between (g_dirty), no
     // copy came between, and its vertices are of the same kind. This game's
@@ -1529,30 +1614,47 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     // MKDD_JOIN=0 gives every primitive its own draw.)
     if (g_join_on && type <= 4 && !g_dirty && g_join.valid && g_join.has == has && g_join.small == small && !g_dff_use &&
         !f.packets.empty() && f.packets.back().kind == Packet::kDraw && f.packets.back().index == g_join.draw) {
+        // (The indices written inline, the room made once.)
         Draw& d = f.draws[g_join.draw];
-        if (d.direct) {  // the first to join it: its own vertices as indices
+        const size_t added = triangle_indices(type, count);
+        if (d.direct) [[unlikely]] {  // the first to join it: its own vertices as indices
             const uint32_t v0 = d.first_index, n = d.index_count;
+            const unsigned kind = d.direct == 2 ? 3 : 2;
+            const size_t own = triangle_indices(kind, n);
             d.first_index = uint32_t(ix.size());
-            triangles(d.direct == 2 ? 3 : 2, v0, n);
+            uint32_t* o = ix.grow(own + added);
+            write_triangles(o, kind, v0, n);
+            write_triangles(o + own, type, first, count);
             d.direct = 0;
+        } else {
+            write_triangles(ix.grow(added), type, first, count);
         }
-        triangles(type, first, count);
         d.index_count = uint32_t(ix.size()) - d.first_index;
         return;
     }
+    new_draw(r, f, type, first, count, has, small);
+}
+
+// (Timed by the decoder, a batch of commands at a time: two clock readings a
+// primitive cost as much as a five-vertex strip.)
+void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
+    record_primitive_timed(r, opcode, data, count);
+}
+void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count, uint32_t serial) {
+    g_primitive_serial = serial;
+    record_primitive_timed(r, opcode, data, count);
+}
+
+// A primitive that begins a draw of its own (the state built again first where it changed).
+static void new_draw(const Registers& r, Frame& f, unsigned type, uint32_t first, uint32_t count, uint32_t has, uint8_t small) {
+    auto& ix = f.indices;
     if (g_dirty) {
         // From the frame's last state where there is one, redoing what changed.
         // (Into the state last built, then into the frame: only the blocks that differ are copied.)
         const uint32_t parts = f.states.empty() ? uint32_t(kPartAll) : g_parts;
         if (parts == kPartAll) build_whole(r, g_built), f.states.push(g_built);
         else f.states.push(g_built, build_changed(r, g_built, parts));
-        if (g_check_decode && parts != kPartAll) [[unlikely]] {  // MKDD_CHECK_DECODE: the same as built whole
-            State whole, kept;
-            build_state(r, whole, kPartAll);
-            f.states.resolve(f.states.size() - 1, kept);
-            if (std::memcmp(&whole, &kept, sizeof whole) != 0)
-                rt::fatal(nullptr, "MKDD_CHECK_DECODE: a state built from the one before differs (parts %X)", parts);
-        }
+        if (g_check_decode && parts != kPartAll) [[unlikely]] check_state_built(r, f, parts);
         g_state = uint32_t(f.states.size() - 1);
         g_dirty = false, g_parts = 0;
         // Its info: the slots' loads and the view; the view's projection, if this is the first perspective one under it.
@@ -1577,14 +1679,14 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     d.has = has;
     d.first_index = uint32_t(f.indices.size());
     switch (type) {
-        case 0: case 1: triangles(type, first, count); break;  // quads
+        case 0: case 1: add_triangles(ix, type, first, count); break;  // quads
         // Lists and strips draw the vertices as they are, in order: no indices.
         // Vulkan's strips wind alternate triangles as GX's do (each odd
         // triangle's vertices are a rotation of GX's), and the shaders have no
         // flat inputs, so the provoking vertex doesn't matter.
         case 2: d.direct = 1, d.first_index = first, d.index_count = count / 3 * 3; break;    // triangles
         case 3: d.direct = 2, d.first_index = first, d.index_count = count >= 3 ? count : 0; break;  // strip
-        case 4: triangles(type, first, count); break;  // fan
+        case 4: add_triangles(ix, type, first, count); break;  // fan
         case 5: d.direct = 1, d.first_index = first, d.index_count = count / 2 * 2; break;            // lines
         case 6: d.direct = 2, d.first_index = first, d.index_count = count >= 2 ? count : 0; break;  // line strip
         default: d.direct = 1, d.first_index = first, d.index_count = count; break;                  // points

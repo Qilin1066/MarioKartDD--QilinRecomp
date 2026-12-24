@@ -20,6 +20,8 @@ struct Registers {
 // A primitive: opcode 0x80-0xBF (type in bits 3-5, vertex format in 0-2),
 // `count` vertices of raw data at `data`.
 void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count);
+// The same for the command decoder, numbered `serial` (set_primitive_serial) in the same call.
+void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count, uint32_t serial);
 // State changed (all of it, as far as the recorder knows, the CP's registers
 // too): the next draw snapshots it again.
 void state_changed();
@@ -28,6 +30,8 @@ void cp_changed();
 // Only one vertex attribute table or the shared matrix indices changed.
 void cp_vat_changed(unsigned vat);
 void cp_matrices_changed();
+// Only the vertex arrays' bases or strides (arrays 0-11) changed: their places are worked out again.
+void cp_arrays_changed();
 // XF memory or registers [address, address + count) changed: the next draw
 // snapshots what that affects.
 void xf_changed(uint32_t address, uint32_t count);

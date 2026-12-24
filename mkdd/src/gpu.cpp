@@ -79,7 +79,10 @@ bool g_bp_mask_pending = false;     // an explicitly written zero also masks the
 std::vector<uint32_t> g_xf(0x1058);   // XF memory and registers
 Stats g_stats;
 
-gx::Registers regs() { return {g_cpmem.data(), g_xf.data(), g_bp.data()}; }
+// (One for all: the arrays never move, g_xf is never resized. Built for each primitive, it was three
+// stores and a load of g_xf's pointer a primitive.)
+const gx::Registers g_regs{g_cpmem.data(), g_xf.data(), g_bp.data()};
+const gx::Registers& regs() { return g_regs; }
 bool g_xfb_copied = false;  // set by the XFB copy just decoded (MKDD_DFF)
 bool g_dff_recording = false;  // MKDD_DFF is recording a frame
 std::atomic<uint64_t> g_gp_fifo_range{0};  // linked FIFO's base and end, published together for MKDD_DFF
@@ -230,7 +233,7 @@ void cp_register_written(uint32_t reg) {
     } else if (reg == 0x30 || reg == 0x40) {
         gx::cp_matrices_changed();
     } else if ((reg & 0xEF) - 0xA0 < 12) {
-        gx::cp_changed();
+        gx::cp_arrays_changed();  // (the format and plan hold: only where the arrays are)
     }
 }
 static_assert((0xACu & 0xEF) - 0xA0 >= 12 && (0xBBu & 0xEF) - 0xA0 < 12 && (0xBCu & 0xEF) - 0xA0 >= 12 && (0xA0u & 0xEF) - 0xA0 == 0);
@@ -927,8 +930,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
                                   static_cast<unsigned long long>(g_dff->bytes.size()), static_cast<unsigned long long>(3 + bytes));
                 g_dff->prims += line;
             }
-            gx::set_primitive_serial(g_primitive_serial);
-            gx::record_primitive(regs(), op, p + 3, count);
+            gx::record_primitive(regs(), op, p + 3, count, g_primitive_serial);
             ++g_stats.draws;
             g_stats.vertices += count;
             n = 3 + bytes;
