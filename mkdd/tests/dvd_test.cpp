@@ -109,10 +109,14 @@ bool holds(uint32_t guest, uint32_t disc_offset, uint32_t n) {
 
 int main() {
     qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
+    // (The test's clock is its own: a drive's end waits for the reader thread's bytes however long
+    // the host takes, where the game's would come later and the game run on.)
 #if defined(_WIN32)
     _putenv("MKDD_DVD_SPEED=1");
+    _putenv("MKDD_DVD_HOST_WAIT=1");
 #else
     setenv("MKDD_DVD_SPEED", "1", 1);
+    setenv("MKDD_DVD_HOST_WAIT", "1", 1);
 #endif
     const auto path = std::filesystem::temp_directory_path() / ("mkdd_dvd_test-" + std::to_string(std::random_device{}()) + ".iso");  // this run's own
     {
@@ -218,6 +222,7 @@ int main() {
 
     // ---- cancelling
     mkdd::g_with_interrupts_off = 0;
+    std::memset(rt::guest_ptr(buffer), 0xEE, 0x1000);
     dvd("DVDReadAsyncPrio", file1, buffer, 0x1000, 0, cb, 2);
     dvd("DVDReadAsyncPrio", file2, buffer2, 0x1000, 0, cb + 4, 2);
     check(dvd("DVDCancel", file2) == 0 && rt::peek32(file2 + 0x0C) == 10 && callbacks.size() == 1 && callbacks[0].fn == cb + 4 &&
@@ -228,6 +233,8 @@ int main() {
           "a cancel's callbacks run with interrupts off, as the SDK's DVDCancelAsync calls them; on again after");
     advance(cpu, ms(500));
     check(callbacks.size() == 2 && callbacks[1].a0 == 0xFFFFFFFDu, "and nothing more comes of either");
+    check(*rt::guest_ptr(buffer) == 0xEE && *rt::guest_ptr(buffer + 0xFFF) == 0xEE,
+          "the bytes of a read cancelled in flight, read by the host meanwhile, never reach the guest");
     // ---- the next read starts after the finished one's callback, as the SDK's stateReady comes after
     // it (800AD6F0): a better read queued from the callback runs before one that was waiting.
     callbacks.clear();
