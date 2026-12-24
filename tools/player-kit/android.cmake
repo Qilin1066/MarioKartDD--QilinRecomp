@@ -21,6 +21,6 @@ function(qilin_player_kit_android)
     target_include_directories(mkdd_android_link_check PRIVATE runtime/include mkdd/src)
     target_link_libraries(mkdd_android_link_check PRIVATE "-Wl,--whole-archive" "${archive}" "-Wl,--no-whole-archive"
                           SDL3::SDL3-static)
-    target_link_options(mkdd_android_link_check PRIVATE -Wl,--no-undefined -Wl,-z,max-page-size=16384)
+    target_link_options(mkdd_android_link_check PRIVATE -Wl,-Bsymbolic -Wl,--no-undefined -Wl,-z,max-page-size=16384)
     add_dependencies(mkdd_android_link_check mkdd_android_kit)
 endfunction()

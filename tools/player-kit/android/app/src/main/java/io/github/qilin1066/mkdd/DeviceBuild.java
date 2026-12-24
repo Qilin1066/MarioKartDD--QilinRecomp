@@ -418,7 +418,10 @@ final class DeviceBuild {
         Path apiLib = abiLib.resolve("33");
         Path output = stage.resolve("libmain.so");
         List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", X86_64 ? "elf_x86_64" : "aarch64linux",
-            "-shared", "--no-undefined", "--eh-frame-hdr"));
+            // -Bsymbolic: the library's own functions and variables are its own, so the lifted code calls
+            // and reads them directly. Without it every call from one compiled file to another went through
+            // a stub and a table, and every read of guest memory's base through the table first.
+            "-shared", "-Bsymbolic", "--no-undefined", "--eh-frame-hdr"));
         if (!X86_64) link.add("--fix-cortex-a53-843419");
         link.addAll(List.of("-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
             "-o", output.toString(), apiLib.resolve("crtbegin_so.o").toString()));
