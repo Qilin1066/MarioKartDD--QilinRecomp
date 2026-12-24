@@ -74,6 +74,8 @@ public:
     // all of them together: what binding by pressing reads.
     uint32_t pad_buttons_for_menu(int place) const;
     bool focused() const;
+    // The mouse cursor hidden after three idle seconds over this window; the mouse brings it back.
+    bool cursor_hidden() const;
     // iPadOS and iOS: the app isn't in front (the system's "will enter the
     // background" until "did enter the foreground", as of the last poll).
     // Nothing is presented meanwhile (the system allows no GPU work there);
