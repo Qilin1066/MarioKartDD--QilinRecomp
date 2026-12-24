@@ -960,6 +960,8 @@ void Menu::display_page() {
                 if (ImGui::Selectable(name(k), s_.scale == k)) s_.scale = k;
             ImGui::EndCombo();
         }
+        if (columns_off_)
+            ImGui::TextDisabled("Auto has halved the picture's columns for now: this device's GPU couldn't keep up. 1x keeps them all.");
 #if !defined(QILIN_ANDROID)
         ImGui::TextDisabled(s_.scale == 0 ? "Auto follows the window's height. The GPU's work grows with the square."
                                           : "The GPU's work grows with the square: 4x is 16 times the pixels of 1x.");
@@ -1016,6 +1018,7 @@ void Menu::display_page() {
                                   : s_.frame_rate == FrameRate::unlimited
                                       ? "(pictures between the game's 60 frames as fast as they draw, without vsync; one frame, 17 ms, later)"
                                       : "(each of the game's frames as it comes, as on the console)");
+        if (between_off_) ImGui::TextDisabled("Off for now: this device's GPU couldn't keep up with the game itself. Choose a rate again to retry.");
     }
     ImGui::BeginDisabled(!display_.gpu().present_wait);
     ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency);
