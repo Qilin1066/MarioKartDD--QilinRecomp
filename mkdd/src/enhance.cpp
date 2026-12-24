@@ -32,6 +32,7 @@
 #include "build.hpp"
 #include "enhance.hpp"
 #include "hud.hpp"
+#include "interp.hpp"
 
 namespace mkdd::enhance {
 
@@ -196,6 +197,7 @@ bool frame_in_race() { return g_frame_race.load(std::memory_order_relaxed); }
 
 float frame_drawn() {
     const bool race = in_race();
+    mtxtag::note_wheels(race);
     const float widening = g_widening.load(std::memory_order_relaxed);
     const float drawn = race ? widening : 1.0f;
     g_frame_race.store(race, std::memory_order_relaxed);

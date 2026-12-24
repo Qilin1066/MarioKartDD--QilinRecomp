@@ -499,10 +499,107 @@ void pose_maths() {
     check(close_to(out, linear), "blend_matrix: a flat matrix is blended element by element");
 }
 
+// The game's angle for a wheel goes from up to 3.14 radians back to 0: the wheel is turned on to
+// the half turn, which looks the same, not back. Only a load told to be a wheel, and only then.
+void wheel_angle_starts_again() {
+    const auto wheel = [](float angle, float* m) {  // in a kart turned and scaled, with a mirrored width
+        const float c = std::cos(angle), s = std::sin(angle), h = std::cos(0.4f), k = std::sin(0.4f);
+        const float r[12] = {-h, k * s * 1.3f, k * c * 1.3f, 5, 0, c * 1.3f, -s * 1.3f, 1, k, h * s * 1.3f, h * c * 1.3f, -20};
+        std::copy(r, r + 12, m);
+    };
+    const auto frame = [&](float angle, uint8_t context) {
+        gx::Frame f;
+        add_view(f);
+        gx::State state{};
+        float m[12];
+        wheel(angle, m);
+        std::copy(m, m + 12, state.posmtx[0]);
+        // The reflection two karts' wheels have: from the normal, by the wheel's own matrix.
+        for (int r = 0; r < 2; ++r)
+            for (int c = 0; c < 3; ++c) state.posmtx[30 + r][c] = 0.5f * m[4 * r + c];
+        state.projection[0][0] = f.views[0].projection[0], state.projection[1][1] = f.views[0].projection[2];
+        state.projection[2][2] = f.views[0].projection[4], state.projection[2][3] = f.views[0].projection[5], state.projection[3][2] = -1;
+        f.states.push(state);
+        gx::StateInfo info;
+        std::fill(std::begin(info.load), std::end(info.load), gx::kNoLoad);
+        info.load[0] = 0, info.view = 0;
+        f.state_info.push_back(info);
+        gx::Load l{};
+        l.tag = 0x80001000, l.context = context, l.view = 0;
+        std::copy(m, m + 12, l.mv);
+        f.loads.push_back(l);
+        return f;
+    };
+    const auto close_to = [](const float* a, const float* b, float by = 1) {
+        for (int i = 0; i < 12; ++i)
+            if (!(std::fabs(a[i] - by * b[i]) < 1e-4f)) return false;
+        return true;
+    };
+    const auto halfway = [&](float from, float to, uint8_t context, gx::State& out) {
+        const gx::Frame prev = frame(from, context), cur = frame(to, context);
+        interp::Blender b;
+        check(b.pair(prev, cur) && b.counts().paired == 1, "the wheel pairs with itself");
+        b.states(cur, 0.5f, &out);
+    };
+    gx::State out{};
+    float want[12];
+    for (const float sign : {1.0f, -1.0f}) {  // forwards and in reverse
+        halfway(sign * 3.0f, 0, gx::kContextWheel, out);
+        wheel(sign * (3.0f + 3.14159265f) / 2, want);
+        check(close_to(out.posmtx[0], want), "a wheel whose angle starts again turns on, by what is left to half a turn");
+        // (The blend of two matrices 8 degrees apart, entry by entry: within a quarter of a percent.)
+        check(std::fabs(out.posmtx[30][1] - 0.5f * want[1]) < 3e-3f && std::fabs(out.posmtx[31][2] - 0.5f * want[6]) < 3e-3f,
+              "and its reflection with it");
+    }
+    halfway(1.0f, 1.436f, gx::kContextWheel, out);
+    wheel(1.218f, want);
+    check(close_to(out.posmtx[0], want), "a wheel's ordinary step is as it was");
+    halfway(3.0f, 0, gx::kContextNone, out);
+    wheel(1.5f, want);
+    check(close_to(out.posmtx[0], want), "anything else goes the short way round");
+}
+
+// A texture that turns about its middle (Yoshi's helicopter's rotor, 36 degrees a tick): the same
+// texture turned part of the way, not one shrunk towards the middle; a scroll and a wrap as before.
+void turning_texture() {
+    const auto turned = [](float degrees, float m[2][4]) {  // the game's: about (0.5, 0.5), the texture twice as wide
+        const float a = degrees * 3.14159265f / 180, c = std::cos(a), s = std::sin(a);
+        const float r[2][4] = {{2 * c, -s, 0, 0.5f - c + 0.5f * s}, {2 * s, c, 0, 0.5f - s - 0.5f * c}};
+        std::memcpy(m, r, sizeof r);
+    };
+    float a[2][4], b[2][4], out[2][4], want[2][4];
+    bool kept = true;
+    for (const float from : {0.0f, 72.0f, 216.0f, 324.0f})
+        for (const float step : {12.0f, 36.0f, -36.0f}) {
+            turned(from, a), turned(from + step, b);
+            interp::TextureTurn turn{};
+            if (!interp::texture_turn(a, b, turn)) {
+                kept = false;
+                continue;
+            }
+            for (const float t : {0.0f, 0.25f, 0.5f, 1.0f}) {
+                interp::texture_turned(a, turn, t, out), turned(from + step * t, want);
+                for (int i = 0; i < 8; ++i) kept &= std::fabs(out[i / 4][i % 4] - want[i / 4][i % 4]) < 1e-4f;
+            }
+        }
+    check(kept, "a turning texture between frames is the same texture, turned part of the way");
+    interp::TextureTurn turn{};
+    turned(0, a), turned(0, b), b[0][3] += 0.1f;
+    check(!interp::texture_turn(a, b, turn), "a scroll is no turn");
+    turned(20, b), b[0][0] *= 1.2f;
+    check(!interp::texture_turn(a, b, turn), "nor is a turn that stretches");
+    turned(90, b);
+    check(!interp::texture_turn(a, b, turn), "nor a quarter turn at once (a picture put for another)");
+    turned(10, b), b[0][3] += 3;
+    check(!interp::texture_turn(a, b, turn), "nor a turn about a point far off (a scroll wrapping under it)");
+    turned(20, b), b[0][2] = 0.3f;
+    check(!interp::texture_turn(a, b, turn), "nor a matrix that takes a normal");
+}
+
 // A kart's wheel as the game builds it: spin about the axle, a slight lean, a scale of the wheel's
 // height and length but not its width, the kart's heading. The lean between the scale and the spin
 // shears the matrix. Its size (the lengths of the rows, seen from the kart: spinning doesn't change
-// them) must hold through the whole of any step, the reset of the game's angle (125 degrees) too.
+// them) must hold through the whole of any step.
 void spinning_wheel() {
     const auto after = [](const float* a, const float* b, float* out) {  // the 3x3s, a after b
         for (int i = 0; i < 3; ++i) {
@@ -603,6 +700,8 @@ void world_marks() {
 
 int main() {
     pal_frame_pacing();
+    wheel_angle_starts_again();
+    turning_texture();
     pose_maths();
     spinning_wheel();
     widened_interpolation();

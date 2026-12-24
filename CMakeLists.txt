@@ -504,6 +504,9 @@ if(QILIN_HOST)
     # The pixel engine's token and draw-done interrupts, one per acknowledgement (no GPU needed).
     add_test(NAME mkdd_pe_test COMMAND mkdd_render_test --pe)
     set_tests_properties(mkdd_pe_test PROPERTIES TIMEOUT 60)
+    # Which models are the karts' wheels, for the pictures between frames (no GPU needed).
+    add_test(NAME mkdd_wheels_test COMMAND mkdd_render_test --wheels)
+    set_tests_properties(mkdd_wheels_test PROPERTIES TIMEOUT 60)
     # The game's read of a copy for the CPU waits for a slow renderer, not a fixed quarter second (no GPU needed).
     add_test(NAME mkdd_cpu_copy_test COMMAND mkdd_render_test --cpu-copy-test)
     # Display lists decoded from the copies made as their calls were sent, the GPU thread behind (no GPU needed).

@@ -40,6 +40,10 @@ bool installed();
 // For hud::set_follows_world: a flat draw that follows something in the 3D
 // scene, as far as the tags tell (the lens flare; see mtxtag.cpp for what they can't).
 bool follows_world(const gx::Frame& frame, const gx::Draw& draw);
+// Takes down which models are the karts' wheels (gx::kContextWheel), for the frame drawn next:
+// once a frame, on the game's thread, as its drawing ends (enhance::frame_drawn).
+void note_wheels(bool race);
+bool is_wheel(uint32_t ex_model);  // the ExModel's address
 }  // namespace mkdd::mtxtag
 
 namespace mkdd::interp {
@@ -89,6 +93,23 @@ struct Motion {
 void motion_of(const float a[12], const float b[12], Motion& out);
 void motion_at(const Motion& motion, float t, float out[12]);
 
+// A kart's wheel whose angle the game set back to 0 between the two frames. The angle grows by up
+// to 25 degrees a tick and past 3.14 radians, half a revolution, it starts again at 0
+// (KartCtrl::SetTireDispRound, 802B1608): the wheels' tyres and treads look the same turned by
+// half. `b`, turned on by that half, is then the wheel a little further on from `a`, and the turn
+// between is the one the player sees, not 155 to 180 degrees back. False: no such jump (`out` unset).
+bool wheel_turned_on(const float a[12], const float b[12], float out[12]);
+
+// Two rows (S and T) of a texture matrix that turns the texture about a point (a helicopter's
+// rotor, a car's wheels: 36 and 12 degrees a tick), as that turn: entry by entry the texture
+// shrinks towards the point between frames (by 5% at 36 degrees) and its centre wanders.
+struct TextureTurn {
+    float angle;   // radians, the short way round
+    float at[2];   // the point that stays, in texture coordinates
+};
+bool texture_turn(const float a[2][4], const float b[2][4], TextureTurn& out);
+void texture_turned(const float a[2][4], const TextureTurn& turn, float t, float out[2][4]);
+
 class Blender {
 public:
     // Pair `cur`'s matrix loads and views with `prev`'s (once a frame, as it
@@ -120,12 +141,14 @@ private:
         Motion motion;  // (alone: only m[1])
         float mv0[12];  // paired: the older frame's matrix as it was loaded (phase 0 is exactly it)
         uint32_t prev;  // paired: the older frame's load
+        bool turned_on;  // paired: a wheel whose angle started again (wheel_turned_on); motion's newer matrix is that one
     };
     // A state's texture matrices (XF rows 30-59, GX_TEXMTX0-9) blended from those of the older
     // frame's matching material state under its first paired position load. Counts and image
     // bindings must agree: an animated texture moves without borrowing another material's transform.
     struct TexBlend {
         uint32_t state, groups;  // groups: bit g, the matrix at row 30 + 3g
+        uint32_t turns, wheels;  // of those: turned about a point (texture_turn), and made from a wheel's turned-on matrix
         float from[30][4];
     };
     std::vector<TexBlend> tex_;

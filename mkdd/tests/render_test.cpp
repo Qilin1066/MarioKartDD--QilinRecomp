@@ -2021,6 +2021,30 @@ int mtxtag_bytes() {
     return 0;
 }
 
+// mkdd_render_test --wheels: which models are the karts' wheels (mtxtag.cpp's note_wheels), over
+// guest memory laid out as the game's (KartCtrl, its KartSus, their ExModels).
+int wheels() {
+    constexpr uint32_t kPlace = 0x803CC588u, kCtrl = 0x80500000u, kSus = 0x80510000u, kModel = 0x80520000u;
+    for (uint32_t i = 0; i < 0x200; i += 4) rt::poke32(kCtrl + i, 0);
+    rt::poke32(kPlace, kCtrl);
+    const auto wheel = [&](uint32_t n, uint32_t at) {
+        rt::poke32(kCtrl + at, kSus + 0x200 * n), rt::poke32(kSus + 0x200 * n, kModel + 0x40 * n), rt::poke32(kSus + 0x200 * n + 4, kModel + 0x40 * n + 0x20);
+    };
+    wheel(0, 0xC0), wheel(1, 0xC0 + 4 * 31), wheel(2, 0x140), wheel(3, 0x140 + 4 * 15);  // the first and the last of each kind
+    rt::poke32(kSus + 0x200 * 2, 0);  // a kart without a second pair
+    (void)mkdd::mtxtag::replacements();
+    mkdd::mtxtag::note_wheels(true);
+    using mkdd::mtxtag::is_wheel;
+    check(is_wheel(kModel) && is_wheel(kModel + 0x40) && is_wheel(kModel + 0xC0), "the karts' wheels are known by their models");
+    check(!is_wheel(kModel + 0x80) && !is_wheel(0) && !is_wheel(kModel + 0x20) && !is_wheel(kCtrl), "nothing else is a wheel");
+    mkdd::mtxtag::note_wheels(false);
+    check(!is_wheel(kModel), "nor is anything outside a race");
+    rt::poke32(kPlace, 0);
+    mkdd::mtxtag::note_wheels(true);
+    check(!is_wheel(kModel), "nor before the game has made its karts");
+    return g_failures ? 1 : 0;
+}
+
 // mkdd_render_test --bench-dff <file.dff> [times]: mkdd --bench-record without the game (the recorder's
 // cost on a captured frame). With MKDD_PROFILE=1 on Windows, a sampler (another thread stopping this one
 // every few hundred microseconds) prints where the time goes, by function (inlined ones too) and by line;
@@ -2923,6 +2947,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--mtxtag") == 0) {
         rt::init({kNoFunctions, {}});
         return mtxtag_bytes();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--wheels") == 0) {  // (no GPU needed)
+        rt::init({kNoFunctions, {}});
+        return wheels();
     }
     if (argc >= 2 && std::strcmp(argv[1], "--bench-dff") == 0) {
         const auto times = argc == 4 ? rt::parse_integer<unsigned>(argv[3]) : std::optional<unsigned>(200);

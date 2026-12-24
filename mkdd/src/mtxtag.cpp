@@ -46,6 +46,19 @@ std::atomic<uint32_t> g_j3d_sys{0};  // set with the replacements (main thread),
 
 std::atomic<bool> g_installed{false};
 
+// The karts' wheels: KartCtrl's 32 KartSus from +0xC0, four a kart, and the second pairs some karts
+// have from +0x140, two a kart; each begins with the wheel's ExModel (KartDisp::MakeTireDispMatrix,
+// 802D320C). KartCtrl::DrwaParts (802A068C) draws them by ExModel::simpleDraw, whose loads of a
+// matrix know the ExModel (kSites below).
+constexpr uint32_t kWheels = 0xC0, kWheelCount = 32 + 16;
+std::atomic<uint32_t> g_kart_ctrl{0};  // the running build's KartCtrl instance, set with the replacements
+std::atomic<uint32_t> g_wheels[kWheelCount];  // the wheels' ExModels (note_wheels), 0 where there is none
+bool in_ram(uint32_t a) { return a >= 0x80000000u && a < 0x817FF000u && (a & 3u) == 0; }
+struct RestoreMatrixContext {
+    uint8_t previous;
+    ~RestoreMatrixContext() { set_matrix_context(previous); }
+};
+
 void J3DFifoLoadPosMtxImm(Cpu& c) {
     // The packet's address is a multiple of four: bits 0 and 1 mark the other kinds of tag.
     const uint32_t sys = g_j3d_sys.load(std::memory_order_relaxed);
@@ -76,7 +89,7 @@ constexpr Site kSites[] = {
     {"drawParentDirectional__14stParticleDrawFR29JSUListIterator<10stParticle>", 0x648, 31, true},  // 80200870
     {"simpleDraw__7ExModelFUlPA4_fUl", 0x468, 27, false},  // ExModel::simpleDraw (80183758): the model (this), kept in r27
 };
-constexpr size_t kSiteCount = sizeof kSites / sizeof kSites[0];
+constexpr size_t kSiteCount = sizeof kSites / sizeof kSites[0], kSimpleDraw = kSiteCount - 1;
 // The sites' return addresses in the running build: set with the replacements.
 std::atomic<uint32_t> g_site_lr[kSiteCount];
 // TFlareLine::draw's place (below).
@@ -86,9 +99,14 @@ void GXLoadPosMtxImm(Cpu& c) {
     // Who called: one call site is one kind of thing drawn (a particle system's
     // draw, a 2D pane, the course). Bit 1 says so.
     uint32_t id = 0;
+    bool wheel = false;
     for (size_t i = 0; i < kSiteCount; ++i)
-        if (g_site_lr[i].load(std::memory_order_relaxed) == c.lr)
+        if (g_site_lr[i].load(std::memory_order_relaxed) == c.lr) {
             id = kSites[i].pointer ? rt::read32(c, c.r[kSites[i].reg]) : c.r[kSites[i].reg];
+            wheel = i == kSimpleDraw && is_wheel(id);
+        }
+    const RestoreMatrixContext restore{set_matrix_context(gx::kContextNone)};
+    set_matrix_context(wheel ? gx::kContextWheel : restore.previous);
     load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, g_j3d_sys.load(std::memory_order_relaxed) + kViewMatrix, id);
 }
 
@@ -97,10 +115,6 @@ void GXLoadPosMtxImm(Cpu& c) {
 // tag holds is J2D's own, the same for every picture on the screen).
 // (Index: the place in kWrappers below, in the same order.)
 constexpr const char* kFollowsWorld[] = {"drawPlayerMark__6Race2DFv", "drawAlarm__6Race2DFv", "drawBomb__6Race2DFv"};
-struct RestoreMatrixContext {
-    uint8_t previous;
-    ~RestoreMatrixContext() { set_matrix_context(previous); }
-};
 template <size_t Index>
 void follows_world_wrapper(Cpu& c) {
     static const rt::GuestFn original = rt::wrapped(build::at(kFollowsWorld[Index]));
@@ -140,6 +154,7 @@ std::span<const rt::Provided> replacements() {
     g_j3d_sys.store(build::at("j3dSys"), std::memory_order_relaxed);
     for (size_t i = 0; i < kSiteCount; ++i) g_site_lr[i].store(build::at(kSites[i].function) + kSites[i].offset, std::memory_order_relaxed);
     g_flare.store(build::at("draw__10TFlareLineFv"), std::memory_order_relaxed);
+    g_kart_ctrl.store(build::at("mCtrl__8KartCtrl"), std::memory_order_relaxed);
     g_installed.store(true, std::memory_order_relaxed);
     static std::vector<rt::Provided> at;  // (the running build's addresses)
     return build::resolve(kReplacements, at);
@@ -149,6 +164,21 @@ std::span<const rt::Provided> wrappers() {
     return build::resolve(kWrappers, at);
 }
 bool installed() { return g_installed.load(std::memory_order_relaxed); }
+
+void note_wheels(bool race) {
+    const uint32_t place = g_kart_ctrl.load(std::memory_order_relaxed);
+    const uint32_t ctrl = race && place ? rt::peek32(place) : 0;  // (never cleared by the game: only a race's is good)
+    for (uint32_t i = 0; i < kWheelCount; ++i) {
+        const uint32_t wheel = in_ram(ctrl) ? rt::peek32(ctrl + kWheels + 4 * i) : 0;
+        g_wheels[i].store(in_ram(wheel) ? rt::peek32(wheel) : 0, std::memory_order_relaxed);
+    }
+}
+bool is_wheel(uint32_t ex_model) {
+    if (!ex_model) return false;
+    for (const auto& w : g_wheels)
+        if (w.load(std::memory_order_relaxed) == ex_model) return true;
+    return false;
+}
 
 // The lens flare (TFlareLine::draw, GM4E01's 8026F5B0, 0x350 bytes) loads its own
 // matrices: its two calls to GXLoadPosMtxImm return to 8026F668 and 8026F794.

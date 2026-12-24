@@ -23,6 +23,10 @@
 #include "recorder.hpp"
 #include "texture.hpp"
 
+namespace mkdd::mtxtag {
+void note_wheels(bool) {}  // (mtxtag.cpp's, told of each frame's end)
+}
+
 namespace {
 
 namespace rt = qilin::rt;

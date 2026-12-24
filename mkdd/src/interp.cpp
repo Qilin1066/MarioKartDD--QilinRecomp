@@ -234,7 +234,7 @@ void motion_of(const float a[12], const float b[12], Motion& o) {
     // A shear: a scale with a turn on both sides of it. The karts' wheels are such: the wheel's
     // spin, a slight lean, the kart's own scale for its wheels (1 for some karts), the kart
     // (KartDisp::MakeSusMatrix, 802D279C). Blended entry by entry a wheel shrank to under half
-    // its size halfway through its largest turn (125 degrees, as the game sets its angle back to 0).
+    // its size halfway through a turn of 125 degrees.
     Polar p[2]{};
     if (!polar_of(a, p[0]) || !polar_of(b, p[1]) || p[0].mirrored != p[1].mirrored) {
         o.kind = Motion::Kind::entries;
@@ -276,6 +276,49 @@ void motion_at(const Motion& o, float t, float out[12]) {
     }
 }
 
+bool wheel_turned_on(const float a[12], const float b[12], float out[12]) {
+    // The wheel spins inside every other part of its matrix (the lean, the scale, the kart), about
+    // the model's first axis: how far shows in the second and third columns. No wheel turns 50
+    // degrees between two frames (two ticks), so past 120 it is the angle starting again.
+    float ab = 0, aa = 0, bb = 0;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 1; c < 3; ++c) {
+            const float x = a[4 * r + c], y = b[4 * r + c];
+            ab += x * y, aa += x * x, bb += y * y;
+        }
+    if (!(ab < 0 && ab * ab > 0.25f * aa * bb)) return false;
+    std::memcpy(out, b, 12 * sizeof(float));
+    for (int r = 0; r < 3; ++r) out[4 * r + 1] = -out[4 * r + 1], out[4 * r + 2] = -out[4 * r + 2];
+    return true;
+}
+
+bool texture_turn(const float a[2][4], const float b[2][4], TextureTurn& out) {
+    // Made from a texture coordinate (S, T, 1, 1) alone; one made from a normal has a third column.
+    if (a[0][2] != 0 || a[1][2] != 0 || b[0][2] != 0 || b[1][2] != 0) return false;
+    const float det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    if (!(std::fabs(det) > 1e-9f)) return false;
+    // What takes the older frame's coordinates to the newer's: a turn, or something else.
+    const float k = 1.0f / det;
+    const float c = (b[0][0] * a[1][1] - b[0][1] * a[1][0]) * k, s = (b[1][0] * a[1][1] - b[1][1] * a[1][0]) * k;
+    const float c1 = (b[1][1] * a[0][0] - b[1][0] * a[0][1]) * k, s1 = (b[0][0] * a[0][1] - b[0][1] * a[0][0]) * k;
+    if (!(std::fabs(c - c1) < 2e-3f && std::fabs(s - s1) < 2e-3f && std::fabs(c * c + s * s - 1) < 4e-3f)) return false;
+    if (!(c < 0.995f)) return false;  // under 6 degrees the entries do as well (and the point is ill known)
+    if (!(c > 0.5f)) return false;    // over 60 it may as well be one picture put for another, by a quarter turn or a half
+    out.angle = std::atan2(s, c);
+    const float x = b[0][3] - (c * a[0][3] - s * a[1][3]), y = b[1][3] - (s * a[0][3] + c * a[1][3]);
+    // The point p with p = turn(p) + (x, y).
+    const float d = 2 * (1 - c);
+    out.at[0] = ((1 - c) * x - s * y) / d, out.at[1] = (s * x + (1 - c) * y) / d;
+    return std::fabs(out.at[0]) < 2 && std::fabs(out.at[1]) < 2;  // (further off it is a scroll too, or a jump)
+}
+void texture_turned(const float a[2][4], const TextureTurn& turn, float t, float out[2][4]) {
+    const float c = std::cos(turn.angle * t), s = std::sin(turn.angle * t);
+    for (int k = 0; k < 4; ++k) {
+        const float x = a[0][k] - (k == 3 ? turn.at[0] : 0.0f), y = a[1][k] - (k == 3 ? turn.at[1] : 0.0f);
+        out[0][k] = c * x - s * y + (k == 3 ? turn.at[0] : 0.0f), out[1][k] = s * x + c * y + (k == 3 ? turn.at[1] : 0.0f);
+    }
+}
+
 void blend_matrix(const float a[12], const float b[12], float t, float out[12]) {
     Motion o{};
     motion_of(a, b, o);
@@ -289,7 +332,7 @@ namespace {
 struct Probe {
     FILE* out = nullptr;
     uint64_t frames = 0, blendable = 0, loads = 0, paired = 0, jumped = 0, fresh = 0, miscounted = 0, other_view = 0, untagged = 0,
-             views = 0, cuts = 0, view_changes = 0, textures = 0, texture_snaps = 0;
+             views = 0, cuts = 0, view_changes = 0, textures = 0, texture_snaps = 0, wheels = 0, wheels_on = 0;
     uint32_t view_step[14] = {}, view_turn[8] = {}, model_move[14] = {};
     double far_sum = 0;
     float far_max = 0, step_max = 0;
@@ -317,6 +360,7 @@ struct Probe {
                      double(miscounted) / double(frames), double(other_view) / double(frames), double(untagged) / double(frames),
                      double(views) / double(frames), (unsigned long long)cuts);
         std::fprintf(out, "  texture matrices a frame: blended %.1f, wrapped or jumped %.2f\n", double(textures) / double(frames), double(texture_snaps) / double(frames));
+        std::fprintf(out, "  karts' wheels %llu, turned on past the angle's start %llu\n", (unsigned long long)wheels, (unsigned long long)wheels_on);
         const auto row = [&](const char* name, const uint32_t* h, unsigned n) {
             std::fprintf(out, "  %s:", name);
             for (unsigned i = 0; i < n; ++i) std::fprintf(out, " %u", h[i]);
@@ -491,7 +535,10 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
                     ++counts_.jumped;
                     if (g_probe) ++g_probe->jumped, ++g_probe->tags[l1.tag].jumped;
                 } else {
-                    motion_of(m0, m1, pr.motion);
+                    float on[12];
+                    pr.turned_on = l0->context == gx::kContextWheel && l1.context == gx::kContextWheel && wheel_turned_on(m0, m1, on);
+                    motion_of(m0, pr.turned_on ? on : m1, pr.motion);
+                    if (g_probe && l1.context == gx::kContextWheel) ++g_probe->wheels, g_probe->wheels_on += pr.turned_on;
                     std::memcpy(pr.mv0, l0->mv, sizeof pr.mv0);
                     pr.prev = prev_keys_[p + (i - c)].index;
                     pr.how = 1;
@@ -523,7 +570,7 @@ void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
     // later material's texture scroll towards an unrelated transform.
     matched_loads_.assign(prev.loads.size(), 0);
     for (const Prepared& p : prepared_)
-        if (p.how == 1) matched_loads_[p.prev] = 1;
+        if (p.how == 1) matched_loads_[p.prev] = p.turned_on ? 2 : 1;
     prev_tex_states_.clear(), cur_tex_states_.clear();
     const auto perspective = [](const gx::Frame& f, size_t i) {
         float projection[4][4];
@@ -592,13 +639,17 @@ void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
                 const uint32_t i = cur_tex_states_[c + n].state, j = prev_tex_states_[p + n].state;
                 if (!same_images(j, i)) continue;
                 TexBlend& tb = tex_.emplace_back();
-                tb.state = i, tb.groups = 0;
+                tb.state = i, tb.groups = 0, tb.turns = 0, tb.wheels = 0;
                 prev.states.read(j, kTexRows, kTexBytes, tb.from);
                 cur.states.read(i, kTexRows, kTexBytes, to);
                 for (unsigned g = 0; g < 10; ++g) {
                     if (std::memcmp(tb.from[3 * g], to[3 * g], 3 * sizeof(float[4])) == 0) continue;
                     bool jump = false;
                     for (unsigned r = 3 * g; r < 3 * g + 3; ++r) jump |= !(std::fabs(to[r][3] - tb.from[r][3]) <= kTextureJump);
+                    if (TextureTurn turn; texture_turn(tb.from + 3 * g, to + 3 * g, turn)) jump = false, tb.turns |= 1u << g;
+                    // A wheel's reflection is made from its matrix: it goes with the matrix turned on.
+                    float on[12];
+                    if (matched_loads_[load] == 2 && wheel_turned_on(tb.from[3 * g], to[3 * g], on)) tb.wheels |= 1u << g;
                     if (jump) ++counts_.texture_snaps;
                     else tb.groups |= 1u << g, ++counts_.textures;
                 }
@@ -722,9 +773,17 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
         cur.states.read(tb.state, kTexRows, kTexBytes, to);
         float (*rows)[4] = out[tb.state].posmtx + 30;
         for (unsigned g = 0; g < 10; ++g)
-            if ((tb.groups >> g) & 1)
+            if ((tb.groups >> g) & 1) {
+                if ((tb.wheels >> g) & 1)
+                    for (unsigned r = 3 * g; r < 3 * g + 3; ++r) to[r][1] = -to[r][1], to[r][2] = -to[r][2];
                 for (unsigned r = 3 * g; r < 3 * g + 3; ++r)
                     for (unsigned k = 0; k < 4; ++k) rows[r][k] = tb.from[r][k] + (to[r][k] - tb.from[r][k]) * t;
+                if (TextureTurn turn; ((tb.turns >> g) & 1) && texture_turn(tb.from + 3 * g, to + 3 * g, turn)) {
+                    float s_t[2][4];
+                    texture_turned(tb.from + 3 * g, turn, t, s_t);
+                    std::memcpy(rows + 3 * g, s_t, sizeof s_t);
+                }
+            }
     }
 }
 
