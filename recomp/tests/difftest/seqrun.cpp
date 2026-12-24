@@ -201,7 +201,8 @@ int main() {
             c.r[28] = rng() % 0x400;   // the index
             c.r[29] = kWin + 0x3000u, c.r[30] = kWin + 0xB000u, c.r[31] = kWin + 0xE000u;
             c.cr = static_cast<uint32_t>(rng());
-            c.set_xer(static_cast<uint32_t>(rng()));
+            c.set_xer(static_cast<uint32_t>(rng()) & (t.constants ? 0x3FFFFFFFu : 0xFFFFFFFFu));  // (SO and OV clear where the lift knows them so)
+            c.r[2] = seqtest::kSmallData2, c.r[13] = seqtest::kSmallData13;
             c.lr = value();
             c.ctr = value();
             for (uint32_t& g : c.gqr) g = quant ? quant_gqr() : valid_gqr();  // (an invalid type traps from inside a helper: not compared here)

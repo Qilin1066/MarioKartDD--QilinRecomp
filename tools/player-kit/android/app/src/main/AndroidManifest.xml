@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- LAN play (the settings' [network]): the Broadband Adapter's frames over UDP, and the local
          network's multicast group, which Wi-Fi drops unless a multicast lock is held (GameActivity) -->
     <uses-permission android:name="android.permission.INTERNET" />

@@ -444,7 +444,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     const auto from_parts = [](const PoseParts& p, Pose& o) {
         std::memcpy(o.q, p.q, sizeof o.q), std::memcpy(o.t, p.t, sizeof o.t);
     };
-    bool any = false;
+    bool any = false, stirred = false;
     for (size_t v = 0; v < views; ++v) {
         ViewPair& vp = views_[v];
         const gx::View& a = prev.views[v], &b = cur.views[v];
@@ -453,6 +453,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         std::memcpy(vp.projection[0], a.projection, 24), std::memcpy(vp.projection[1], b.projection, 24);
         const PoseParts pa = parts_of(a.m), pb = parts_of(b.m);
         from_parts(pa, vp.from), from_parts(pb, vp.to);
+        stirred |= std::memcmp(a.m, b.m, sizeof a.m) != 0 || std::memcmp(a.projection, b.projection, sizeof a.projection) != 0;
         float eye_a[12];
         invert_rigid(a.m, eye_a);
         for (int i = 0; i < 3; ++i) vp.from.t[i] = eye_a[4 * i + 3], vp.to.t[i] = vp.inverse[4 * i + 3];  // the eyes, not the translations
@@ -539,6 +540,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
                     pr.turned_on = l0->context == gx::kContextWheel && l1.context == gx::kContextWheel && wheel_turned_on(m0, m1, on);
                     motion_of(m0, pr.turned_on ? on : m1, pr.motion);
                     if (g_probe && l1.context == gx::kContextWheel) ++g_probe->wheels, g_probe->wheels_on += pr.turned_on;
+                    stirred |= std::memcmp(l0->mv, l1.mv, sizeof l1.mv) != 0;  // (a wheel that turns among them)
                     std::memcpy(pr.mv0, l0->mv, sizeof pr.mv0);
                     pr.prev = prev_keys_[p + (i - c)].index;
                     pr.how = 1;
@@ -554,7 +556,17 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     pair_textures(prev, cur);
     if (g_probe) g_probe->textures += counts_.textures, g_probe->texture_snaps += counts_.texture_snaps;
     // Nothing to move (a movie, a menu: flat drawing only): the picture between would be the frame.
-    return counts_.paired + counts_.alone > 0;
+    if (counts_.paired + counts_.alone == 0) return false;
+    // Nothing moved (a paused race, a still menu over a 3D backdrop, a held results screen): every camera,
+    // projection and paired matrix as the frame before had them, and no texture scrolling or turning.
+    // Each picture between would be the frame drawn again, bit for bit, at a whole frame's GPU cost (from
+    // Wii Sports QilinRecomp). Anything new, gone or jumping since (a load) is a change too.
+    stirred |= counts_.alone || counts_.jumped || counts_.cuts || prev.loads.size() != cur.loads.size();
+    if (!stirred && tex_.empty()) {
+        counts_.still = true;
+        return false;
+    }
+    return true;
 }
 
 // A texture matrix whose translation moves by more than a quarter of the texture in a tick has

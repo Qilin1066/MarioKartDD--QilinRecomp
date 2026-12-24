@@ -32,6 +32,7 @@
 #include "build.hpp"
 #include "qilin/disc/disc.hpp"
 #include "qilin/rt/options.hpp"
+#include "qilin/rt/thread.hpp"
 #include "os.hpp"
 #include "priority.hpp"
 #include "threads.hpp"
@@ -122,9 +123,10 @@ void read_into(Fetch& f) {
 }
 // One reader thread, one fetch at a time, in the order the drive starts them. MKDD_DVD_READER=0:
 // read on the game's thread when the drive starts the command (for comparing).
+std::atomic<bool> g_no_reader{false};  // the system had no thread for it: reads where they're asked for
 bool reader_on() {
     static const bool on = [] { const char* e = std::getenv("MKDD_DVD_READER"); return !(e && *e == '0'); }();
-    return on;
+    return on && !g_no_reader.load(std::memory_order_relaxed);
 }
 struct Reader {
     std::mutex lock;
@@ -136,7 +138,7 @@ struct Reader {
 Reader& reader() {
     static Reader& r = []() -> Reader& {
         Reader& made = *new Reader;
-        std::thread([&made] {
+        try { rt::start_thread([&made] {
             run_on_any_core();
             for (;;) {
                 std::shared_ptr<Fetch> f;
@@ -161,6 +163,9 @@ Reader& reader() {
                 wake_idle();  // (a guest thread idling until the completion's time looks again)
             }
         }).detach();
+        } catch (const std::system_error&) {
+            g_no_reader = true;
+        }
         return made;
     }();
     return r;
@@ -168,6 +173,7 @@ Reader& reader() {
 std::shared_ptr<Fetch> fetch(uint64_t offset, uint32_t length) {
     auto f = std::make_shared<Fetch>();
     f->offset = offset, f->length = length;
+    if (reader_on()) reader();  // (started now, if it can be)
     if (!reader_on()) {
         read_into(*f);
         f->done = true;

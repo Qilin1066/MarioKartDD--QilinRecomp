@@ -76,7 +76,6 @@ public:
     explicit Parser(std::string_view text) : s_(text) {}
 
     std::expected<Value, std::string> document() {
-        if (s_.starts_with("\xEF\xBB\xBF")) at_ = 3;
         Value v;
         if (!value(v, 0)) return std::unexpected(error_);
         space();

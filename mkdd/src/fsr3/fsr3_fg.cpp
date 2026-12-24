@@ -12,6 +12,7 @@
 // one pair for the optical flow and one for the interpolation, as the two
 // use some names (r_optical_flow) for different images.
 #include "fsr3_fg.hpp"
+#include "compute_rules.hpp"
 
 #include <algorithm>
 #include <array>
@@ -871,6 +872,14 @@ bool fsr3_fg_init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, 
             if (why) *why = "format " + std::to_string(int(f)) + " can't be a storage image";
             return false;
         }
+    const ComputeLimits has = compute_limits(gpu);
+    for (const PassCode& p : kPasses) {
+        const auto images = std::count_if(p.bindings, p.bindings + p.count, [](const auto& b) { return b.kind == uint8_t(FSR3_STORAGE_IMAGE); });
+        const std::string lacks = compute_lacks({p.code, p.bytes / sizeof *p.code}, uint32_t(images), has.limits, has.subgroup);
+        if (lacks.empty()) continue;
+        if (why) *why = "this device has " + lacks;
+        return false;
+    }
     auto fail = [&] {
         fsr3_fg_shutdown();
         return false;

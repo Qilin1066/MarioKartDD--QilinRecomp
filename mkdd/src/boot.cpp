@@ -112,7 +112,12 @@ bool reopen_game_disc(std::string* why, bool* another) {
 }
 
 void load_game(const std::filesystem::path& path) {
-    auto disc = qilin::disc::Disc::open(path);
+    qilin::disc::OpenOptions options;  // (an archive that can't be read in place is unpacked, once: container.hpp)
+    options.progress = [last = -1](uint64_t done, uint64_t all) mutable {
+        const int tenth = all ? static_cast<int>(done * 10 / all) : 0;
+        if (tenth != last) rt::log("disc: the image is unpacked from its archive, this once: %d%%", 10 * (last = tenth));
+    };
+    auto disc = qilin::disc::Disc::open(path, options);
     if (!disc) rt::fatal(nullptr, "%s", disc.error().c_str());
     g_disc.emplace(std::move(*disc));
     const qilin::disc::Header& header = g_disc->header();

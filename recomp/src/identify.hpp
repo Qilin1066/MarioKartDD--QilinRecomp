@@ -12,11 +12,12 @@
 // read but isn't (another game, region or revision, or a changed main.dol:
 // the message names what it is, its main.dol's hashes and what's needed), 2
 // when it can't be read at all (missing, a folder, damaged, or a format the
-// disc reader doesn't take, such as WBFS). The message is a plain sentence
+// disc reader doesn't take, such as RAR). The message is a plain sentence
 // for the player, with no paths in it.
 //
 // Here the input is a GameCube disc image as the disc reader takes it
-// (disc/: a plain .iso or .gcm, a .ciso, or a compressed .gcz, .wia or .rvz):
+// (disc/: a plain .iso or .gcm, a .ciso, a compressed .gcz, .wia or .rvz, a .tgc,
+// or one of these in an archive or in parts):
 // its header names the disc (ID,
 // revision, title) and main.dol's SHA-256 names the build (dol.cpp's known
 // builds). Only the header, the file system table and main.dol are read;

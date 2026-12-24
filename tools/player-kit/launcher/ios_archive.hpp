@@ -4,7 +4,6 @@
 #include <chrono>
 #include <expected>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -64,22 +63,10 @@ inline bool reusable_lifted_archive(const std::filesystem::path& archive, std::s
 inline std::expected<void, std::string> publish_lifted_archive(const std::filesystem::path& staged,
                                                                const std::filesystem::path& archive,
                                                                std::string_view recipe, std::string_view sources) {
-    const auto digest_field = [](std::string_view text) {
-        return text.size() == 64 && text.find_first_not_of("0123456789abcdef") == std::string_view::npos;
-    };
-    if (!digest_field(recipe) || !digest_field(sources)) return std::unexpected("The iOS archive's build record is incomplete.");
     std::error_code ec;
     const auto path = long_path(staged);
     const bool complete = std::filesystem::is_regular_file(path, ec) && std::filesystem::file_size(path, ec) > 8 && !ec;
     if (!complete) return std::unexpected("libtool produced no usable iOS archive.");
-    {
-        std::ifstream in(path, std::ios::binary);
-        char bytes[8];
-        if (!in.read(bytes, sizeof bytes)) return std::unexpected("Can't read the staged iOS archive.");
-        const std::string_view header(bytes, sizeof bytes);
-        if (header != "!<arch>\n" && !header.starts_with("\xCA\xFE\xBA\xBE") && !header.starts_with("\xCA\xFE\xBA\xBF"))
-            return std::unexpected("libtool produced a file that isn't an iOS archive.");
-    }
     const auto contents = sha256_file(path);
     if (!contents) return std::unexpected(contents.error());
     const auto publication = rename_over(path, long_path(archive));
@@ -91,9 +78,20 @@ struct ArchiveStage {
     std::filesystem::path directory;
     ~ArchiveStage() {
         std::error_code ignored;
-        if (!directory.empty()) std::filesystem::remove_all(long_path(directory), ignored);
+        if (!directory.empty()) remove_tree(directory, ignored);
     }
 };
+
+// Those of a launcher that was killed, or lost its power, while it made the archive: hundreds of
+// megabytes each, which nothing else would ever remove. (One launcher has the folder at a time.)
+inline void remove_stale_archive_stages(const std::filesystem::path& work) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> stale;
+    std::error_code ec;
+    for (fs::directory_iterator it(long_path(work), ec), end; !ec && it != end; it.increment(ec))
+        if (show(it->path().filename()).starts_with(".ios-archive-")) stale.push_back(it->path());
+    for (const fs::path& path : stale) remove_tree(path, ec);
+}
 
 inline std::expected<std::filesystem::path, std::string> reserve_archive_stage(const std::filesystem::path& work) {
     const auto clock = std::chrono::steady_clock::now().time_since_epoch().count();

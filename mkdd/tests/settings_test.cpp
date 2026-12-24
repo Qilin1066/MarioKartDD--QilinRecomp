@@ -48,7 +48,9 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound || a.progressive != b.progressive ||
         a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.reset != b.reset ||
         a.lan != b.lan || a.lan_port != b.lan_port || a.lan_multicast != b.lan_multicast || a.lan_peers != b.lan_peers ||
-        a.texture_dump != b.texture_dump || a.texture_load != b.texture_load)
+        a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.window_width != b.window_width ||
+        a.window_height != b.window_height || a.window_x != b.window_x || a.window_y != b.window_y || a.window_maximized != b.window_maximized ||
+        a.pause_unfocused != b.pause_unfocused || a.pause_asleep != b.pause_asleep || a.pause_on_disconnect != b.pause_on_disconnect)
         return false;
     for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
         if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble || a.players[p].wheel != b.players[p].wheel) return false;
@@ -563,6 +565,8 @@ int main() {
         s.frame_rate = mkdd::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;
+        s.window_width = 1600, s.window_height = 900, s.window_x = -1200, s.window_y = 40, s.window_maximized = true;
+        s.pause_unfocused = true, s.pause_asleep = true, s.pause_on_disconnect = true;
         s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2";
         s.sound_latency_ms = 15;
         s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;
@@ -576,7 +580,7 @@ int main() {
         s.players[0].controller = "guid:n:70616431:0", s.players[1].controller = "guid:n:70616432:0", s.players[3].controller = "none";
         s.players[2].rumble = false;
         s.players[0].controls[mkdd::kCtlR] = {{Binding::kPad, host::kPadRB, {}}, {Binding::kKey, 0, "Left Shift"}};
-        s.players[3].controls[mkdd::kCtlCUp] = {{Binding::kMouse, 0, {}}, {Binding::kPad, host::kPadRSDown, {}}, {Binding::kKey, 0, "#"}};
+        s.players[3].controls[mkdd::kCtlCUp] = {{Binding::kMouse, 0, {}}, {Binding::kPad, host::kPadRSDown, {}}, {Binding::kPad, host::kPadP3, {}}, {Binding::kPad, host::kPadTouchpad, {}}, {Binding::kKey, 0, "#"}};
         s.players[3].controller = "guid:n:23#:0", s.gpu = " #GPU";
         s.players[2].controls[mkdd::kCtlStart].clear();
         s.sound = 0, s.progressive = false, s.component_cable = false, s.eu_rgb60 = true, s.language = 1;
@@ -680,7 +684,7 @@ int main() {
 #endif
         }
         const mkdd::Settings s = mkdd::load_settings(dir);
-        check(same(s, d) && std::filesystem::exists(dir / "mkdd.ini"), "a missing mkdd.ini is written with the defaults");
+        check(same(s, d) && s.first_start && !mkdd::load_settings(dir).first_start && std::filesystem::exists(dir / "mkdd.ini"), "a missing mkdd.ini is written with the defaults");
         mkdd::Settings changed = s;
         changed.look = host::Look::crt;
         changed.players[1].controls[mkdd::kCtlA] = {{Binding::kKey, 0, "Q"}};
@@ -728,6 +732,43 @@ int main() {
             check(saved && mkdd::load_settings(dir).volume == 37 && !std::filesystem::exists(dir / "mkdd.ini.tmp"),
                   "a save over mkdd.ini held for a moment waits for it and is written");
             check(mkdd::save_settings(dir, changed), "(and the change before it is written back)");
+        }
+        {
+            // Nothing changed: the file isn't written again.
+            const auto old_time = std::filesystem::last_write_time(dir / "mkdd.ini") - std::chrono::hours(1);
+            std::filesystem::last_write_time(dir / "mkdd.ini", old_time);
+            const auto set_time = std::filesystem::last_write_time(dir / "mkdd.ini");
+            check(mkdd::save_settings(dir, changed) && std::filesystem::last_write_time(dir / "mkdd.ini") == set_time,
+                  "settings that didn't change aren't written again");
+            // Edited by someone else since: that text is kept beside it.
+            const std::string edit = "[sound]\nvolume = 12\n";
+            { std::ofstream(dir / "mkdd.ini", std::ios::binary) << edit; }
+            std::string kept;
+            check(mkdd::save_settings(dir, changed) && qilin::rt::read_file(dir / "mkdd.ini.edited", kept) && kept == edit &&
+                      same(mkdd::load_settings(dir), changed),
+                  "an edit made while the game ran is kept beside the settings written over it");
+            std::filesystem::remove(dir / "mkdd.ini.edited");
+            // A link to a settings file kept elsewhere stays one.
+            std::error_code ec;
+            const auto elsewhere = dir / "elsewhere", linked = dir / "linked";
+            std::filesystem::create_directories(elsewhere), std::filesystem::create_directories(linked);
+            { std::ofstream(elsewhere / "kart.ini", std::ios::binary) << edit; }
+            std::filesystem::create_symlink(elsewhere / "kart.ini", linked / "mkdd.ini", ec);
+            if (!ec) {  // (Windows lets only some users make links)
+                check(mkdd::load_settings(linked).volume == 12 && mkdd::save_settings(linked, changed) &&
+                          std::filesystem::is_symlink(linked / "mkdd.ini") && qilin::rt::read_file(elsewhere / "kart.ini", kept) &&
+                          kept == mkdd::settings_text(changed),
+                      "a settings file that is a link is written where it points");
+            }
+        }
+        {
+            check(mkdd::changed_settings(d) == "none", "the defaults: nothing changed");
+            mkdd::Settings own = d;
+            own.volume = 40, own.sound_device = "Somebody's headphones";
+            const std::string said = mkdd::changed_settings(own);
+            check(said.find("sound.volume = 40") != std::string::npos && said.find("Somebody") == std::string::npos &&
+                      said.find("sound.device = (set)") != std::string::npos,
+                  "the changed settings, without a device's name");
         }
         // A folder nothing can be written in (here: "inside" a file): the defaults, and the game goes on.
         { std::ofstream(dir / "not-a-folder") << "x"; }
@@ -839,7 +880,8 @@ int main() {
               "settings: 4x, 8x, 16x, 80% and 40 ms read as the numbers");
         check(error_has("[sound]\nlatency = 40%\n", "latency is a whole number") && error_has("[sound]\nvolume = 80x\n", "volume is a whole number") &&
                   error_has("[display]\nrender_resolution = 9x\n", "render_resolution is auto") && error_has("[display]\nmsaa = x\n", "msaa is") &&
-                  error_has("[sound]\nvolume = %\n", "volume is a whole number"),
+                  error_has("[sound]\nvolume = %\n", "volume is a whole number") &&
+                  error_has("[display]\nwindow_x = left\n", "window_x is center or") && error_has("[display]\nwindow_width = 100\n", "window_width"),
               "settings: only a setting's own unit is taken, and a unit alone is still a mistake");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

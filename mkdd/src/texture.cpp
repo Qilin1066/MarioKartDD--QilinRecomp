@@ -41,6 +41,7 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
+#include "qilin/rt/thread.hpp"
 
 namespace mkdd::gx {
 namespace rt = qilin::rt;
@@ -758,7 +759,13 @@ public:
         Replacement r;
     };
 
-    PackWorker() { std::thread([this] { run(); }).detach(); }
+    PackWorker() {
+        try {
+            rt::start_thread([this] { run(); }).detach();
+        } catch (const std::system_error&) {
+            rt::log("textures: the system has no thread for texture packs: they are off");
+        }
+    }
 
     void configure(const std::filesystem::path& load, const std::filesystem::path& dump) {
         std::lock_guard l(lock_);

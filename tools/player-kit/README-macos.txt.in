@@ -110,6 +110,12 @@ Settings, saves, captures and the game's log are kept in ~/Library/Application
 Support/qilin/@GAME@, with the disc image you chose, the build (work) and its
 cache of compiled files (build-cache).
 
+The big files can go to another folder or drive: More, Room on the disk,
+"Keep them in another folder..." (another drive's, say).
+That moves build-cache, now and from then on, into a
+"QilinRecomp files" folder there, copied and checked before the old ones go.
+Your saves and settings stay where they are. So does the built game (work).
+
 
 What's in the app
 -----------------

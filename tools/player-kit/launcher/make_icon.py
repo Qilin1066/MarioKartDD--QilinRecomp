@@ -7,7 +7,7 @@
 # With --png <file>, it writes only that: the 256-pixel image as a PNG (the
 # Linux download's kit/icon.png, for its applications-menu entry), and
 # leaves launcher.ico as it is.
-from bisect import bisect_left
+import math
 import os
 import sys
 import struct
@@ -17,7 +17,6 @@ SIZES = (16, 24, 32, 48, 64, 256)
 TOP = (0x2F, 0x6F, 0xE0)      # the square's colour at its top...
 BOTTOM = (0x16, 0x2E, 0x7A)   # ...and at its bottom
 MARK = (0xF4, 0xF7, 0xFF)     # the triangle
-TRIANGLE_LEFT = 0.37
 
 
 def inside_square(x, y, radius):
@@ -30,75 +29,37 @@ def inside_square(x, y, radius):
 
 def inside_triangle(x, y):
     # Pointing right, its centre of mass a little right of the middle.
-    ax, ay, bx, by, cx, cy = TRIANGLE_LEFT, 0.26, TRIANGLE_LEFT, 0.74, 0.76, 0.50
+    ax, ay, bx, by, cx, cy = 0.37, 0.26, 0.37, 0.74, 0.76, 0.50
     def side(px, py, qx, qy):
         return (qx - px) * (y - py) - (qy - py) * (x - px)
     d1, d2, d3 = side(ax, ay, bx, by), side(bx, by, cx, cy), side(cx, cy, ax, ay)
     return (d1 <= 0 and d2 <= 0 and d3 <= 0) or (d1 >= 0 and d2 >= 0 and d3 >= 0)
 
 
-def first_sample(samples, start, end, matches):
-    """Find the first matching sample in a range ordered by the predicate."""
-    while start < end:
-        middle = (start + end) // 2
-        if matches(samples[middle]):
-            end = middle
-        else:
-            start = middle + 1
-    return start
-
-
-def add_samples(counts, start, end, n):
-    # Count the two partial edge pixels, then the full pixels in between.
-    while start < end and start % n:
-        counts[start // n] += 1
-        start += 1
-    while end > start and end % n:
-        end -= 1
-        counts[end // n] += 1
-    for px in range(start // n, end // n):
-        counts[px] += n
-
-
-def triangle_sample_end(samples, start, y):
-    return first_sample(samples, start, len(samples), lambda x: not inside_triangle(x, y))
-
-
 def render(size):
     n = 4
     radius = 0.22
-    samples = [(p + (sub + 0.5) / n) / size for p in range(size) for sub in range(n)]
-    middle = len(samples) // 2
-    triangle_start = bisect_left(samples, TRIANGLE_LEFT)
-    transparent = bytes(4)
-    marked = bytes((*MARK, 255))
     rows = []
     for py in range(size):
-        coverage = [0] * size
-        marks = [0] * size
-        # Each shape covers at most one span of samples on a subpixel row.
-        # The square spans the center and the triangle starts at its left edge.
-        for y in samples[py * n:(py + 1) * n]:
-            left = first_sample(samples, 0, middle, lambda x: inside_square(x, y, radius))
-            right = first_sample(samples, middle, len(samples), lambda x: not inside_square(x, y, radius))
-            triangle_end = triangle_sample_end(samples, triangle_start, y)
-            add_samples(coverage, left, right, n)
-            add_samples(marks, max(left, triangle_start), min(right, triangle_end), n)
-        t = py / max(size - 1, 1)
-        base = [round(TOP[i] + (BOTTOM[i] - TOP[i]) * t) for i in range(3)]
-        plain = bytes((*base, 255))
         row = bytearray([0])  # PNG filter: none
-        for cover, mark in zip(coverage, marks):
-            if not cover:
-                row += transparent
-            elif cover == n * n and not mark:
-                row += plain
-            elif mark == n * n:
-                row += marked
-            else:
+        for px in range(size):
+            cover = mark = 0
+            for sy in range(n):
+                for sx in range(n):
+                    x = (px + (sx + 0.5) / n) / size
+                    y = (py + (sy + 0.5) / n) / size
+                    if inside_square(x, y, radius):
+                        cover += 1
+                        if inside_triangle(x, y):
+                            mark += 1
+            t = py / max(size - 1, 1)
+            base = [round(TOP[i] + (BOTTOM[i] - TOP[i]) * t) for i in range(3)]
+            if cover:
                 f = mark / cover
                 colour = [round(base[i] + (MARK[i] - base[i]) * f) for i in range(3)]
-                row += bytes((*colour, round(255 * cover / (n * n))))
+            else:
+                colour = [0, 0, 0]
+            row += bytes(colour) + bytes([round(255 * cover / (n * n))])
         rows.append(bytes(row))
     return b"".join(rows)
 

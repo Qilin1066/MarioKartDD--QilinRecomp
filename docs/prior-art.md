@@ -50,3 +50,19 @@ The decoder is checked word by word against binutils' PowerPC disassembler (`too
 | glslang (only with `-DQILIN_SHADER_COMPILER=ON`) | BSD-3-Clause and others | regenerating the committed SPIR-V |
 
 SMAA's and FSR's sources are fetched file by file, each checked against a SHA-256 (`host/shaders/post/third_party.txt`). Their shaders are committed only in compiled form (`host/src/post_shaders.inc`), built by `tools/build_shaders.py` from our own wrappers (`host/shaders/post/`) over the fetched sources.
+
+## File formats
+
+The readers of archives and disc images in `disc/` were written by the author (for AV-Flipper QilinRecomp). What they know of the formats comes from:
+
+| Format | Source |
+|---|---|
+| `.7z`, LZMA, LZMA2 | `7zFormat.txt` and the LZMA specification in the LZMA SDK (public domain) |
+| `.xz` | the .xz file format (public domain) |
+| `.gz`, deflate | RFC 1952 and RFC 1951 |
+| `.zip`, deflate64 | PKWARE's APPNOTE |
+| NKit's first format | its author's description of it (the GBAtemp wiki's page NKit/NKitFormat) |
+| `.tgc` | the field names in the `nod` library's reader (MIT or Apache-2.0); no code was taken |
+| `.chd`, to name it only | libchdr's `chd.h` (BSD-3-Clause) |
+
+The NKit and `.tgc` readers have been tested with images the tests make, not with real ones.

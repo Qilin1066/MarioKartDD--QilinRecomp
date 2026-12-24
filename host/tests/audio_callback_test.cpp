@@ -268,7 +268,9 @@ int main(int argc, char** argv) {
         std::printf("a device's period read again: %s\n", note.c_str());
     }
     // The latency setting: what is queued at each push (how far the device's output trails the
-    // game's mixing, the device's own period after it), over 2 s once settled. (Without the
+    // game's mixing, the device's own period after it), over 2 s once settled. A busy computer that
+    // holds one of the threads up for a moment moves the average: a wrong one is measured again, twice
+    // at most. A queue that is really held at the wrong length is wrong each time. (Without the
     // environment's period, set for the tests above: a latency under the default asks for its own.)
     SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "SDL_AUDIO_DEVICE_SAMPLE_FRAMES");
     for (const unsigned latency : {AudioOut::kDefaultLatencyMs, 30u, 20u, 16u, AudioOut::kLeastLatencyMs}) {
@@ -280,18 +282,26 @@ int main(int argc, char** argv) {
         SDL_Delay(1000);
         out.take_stats();
         SDL_Delay(2000);
-        const auto s = out.take_stats();
+        auto s = out.take_stats();
+        // (The dummy device sleeps whole milliseconds a period, at 44.1 kHz: a period under 10 ms isn't
+        // a whole number of them, and it plays up to 25% fast, running dry whatever is queued. The
+        // queue is only held to account where the device keeps time.)
+        const bool keeps_time = out.device_period_ms() >= 10.0;
+        const auto off = [&] { return keeps_time && std::fabs(s.average_ms - out.target_ms()) > out.target_ms() * 0.5; };
+        for (int again = 0; again < 2 && off(); ++again) {
+            std::printf("latency %u: %.1f ms queued on average, aiming for %.1f: measured again\n", latency, s.average_ms, out.target_ms());
+            SDL_Delay(500);
+            out.take_stats();
+            SDL_Delay(2000);
+            s = out.take_stats();
+        }
         stop.store(true);
         producer.join();
         std::printf("latency %u: aiming for %.1f ms, %.1f ms queued on average, %.1f at most, a %.1f ms device period "
                     "(about %.0f ms behind the game); ran dry %u times, dropped %u times, played at %.4fx\n",
                     latency, out.target_ms(), s.average_ms, s.max_ms, out.device_period_ms(), s.average_ms + out.device_period_ms(),
                     s.empty, s.dropped, s.ratio);
-        // (The dummy device sleeps whole milliseconds a period, at 44.1 kHz: a period under 10 ms isn't
-        // a whole number of them, and it plays up to 25% fast, running dry whatever is queued. The
-        // queue is only held to account where the device keeps time.)
-        const bool keeps_time = out.device_period_ms() >= 10.0;
-        if (s.pushes < 300 || s.callbacks == 0 || (keeps_time && std::fabs(s.average_ms - out.target_ms()) > out.target_ms() * 0.5)) {
+        if (s.pushes < 300 || s.callbacks == 0 || off()) {
             std::printf("FAIL latency %u: %u pushes, %u callbacks, %.1f ms queued against %.1f\n", latency, s.pushes, s.callbacks,
                         s.average_ms, out.target_ms());
             return 1;

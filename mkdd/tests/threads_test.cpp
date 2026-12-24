@@ -26,6 +26,7 @@
 #include "os.hpp"
 #include "threads.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/thread.hpp"
 
 namespace rt = qilin::rt;
 using rt::Cpu;
@@ -1182,6 +1183,20 @@ void test_locked_cache_dma(Cpu& c) {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--pal-sram") == 0) return test_pal_sram();
+    if (argc == 2 && std::strcmp(argv[1], "--refused-threads") == 0) {
+        // The system has no thread to give: said to a caller that can do without, asked again for one that can't.
+        bool told = false, ran = false;
+        rt::g_refuse_threads = 1;
+        try {
+            rt::start_thread([] {}).join();
+        } catch (const std::system_error&) {
+            told = true;
+        }
+        rt::g_refuse_threads = 2;
+        rt::needed_thread("the test", [&ran] { ran = true; }).join();
+        std::printf("refused threads: %s\n", told && ran ? "passed" : "FAILED");
+        return told && ran ? 0 : 1;
+    }
     qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     mkdd::set_command_line(argc, argv);
     // Every OS function the tests call is a replacement in the real build.

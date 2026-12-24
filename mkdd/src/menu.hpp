@@ -13,7 +13,8 @@
 //
 // F3 switches the frame times, top left. F9 captures the next frames shown
 // for a report: the pictures as PNG, the log and the settings, in one tar in
-// the data folder's captures/.
+// the data folder's captures/. F12 saves the picture as shown, a PNG in the
+// data folder's screenshots/ (unless F12 is bound to a control).
 //
 // Dear ImGui (MIT) with its SDL3 backend for input and its Vulkan backend
 // drawing over the picture (display.hpp's overlay). Everything here runs on
@@ -23,6 +24,7 @@
 #include "qilin/host/menu_shortcut.hpp"
 #include "qilin/host/menu_preview_input.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -55,6 +57,10 @@ public:
     // After each new picture the main loop presents: a capture takes it.
     void frame_shown();
     bool quit_requested() const { return quit_; }
+    // The settings saved and the menu closed at once (the window closed with the menu open).
+    void close_now() { if (ok_ && (open_ || opening_)) close(); }
+    // The settings saved with the menu left open (the app sent to the background).
+    void save_now() { if (ok_ && open_) save(); }
     // Something the player should know (mkdd.ini had mistakes, say): shown at the bottom for a while.
     void notify(const std::string& text, uint64_t ms = 20000);
     // Whether the controls changed since the last call (the main loop's
@@ -70,6 +76,10 @@ public:
     void set_given_up(bool between, bool columns) { between_off_ = between, columns_off_ = columns; }
     bool frame_times_shown() const;
 
+    // What the game may see of a controller's buttons (host's PadButton bits; `controller` is SDL's id): Back
+    // and Start held back while they may be the menu's shortcut (menu_shortcut.hpp).
+    uint32_t game_pad_buttons(uint32_t controller, uint32_t buttons);
+
     void finish_pending_capture();
 
 private:
@@ -79,7 +89,11 @@ private:
     void toggle();
     void close();
     void save();
+    void restart_game();
+    void restart_when_saved();
+    void restart_now();
     void draw_menu();
+    void quit_popup();
     void controls_page();
     void display_page();
     void game_page();
@@ -92,11 +106,14 @@ private:
     void bind(const Binding& b);
     bool take_capture_frame();
     void finish_capture(bool exiting = false);
+    void take_screenshot();
+    std::string report_details() const;
 
     qilin::host::Display& display_;
     Settings& s_;
     std::filesystem::path folder_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
+    uint64_t restart_by_ = 0;  // a restart waiting for the game's save, until these SDL ticks at the latest (0: none)
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float dpi_ = 1.0f;  // the display's scale the menu is drawn at
@@ -120,6 +137,8 @@ private:
     bool history_loaded_ = false;
     std::vector<SaveBackup> save_history_;
     std::vector<std::string> sound_devices_;
+    std::vector<std::string> refused_pads_;                 // the controllers page: host::refused_pads(), and when read
+    std::chrono::steady_clock::time_point refused_read_{};
     bool sound_devices_loaded_ = false;
     unsigned running_scale_ = 1;
     bool between_off_ = false, columns_off_ = false;

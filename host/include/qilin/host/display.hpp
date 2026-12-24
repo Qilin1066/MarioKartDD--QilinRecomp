@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -33,6 +34,11 @@ public:
     struct Options {
         const char* title = "Mario Kart: Double Dash!!";
         uint32_t width = 960, height = 720;  // the window's, or the headless target's, size
+        // Where the window's top left corner was last left (kCentered: in the middle of its display), and
+        // whether it was maximized; `size_kept`: width and height are the player's own.
+        static constexpr int kCentered = -32768;
+        int x = kCentered, y = kCentered;
+        bool maximized = false, size_kept = false;
         bool headless = false;
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
@@ -143,6 +149,9 @@ public:
     void set_picture(const Picture& p);
     const Picture& picture() const;
     bool fullscreen() const;
+    // The window as it is now, for the next start: false (nothing set) without a window, in full
+    // screen or minimized (then its size isn't the one to keep).
+    bool window_geometry(int& x, int& y, uint32_t& width, uint32_t& height, bool& maximized) const;
     void set_fullscreen(bool on);
     // The window went into or out of full screen since the last call (F11, Alt+Enter, the menu,
     // the window manager), so the setting can follow it.
@@ -159,6 +168,10 @@ public:
     // Called with every SDL event (an SDL_Event*) before the display's own
     // handling; true: taken, the display ignores it.
     void set_event_hook(std::function<bool(const void* sdl_event)> hook);
+    // Called while the window is being moved or resized where the system holds the message pump
+    // meanwhile (Windows: poll doesn't return until the mouse is let go), about every 10 ms, to
+    // keep drawing and presenting then. Never re-entered.
+    void set_live_resize(std::function<void()> step);
     // Called inside each present's drawing (dynamic rendering into the window
     // image, after the picture), to draw over it.
     void set_overlay(std::function<void(VkCommandBuffer)> overlay);
@@ -181,6 +194,34 @@ bool use_controller_db(const char* folder);
 // sRGB's colour space; 8 bits a channel where offered, else 10 or 16 (a display offering only those);
 // failing those, the first in sRGB's colour space, else the first. UNDEFINED if none is offered.
 VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats);
+
+// How pictures are presented: vsync, in turn (FIFO); without it, at once: mailbox, or immediate where
+// the display follows the pictures (variable refresh), else what there is.
+VkPresentModeKHR present_mode(const std::vector<VkPresentModeKHR>& modes, bool vsync, bool variable_refresh);
+
+// A window of `width` x `height` made to fit a display with `free_w` x `free_h` free, its shape kept: at
+// most `share` of that. As given where it fits, or where what is free isn't known (0).
+struct WindowSize {
+    uint32_t width = 0, height = 0;
+};
+WindowSize fit_window(uint32_t width, uint32_t height, int free_w, int free_h, double share);
+
+// The window's surface lost again and again, counted by time: the first five are made again at once, the
+// later ones a tenth of a second apart, for half a minute in all without a picture shown between.
+class SurfaceTries {
+public:
+    enum class Next { again, wait, give_up };
+    Next lost(std::chrono::steady_clock::time_point now);
+    void shown() { count_ = 0; }
+    unsigned count() const { return count_; }
+
+private:
+    unsigned count_ = 0;
+    std::chrono::steady_clock::time_point since_{}, last_{};
+};
+
+// Controllers that are connected but that this user may not read (Linux without the udev rules), by name.
+std::vector<std::string> refused_pads();
 
 // A controller's key (controllers() and the settings' choice), from `family` (its kind and serial,
 // or its name where it has none) and a number telling identical ones apart: the number it had when

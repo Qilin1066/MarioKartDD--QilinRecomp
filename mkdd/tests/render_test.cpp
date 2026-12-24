@@ -40,6 +40,7 @@
 #endif
 
 #include "builds.hpp"
+#include "fsr3/compute_rules.hpp"
 #include "fsr3/fsr3_inputs.hpp"
 #include "qilin/rt/options.hpp"
 #include "gpu.hpp"
@@ -4456,7 +4457,28 @@ int cpu_copy_test() {
     return g_failures ? 1 : 0;
 }
 
+// A compute pass against a device's limits (compute_rules.hpp): at Vulkan 1.3's least, one of FSR 3's
+// shape has too many storage images or too large a workgroup.
+int compute_rules_test() {
+    const auto pass = [](uint32_t x, uint32_t y, uint32_t z, uint32_t capability) {
+        return std::vector<uint32_t>{0x07230203, 0x10300, 0, 9, 0, 2u << 16 | 17, 1, 2u << 16 | 17, capability, 6u << 16 | 16, 1, 17, x, y, z};
+    };
+    using qilin::gfx::compute_lacks;
+    VkPhysicalDeviceLimits least{};
+    least.maxPerStageDescriptorStorageImages = 4, least.maxComputeWorkGroupInvocations = 128;
+    least.maxComputeWorkGroupSize[0] = least.maxComputeWorkGroupSize[1] = 128, least.maxComputeWorkGroupSize[2] = 64;
+    bool ok = compute_lacks(pass(8, 8, 1, 1), 4, least, 0).empty() && !compute_lacks(pass(8, 8, 1, 1), 5, least, 0).empty() &&
+              !compute_lacks(pass(256, 1, 1, 1), 1, least, 0).empty() && !compute_lacks(pass(16, 16, 1, 1), 1, least, 0).empty() &&  // 256 in all
+              !compute_lacks(pass(8, 8, 1, 63), 1, least, VK_SUBGROUP_FEATURE_BASIC_BIT).empty() &&
+              compute_lacks(pass(8, 8, 1, 63), 1, least, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT).empty();
+    least.maxPerStageDescriptorStorageImages = 12, least.maxComputeWorkGroupInvocations = least.maxComputeWorkGroupSize[0] = 256;
+    ok = ok && compute_lacks(pass(256, 1, 1, 1), 12, least, 0).empty();
+    std::printf("compute rules: %s\n", ok ? "passed" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--compute-rules") == 0) return compute_rules_test();  // (no GPU needed)
     qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     if (argc >= 2 && std::strcmp(argv[1], "--pe") == 0) {  // (no GPU needed)
         rt::init({kNoFunctions, {}});

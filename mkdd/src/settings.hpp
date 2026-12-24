@@ -87,6 +87,9 @@ enum class Hud : uint8_t { edges, middle, stretched };
 enum class HudPlacement : uint8_t { original, custom };
 inline constexpr unsigned kHudInsetMost = 25;  // percent of the picture's width or height
 
+// Settings::window_x and window_y for a window centred on its display.
+inline constexpr int kWindowCentered = -32768;
+
 struct Settings {
     // [display]
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
@@ -127,6 +130,13 @@ struct Settings {
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     bool texture_dump = false;        // texture packs: every texture the game draws saved to textures/dump in the data folder
     bool texture_load = true;         // ... the replacements in textures/load drawn in their place
+    // The window as last left (not in full screen): size (0: 960x720), place (kWindowCentered:
+    // centred on its display) and whether it's maximized.
+    unsigned window_width = 0, window_height = 0;
+    int window_x = kWindowCentered, window_y = kWindowCentered;
+    bool window_maximized = false;
+    bool pause_unfocused = false;     // the game paused while another window has the focus
+    bool pause_asleep = false;        // the settings menu opened over it when the computer has slept
     // [sound]
     unsigned volume = 100;            // 0-100
     bool mute_unfocused = false;
@@ -141,6 +151,7 @@ struct Settings {
     // The console's reset button, held while one of these is (a pad's input on any controller).
     // None by default: a stray press throws away the race or cup being played.
     std::vector<Binding> reset;
+    bool pause_on_disconnect = false; // the settings menu opened when a controller being played with goes
     Player players[kPlayers];         // [player1] to [player4]
     // [console]: what the game reads as the GameCube's own settings (its SRAM). The os layer
     // answers OSGetLanguage, OSGetSoundMode, OSGetProgressiveMode and OSGetEuRgb60Mode from these;
@@ -162,6 +173,7 @@ struct Settings {
     // Session state, never written to the INI. A failed recovery must not
     // let a later menu save or autosave discard the original file.
     bool save_allowed = true;
+    bool first_start = false;         // this run made the settings file
 };
 
 Settings default_settings();
@@ -199,6 +211,9 @@ Settings parse_settings_keeping_going(const std::string& text, std::vector<std::
 
 // The file's text for the given settings, with comments explaining each part.
 std::string settings_text(const Settings& s);
+// The settings that aren't the defaults, for the log and a report: "display.vsync = false, ...", or
+// "none". Names of devices, controllers and computers are only said to be set.
+std::string changed_settings(const Settings& s);
 
 // mkdd.ini in `folder`: read it, or write the defaults there if it's
 // missing. Lines that don't read are left at their defaults: the file as it
@@ -208,7 +223,8 @@ std::string settings_text(const Settings& s);
 // (save_allowed false), so that it isn't lost.
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems = nullptr);
 // Write it back (through a temporary file, so a failure leaves the old one);
-// false if it isn't written, with the reason in `why` if given (the system's,
+// not written where nothing changed; an edit made to the file since it was read is kept beside it as
+// mkdd.ini.edited; a file that is a link is written where it points. False if it isn't written, with the reason in `why` if given (the system's,
 // or that saving is off this run).
 bool save_settings(const std::filesystem::path& folder, const Settings& s, std::string* why = nullptr);
 // The same on the file thread (qilin/host/file_worker.hpp), for a save asked for in play (F3, F11,

@@ -1,7 +1,10 @@
 // The crash handler writes a report (report.hpp), run by CTest once for each
 // kind and judged by what it prints: a bad access on a named host thread, and
-// a stack overflow, which needs the handler's own stack (prepare_crash_stack).
+// a stack overflow, which needs the handler's own stack (prepare_crash_stack); an abort, a pure
+// virtual call, an exception nobody caught, and two threads crashing at once, whose reports mustn't mix.
+// Memory refused is waited for (its new handler), and the reader of the log going away isn't the end.
 // And the log file's size: it stops taking lines at 64 MiB, but a crash's report is still written.
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +14,7 @@
 #include <iterator>
 #include <new>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -20,6 +24,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #include "qilin/rt/file.hpp"
@@ -45,6 +51,16 @@ int deeper(int n) {
     g_sum = g_sum + frame[0];
     return below + frame[0];
 }
+
+struct Base {
+    Base() { call(); }
+    virtual ~Base() = default;
+    void call() { act(); }  // (from the constructor: no derived act yet)
+    virtual void act() = 0;
+};
+struct Derived : Base {
+    void act() override { g_sum = g_sum + 1; }
+};
 }  // namespace
 
 void* operator new(std::size_t size) {
@@ -58,7 +74,7 @@ void operator delete(void* data, std::size_t) noexcept { std::free(data); }
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|log|out-of-memory|fatal-out-of-memory\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|log|abort|purecall|throw|two-threads|memory|no-reader|out-of-memory|fatal-out-of-memory\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) {
@@ -106,6 +122,43 @@ int main(int argc, char** argv) {
         g_fail_allocations = true;
         rt::fatal(nullptr, "memory exhausted while preparing this game buffer: %s", operation.c_str());
     }
+    if (std::strcmp(argv[1], "abort") == 0) std::abort();
+    if (std::strcmp(argv[1], "purecall") == 0) {
+        const Derived d;
+        return 1;
+    }
+    if (std::strcmp(argv[1], "throw") == 0) throw std::runtime_error("the test's own words");
+    if (std::strcmp(argv[1], "two-threads") == 0) {
+        std::thread other([] { *g_nowhere = 1; });
+        *g_nowhere = 1;
+        other.join();
+        return 1;
+    }
+    if (std::strcmp(argv[1], "memory") == 0) {
+        // The handler `new` calls when the system refuses: some two seconds of trying again, then the
+        // exception; the next refusal soon after doesn't wait again.
+        const auto refused_after = [] {
+            const auto from = std::chrono::steady_clock::now();
+            try {
+                for (int i = 0; i < 1000; ++i) std::get_new_handler()();
+            } catch (const std::bad_alloc&) {
+            }
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+        };
+        const double first = refused_after(), second = refused_after();
+        const bool ok = first > 1.0 && first < 10.0 && second < 0.5;
+        std::printf("%s refused memory is asked for again for %.1f s, then at once given up (%.1f s)\n", ok ? "ok" : "FAIL", first, second);
+        return ok ? 0 : 1;
+    }
+#if !defined(_WIN32)
+    if (std::strcmp(argv[1], "no-reader") == 0) {
+        int ends[2];
+        if (pipe(ends) != 0 || dup2(ends[1], 2) < 0) return 1;
+        close(ends[0]), close(ends[1]);
+        for (int i = 0; i < 3; ++i) rt::log("a line nobody reads");
+        return std::puts("ok the log's reader gone doesn't end the program"), 0;
+    }
+#endif
 #if defined(_WIN32)
     if (std::strcmp(argv[1], "execute-fault") == 0) {
         const ULONG_PTR detail[] = {EXCEPTION_EXECUTE_FAULT, 0x10000};

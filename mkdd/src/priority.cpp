@@ -17,10 +17,12 @@
 #elif defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <time.h>
 #else
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #include <cstdio>
 #include <vector>
@@ -34,7 +36,8 @@ namespace {
 // dwmapi.dll to start (both are always there on Windows 10 and 11).
 template <class F>
 F from_dll(const wchar_t* dll, const char* name) {
-    HMODULE m = LoadLibraryW(dll);
+    // (From System32 only: by name alone, a file of that name in the game's or the current folder was loaded first.)
+    HMODULE m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     return m ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(m, name))) : nullptr;
 }
 }  // namespace
@@ -181,6 +184,23 @@ bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns) {
 #else
     (void)vblank_ns, (void)period_ns;
     return false;
+#endif
+}
+
+double slept_seconds() {
+#if defined(_WIN32)
+    ULONGLONG awake = 0;  // 100 ns
+    if (!QueryUnbiasedInterruptTime(&awake)) return 0;
+    return double(GetTickCount64()) / 1000.0 - double(awake) / 1e7;
+#elif defined(__APPLE__)
+    // (Darwin's monotonic clock goes on through a sleep, its uptime one doesn't.)
+    return (double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) - double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))) / 1e9;
+#elif defined(CLOCK_BOOTTIME)
+    timespec all{}, awake{};
+    if (clock_gettime(CLOCK_BOOTTIME, &all) != 0 || clock_gettime(CLOCK_MONOTONIC, &awake) != 0) return 0;
+    return double(all.tv_sec - awake.tv_sec) + double(all.tv_nsec - awake.tv_nsec) / 1e9;
+#else
+    return 0;
 #endif
 }
 

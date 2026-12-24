@@ -76,12 +76,6 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
         for (fs::recursive_directory_iterator it(native_source, ec), end; !ec && it != end; it.increment(ec)) {
             const auto entry = it->status(ec);
             if (ec) break;
-            if (fs::is_directory(entry)) {
-                const auto placement = it->symlink_status(ec);
-                if (ec) break;
-                if (!fs::is_directory(placement))
-                    return std::unexpected("Can't copy " + show(it->path()) + ": the game folder contains a linked directory.");
-            }
             if (!fs::is_regular_file(entry)) continue;
             const auto relative = it->path().lexically_relative(native_source).generic_u8string();
             if (auto saved = add(it->path(), top + "/" + std::string(relative.begin(), relative.end())); !saved)
@@ -101,12 +95,10 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
             descriptor = std::move(*text);
         }
         fingerprint.add(sha256_hex(descriptor));
-        if (auto saved = add(source, top); !saved) return std::unexpected(saved.error());
         const auto names = disc_files(top, descriptor);
         if (!names) return std::unexpected("Can't list " + show(source) + ": " + names.error() + ".");
-        for (std::size_t i = 1; i < names->size(); ++i) {
-            const auto& name = (*names)[i];
-            const auto file = resolve_disc_track_reference(long_path(source.parent_path()), name);
+        for (const auto& name : *names) {
+            const auto file = resolve_disc_track(long_path(source.parent_path() / from_utf8(name)));
             if (!file) return std::unexpected(file.error());
             if (auto saved = add(*file, name); !saved) return std::unexpected(saved.error());
         }
@@ -124,25 +116,11 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
 // is current. Stream the contents through the same hash used by desktop builds.
 inline std::expected<std::string, std::string> transfer_contents(
     const TransferPlan& plan, const std::atomic<bool>* cancel = nullptr) {
-    namespace fs = std::filesystem;
     Sha256 fingerprint;
     fingerprint.add(plan.fingerprint);
     for (const auto& file : plan.files) {
-        const auto path = long_path(file.source);
-        const auto unchanged = [&] {
-            std::error_code ec;
-            return fs::file_size(path, ec) == file.size && !ec &&
-                   fs::last_write_time(path, ec) == file.modified && !ec;
-        };
-        const auto changed = [&] {
-            return std::unexpected("Can't copy " + show(file.source) + ": it changed after the transfer was planned.");
-        };
-        const auto before = file_stamp(path);
-        if (!unchanged()) return changed();
         const auto contents = sha256_file(file.source, cancel);
         if (!contents) return std::unexpected(contents.error());
-        const auto after = file_stamp(path);
-        if (!unchanged() || (before && (!after || before->key != after->key))) return changed();
         fingerprint.add(*contents);
     }
     return fingerprint.hex();

@@ -99,7 +99,7 @@ mkdir -p "$pkg/kit/toolchain"
 # Resolve links in the staged copy. Pruning a linked lib tree would otherwise
 # remove files from the source installation, and a linked compiler may not
 # exist once the archive is unpacked elsewhere.
-cp -RL "$zig_dir" "$pkg/kit/toolchain/zig"
+cp -RLp "$zig_dir" "$pkg/kit/toolchain/zig"
 z="$pkg/kit/toolchain/zig"
 rm -rf "$z/doc" "$z/lib/libc/mingw" "$z/lib/libc/darwin" "$z/lib/libc/wasi" \
        "$z/lib/libc/freebsd" "$z/lib/libc/netbsd" "$z/lib/libc/openbsd"

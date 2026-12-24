@@ -66,6 +66,33 @@ int main() {
         check(mkdd::lan::parse_peers("a b a", peers, why) && peers.size() == 2, "a peer named twice is sent to once");
     }
 
+    {
+        // The group's interface: a moment without a network, then the network again.
+        using Clock = std::chrono::steady_clock;
+        mkdd::lan::GroupRoute route;
+        bool network = true, on_loopback = false;
+        unsigned by_network = 0, by_loopback = 0;
+        const auto use = [&](bool loopback) { on_loopback = loopback; return true; };
+        const auto put = [&] {
+            if (on_loopback) return ++by_loopback, true;
+            return network ? (++by_network, true) : false;
+        };
+        const auto unreachable = [] { return true; };
+        Clock::time_point t{std::chrono::hours(1)};
+        check(route.send(t, use, put, unreachable) && by_network == 1 && !route.loopback(), "the group is sent on the network");
+        network = false;
+        check(route.send(t, use, put, unreachable) && by_loopback == 1 && route.loopback(), "with no network, on the loopback interface");
+        network = true;
+        check(route.send(t + std::chrono::seconds(1), use, put, unreachable) && by_loopback == 2, "for a few seconds");
+        check(route.send(t + std::chrono::seconds(4), use, put, unreachable) && by_network == 2 && !route.loopback() && !on_loopback,
+              "and on the network again once it is back");
+        network = false;
+        route.send(t + std::chrono::seconds(5), use, put, unreachable);
+        check(route.send(t + std::chrono::seconds(9), use, put, unreachable) && route.loopback() && on_loopback, "still none: the loopback interface stays");
+        mkdd::lan::GroupRoute other;
+        check(!other.send(t, use, [] { return false; }, [] { return false; }) && !other.loopback(), "another failure doesn't move the group");
+    }
+
     // ---- two links over the loopback interface
     uint16_t port_a = 0, port_b = 0;
     std::unique_ptr<mkdd::lan::Link> a, b;

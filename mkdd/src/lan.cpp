@@ -139,7 +139,7 @@ struct Link::Impl {
     bool multicast = false;
     std::vector<sockaddr_in> peers;
     std::vector<uint8_t> datagram = std::vector<uint8_t>(sizeof kMagic + kMaxFrame + 64);
-    bool group_on_loopback = false;  // the group is sent on the loopback interface (send)
+    GroupRoute route;  // the interface the group is sent on
     ~Impl() {
         if (s != kNoSocket) close_socket(s);
     }
@@ -250,14 +250,22 @@ bool Link::send(const uint8_t* frame, size_t size) {
         any = ::sendto(d.s, reinterpret_cast<const char*>(out), n, 0, reinterpret_cast<const sockaddr*>(&a), sizeof a) == n || any;
     };
     if (d.multicast) {
-        to(d.group);
-        if (!any && !d.group_on_loopback && unreachable()) {
-            // No network to send the group on (no adapter connected, no default route): the
-            // loopback interface carries it to the copies on this computer.
-            in_addr loopback{};
-            loopback.s_addr = htonl(INADDR_LOOPBACK);
-            d.group_on_loopback = setsockopt(d.s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&loopback), sizeof loopback) == 0;
-            if (d.group_on_loopback) to(d.group);
+        const bool was_loopback = d.route.loopback();
+        const auto use = [&](bool loopback) {
+            in_addr at{};
+            at.s_addr = htonl(loopback ? INADDR_LOOPBACK : INADDR_ANY);  // (any: the system's own choice again)
+            return setsockopt(d.s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&at), sizeof at) == 0;
+        };
+        const auto group = [&] {
+            return ::sendto(d.s, reinterpret_cast<const char*>(out), n, 0, reinterpret_cast<const sockaddr*>(&d.group), sizeof d.group) == n;
+        };
+        any = d.route.send(std::chrono::steady_clock::now(), use, group, [] { return unreachable(); });
+        if (was_loopback && !d.route.loopback()) {
+            // The network is back: its group joined there too (refused where this socket is in it already).
+            ip_mreq join{};
+            join.imr_multiaddr = d.group.sin_addr;
+            join.imr_interface.s_addr = htonl(INADDR_ANY);
+            setsockopt(d.s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof join);
         }
     }
     for (const sockaddr_in& peer : d.peers) to(peer);

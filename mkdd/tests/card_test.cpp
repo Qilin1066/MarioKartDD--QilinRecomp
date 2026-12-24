@@ -209,6 +209,28 @@ int main() {
     check(call("CARDFastOpen", 0, 0, info) == 0 && call("CARDFastOpen", 0, 5, info2) == -4 && call("CARDFastOpen", 0, 127, info2) == -128,
           "opening by number: the file, an empty entry, no such entry");
 
+    // ---- the program ending in a save: the change under way is made at once, whole and once
+    {
+        const std::string sound = bytes(save);
+        check(!mkdd::card_saving(0), "between calls the game isn't saving");
+        callbacks.clear();
+        check(call("CARDReadAsync", info, buffer2, 0x200, 0, cb) == 0 && !mkdd::card_saving(0) && mkdd::card_finish_now() == 0,
+              "a read is no save");
+        advance(cpu, ms(2));
+        callbacks.clear();
+        check(call("CARDWriteAsync", info, buffer, 0x2000, 0x2000, cb) == 0 && mkdd::card_saving(0), "a write under way is a save");
+        check(mkdd::card_finish_now() == 1 && !mkdd::card_saving(0) && callbacks.empty() && mkdd::card_saving(uint64_t{60} * 1'000'000'000),
+              "finished now, its change is made, the game not yet told; the card counts as busy for a while after");
+        const std::string made = bytes(save);
+        check(made.size() == sound.size() && std::memcmp(made.data() + 64 + 0x2000, rt::guest_ptr(buffer), 0x2000) == 0 && mkdd::card_finish_now() == 0,
+              "the file has it, and there is nothing more to finish");
+        fs::last_write_time(save, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        const auto stamp = fs::last_write_time(save);
+        advance(cpu, ms(300));
+        check(callbacks.size() == 1 && callbacks[0].fn == cb && callbacks[0].a1 == 0 && fs::last_write_time(save) == stamp,
+              "at the card's time the game gets its answer, and the change isn't made twice");
+    }
+
     // ---- the save history: the file as it was before the first change since it was opened
     const std::string before = bytes(save);
     std::memset(rt::guest_ptr(buffer), 0x11, 0x2000);

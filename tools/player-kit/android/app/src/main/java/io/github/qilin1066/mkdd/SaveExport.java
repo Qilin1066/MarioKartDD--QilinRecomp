@@ -14,7 +14,7 @@ import java.util.zip.ZipOutputStream;
 // "Export saves": the game's data folder (qilin/mkdd: the memory cards' .gci files, the previous
 // saves, mkdd.ini) in one zip the player keeps where they like. The app's own storage is private
 // (no backup, no file manager) and goes with the app when it is uninstalled. Left out: logs, the
-// pipeline cache (made again by itself), bug-report captures and texture packs (large, and the
+// pipeline cache (made again by itself), bug-report captures, what an import replaced and texture packs (large, and the
 // player's own copies elsewhere). Plain Java: tools/tests/android/SaveExportTest.java runs it on a
 // desktop JVM.
 final class SaveExport {
@@ -34,7 +34,7 @@ final class SaveExport {
     }
 
     static boolean kept(String name, boolean directory) {
-        if (directory) return !name.equals("captures") && !name.equals("textures");
+        if (directory) return !name.equals("captures") && !name.equals("textures") && !name.equals(SaveImport.BEFORE);
         return !name.endsWith(".log") && !name.startsWith("pipelines.") && !name.equals("mkdd.lock");
     }
 

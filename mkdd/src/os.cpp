@@ -35,6 +35,7 @@
 #include "guest_clock.hpp"
 #include "priority.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
 #include "threads.hpp"
 
 namespace mkdd {
@@ -744,8 +745,8 @@ GuestClock g_clock;
             "the game's clock goes on from where it was", double(gap_ns) / 1e9);
 }, true);
 int64_t host_ns() noexcept { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count(); }
-std::atomic<bool> g_pause_asked{false};  // for either reason below
-bool g_menu_pause = false, g_background_pause = false;  // under g_pause_lock
+std::atomic<bool> g_pause_asked{false};  // for any reason below
+bool g_menu_pause = false, g_background_pause = false, g_focus_pause = false;  // under g_pause_lock
 // Never destroyed: a guest thread parked on them at exit (the window closed
 // from the menu) would block glibc's pthread_cond_destroy (see gpu.cpp).
 std::mutex& g_pause_lock = *new std::mutex;
@@ -767,7 +768,7 @@ void ask_pause(bool& reason, bool on) {
     {
         std::lock_guard l(g_pause_lock);
         reason = on;
-        g_pause_asked.store(g_menu_pause || g_background_pause, std::memory_order_relaxed);
+        g_pause_asked.store(g_menu_pause || g_background_pause || g_focus_pause, std::memory_order_relaxed);
     }
     g_pause_cv.notify_all();
 }
@@ -775,6 +776,7 @@ void ask_pause(bool& reason, bool on) {
 
 void request_pause(bool on) { ask_pause(g_menu_pause, on); }
 void request_background_pause(bool on) { ask_pause(g_background_pause, on); }
+void request_focus_pause(bool on) { ask_pause(g_focus_pause, on); }
 
 bool game_parked() {
     std::lock_guard l(g_pause_lock);
@@ -1170,7 +1172,7 @@ void start_poll_clock() {
         return;
     }
     g_clock_running.store(true, std::memory_order_relaxed);
-    std::thread(clock_main).detach();
+    rt::needed_thread("the game's clock", clock_main).detach();
 }
 
 bool deliver_interrupts_idle(Cpu& c) {

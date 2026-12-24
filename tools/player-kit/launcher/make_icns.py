@@ -13,11 +13,11 @@ import make_icon  # noqa: E402
 
 # (type, pixels): Apple's PNG icon types.
 TYPES = (
-    (b"icp4", 16), (b"ic11", 32),    # 16 pt, 1x and 2x
-    (b"icp5", 32), (b"ic12", 64),    # 32 pt
-    (b"ic07", 128), (b"ic13", 256),  # 128 pt
-    (b"ic08", 256), (b"ic14", 512),  # 256 pt
-    (b"ic09", 512), (b"ic10", 1024), # 512 pt
+    (b"icp4", 16), (b"icp5", 32), (b"ic11", 32),    # 16 pt, 1x and 2x
+    (b"ic12", 64),                                  # 32 pt, 2x
+    (b"ic07", 128), (b"ic13", 256),                 # 128 pt
+    (b"ic08", 256), (b"ic14", 512),                 # 256 pt
+    (b"ic09", 512),                                 # 512 pt, 1x
 )
 
 

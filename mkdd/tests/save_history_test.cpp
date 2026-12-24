@@ -457,6 +457,21 @@ int main() {
         }
     }
     {
+        // A read-only save (copied from read-only media, set so by a backup tool) is replaced by a restore too.
+        const fs::path home = folder / "read-only";
+        const fs::path backup = home / "save-backups/card-a/file.gci.history/00000000000000000001-000000.bak";
+        fs::create_directories(backup.parent_path());
+        std::ofstream(backup, std::ios::binary) << "earlier";
+        const fs::path live = home / "card-a/file.gci";
+        fs::create_directories(live.parent_path());
+        std::ofstream(live, std::ios::binary) << "now";
+        fs::permissions(live, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+        check(mkdd::request_save_restore(home, backup, error) && mkdd::apply_save_restore(home, error) && read(live) == "earlier" &&
+                  !fs::exists(home / "restore-save.applying.txt"),
+              "a restore replaces a read-only save");
+        fs::permissions(live, fs::perms::owner_write, fs::perm_options::add);
+    }
+    {
         const fs::path test_folder = folder / "ordering";
         const fs::path history = test_folder / "save-backups" / "card-a";
         const fs::path a = history / "a.history" / "00000000000000000001-000000.bak";

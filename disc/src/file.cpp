@@ -39,9 +39,17 @@ std::string show(const std::filesystem::path& path) {
 
 std::filesystem::path native_path(const std::filesystem::path& path) {
 #if defined(_WIN32)
-    std::error_code ec;
-    const std::wstring text = std::filesystem::absolute(path, ec).lexically_normal().make_preferred().wstring();
-    if (ec || text.starts_with(L"\\\\?\\") || text.starts_with(L"\\\\.\\")) return path;
+    // Made whole by Windows itself: llvm-mingw's libstdc++ loses the root's backslash in
+    // absolute(...).lexically_normal() ("C:Users\\..."), which names another folder.
+    const std::wstring given = path.wstring();
+    if (given.empty() || given.starts_with(L"\\\\?\\") || given.starts_with(L"\\\\.\\")) return path;
+    const DWORD need = GetFullPathNameW(given.c_str(), 0, nullptr, nullptr);
+    if (need == 0) return path;
+    std::wstring text(need, L'\0');
+    const DWORD got = GetFullPathNameW(given.c_str(), need, text.data(), nullptr);
+    if (got == 0 || got >= need) return path;
+    text.resize(got);
+    if (text.starts_with(L"\\\\?\\") || text.starts_with(L"\\\\.\\")) return path;
     // Always prefixed, not only when long: a short folder can still hold a
     // file whose whole path passes the limit.
     if (text.starts_with(L"\\\\")) return std::filesystem::path(L"\\\\?\\UNC\\" + text.substr(2));  // \\server\share\...
@@ -96,6 +104,11 @@ Result<File> File::open(const std::filesystem::path& path) {
                                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return fail(file.name_ + ": cannot open: " + last_error());
     file.handle_ = reinterpret_cast<intptr_t>(handle);
+    // A pipe or a device named as the disc (\\.\pipe\..., \\.\COM1): its reads wait for a writer
+    // or a line, for ever, as a FIFO's open did on Linux. Refused, as there.
+    if (const DWORD type = GetFileType(handle); type != FILE_TYPE_DISK)
+        return fail(file.name_ + (type == FILE_TYPE_UNKNOWN && GetLastError() != NO_ERROR ? ": cannot tell what it is: " + last_error()
+                                                                                           : ": a pipe or a device, not a disc image file"));
     LARGE_INTEGER size;
     if (!GetFileSizeEx(handle, &size)) return fail(file.name_ + ": cannot tell its size: " + last_error());
     file.size_ = static_cast<uint64_t>(size.QuadPart);

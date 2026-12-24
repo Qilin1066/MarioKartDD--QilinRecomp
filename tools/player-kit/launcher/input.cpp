@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <chrono>
 #include <optional>
-#include <set>
 #include <system_error>
 
 #include "disc_files.hpp"
@@ -19,12 +18,25 @@ namespace qilin::launcher {
 
 namespace fs = std::filesystem;
 
-std::expected<fs::path, std::string> absolute_input_path(const fs::path& input) {
-    if (input.empty() || input.is_absolute()) return input;
-    std::error_code ec;
-    auto resolved = fs::absolute(input, ec);
-    if (ec) return std::unexpected("Can't resolve " + show(input) + " (" + ec.message() + ")");
-    return resolved;
+bool browser_clutter(const std::filesystem::path& file) {
+    std::string name = show(file.filename());
+    for (char& ch : name)
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    return name == ".ds_store" || name.starts_with("._") || name == "desktop.ini" || name == "thumbs.db";
+}
+
+bool input_name_ok(const Kit& kit, const fs::path& path) {
+    if (kit.input_extensions.empty()) return true;
+    std::string ext = show(path.extension());
+    if (ext.starts_with('.')) ext.erase(0, 1);
+    for (char& c : ext)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    for (const std::string& e : kit.input_extensions)
+        if (e == ext) return true;
+    // A split image's first part ("game.iso.001"), by the whole's name: prepare_input joins it.
+    if (ext == "001")
+        if (const fs::path whole = split_image_whole(path); !whole.empty() && whole.has_extension()) return input_name_ok(kit, whole);
+    return false;
 }
 
 std::optional<fs::path> input_folder_for(const Kit& kit, const fs::path& chosen) {
@@ -47,11 +59,10 @@ std::optional<fs::path> input_folder_for(const Kit& kit, const fs::path& chosen)
         }
         return true;
     };
-    // Normalize kit paths before matching them against the selected path's components.
-    // Use native separators before passing a joined path to long_path.
+    // (Joined part by part: under long_path's \\?\ prefix a '/' is no separator.)
     const auto relative = [](const std::string& inside) {
-        auto out = from_utf8(inside).lexically_normal();
-        out.make_preferred();
+        fs::path out;
+        for (const auto& part : fs::path(inside)) out /= part;
         return out;
     };
     for (const std::string& inside : kit.input_inside)
@@ -69,81 +80,75 @@ std::optional<fs::path> input_folder_for(const Kit& kit, const fs::path& chosen)
             }
             if (!match || folder.empty()) continue;
             if (exists(folder / inside)) return folder;
+            // Use the actual spelling of a selected file on case-sensitive filesystems.
             if (k == parts.size() && fs::is_regular_file(long_path(at), ec)) return folder;
         }
     }
     return std::nullopt;
 }
 
-bool input_name_ok(const Kit& kit, const fs::path& path) {
-    if (kit.input_extensions.empty()) return true;
-    std::string ext = show(path.extension());
-    if (ext.starts_with('.')) ext.erase(0, 1);
-    for (char& c : ext)
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    for (const std::string& e : kit.input_extensions)
-        if (e == ext) return true;
-    return false;
-}
-
 namespace {
 
 // What identify's answer depends on: its command, the recompiler's own file and every file of the
-// input, including tracks named by CUE and GDI sheets, by file_stamp (identity, size, write and change time). Nothing
+// input (a folder's, recursively) by file_stamp (identity, size, write and change time). Nothing
 // when a stamp is missing (a drive without change times), a file changed in the last two seconds
 // (the times' resolution: an edit in the same tick could hide), or a folder too large to list cheaply.
-std::optional<std::string> identify_fingerprint(const std::vector<std::string>& words, const fs::path& qilin, const fs::path& input) {
-    std::string out = "identify-cache 2\n";
-    const auto field = [&](std::string_view value) {
-        out += std::to_string(value.size()) + ':';
-        out += value;
-    };
-    field(std::to_string(words.size()));
-    for (const std::string& w : words) field(w);
+std::optional<std::string> identify_fingerprint(const std::vector<std::string>& words, const fs::path& qilin, const fs::path& input,
+                                               std::string_view parent_set) {
+    std::string out = "identify-cache 1\n";
+    for (const std::string& w : words) out += w + '\n';
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const auto add = [&](const fs::path& file, const std::string& name) {
         const auto stamp = file_stamp(file);
         if (!stamp || stamp->newest + 2 >= now) return false;
-        field(name);
-        field(stamp->key);
+        out += name + '\t' + stamp->key + '\n';
         return true;
     };
     if (!add(qilin, "qilin")) return std::nullopt;
     std::error_code ec;
-    const auto native = long_path(input);
-    const auto status = fs::status(native, ec);
-    if (ec) return std::nullopt;
-    if (fs::is_regular_file(status)) {
+    if (!fs::is_directory(long_path(input), ec)) {
         if (!add(input, ".")) return std::nullopt;
-        const auto extensions = split_extensions(show(input.extension()));
-        if (extensions.size() == 1 && (extensions.front() == "cue" || extensions.front() == "gdi")) {
-            const auto text = read_file(input, 1 << 20);
-            if (!text) return std::nullopt;
-            const auto files = disc_files(show(input.filename()), *text, DiscFileMode::local_paths);
-            if (!files) return std::nullopt;
-            for (size_t i = 1; i < files->size(); ++i) {
-                const auto track = resolve_disc_track_reference(native.parent_path(), (*files)[i]);
-                if (!track || !add(*track, show(*track))) return std::nullopt;
+        for (const fs::path& part : image_parts(input))  // (a split image's others)
+            if (part != input && !add(part, show(part.filename()))) return std::nullopt;
+        // A .cue or .gdi is only the sheet: identify reads the tracks it names, so a track
+        // replaced beside an unchanged sheet (a bad dump made again) must be asked again.
+        std::string extension = show(input.extension());
+        for (char& c : extension)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (extension == ".cue" || extension == ".gdi") {
+            const auto sheet = read_file(input, 1 << 20);
+            if (!sheet) return std::nullopt;
+            // A text that isn't a sheet at all: identify answers it from the sheet alone.
+            if (const auto files = disc_files(show(input.filename()), *sheet, DiscFileMode::local_paths)) {
+                const fs::path folder = fs::absolute(input, ec).parent_path();
+                if (ec) return std::nullopt;
+                for (std::size_t i = 1; i < files->size(); ++i) {
+                    const auto track = resolve_disc_track_reference(long_path(folder), (*files)[i]);
+                    if (!track || !add(*track, (*files)[i])) return std::nullopt;
+                }
             }
         }
         return out;
     }
-    if (!fs::is_directory(status)) return std::nullopt;
     std::vector<std::pair<std::string, fs::path>> files;
-    size_t entries = 0;
-    for (auto it = fs::recursive_directory_iterator(native, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (entries++ >= 200000) return std::nullopt;
-        const auto entry = it->symlink_status(ec);
-        if (ec) return std::nullopt;
-        if (fs::is_regular_file(entry))
-            files.emplace_back(show(it->path().lexically_relative(native)), it->path());
-        else if (!fs::is_directory(entry))
-            return std::nullopt;  // the recompiler may follow links that this traversal skips
+    for (auto it = fs::recursive_directory_iterator(long_path(input), ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (files.size() > 200000) return std::nullopt;
+        // (A browser's own files left out: Finder opening the folder changed its fingerprint.)
+        const auto kind = it->symlink_status(ec);
+        if (!fs::is_regular_file(kind) && !fs::is_directory(kind)) return std::nullopt;  // (what a link leads to isn't looked at here)
+        if (fs::is_regular_file(kind) && !browser_clutter(it->path()))
+            files.emplace_back(show(it->path().lexically_relative(long_path(input))), it->path());
     }
     if (ec) return std::nullopt;
     std::sort(files.begin(), files.end());
     for (const auto& [name, path] : files)
         if (!add(path, name)) return std::nullopt;
+    if (const fs::path parent = input_parent_folder(parent_set, plain_path(input)); !parent.empty()) {
+        for (fs::directory_iterator it(long_path(parent), ec), end; !ec && it != end; it.increment(ec))
+            if (it->is_regular_file(ec) && !browser_clutter(it->path()) &&
+                !add(it->path(), "../" + std::string(parent_set) + "/" + show(it->path().filename()))) return std::nullopt;
+        if (ec) return std::nullopt;
+    }
     return out;
 }
 
@@ -157,7 +162,7 @@ std::optional<InputCheck> cached_answer(const fs::path& file, const std::string&
         lines.emplace_back(rest.substr(0, end));
         rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
     }
-    if (lines.size() != 7 || lines[0] != digest || (lines[2] != "0" && lines[2] != "3")) return std::nullopt;
+    if (lines.size() != 7 || lines[0] != digest || lines[1] != "1" || lines[2] != "0") return std::nullopt;
     InputCheck out;
     out.ok = lines[1] == "1";
     out.code = lines[2] == "0" ? 0 : 3;
@@ -177,7 +182,7 @@ std::string one_line(std::string text) {
 
 }  // namespace
 
-InputCheck check_input(const Kit& kit, const fs::path& selected) {
+InputCheck check_input(const Kit& kit, const fs::path& input, const std::atomic<bool>* cancel) {
     InputCheck out;
     const auto fail = [&](std::string message) {
         out.ok = false;
@@ -185,10 +190,6 @@ InputCheck check_input(const Kit& kit, const fs::path& selected) {
         return out;
     };
     std::error_code ec;
-    // Identify runs from work/, so pass the same path the launcher inspected.
-    const auto resolved = absolute_input_path(selected);
-    if (!resolved) return fail(resolved.error() + ". Choose your " + kit.input_noun + " again.");
-    const auto& input = *resolved;
     const fs::file_status status = fs::status(long_path(input), ec);
     // Missing, or there but out of reach (no permission, a drive gone): each said as it is.
     if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory)
@@ -199,7 +200,9 @@ InputCheck check_input(const Kit& kit, const fs::path& selected) {
     } else if (kit.disc_images.empty() || !is_disc_image(kit, input)) {  // (a Dolphin image goes to identify: refused_image)
         if (kit.input == InputKind::Folder) return fail("That's a file, not a folder. " + kit.input_hint);
         if (!fs::is_regular_file(status)) return fail("That's not your " + kit.input_noun + ". " + kit.input_hint);
-        if (!input_name_ok(kit, input)) {
+        // (identify_images: any file goes to identify, which knows it by what is in it and says
+        // what a compressed image or an ordinary DVD's needs. "That's a .cso file" said neither.)
+        if (!input_name_ok(kit, input) && !kit.identify_images) {
             // Named: "That's a .rvz file", so a player with another kind of image knows what to change.
             std::string ext = show(input.extension());
             for (char& c : ext)
@@ -213,28 +216,32 @@ InputCheck check_input(const Kit& kit, const fs::path& selected) {
     const fs::path logs = kit.work / "logs";
     fs::create_directories(long_path(logs), ec);
     if (ec) return fail("Can't make the folder " + show(logs) + ": " + ec.message() + ".");
+    if (const std::string note = programs_off_note(kit.kit); !note.empty()) return fail(note);
     const auto words = expand_command(kit, kit.identify, input);
     if (!words)
         return fail(show(kit.game_file().lexically_relative(kit.top)) + "'s identify can't be used (" + words.error() + "). Unpack the download again.");
-    Command c = tool(from_utf8(words->front()), {words->begin() + 1, words->end()}, kit.work, logs / "identify.json");
+    Command c = for_build(tool(from_utf8(words->front()), {words->begin() + 1, words->end()}, kit.work, logs / "identify.json"));
     if (c.exe.is_relative()) c.exe = kit.kit / c.exe;
     // A definite answer (the build, or another one) for the same input, unchanged, and the same
     // recompiler is used again: identify can read a whole ROM set or disc (seconds at every start).
     const fs::path cache = logs / "identify-cache.txt";
-    const auto fingerprint = identify_fingerprint(*words, c.exe, input);
+    const auto fingerprint = identify_fingerprint(*words, c.exe, input, kit.input_parent);
     const std::string digest = fingerprint ? sha256_hex(*fingerprint) : std::string();
     if (fingerprint)
         if (auto kept = cached_answer(cache, digest)) return *kept;
     c.err = logs / "identify-errors.txt";
-    const auto code = run(c);
+    const auto code = run(c, cancel);
+    if (cancel && *cancel) return fail(std::string(kPreparationStopped));
     const std::string checking = "Checking " + kit.the_input() + " failed";
     if (!code) return fail(checking + ": the recompiler didn't start (" + code.error() + ").");
     const auto text = read_file(c.out, 1 << 20);
     if (!text) return fail(checking + ": " + text.error() + ".");
     const auto doc = json::parse(*text);
     const auto first_error = [&] {
-        const std::string errors = tail(c.err, 3);
-        return errors.empty() ? std::string() : ": " + std::string(trim(errors.substr(0, errors.find('\n'))));
+        // The last line it wrote: where a tool says what stopped it (the first of the last three
+        // was what it was doing before).
+        const std::string errors = tail(c.err, 1);
+        return errors.empty() ? std::string() : ": " + std::string(trim(errors));
     };
     if (!doc || !doc->is_object() || !doc->find("ok") || !doc->find("ok")->is_bool())
         return fail(checking + " (the recompiler gave no answer, " + describe_exit(*code) + ")" + first_error() + ".");
@@ -257,11 +264,14 @@ InputCheck check_input(const Kit& kit, const fs::path& selected) {
         else if (*code == 3) out.message = "This isn't " + kit.the_input() + " this download needs: it is for " + kit.wanted() + ".";
         else out.message = "Can't read " + kit.the_input() + ". This download is for " + kit.wanted() + ".";
     }
-    if (fingerprint && (*code == 0 || *code == 3) && identify_fingerprint(*words, c.exe, input) == fingerprint)
+    // Only the right game's answer: what else is missing may be somewhere else (a console's fonts, a key
+    // beside the disc), and a refusal kept from before was repeated after it had been put there. Nor
+    // one for files that changed while identify read them.
+    if (fingerprint && ok && *code == 0 && identify_fingerprint(*words, c.exe, input, kit.input_parent) == fingerprint)
         (void)write_file(cache, digest + "\n" + (ok ? "1" : "0") + "\n" + std::to_string(*code) + "\n" + one_line(out.title) + "\n" +
                                     one_line(out.id) + "\n" + one_line(out.version) + "\n" + one_line(out.message));
     else
-        fs::remove(long_path(cache), ec);
+        fs::remove(cache, ec);
     return out;
 }
 
@@ -304,7 +314,7 @@ const InputCheck* same_game_refusal(const std::vector<Kit>& kits, const std::vec
     return found && found->code == 3 && !found->message.empty() ? found : nullptr;
 }
 
-Routed identify_input(const std::vector<Kit>& kits, const fs::path& input, int preferred) {
+Routed identify_input(const std::vector<Kit>& kits, const fs::path& input, int preferred, const std::atomic<bool>* cancel) {
     Routed out;
     if (kits.empty()) return out;
     std::vector<int> order;
@@ -314,7 +324,11 @@ Routed identify_input(const std::vector<Kit>& kits, const fs::path& input, int p
         if (i != preferred) order.push_back(i);
     std::vector<InputCheck> answers;
     for (const int i : order) {
-        InputCheck check = check_input(kits[static_cast<std::size_t>(i)], input);
+        InputCheck check = check_input(kits[static_cast<std::size_t>(i)], input, cancel);
+        if (cancel && *cancel) {
+            out.check = std::move(check);
+            return out;
+        }
         if (check.ok) {
             out.game = i;
             out.check = std::move(check);
@@ -337,41 +351,29 @@ Routed identify_input(const std::vector<Kit>& kits, const fs::path& input, int p
     return out;
 }
 
-std::size_t preparation_kit(const std::vector<Kit>& kits, const fs::path& input, int preferred) {
-    if (kits.size() < 2) return 0;
-    const std::size_t selected = preferred >= 0 && static_cast<std::size_t>(preferred) < kits.size() ? static_cast<std::size_t>(preferred) : 0;
-    const auto converts = [&](const Kit& kit) { return is_disc_image(kit, input) || input_folder_for(kit, input).has_value(); };
-    const Kit& requested = kits[selected];
-    std::error_code ec;
-    if (converts(requested) || (requested.input != InputKind::Folder && input_name_ok(requested, input) &&
-                                fs::is_regular_file(long_path(input), ec))) return selected;
-    for (std::size_t i = 0; i < kits.size(); ++i)
-        if (i != selected && converts(kits[i])) return i;
-    // A Dolphin installation is also a valid selection for a kit that uses it.
-    if (requested.disc_images.empty()) {
-        const auto uses_dolphin = std::ranges::find_if(kits, [](const Kit& kit) { return !kit.disc_images.empty(); });
-        if (uses_dolphin != kits.end() && dolphin_at(input)) return static_cast<std::size_t>(uses_dolphin - kits.begin());
+std::optional<InputCheck> refused_image(const std::vector<Kit>& kits, const fs::path& image, int preferred,
+                                        const std::atomic<bool>* cancel) {
+    if (kits.empty() || is_split_image(kits.front(), image)) return std::nullopt;  // (a first part alone is no whole image: joined first)
+    if (kits.front().identify_images) {
+        // Read by the kit's own recompiler: what it refuses, as another game's or as no image at
+        // all, isn't hashed and unpacked first. (Not an identify that gave no answer: the
+        // unpacking says what is wrong. Nor something of an extracted disc's folder.)
+        std::error_code ec;
+        if (!fs::is_regular_file(long_path(image), ec) || input_folder_for(kits.front(), image)) return std::nullopt;
+        const Routed routed = identify_input(kits, first_part(image), preferred, cancel);
+        if (routed.game >= 0 || routed.check.code < 2) return std::nullopt;
+        return routed.check;
     }
-    return selected;
-}
-
-std::optional<InputCheck> refused_image(const std::vector<Kit>& kits, const fs::path& image, int preferred) {
-    if (std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) {
-            return !kit.disc_images.empty() && is_disc_image(kit, image);
-        })) return std::nullopt;
+    if (kits.front().disc_images.empty() || !is_disc_image(kits.front(), image)) return std::nullopt;
     std::vector<int> order;
     const int count = static_cast<int>(kits.size());
-    const auto accepts_format = [&](int i) {
-        const Kit& kit = kits[static_cast<std::size_t>(i)];
-        return is_disc_image(kit, image) || (kit.input != InputKind::Folder && input_name_ok(kit, image));
-    };
-    if (preferred >= 0 && preferred < count && accepts_format(preferred)) order.push_back(preferred);
+    if (preferred >= 0 && preferred < count) order.push_back(preferred);
     for (int i = 0; i < count; ++i)
-        if (i != preferred && accepts_format(i)) order.push_back(i);
-    if (order.empty()) return std::nullopt;
+        if (i != preferred) order.push_back(i);
     std::vector<InputCheck> answers;
     for (const int i : order) {
-        InputCheck check = check_input(kits[static_cast<std::size_t>(i)], image);
+        InputCheck check = check_input(kits[static_cast<std::size_t>(i)], image, cancel);
+        if (cancel && *cancel) return check;  // stopped: said as such
         if (check.code != 3) return std::nullopt;  // its game, or a header identify can't read
         answers.push_back(std::move(check));
     }
@@ -392,13 +394,11 @@ std::expected<std::vector<LibraryDisc>, std::string> scan_library(const Kit& kit
     std::error_code ec;
     const fs::path root = fs::absolute(folder, ec);
     if (ec) return std::unexpected("Can't open " + show(folder) + " (" + ec.message() + ").");
-    if (!fs::is_directory(long_path(root), ec))
-        return std::unexpected("Can't scan " + show(root) + " as a directory" + (ec ? " (" + ec.message() + ")." : "."));
     const fs::path logs = kit.work / "logs";
     fs::create_directories(long_path(logs), ec);
     if (ec) return std::unexpected("Can't make " + show(logs) + " (" + ec.message() + ").");
 
-    Command command = tool(kit.qilin(), {"library", show(root), "--json"}, kit.work, logs / "library.json");
+    Command command = for_build(tool(kit.qilin(), {"library", show(root), "--json"}, kit.work, logs / "library.json"));
     command.err = logs / "library-errors.txt";
     const auto code = run(command);
     if (!code) return std::unexpected("The disc scan couldn't start (" + code.error() + ").");
@@ -420,16 +420,13 @@ std::expected<std::vector<LibraryDisc>, std::string> scan_library(const Kit& kit
 
     std::vector<LibraryDisc> found;
     found.reserve(discs->items.size());
-    std::set<std::pair<std::string, fs::path>> seen;
     for (const json::Value& disc : discs->items) {
         const std::string_view game = disc.string_or("game", "");
         const std::string_view name = disc.string_or("path", "");
         if (!portable_plain_name(game) || name.empty() || name.find('\0') != std::string_view::npos) return invalid;
         fs::path path = from_utf8(name);
         if (!path.is_absolute()) return invalid;
-        path = path.lexically_normal().make_preferred();
-        if (seen.emplace(game, path).second)
-            found.push_back({std::string(game), std::move(path)});
+        found.push_back({std::string(game), std::move(path)});
     }
     return found;
 }

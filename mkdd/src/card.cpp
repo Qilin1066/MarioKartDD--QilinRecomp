@@ -30,7 +30,9 @@
 // NOCARD and leaves the guest's buffer and the files as they were.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -108,6 +110,13 @@ struct Card {
 };
 std::array<Card, kSlots> g_cards;
 fs::path g_user;
+// For the main thread's quit (card_saving): the calls that change a card under way, and the
+// steady clock's ns when the last of them ended.
+std::atomic<unsigned> g_changes_under_way{0};
+std::atomic<int64_t> g_last_change_ns{-(int64_t{1} << 62)};  // (long ago)
+int64_t steady_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 uint16_t get16(const Entry& f, size_t at) { return static_cast<uint16_t>(f.e[at] << 8 | f.e[at + 1]); }
 uint32_t get32(const Entry& f, size_t at) { return uint32_t{get16(f, at)} << 16 | get16(f, at + 2); }
@@ -355,6 +364,7 @@ struct Outcome {
     uint64_t ticks = 0;
     bool transfer = false;
     std::function<int32_t()> commit;
+    bool reads = false;  // (commit only fills the guest's buffer: no change to the card)
 };
 Outcome refuse(int32_t result) { return {result, 0, false, {}}; }
 Outcome after(uint64_t ticks, int32_t result = kReady) { return {result, ticks, true, {}}; }
@@ -649,11 +659,13 @@ Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset
         rt::log("saves: %s can't be read", qilin::utf8_path(f->host).c_str());
         return after(read_ticks(length), kIoError);
     }
-    return after(read_ticks(length), [output, info, offset, bytes = std::move(bytes)] {
+    Outcome read = after(read_ticks(length), [output, info, offset, bytes = std::move(bytes)] {
         if (!bytes.empty()) std::memcpy(output, bytes.data(), bytes.size());
         rt::poke32(info + kInfoOffset, offset + static_cast<uint32_t>(bytes.size()));
         return kReady;
     });
+    read.reads = true;
+    return read;
 }
 Outcome do_write(Cpu& c, uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset) {
     if (offset % kCardSectorSize || length % kCardSectorSize) return refuse(kFatal);
@@ -849,18 +861,50 @@ int32_t settle(uint32_t slot, const Outcome& o) {
     if (!present || (o.commit && !k.mounted)) return kNoCard;
     return o.commit ? o.commit() : o.result;
 }
+// A call whose time isn't up; a change in it may be made sooner (card_finish_now), its result then
+// kept for the call's own end. The list is the guest's threads' (or the main thread's while they
+// are parked).
+struct UnderWay {
+    uint32_t slot;
+    Outcome o;
+    bool settled = false;
+    int32_t result = kReady;
+};
+std::vector<std::shared_ptr<UnderWay>> g_under_way;
+std::shared_ptr<UnderWay> begin_call(uint32_t slot, Outcome o) {
+    g_cards[slot].busy = true;
+    if (o.commit && !o.reads) g_changes_under_way.fetch_add(1);
+    auto u = std::make_shared<UnderWay>(UnderWay{slot, std::move(o)});
+    g_under_way.push_back(u);
+    return u;
+}
+int32_t settle_once(UnderWay& u) {
+    if (!u.settled) {
+        u.result = settle(u.slot, u.o);
+        u.settled = true;
+        if (u.o.commit && !u.o.reads) {
+            g_last_change_ns.store(steady_now_ns());
+            g_changes_under_way.fetch_sub(1);
+        }
+    }
+    return u.result;
+}
+int32_t end_call(const std::shared_ptr<UnderWay>& u) {
+    const int32_t result = settle_once(*u);
+    std::erase(g_under_way, u);
+    g_cards[u->slot].busy = false;
+    return result;
+}
 void finish(Cpu& c, uint32_t slot, Outcome o, const char* who) {
     int32_t result = o.result;
     const bool waited = o.transfer && o.ticks;
     if (waited) {
         if (in_interrupt()) rt::fatal(&c, "%s from an interrupt: it would wait for the card there for ever", who);
-        g_cards[slot].busy = true;
         const uint64_t ticks = o.ticks;
         // The interrupt owns completion even if the waiting guest thread is cancelled.
         const auto completed = std::make_shared<std::optional<int32_t>>();
-        run_after(ticks, [slot, o = std::move(o), completed](Cpu& cc) {
-            *completed = settle(slot, o);
-            g_cards[slot].busy = false;
+        run_after(ticks, [slot, u = begin_call(slot, std::move(o)), completed](Cpu& cc) {
+            *completed = end_call(u);
             wake_all(cc, kWaitKey + slot);
         });
         while (!*completed) wait_on(c, kWaitKey + slot);
@@ -886,11 +930,9 @@ void finish_async(Cpu& c, uint32_t slot, Outcome o, uint32_t callback) {
         c.r[3] = static_cast<uint32_t>(o.result);
         return;
     }
-    g_cards[slot].busy = true;
     const uint64_t ticks = o.ticks;
-    run_after(ticks, [slot, o = std::move(o), callback](Cpu& cc) {
-        g_cards[slot].busy = false;
-        const int32_t result = settle(slot, o);
+    run_after(ticks, [slot, u = begin_call(slot, std::move(o)), callback](Cpu& cc) {
+        const int32_t result = end_call(u);
         if (devices_log()) rt::log("card: an asynchronous call (slot %u) = %d, by callback", slot, result);
         wake_all(cc, kWaitKey + slot);
         if (callback) guest_callback(cc, callback, slot, static_cast<uint32_t>(result));
@@ -1014,6 +1056,19 @@ void set_disk_space_query(DiskSpaceQuery query) { g_disk_space = query ? query :
 bool card_present(uint32_t slot) {
     std::error_code ec;
     return slot < kSlots && fs::is_directory(card_folder(slot), ec);
+}
+
+unsigned card_finish_now() {
+    unsigned made = 0;
+    for (const auto& u : std::vector(g_under_way))
+        if (u->o.commit && !u->o.reads && !u->settled) {
+            settle_once(*u);
+            ++made;
+        }
+    return made;
+}
+bool card_saving(uint64_t quiet_ns) {
+    return g_changes_under_way.load() != 0 || steady_now_ns() - g_last_change_ns.load() < int64_t(quiet_ns);
 }
 
 std::span<const rt::Provided> card_replacements() {

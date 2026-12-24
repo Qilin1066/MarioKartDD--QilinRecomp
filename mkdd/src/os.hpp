@@ -104,6 +104,8 @@ void request_pause(bool on);
 // The same for the app in the background (iPadOS: main.cpp), a reason of its
 // own: the game stays parked until neither asks.
 void request_background_pause(bool on);
+// The same for a window that hasn't the focus ([display] pause_unfocused).
+void request_focus_pause(bool on);
 bool game_parked();
 void park_if_requested();  // the guest's thread, at each retrace
 // Days since 1970-01-01 of a Gregorian date, and back.

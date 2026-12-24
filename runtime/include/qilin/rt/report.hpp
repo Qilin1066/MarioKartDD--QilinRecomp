@@ -8,6 +8,7 @@
 // and call stack on the thread it happened on.
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 
 namespace qilin::rt {
@@ -36,11 +37,24 @@ void report_crash(const char* what);
 // thread"): a string that lives as long as the program.
 void set_thread_role(const char* role);
 // Report crashes the program didn't catch, then end it (exit code 70, as
-// fatal). Also an exception nothing caught (std::terminate).
+// fatal). Also an exception nothing caught (std::terminate). The first thread
+// to crash reports; another crashing meanwhile waits for that report to end
+// the program rather than mixing its lines into it. Memory the system refuses
+// is from then on asked for again for a moment before `new` throws.
 void install_crash_handler();
 // On POSIX, a stack of its own for the handler on this thread, so a stack
 // overflow is reported too (the handler can't run on the stack that ran out).
 // Each thread that may overflow calls it once; elsewhere it does nothing.
 void prepare_crash_stack();
+// Called at the end of a crash's report with what happened, to show it to the
+// player where nobody reads the log (main.cpp); it may wait for them.
+void on_crash(void (*show)(const char* what));
+// The guest address a host pointer stands for, when it lies in the guest's
+// 4 GB address space (a host fault there is a guest pointer gone wrong).
+bool guest_address_of(const void* host, uint32_t& guest);
+// The guest function whose lifted code a host code address lies in, judged
+// as the lifted entry nearest below it (0: none, or before rt::init). A guess
+// when the address is in a helper the lifted code called, which the report says.
+uint32_t lifted_function_near(const void* host_code);
 
 }  // namespace qilin::rt

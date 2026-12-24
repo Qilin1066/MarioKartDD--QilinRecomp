@@ -310,8 +310,10 @@ void wake_waiters(uint32_t queue) {
     if (it == g_waiters.end()) return;
     std::deque<Thread*> woken = std::move(it->second);
     g_waiters.erase(it);
+    // (Only those still asleep on this queue: one woken another way that sleeps on another queue
+    // by now was readied from there, and listed there still.)
     for (Thread* t : woken)
-        if (t->state == kWaiting) make_ready(t);
+        if (t->state == kWaiting && t->waiting_on == queue) make_ready(t);
     if (g_owned.contains(queue)) recompute_priorities();
 }
 
@@ -613,6 +615,9 @@ void OSInitThreadQueue(Cpu& c) {
     const uint32_t queue = cached_object_address(c.r[3], kThreadQueueSize);
     rt::poke32(queue, 0);
     rt::poke32(queue + 4, 0);
+    // A queue made again where an old one was (a stack object): its sleepers aren't this one's,
+    // as OSInitMessageQueue already forgets its own.
+    g_waiters.erase(queue);
 }
 
 // ---- mutexes: queue (+0), owner (+8), count (+0xC).
@@ -711,13 +716,16 @@ void OSInitMessageQueue(Cpu& c) {  // (mq, msgArray, msgCount)
 }
 void OSSendMessage(Cpu& c) {  // (mq, msg, flags) -> BOOL; flags & 1: block
     const uint32_t mq = cached_object_address(c.r[3], kMessageQueueSize), msg = c.r[4], flags = c.r[5];
-    const uint32_t count = rt::peek32(mq + 0x14);
-    while (rt::peek32(mq + 0x1C) >= count) {
+    // (The queue's size read again after each sleep: one made again meanwhile, with another size,
+    // was written through the old one, past its array, or divided by a size of 0.)
+    uint32_t count = rt::peek32(mq + 0x14);
+    while (count == 0 || rt::peek32(mq + 0x1C) >= count) {
         if (!(flags & 1)) {
             c.r[3] = 0;
             return;
         }
         sleep_on(c, mq);
+        count = rt::peek32(mq + 0x14);
     }
     const uint32_t used = rt::peek32(mq + 0x1C);
     rt::write32(c, rt::peek32(mq + 0x10) + 4 * ((rt::peek32(mq + 0x18) + used) % count), msg);
@@ -727,13 +735,16 @@ void OSSendMessage(Cpu& c) {  // (mq, msg, flags) -> BOOL; flags & 1: block
 }
 void OSJamMessage(Cpu& c) {  // (mq, msg, flags): to the front
     const uint32_t mq = cached_object_address(c.r[3], kMessageQueueSize), msg = c.r[4], flags = c.r[5];
-    const uint32_t count = rt::peek32(mq + 0x14);
-    while (rt::peek32(mq + 0x1C) >= count) {
+    // (The queue's size read again after each sleep: one made again meanwhile, with another size,
+    // was written through the old one, past its array, or divided by a size of 0.)
+    uint32_t count = rt::peek32(mq + 0x14);
+    while (count == 0 || rt::peek32(mq + 0x1C) >= count) {
         if (!(flags & 1)) {
             c.r[3] = 0;
             return;
         }
         sleep_on(c, mq);
+        count = rt::peek32(mq + 0x14);
     }
     const uint32_t first = (rt::peek32(mq + 0x18) + count - 1) % count;
     rt::poke32(mq + 0x18, first);

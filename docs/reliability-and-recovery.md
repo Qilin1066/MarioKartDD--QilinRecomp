@@ -42,4 +42,4 @@ Ordinary builds compile and link `mkdd_runtime_check` with empty stand-ins for t
 
 ## Reports
 
-**F9** captures the next four pictures shown (or, with the menu open, the paused one) as PNG at the window's size, with the log so far, the settings and what the program knows of the machine, into one tar in `captures/` in the data folder; the place is shown on screen and logged. The log alone is `mkdd.log` there (`mkdd.old.log`: the run before).
+**F12** saves a screenshot in `screenshots/` in the data folder. **F9** captures the next four pictures shown (or, with the menu open, the paused one) as PNG at the window's size, with the log so far, the settings and what the program knows of the machine, into one tar in `captures/` in the data folder; the place is shown on screen and logged. The log alone is `mkdd.log` there (`mkdd.old.log`: the run before).

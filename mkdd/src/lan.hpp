@@ -15,6 +15,7 @@
 // Runtime code: no std::format.
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -37,6 +38,43 @@ struct Options {
 // separated by commas or spaces. False with `error` for one that doesn't read
 // (a port out of range, an empty name).
 bool parse_peers(const std::string& text, std::vector<std::string>& out, std::string& error);
+
+// Which interface the group is sent on: the network's, or, while the system knows no network to send
+// it on, the loopback interface, where copies on this computer still find each other. The network is
+// tried again every few seconds: one send refused (Wi-Fi gone for a moment, or not up yet) left the
+// group on the loopback interface, and no other computer heard this one, until the program ended.
+// The socket's work is the caller's: use(loopback) points the group's sends at an interface,
+// send() sends the frame, unreachable() says whether that failed for want of a network.
+class GroupRoute {
+public:
+    static constexpr std::chrono::seconds kTryNetwork{3};
+    template <class Use, class Send, class Unreachable>
+    bool send(std::chrono::steady_clock::time_point now, const Use& use, const Send& send, const Unreachable& unreachable) {
+        if (!loopback_) {
+            if (send()) return true;
+            if (!unreachable() || !use(true)) return false;
+            loopback_ = true, tried_ = now;
+            return send();
+        }
+        if (now - tried_ >= kTryNetwork) {
+            tried_ = now;
+            if (use(false) && send()) {
+                loopback_ = false;
+                return true;
+            }
+            if (!use(true)) {  // (then the network's it stays: the next send is told)
+                loopback_ = false;
+                return false;
+            }
+        }
+        return send();
+    }
+    bool loopback() const { return loopback_; }
+
+private:
+    bool loopback_ = false;
+    std::chrono::steady_clock::time_point tried_{};
+};
 
 class Link {
 public:

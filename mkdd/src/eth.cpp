@@ -54,6 +54,7 @@
 #include "later.hpp"
 #include "os.hpp"
 #include "priority.hpp"
+#include "qilin/rt/thread.hpp"
 
 namespace mkdd {
 namespace rt = qilin::rt;
@@ -250,8 +251,14 @@ void ETHInit(Cpu& c) {  // (mode) -> 1
             a.link_note = a.link->description();
             rt::log("LAN: the Broadband Adapter is %s, on %s%s%s", mac_text(a.mac).c_str(), a.link_note.c_str(), why.empty() ? "" : "; ",
                     why.c_str());
-            std::thread(receive_loop, a.link.get()).detach();
-        } else {
+            try {
+                rt::start_thread(receive_loop, a.link.get()).detach();
+            } catch (const std::system_error&) {
+                why = "the system has no thread for it";
+                a.link.reset();
+            }
+        }
+        if (!a.link) {
             a.link_note = why;
             rt::log("LAN: the Broadband Adapter has no network (%s): the game sees its cable unplugged", why.c_str());
         }

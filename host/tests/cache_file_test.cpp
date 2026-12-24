@@ -130,6 +130,28 @@ int main() {
         for (auto it = folders.rbegin(); it != folders.rend(); ++it) fs::remove(*it, ec);
     }
 #endif
+    // Those a program left by ending while it wrote: gone with the next write once old, and nothing else.
+    const auto left = [&](const char* name, int hours) {
+        std::ofstream(root / name) << "left";
+        fs::last_write_time(root / name, fs::file_time_type::clock::now() - std::chrono::hours(hours));
+    };
+    left(".qilin.tmp.cache.123.0", 2), left(".qilin.tmp.cache.123.1", 0);
+    const char* const others[] = {".qilin.tmp.cache.123", ".qilin.tmp.cache.123.1.bin", ".qilin.tmp.cache.a.1", "save.gci"};
+    for (const char* name : others) left(name, 2);
+    check(cache::write(path, "again"), "write beside what another program left");
+    check(!fs::exists(root / ".qilin.tmp.cache.123.0"), "an old temporary is removed");
+    check(fs::exists(root / ".qilin.tmp.cache.123.1"), "a young one, perhaps being written, stays");
+    for (const char* name : others) check(fs::exists(root / name) && fs::remove(root / name), "a file of another name stays, however old");
+    fs::remove(root / ".qilin.tmp.cache.123.1", ec);
+    // The seal: a driver's pipeline cache given back only as it was written.
+    check(cache::write_sealed(path, "pipelines") && cache::unsealed(read(path)) == "pipelines", "a sealed file gives back its bytes");
+    {
+        std::string damaged = read(path);
+        damaged.back() = static_cast<char>(damaged.back() ^ 1);
+        const std::string cut = read(path).substr(0, damaged.size() - 1);
+        check(!cache::unsealed(damaged) && !cache::unsealed(cut) && !cache::unsealed(cut.substr(0, 20)), "a changed or cut one gives nothing");
+        check(cache::unsealed("an earlier version's") == "an earlier version's" && cache::unsealed("") == "", "one without the seal is taken as it is");
+    }
     for (const auto& entry : fs::directory_iterator(root))
         check(entry.path().filename().native().find(fs::path(".tmp.").native()) == fs::path::string_type::npos, "no temporary files remain");
     fs::remove(path, ec);

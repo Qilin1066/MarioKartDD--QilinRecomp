@@ -675,6 +675,9 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
     Snapshot snapshot;
     if (preparation.had_save && !make_snapshot(folder, target, snapshot, error))
         return false;
+    // A read-only save is replaced too: Windows refuses to rename over one, and the restore failed at every start.
+    if (preparation.had_save && (fs::status(target, ec).permissions() & fs::perms::owner_write) == fs::perms::none)
+        fs::permissions(target, fs::perms::owner_write, fs::perm_options::add, ec);
     if (preparation.had_save)
         qilin::rt::rename_file(temporary, target, ec);
     else

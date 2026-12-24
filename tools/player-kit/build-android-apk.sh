@@ -121,6 +121,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Gradle, once more (twice at most, a minute apart) where a server refused or didn't answer it: Maven
+# Central's 429 ended a release's APK. Any other failure is the build's own, and ends it at once.
+run_gradle() {
+    local try log=$stage/gradle-output.txt
+    for try in 1 2 3; do
+        if ./gradlew "$@" 2>&1 | tee "$log"; then return 0; fi
+        [ "$try" -lt 3 ] || return 1
+        grep -Eiq 'status code (429|5[0-9][0-9])|Too Many Requests|timed out|Connection (reset|refused)|Could not (GET|HEAD)|HTTP response code: 5' "$log" || return 1
+        echo "A download failed: trying Gradle again in 60 s" >&2
+        sleep 60
+    done
+}
+
 # The Android project for one ABI, built with gradle's tasks: build_apk <abi> <zig> <tasks...>
 build_apk() {
     local abi=$1 zig=$2 build licences project
@@ -132,6 +145,7 @@ build_apk() {
         -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
         -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
     cmake --build "$build" --target "${kit_targets[@]}" --parallel "$(nproc)"
+    python3 "$here/check-android-libs.py" --ndk "$ANDROID_NDK" --abi "$abi" "$build/libmkdd_android_link_check.so"
     licences=$stage/licences-$abi
     rm -rf "$licences"
     project_licenses "$licences"
@@ -153,7 +167,7 @@ build_apk() {
             "$here/android/selftest-trace.c" -o "$project/device-builder/jniLibs/x86_64/libqilin_trace.so"
     fi
     chmod +x "$project/gradlew"
-    (cd "$project" && ./gradlew --no-daemon --max-workers 2 -PqilinDeviceBuilder=device-builder \
+    (cd "$project" && run_gradle --no-daemon --max-workers 2 -PqilinDeviceBuilder=device-builder \
         -PqilinVersion="$version" -PqilinVersionCode="$code" -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@")
     apks=$project/app/build/outputs/apk
 }

@@ -83,6 +83,8 @@ write_game_txt() {
         printf 'step.2={qilin} lift main.dol -o {gen} --plans {kit}/plans --files 32\n'
         printf 'step.3={tool:qilin-dsp} lift main.dol -o {gen}/dsp_ucode.cpp\n'
         printf 'compile_memory_mb=2400\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
+        # The Windows download's second program (package.sh's mkdd_arcade); elsewhere the file isn't there, nor the button.
+        printf 'companion=arcade/tools/play-arcade.ps1\ncompanion_label=Play Mario Kart Arcade GP / GP 2 in Dolphin\n'
         # What the downloads before the launcher (Play Double Dash.bat and
         # kit/play.ps1, up to 0.1.6) left, and where play.ps1 remembered the
         # disc: removed, and the disc taken over (launcher 2). Not

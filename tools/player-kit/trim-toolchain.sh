@@ -81,17 +81,17 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$dst/bin" "$dst/lib" "$dst/licenses"
-cp "$@" "$dst/bin/"
+cp -p "$@" "$dst/bin/"
 # Materialize linked headers and libraries in the portable bundle.
-cp -RL "$src/include" "$dst/"
+cp -RLp "$src/include" "$dst/"
 find "$dst/include" -name '*.idl' -delete      # interface sources: headers made from them are kept
 mkdir -p "$dst/x86_64-w64-mingw32"
-cp -RL "$target/lib" "$dst/x86_64-w64-mingw32/"
+cp -RLp "$target/lib" "$dst/x86_64-w64-mingw32/"
 mkdir -p "$dst/lib/clang/$version/lib/windows"
-cp -RL "$resource/include" "$dst/lib/clang/$version/"
-cp "$resource/lib/windows/$builtins" "$dst/lib/clang/$version/lib/windows/"
-cp "$src/LICENSE.TXT" "$dst/licenses/LLVM-LICENSE.TXT"
-cp "$target"/share/mingw32/COPYING* "$dst/licenses/"
+cp -RLp "$resource/include" "$dst/lib/clang/$version/"
+cp -p "$resource/lib/windows/$builtins" "$dst/lib/clang/$version/lib/windows/"
+cp -p "$src/LICENSE.TXT" "$dst/licenses/LLVM-LICENSE.TXT"
+cp -p "$target"/share/mingw32/COPYING* "$dst/licenses/"
 
 if [ -d "$output" ]; then mv -T -- "$output" "$stage/previous"; fi
 mv -T -- "$dst" "$output"

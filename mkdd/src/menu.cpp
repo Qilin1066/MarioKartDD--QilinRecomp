@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "builds.hpp"
+#include "card.hpp"
 #include "enhance.hpp"
 #include "eth.hpp"
 #include "lan.hpp"
@@ -25,6 +26,7 @@
 #include "video.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/host/file_worker.hpp"
+#include "qilin/host/image.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -184,7 +186,9 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     });
     display.set_event_hook([this](const void* e) { return handle(e); });
     ok_ = true;
-    hint_until_ = SDL_GetTicks() + kHintMs;
+    // (At the first start only, when there is no settings file yet: later ones know, and it lay over the
+    // picture at each. The log has it every time.)
+    if (s_.first_start) hint_until_ = SDL_GetTicks() + kHintMs;
     qilin::rt::log("%s", kHint);
 }
 
@@ -246,7 +250,8 @@ bool Menu::handle(const void* event) {
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             display_.focused() && !peek_ && !preview_input_.waiting() && capture_ < 0 && !wait_release_);
+                                             display_.focused() && !peek_ && !preview_input_.waiting() && capture_ < 0 && !wait_release_,
+                                             SDL_GetTicks());
     }
     if (capture_ >= 0 && lost_focus) {
         end_capture(0);
@@ -302,6 +307,17 @@ bool Menu::handle(const void* event) {
                 }
                 return true;
             }
+            // F12: a screenshot, unless the player has made it a control (it isn't kept for the program).
+            if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F12) {
+                const auto f12 = [](const Binding& b) { return b.kind == Binding::kKey && SDL_GetScancodeFromName(b.key.c_str()) == SDL_SCANCODE_F12; };
+                bool bound = std::any_of(s_.reset.begin(), s_.reset.end(), f12);
+                for (const Player& pl : s_.players)
+                    for (const auto& list : pl.controls) bound = bound || std::any_of(list.begin(), list.end(), f12);
+                if (!bound) {
+                    take_screenshot();
+                    return true;
+                }
+            }
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
             if (capture_ >= 0 || wait_release_) break;
@@ -333,6 +349,14 @@ bool Menu::handle(const void* event) {
         case SDL_EVENT_GAMEPAD_AXIS_MOTION: return true;
         default: return false;
     }
+}
+
+uint32_t Menu::game_pad_buttons(uint32_t controller, uint32_t buttons) {
+    using qilin::MenuShortcut;
+    constexpr uint32_t back = qilin::host::kPadBack, start = qilin::host::kPadStart;
+    const unsigned physical = ((buttons & back) ? MenuShortcut::kBack : 0u) | ((buttons & start) ? MenuShortcut::kStart : 0u);
+    const unsigned shown = menu_shortcut_.game_buttons(controller, physical, SDL_GetTicks());
+    return (buttons & ~(back | start)) | ((shown & MenuShortcut::kBack) ? back : 0u) | ((shown & MenuShortcut::kStart) ? start : 0u);
 }
 
 void Menu::toggle() {
@@ -436,6 +460,7 @@ void Menu::tick() {
     if (display_.cursor_hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     else ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     for (const std::string& note : qilin::host::file_writes().take_notes()) notify(note, kBannerMs);  // (a write that failed, a capture made)
+    restart_when_saved();
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_until_ = 0;
         focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
@@ -536,6 +561,22 @@ void Menu::finish_pending_capture() {
     finish_capture(true);
 }
 
+// The version, the system, the graphics and what the player has changed: nothing that names anyone.
+std::string Menu::report_details() const {
+    const host::Gpu& gpu = display_.gpu();
+    int w = 0, h = 0;
+    if (auto* window = static_cast<SDL_Window*>(display_.sdl_window())) SDL_GetWindowSizeInPixels(window, &w, &h);
+    char line[200];
+    std::string text = std::string("Mario Kart: Double Dash!! QilinRecomp ") + MKDD_VERSION + " (" + qilin::rt::platform() + ")\n";
+    std::snprintf(line, sizeof line, "System: %s, %d threads, %d MB of memory\n", SDL_GetPlatform(), SDL_GetNumLogicalCPUCores(), SDL_GetSystemRAM());
+    text += line;
+    text += "Graphics: " + gpu.name + ", " + gpu.driver + "\n";
+    std::snprintf(line, sizeof line, "Window: %dx%d%s, %.2f Hz, render resolution %ux\n", w, h, display_.fullscreen() ? ", full screen" : "",
+                  g_display_hz.load(std::memory_order_relaxed), running_scale_);
+    text += line;
+    return text + "Settings not at their defaults: " + changed_settings(s_) + "\n";
+}
+
 void Menu::finish_capture(bool exiting) {
     frames_wanted_ = 0;
     std::fflush(nullptr);  // the log, as far as it has got
@@ -543,7 +584,8 @@ void Menu::finish_capture(bool exiting) {
     // file thread, as the game goes on: it stopped the picture for the write. Its banner comes back
     // through the worker's notes (tick).
     std::string info = std::string("Mario Kart: Double Dash!! QilinRecomp ") + MKDD_VERSION + " (" + qilin::rt::platform() + ")\n";
-    info += "graphics device: " + display_.device_name() + "\n";
+    info += "graphics device: " + display_.device_name() + ", " + display_.gpu().driver + "\n";
+    info += "settings changed from the defaults: " + changed_settings(s_) + "\n";
     info += "render resolution: " + std::to_string(running_scale_) + "x\n";
     char line[160];
     std::snprintf(line, sizeof line, "display refresh: %.3f Hz\n", g_display_hz.load(std::memory_order_relaxed));
@@ -577,6 +619,45 @@ void Menu::finish_capture(bool exiting) {
         std::string banner = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
         qilin::rt::log("%s", banner.c_str());
         return banner;
+    });
+}
+
+// F12: the last picture as it is shown (the settings' passes and look; not the menu over it), as a PNG in
+// screenshots/ in the data folder, named by the time. Taken here; encoded and written (synced) on the
+// file thread, as the game goes on.
+void Menu::take_screenshot() {
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    try {
+        rgba = display_.capture(w, h);
+    } catch (const std::bad_alloc&) {
+        rgba.clear();
+    }
+    if (rgba.empty() || size_t{w} * h * 4 != rgba.size()) {
+        notify("No picture to save yet.", kBannerMs);
+        return;
+    }
+    char stamp[32] = "unknown";
+    const std::time_t now = std::time(nullptr);
+    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
+    qilin::host::file_writes().post([folder = folder_, base = std::string("mkdd-") + stamp, w, h, picture = std::move(rgba)]() mutable -> std::string {
+        // Opaque whatever the window's format kept in its alpha: a viewer showed a picture with a
+        // transparent alpha as a checkerboard.
+        for (size_t i = 3; i < picture.size(); i += 4) picture[i] = 255;
+        const std::filesystem::path dir = folder / "screenshots";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::string error;
+        for (int n = 1; n < 100; ++n) {
+            const std::filesystem::path file = dir / ((n == 1 ? base : base + "-" + std::to_string(n)) + ".png");
+            const host::NewPng made = host::save_new_png(file, w, h, picture.data(), error);
+            if (made == host::NewPng::kept) continue;  // (one this second already: the next name)
+            std::string banner = made == host::NewPng::written ? "Screenshot: " + qilin::utf8_path(file)
+                                                               : "The screenshot couldn't be saved to " + qilin::utf8_path(file) + ": " + error;
+            qilin::rt::log("%s", banner.c_str());
+            return banner;
+        }
+        return "The screenshot couldn't be saved: too many in this second.";
     });
 }
 
@@ -652,7 +733,8 @@ void Menu::draw_menu() {
         ImGui::SameLine(ImGui::GetCursorPosX() + offset);
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
     if (available >= buttons) ImGui::SameLine();
-    if (ImGui::Button("Quit the game")) quit_ = true;
+    if (ImGui::Button("Quit the game")) ImGui::OpenPopup("Quit the game?");
+    quit_popup();
     ImGui::Separator();
     ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
     if (ImGui::BeginTabBar("pages")) {
@@ -675,11 +757,63 @@ void Menu::draw_menu() {
     ImGui::End();
 }
 
+// Quit asks first: beside Close, one slip of a click (or a controller's press) ended the race.
+void Menu::quit_popup() {
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Quit the game?", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) return;
+    ImGui::TextUnformatted("Quit the game? A race or cup under way is lost; what the game has saved is kept.");
+    if (ImGui::Button("Keep playing")) ImGui::CloseCurrentPopup();
+    if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+    ImGui::SameLine();
+    if (ImGui::Button("Quit")) quit_ = true, ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+// In the middle of a save (several calls, the game parked between or in them) the menu closes and the
+// game runs on until it is done (tick), as for a quit: ended there, the save was lost, or left half made.
+void Menu::restart_game() {
+    if (card_saving(kCardQuietNs)) {
+        restart_by_ = SDL_GetTicks() + 5000;
+        close_asked_ = true;
+        notify("The game finishes its save, then starts again.");
+        return;
+    }
+    restart_now();
+}
+
+// The restart waiting for the game's save: once the card is quiet (or the time is up) the game is
+// parked again, and then it goes.
+void Menu::restart_when_saved() {
+    if (!restart_by_ || open_) return;
+    const uint64_t now = SDL_GetTicks();
+    if (!opening_) {
+        if (card_saving(kCardQuietNs) && now < restart_by_) return;
+        opening_ = true;
+        request_pause(true);
+    } else if (game_parked() || now >= restart_by_ + 2000) {
+        restart_now();
+    }
+}
+
+void Menu::restart_now() {
+    // (Only with the game parked: the cards are its thread's.)
+    if (!game_parked()) qilin::rt::log("restart: the game didn't stop for it");
+    else if (const unsigned made = card_finish_now())
+        qilin::rt::log("restart: %u memory card change%s under way made first", made, made == 1 ? "" : "s");
+    restart_program();
+}
+
 void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
     const auto devices = display_.controllers();
     if (devices.empty()) ImGui::TextDisabled("None connected: the keyboard plays the first controller port.");
     for (const auto& device : devices) ImGui::BulletText("%s", device.name.c_str());
+    // (Read every two seconds: a system file on Linux, nothing elsewhere.)
+    if (const auto now = std::chrono::steady_clock::now(); refused_read_ == std::chrono::steady_clock::time_point{} || now - refused_read_ > std::chrono::seconds(2))
+        refused_pads_ = host::refused_pads(), refused_read_ = now;
+    for (const std::string& name : refused_pads_)
+        ImGui::TextWrapped("%s is connected, but this user may not read it: install your distribution's steam-devices package (its udev rules) and connect it again.",
+                           name.c_str());
     // The four ports: who plays each.
     if (ImGui::BeginTable("ports", 4, ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("Port", ImGuiTableColumnFlags_WidthStretch, 0.12f);
@@ -864,7 +998,7 @@ void Menu::controls_page() {
                        "sticks, L or R is analogue; a key or button there presses all the way. A key presses one control.");
     ImGui::TextWrapped("Reset is the console's button: held while pressed, and the game's own reset follows (back to its start; a race "
                        "or cup being played is lost). Unused by default for that reason.");
-    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
+    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F12: a screenshot. F11 or Alt+Enter: full screen.");
 }
 
 void Menu::display_page() {
@@ -1154,6 +1288,12 @@ void Menu::game_page() {
     int volume = int(s_.volume);
     if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume);
     ImGui::Checkbox("Mute when unfocused", &s_.mute_unfocused);
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    ImGui::Checkbox("Pause when another window has the focus", &s_.pause_unfocused);
+    ImGui::Checkbox("Pause when the computer sleeps", &s_.pause_asleep);
+#endif
+    ImGui::Checkbox("Pause when a playing controller is disconnected", &s_.pause_on_disconnect);
+    if (s_.lan) ImGui::TextDisabled("(none of these pauses while LAN play is on: the other players go on)");
     static constexpr const char* kOutputs[] = {"Stereo", "Surround (5.1 from the game's Dolby Surround)", "The device's own (surround where it has six speakers)"};
     int output = int(s_.sound_output);
     if (ImGui::Combo("Sound output (from the next start)", &output, kOutputs, 3)) s_.sound_output = host::SoundOutput(output);
@@ -1256,7 +1396,7 @@ void Menu::game_page() {
                     restore_note_ = "Settings could not be saved (" + why + "); restore was not queued.";
                 else if (request_save_restore(folder_, backups[i].file, restore_note_)) {
                     restore_pending_ = true;
-                    restart_program();
+                    restart_game();
                 }
             }
             ImGui::PopID();
@@ -1270,13 +1410,38 @@ void Menu::game_page() {
     }
     if (!restore_note_.empty()) ImGui::TextWrapped("%s", restore_note_.c_str());
 
+    ImGui::SeparatorText("Pictures and reports");
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    if (ImGui::Button("Open the data folder")) {
+        // (Saves, screenshots, captures, the log and texture packs are all in it.)
+        std::string url = "file://";
+        const std::u8string generic = folder_.generic_u8string();
+        const std::string path(generic.begin(), generic.end());
+        if (!path.starts_with('/')) url += '/';
+        for (unsigned char c : path) {
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '/' || c == ':' || c == '-' || c == '_' || c == '.' || c == '~') url += char(c);
+            else {
+                char hex[4];
+                std::snprintf(hex, sizeof hex, "%%%02X", c);
+                url += hex;
+            }
+        }
+        if (!SDL_OpenURL(url.c_str())) notify(std::string("The folder couldn't be opened: ") + SDL_GetError() + ". It is " + qilin::utf8_path(folder_));
+    }
+    ImGui::SameLine();
+#else
+    if (ImGui::Button("Save a screenshot")) take_screenshot();
+    ImGui::SameLine();
+#endif
+    if (ImGui::Button("Copy details for a report"))
+        notify(SDL_SetClipboardText(report_details().c_str()) ? "Copied: paste it into your report." : "The system refused the copy.", kBannerMs);
     ImGui::SeparatorText("About");
     ImGui::TextWrapped("Mario Kart: Double Dash!! QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        MKDD_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT). SMAA (MIT, Jimenez et al.). "
                        "AMD FidelityFX FSR 1 and FSR 3 (MIT).");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
-    ImGui::TextWrapped("Saves, captures and the pipeline cache: %s", qilin::utf8_path(folder_).c_str());
+    ImGui::TextWrapped("Saves, screenshots, captures and the pipeline cache: %s", qilin::utf8_path(folder_).c_str());
 }
 
 }  // namespace mkdd

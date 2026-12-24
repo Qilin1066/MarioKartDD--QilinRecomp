@@ -4,6 +4,29 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Saving and closing: closing the window, Quit in the menu and "Restore and restart" finish a memory card write under way first. A save made just before could be lost.
+- Restoring an earlier save works when the save file is read-only, and a save is written before the game pauses in the background.
+- LAN play: two games on one computer find each other again when it is on a network as well.
+- F12 takes a screenshot (`screenshots/` in the data folder), and the menu opens that folder and the data folder, and copies the details a report needs.
+- New, all off unless you turn them on: pause while another window is in front, open the menu when the computer has slept, open the menu when a controller being played with goes away. None acts while LAN play is on.
+- The window opens where and as large as you left it, and always fits the screen.
+- Back + Start opens the menu without either button reaching the game.
+- Controllers: the paddles, Share and the touchpad's click can be given to any control; the keypad's Enter works with Alt for full screen; on Linux, a controller your account may not read is named, with what to install.
+- mkdd.ini is written only when something changed; an edit made while the game ran is kept as mkdd.ini.edited, and a settings file that is a link stays one.
+- Sound: a computer that keeps running dry gets a little more sound in hand by itself, and goes back when it no longer needs it; a sound device that is slow to open no longer holds the game up.
+- Graphics: a scale or a smoothing the card has no memory for is refused with a message instead of ending the game; a card whose driver can't start the game is passed over for the next one; a graphics driver that stops answering is said, with what to do, instead of a window frozen for ever; the picture goes on while the window is moved or resized.
+- After a start that never showed a picture, the next one leaves other programs' overlays out (`QILIN_VULKAN_LAYERS` decides it by hand).
+- FSR 3 runs only where the graphics card can take its shaders, and turning it on no longer stops the picture while they are made. FSR 1 no longer leaves dark or bright dots at hard edges.
+- A render resolution above the window's is averaged down over all its pixels, so thin lines no longer flicker.
+- At frame rates above the game's own, a picture in which nothing moved is no longer drawn again (a paused race).
+- Textures share blocks of graphics memory, for fewer and faster allocations.
+- A crash of any kind leaves one whole report in the log, and a message box says where it is. A computer short of memory or threads slows down instead of ending the game.
+- Disc images: also read from .zip, .7z, .gz, .xz, .zst and .bz2 archives and from split images (.001) by the recompiler and `qilin-disc`, as well as .tgc and NKit's first format. A damaged image is named as damaged. (Archives are unpacked once, to a cache: `docs/disc.md`.)
+- The recompiler: more switch tables and constants are proved, and loops are taken for waits only when they are. The first start after this update compiles the game once in full.
+- The launcher is new (40): the big files can go to another folder or drive, split disc images are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was.
+- Android: "Import saves" reads the zip "Export saves" makes; what it replaces is kept. A build goes on with the screen off, a copy isn't refused for space Android can free, and a device without a file screen gets a message instead of a crash.
+- Building: a refused download is tried again three times, its SHA-256 checked as before.
+- LICENSE says what was already so: nobody may use the project without the owner's written permission.
 - At frame rates above the game's own, some karts' wheels no longer shrink and grow as they spin (a player's report). The wheels of most karts are scaled and lean slightly, which left their matrices with no plain rotation to blend, so the pictures between frames blended the numbers one by one: a wheel could shrink to almost nothing in the pictures between two frames about every eighth frame at speed. Such a matrix is now split into a rotation and a stretch, and anything that spins keeps its size (`mkdd_interp_test` checks it).
 - Phones: much less memory traffic for the GPU (issue #8, a Redmi 14C). The frame buffer was read from memory and written back whole at every copy the game makes of it, a dozen times a frame in a race; now only the part drawn is, starting from the clear where there is one, and a depth nothing reads is not written. In a captured one-player race frame that is 13.5 MB a frame instead of 87.6, and in a four-player one 13.5 instead of 257.8, the picture the same to the bit. The log says every 1200 frames how much it is.
 - At the game's own frame rate (the default on Android) the picture is copied out of the frame buffer once a frame. It was copied twice, the second time after another read and write of the whole frame buffer.

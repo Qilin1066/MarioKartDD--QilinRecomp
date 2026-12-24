@@ -58,6 +58,8 @@ public:
     // Lines stay `scale`. As request_scale, it remakes the EFB between two frames.
     void request_widening(float times);
     unsigned width_scale() const;
+    // What the graphics memory had no room for since the last call, to be told on the screen (empty: nothing).
+    std::string take_notice();
     // The latest external frame buffer copied to `address` (in
     // TRANSFER_SRC_OPTIMAL layout, sampled usage), or null if there's none.
     const qilin::host::Image* xfb(uint32_t address) const;

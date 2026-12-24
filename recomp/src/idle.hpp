@@ -32,16 +32,21 @@ struct RegEffects {
     // carry values between passes just as registers do.
     static constexpr int32_t kNone = INT32_MIN;
     int32_t stack_load = kNone, stack_store = kNone;
+    // CR fields (bit n: crn) read and written: a compare at the bottom of one pass that a branch
+    // at the top of the next tests carries a value between passes too.
+    uint32_t cr_reads = 0, cr_writes = 0;
 };
 
 // The GPR effects of a non-branch instruction, or false if it can do more
 // than read memory and compute into GPRs and CR: a store off the stack,
-// anything with SPRs, FP, cache, sync, traps, or the carry chain.
+// anything with SPRs, FP, cache, sync, traps, the carry chain, or XER's
+// overflow bits (the "o" forms).
 bool simple_effects(const ppc::Insn& in, RegEffects& e);
 
 // A function's effects when called, if it's pure: only simple
 // instructions, branches inside it, returns, and tail calls to pure
-// functions. `insns(start)` gives a function's instructions (empty if none).
+// functions. It may not touch memory through r1: with no frame of its own,
+// that is its caller's. `insns(start)` gives a function's instructions (empty if none).
 using FunctionInsns = std::function<std::vector<std::pair<uint32_t, ppc::Insn>>(uint32_t)>;
 bool pure_function(uint32_t start, const FunctionInsns& insns, RegEffects& e, int depth = 0);
 

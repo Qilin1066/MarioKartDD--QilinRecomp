@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 // While the launcher copies a disc or builds a game (minutes), the app runs this foreground service
 // with a notification saying what it is doing: an app with one is not ended in the background as an
@@ -24,6 +25,10 @@ public final class WorkService extends Service {
 
     private NotificationManager manager;
     private Notification.Builder builder;
+    // The processor kept awake with the screen off: the service alone keeps the app, not the work, going.
+    // (At most six hours, as long as Android 15 lets such a service run: never held for good by a slip.)
+    private PowerManager.WakeLock awake;
+    private static final long LONGEST = 6L * 60 * 60 * 1000;
 
     // From a screen the player is using (a foreground service can't be started from the background).
     static void start(Context c, String what) {
@@ -61,14 +66,24 @@ public final class WorkService extends Service {
             .setOnlyAlertOnce(true)
             .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE));
         startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        if (!wanted) end();
+        if (!wanted) { end(); return START_NOT_STICKY; }
+        if (awake == null) {
+            awake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "qilin:work");
+            awake.setReferenceCounted(false);
+            awake.acquire(LONGEST);
+        }
         return START_NOT_STICKY;
     }
     private Notification notification() {
         return builder.setContentText(text.isEmpty() ? "Working…" : text).build();
     }
     private void show() { manager.notify(NOTIFICATION, notification()); }
+    private void sleep() {
+        if (awake != null && awake.isHeld()) awake.release();
+        awake = null;
+    }
     private void end() {
+        sleep();
         if (running == this) running = null;
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
@@ -76,6 +91,7 @@ public final class WorkService extends Service {
     // Android 15 limits a data-sync service's time (hours, far past a build): ended when told.
     @Override public void onTimeout(int startId, int type) { end(); }
     @Override public void onDestroy() {
+        sleep();
         if (running == this) running = null;
         super.onDestroy();
     }

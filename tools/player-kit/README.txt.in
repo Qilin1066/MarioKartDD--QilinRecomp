@@ -88,6 +88,13 @@ Settings, saves, captures and the game's log are kept in
 %LOCALAPPDATA%\qilin\@GAME@, with the disc image you chose and the build's
 cache of compiled files (build-cache).
 
+The big files can go to another folder or drive: More, Room on the disk,
+"Keep them in another folder..." (D:\Games, say).
+That moves build-cache, now and from then on, into a
+"QilinRecomp files" folder there, copied and checked before the old ones go.
+Your saves and settings stay where they are. The game itself is built in
+this folder (work), so unpack the download on the drive you want it on.
+
 
 What's in here
 --------------

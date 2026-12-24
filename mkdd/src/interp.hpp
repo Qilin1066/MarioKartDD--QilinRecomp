@@ -124,6 +124,7 @@ public:
     struct Counts {
         uint32_t loads = 0, paired = 0, alone = 0, jumped = 0, views = 0, cuts = 0;
         uint32_t textures = 0, texture_snaps = 0;  // texture matrices blended, and left as the newer frame has them (a wrap, a jump)
+        bool still = false;  // pair() was false because nothing moved since the frame before
     };
     const Counts& counts() const { return counts_; }
 

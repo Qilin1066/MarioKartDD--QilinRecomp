@@ -309,6 +309,34 @@ void set_thread_role(const char* role) {
 #endif
 }
 
+bool guest_address_of(const void* host, uint32_t& guest) {
+    if (!g || !g->memory.base()) return false;
+    const auto base = reinterpret_cast<uintptr_t>(g->memory.base()), at = reinterpret_cast<uintptr_t>(host);
+    if (at < base || at - base > uintptr_t{0xFFFFFFFFu}) return false;
+    guest = static_cast<uint32_t>(at - base);
+    return true;
+}
+
+uint32_t lifted_function_near(const void* host_code) {
+    if (!g || !host_code) return 0;
+    const auto pc = reinterpret_cast<uintptr_t>(host_code);
+    uintptr_t best = 0;
+    uint32_t address = 0;
+    // (A scan, not a search: the table is sorted by guest address, and the compiler placed the
+    // host functions in an order of its own. Once, at a crash.)
+    for (const FunctionEntry& e : g->program.functions) {
+        const auto fn = reinterpret_cast<uintptr_t>(e.fn);
+        if (fn <= pc && fn > best) best = fn, address = e.address;
+    }
+    // Further than a megabyte from any entry: not lifted code at all (the runtime, a library).
+    return best && pc - best < (uintptr_t{1} << 20) ? address : 0;
+}
+
+namespace {
+std::atomic<void (*)(const char*)> g_show_crash{nullptr};  // on_crash
+}  // namespace
+void on_crash(void (*show)(const char* what)) { g_show_crash.store(show, std::memory_order_release); }
+
 void report_crash(const char* what) {
     tl_last_words = true;
     // Keep crash messages below the formatter's stack buffer, even after an allocation failure.
@@ -322,6 +350,7 @@ void report_crash(const char* what) {
     if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
     if (!g_log_path.empty()) emit("  this is in the log: %.900s\n", g_log_path.c_str());
     flush_all();
+    if (const auto show = g_show_crash.load(std::memory_order_acquire)) show(what);
 }
 
 namespace {

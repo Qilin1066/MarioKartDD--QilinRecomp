@@ -9,6 +9,10 @@ GameCube discs are not encrypted (Wii discs are), so nothing has to be extracted
 | GCZ, `.gcz` | `01 C0 0B B1` at 0 | zlib blocks, decompressed as they are read |
 | WIA, `.wia` | `WIA\x01` at 0 | chunks stored plain, purged, or compressed with bzip2, LZMA or LZMA2 |
 | RVZ, `.rvz` | `RVZ\x01` at 0 | chunks stored plain or compressed with bzip2, Zstandard, LZMA or LZMA2, the disc's padding regenerated from its seeds |
+| TGC, `.tgc` | its magic at 0 | a disc inside a disc (demo collections), its FST's offsets moved back |
+| NKit's first format, `.nkit.iso` / `.nkit.gcz` | `NKIT v01` at `0x200` | read as it is: files lie elsewhere than on the disc, their contents are the same |
+| An image in parts, `.001` `.002` ... (or `.part1.iso` ...) | the names | read as one |
+| An image in an archive: `.zip`, `.7z`, `.gz`, `.xz`, `.zst`, `.bz2` | the first bytes | a stored zip member is read where it lies; anything else is unpacked once, to the cache (below) |
 | Extracted folder | a directory with `sys/` | `sys/boot.bin`, `bi2.bin`, `apploader.img`, `main.dol`, `fst.bin` and assets in `files/` or `root/` |
 
 The format is taken from the contents, never from the file's name.
@@ -44,11 +48,13 @@ A folder's files are opened when first read and kept open, at most 48 at once (t
 
 **GCZ, WIA, RVZ.** Read by `disc/src/compressed_disc.cpp` (`qilin::compressed`, one file shared with the Wii projects, written from the formats' descriptions: Dolphin's `docs/WiaAndRvz.md` for WIA and RVZ), through a `Source` like the others: a read finds its chunk (a GCZ block, a WIA or RVZ group), decompresses it and keeps the 16 most recent (at most 96 MB) for the next reads, behind a mutex, so the game's DVD thread and others can read at once. GCZ: a 32-byte little-endian header, a 64-bit pointer per block (the top bit: stored as it is) and an Adler-32 each (not checked), then zlib streams. WIA and RVZ: a header with the disc's first `0x80` bytes, tables of "raw data" areas and of groups (compressed as the groups are), each group `chunk_size` bytes of the disc. RVZ may store a group plain while the image is compressed (the size's top bit), and "pack" it: runs of bytes as they are, and runs of the disc's padding as the 68-byte seed of its lagged Fibonacci generator, regenerated here exactly. The SHA-1 sums in the headers are not checked. The decompressors include libbzip2 and libchdr's bundled ones (fetched and pinned, BSD-3-Clause; the LZMA SDK's decoder, public domain, with LZMA2's chunk format read on top of it; miniz, Unlicense; zstd's decompressor, BSD), built as static libraries and merged into the player kit's archive. A Wii disc in any of these is refused, as a Wii ISO is.
 
+**Archives and the cache.** `disc/src/container.cpp` finds the image in an archive, `unpack.cpp` and `zip_member.cpp` decompress it. What has to be unpacked goes to one folder shared by the recompiler, `qilin-disc` and the game: `QILIN_DISC_CACHE`, or the per-user cache's. `qilin-disc unpacked` lists what is there and `--delete` empties it; it is made again when needed. The formats' sources are in [prior-art.md](prior-art.md).
+
 ### Not read, and why
 
 | Format | Recognised by | Why not |
 |---|---|---|
-| NKit (`.nkit.iso`, `.nkit.gcz`) | `NKIT` at `0x200` | not the disc: junk removed, files moved and the FST rewritten to match. It runs in Dolphin, but offsets are not the original's, so nothing checked against a real disc (hashes, timing) holds. Refused; convert it back with NKit, or use the original dump |
+| NKit of a later format | `NKIT` at `0x200`, another version | not known here. Refused; turn it back into an ISO with NKit |
 | WBFS | `WBFS` at 0 | holds Wii discs |
 
 Each is refused with a message that says which it is and what to do.
@@ -98,7 +104,10 @@ qilin-disc info    <image|folder> [--json]   id, title, revision, DOL size and S
 qilin-disc list    <image|folder>            offset, size, path of every entry (directories end in '/')
 qilin-disc extract <image|folder> <folder>   sys/ and files/, as Dolphin's "Extract Entire Disc" writes them
 qilin-disc dol     <image|folder> <file>     just main.dol
-qilin-disc verify  <image|folder>            structure checks
+qilin-disc file    <image|folder> <path on the disc> <file>   one of its files
+qilin-disc verify  <image|folder>            reads all of it: is the image damaged? and structure checks
+qilin-disc unpack  <archive> <file>          the image in an archive, as it is (exit 3: read without unpacking, or none in it)
+qilin-disc unpacked [--delete]               the images unpacked so far, listed or deleted
 ```
 
 Exit status 0; 1 for an error or a failed check, with the message on stderr; 2 for a wrong command line. Paths may hold spaces and any Unicode (on Windows the wide command line is used).
@@ -111,6 +120,6 @@ Exit status 0; 1 for an error or a failed check, with the message on stderr; 2 f
 
 ## Tests
 
-`ctest -R qilin_disc_tests` (no game data): one synthetic disc (header, apploader, a small DOL, nested directories, an empty directory, a zero-length file, files that touch, a file of zeros, 80 small files in a row, gaps) written as a plain image, a CISO with absent blocks and a folder, in a temporary folder whose name has a space and non-ASCII letters. All three must give the same header, FST bytes, entries, path lookups and bytes for reads by offset (within files, across files that touch, through gaps and absent blocks, 80 files in one read, up to and across the disc's end, from four threads at once), and extract to identical folders. The same disc as a GCZ, three WIA (LZMA2, purge, bzip2) and two RVZ images (Zstandard with 32 KiB chunks, LZMA), written by the test itself (`disc/tests/compressed_disc_test.hpp`, which also runs the reader's own tests over every method, packing and padding included), must read and extract the same; a Wii disc in an RVZ is refused. Then 56 malformed images, CISOs and folders, each to be refused with a message holding the file's name and the reason, and ten discs that open but that `verify` must object to.
+`ctest -R qilin_disc_fuzz_test`: images of every format damaged at fixed random places must be refused or read, never crash. `ctest -R qilin_disc_tests` (no game data; the `.tgc` and NKit images are made by the test, no real one was at hand): one synthetic disc (header, apploader, a small DOL, nested directories, an empty directory, a zero-length file, files that touch, a file of zeros, 80 small files in a row, gaps) written as a plain image, a CISO with absent blocks and a folder, in a temporary folder whose name has a space and non-ASCII letters. All three must give the same header, FST bytes, entries, path lookups and bytes for reads by offset (within files, across files that touch, through gaps and absent blocks, 80 files in one read, up to and across the disc's end, from four threads at once), and extract to identical folders. The same disc as a GCZ, three WIA (LZMA2, purge, bzip2) and two RVZ images (Zstandard with 32 KiB chunks, LZMA), written by the test itself (`disc/tests/compressed_disc_test.hpp`, which also runs the reader's own tests over every method, packing and padding included), must read and extract the same; a Wii disc in an RVZ is refused. Then 56 malformed images, CISOs and folders, each to be refused with a message holding the file's name and the reason, and ten discs that open but that `verify` must object to.
 
 Checked by hand against the real disc (2026-11-25): `info` on the owner's CISO and on the folder extracted from it earlier by other means agree in every field (above); `extract` of the CISO (13 s) is byte-identical to that folder, all 171 files compared by SHA-256; `verify` passes on both.

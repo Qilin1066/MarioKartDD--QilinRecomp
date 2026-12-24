@@ -2,6 +2,8 @@
 #include "lan.hpp"
 #include "qilin/host/settings_storage.hpp"
 
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <algorithm>
 #include <cmath>
@@ -46,6 +48,8 @@ constexpr PadName kPadNames[] = {
     {"LSLeft", "Left stick left", host::kPadLSLeft}, {"LSRight", "Left stick right", host::kPadLSRight},
     {"RSUp", "Right stick up", host::kPadRSUp},       {"RSDown", "Right stick down", host::kPadRSDown},
     {"RSLeft", "Right stick left", host::kPadRSLeft}, {"RSRight", "Right stick right", host::kPadRSRight},
+    {"Misc", "Pad Share", host::kPadMisc},           {"P1", "Pad paddle P1", host::kPadP1},  {"P2", "Pad paddle P2", host::kPadP2},
+    {"P3", "Pad paddle P3", host::kPadP3},           {"P4", "Pad paddle P4", host::kPadP4},  {"Touchpad", "Pad touchpad", host::kPadTouchpad},
 };
 // The pad inputs' names, for a message: from the table, so an input added there is named here too.
 std::string pad_list() {
@@ -637,12 +641,38 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!boolean(s.texture_dump)) return false;
             } else if (name == "texture_load") {
                 if (!boolean(s.texture_load)) return false;
+            } else if (name == "window_width" || name == "window_height") {
+                unsigned& to = name == "window_width" ? s.window_width : s.window_height;
+                unsigned x = 0;
+                if (v != "0" && !number(x, name == "window_width" ? 320 : 240, 9999)) return false;
+                to = x;
+            } else if (name == "window_x" || name == "window_y") {
+                int& to = name == "window_x" ? s.window_x : s.window_y;
+                if (v == "center") {
+                    to = kWindowCentered;
+                } else {
+                    // A whole number, maybe negative (a display left of or above the main one).
+                    const bool negative = !v.empty() && v.front() == '-';
+                    const std::string digits = negative ? v.substr(1) : v;
+                    bool good = !digits.empty() && digits.size() <= 5;
+                    int x = 0;
+                    for (char ch : digits) good = good && settings_digit(ch), x = x * 10 + (ch - '0');
+                    if (!good || x > 32767) return fail(name + " is center or a whole number from -32767 to 32767");
+                    to = negative ? -x : x;
+                }
+            } else if (name == "window_maximized") {
+                if (!boolean(s.window_maximized)) return false;
+            } else if (name == "pause_unfocused") {
+                if (!boolean(s.pause_unfocused)) return false;
+            } else if (name == "pause_asleep") {
+                if (!boolean(s.pause_asleep)) return false;
             } else {
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask "
                             "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay "
-                            "match_refresh variable_refresh texture_dump texture_load)");
+                            "match_refresh variable_refresh texture_dump texture_load window_width window_height window_x window_y "
+                            "window_maximized pause_unfocused pause_asleep)");
             }
             return true;
         }
@@ -720,9 +750,11 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             } else if (name == "reset") {
                 std::string why;
                 if (!parse_bindings(value, s.reset, why)) return fail(why);
+            } else if (name == "pause_on_disconnect") {
+                if (!boolean(s.pause_on_disconnect)) return false;
             } else {
                 return fail("[controls] has no '" + name +
-                            "' (stick_deadzone stick_threshold trigger_threshold rumble_strength reset; a player's controls are in "
+                            "' (stick_deadzone stick_threshold trigger_threshold rumble_strength reset pause_on_disconnect; a player's controls are in "
                             "[player1] to [player4])");
             }
             return true;
@@ -898,6 +930,17 @@ std::string settings_text(const Settings& s) {
         "# textures/load costs nothing.\n"
         "texture_dump = " + b(s.texture_dump) + "\n"
         "texture_load = " + b(s.texture_load) + "\n"
+        "# The window, as last left (not in full screen): its size in pixels (0: 960x720), where it is\n"
+        "# (center, or the top left corner's place on the desktop) and whether it's maximized.\n"
+        "window_width = " + std::to_string(s.window_width) + "\n"
+        "window_height = " + std::to_string(s.window_height) + "\n"
+        "window_x = " + (s.window_x == kWindowCentered ? std::string("center") : std::to_string(s.window_x)) + "\n"
+        "window_y = " + (s.window_y == kWindowCentered ? std::string("center") : std::to_string(s.window_y)) + "\n"
+        "window_maximized = " + b(s.window_maximized) + "\n"
+        "# Pause the game while another window has the focus (it goes on when this one has it again), and\n"
+        "# open the settings menu over it when the computer has slept. Neither while LAN play is on.\n"
+        "pause_unfocused = " + b(s.pause_unfocused) + "\n"
+        "pause_asleep = " + b(s.pause_asleep) + "\n"
         "\n"
         "[sound]\n"
         "# Playback volume, 0 to 100, and optional muting while another window has the focus.\n"
@@ -931,6 +974,9 @@ std::string settings_text(const Settings& s) {
             for (size_t i = 0; i < s.reset.size(); ++i) list += (i ? ", " : "") + binding_text(s.reset[i]);
             return list.empty() ? std::string() : " " + q(list);
         }() + "\n"
+        "# pause_on_disconnect: open the settings menu over the paused game when a controller being played with\n"
+        "# goes (its battery, a cable). Not while LAN play is on.\n"
+        "pause_on_disconnect = " + b(s.pause_on_disconnect) + "\n"
         "\n"
         "# The four controller ports. controller: which controller plays the port: empty, automatic (the\n"
         "# controllers take the ports in the order each first has a button pressed); a device's identity, as\n"
@@ -943,7 +989,8 @@ std::string settings_text(const Settings& s) {
         "#   pad:<input>   the port's controller, by an Xbox pad's names: A B X Y (by position: bottom, right,\n"
         "#                 left, top; on a Switch pad A B X Y are its own A X B Y, so its letters play the\n"
         "#                 GameCube's) Start Back Guide LB RB LT RT L3 R3, the D-pad Up Down Left Right, the left\n"
-        "#                 stick LSUp LSDown LSLeft LSRight and the right stick RSUp RSDown RSLeft RSRight\n"
+        "#                 stick LSUp LSDown LSLeft LSRight and the right stick RSUp RSDown RSLeft RSRight; where the\n"
+        "#                 controller has them, Misc (Share, Capture), the paddles P1 P2 P3 P4 and Touchpad\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
         "#                 Tab, Left Shift, Right Ctrl, F2 ... (not Escape, F1, F3, F9 or F11: the program's)\n"
         "#   mouse         the mouse's left button\n"
@@ -998,6 +1045,51 @@ std::string settings_text(const Settings& s) {
 
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "mkdd.ini"; }
 
+namespace {
+// The text each settings file held when this program last read or wrote it (from The Simpsons: Road
+// Rage QilinRecomp), so that an edit made meanwhile is told from this program's own.
+std::mutex& g_seen_lock = *new std::mutex;
+std::map<std::filesystem::path, std::string>& g_seen = *new std::map<std::filesystem::path, std::string>;
+void seen(const std::filesystem::path& file, const std::string& text) {
+    const std::lock_guard l(g_seen_lock);
+    g_seen[file] = text;
+}
+bool changed_since_seen(const std::filesystem::path& file, const std::string& there) {
+    const std::lock_guard l(g_seen_lock);
+    const auto at = g_seen.find(file);
+    return at != g_seen.end() && at->second != there;
+}
+
+// Each setting's line of the file's text, "section.name" to its value.
+std::map<std::string, std::string> setting_lines(const std::string& text) {
+    std::map<std::string, std::string> out;
+    std::string section;
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        if (line.empty() || line[0] == '#') continue;
+        if (line[0] == '[') section = line.substr(1, line.find(']') - 1);
+        else if (const size_t eq = line.find(" ="); eq != std::string::npos)
+            out[section + "." + line.substr(0, eq)] = trim(line.substr(eq + 2));
+    }
+    return out;
+}
+}  // namespace
+
+std::string changed_settings(const Settings& s) {
+    const auto usual = setting_lines(settings_text(default_settings()));
+    std::string out;
+    for (const auto& [name, value] : setting_lines(settings_text(s))) {
+        const auto at = usual.find(name);
+        if (at != usual.end() && at->second == value) continue;
+        // (A device's identity or name, or an address, can say who the player is: only that it's set.)
+        const bool own = name.ends_with(".controller") || name == "sound.device" || name == "display.monitor" || name == "network.peers";
+        out += (out.empty() ? "" : ", ") + name + " = " + (own && !value.empty() && value != "none" ? "(set)" : value);
+    }
+    return out.empty() ? "none" : out;
+}
+
 bool save_settings(const std::filesystem::path& folder, const Settings& s, std::string* why) {
     const auto fail = [why](std::string reason) {
         if (why) *why = std::move(reason);
@@ -1008,7 +1100,32 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s, std::
     const auto text = settings_text(s);
     if (text.size() > qilin::settings_io::max_settings_bytes) return fail("the settings are larger than a settings file may be");
     std::error_code ec;
-    if (!qilin::rt::write_file_atomically(settings_file(folder), text, &ec)) return fail(ec ? ec.message() : "an unknown error");
+    std::filesystem::path file = settings_file(folder);
+    if (std::string there; qilin::rt::read_file(file, there)) {
+        // Nothing changed: not written again each time the menu closes (a synced folder sent it anew).
+        if (there == text) {
+            seen(file, text);
+            if (why) why->clear();
+            return true;
+        }
+        // Changed by someone else since it was read (a player editing it with the game open lost the
+        // edit without a word): that text is kept beside it.
+        if (changed_since_seen(file, there)) {
+            std::filesystem::path aside = file;
+            aside += ".edited";
+            if (qilin::rt::write_file_atomically(aside, there))
+                qilin::rt::log("settings: %s was changed while the game ran; that text is kept as %s", qilin::utf8_path(file).c_str(),
+                               qilin::utf8_path(aside.filename()).c_str());
+        }
+    }
+    // A settings file that is a link (to a copy kept in a synced folder) is written where it points:
+    // replacing the link itself cut the player's copy off.
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(file, ec)) && !ec) {
+        const std::filesystem::path target = std::filesystem::canonical(file, ec);
+        if (!ec) file = target;
+    }
+    if (!qilin::rt::write_file_atomically(file, text, &ec)) return fail(ec ? ec.message() : "an unknown error");
+    seen(settings_file(folder), text);
     if (why) why->clear();
     return true;
 }
@@ -1041,6 +1158,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     std::string text;
     bool missing = false;
     if (qilin::settings_io::read_text(file, text, missing)) {
+        if (std::string raw; qilin::rt::read_file(file, raw)) seen(file, raw);
         Settings s;
         std::string error;
         if (parse_settings(text, s, error)) {
@@ -1077,13 +1195,14 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
             problems->push_back(qilin::utf8_path(file.filename()) + " can't be read: playing with defaults, and changes won't be saved");
         return s;
     }
-    const Settings s = default_settings();
+    Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
     if (std::string why; !save_settings(folder, s, &why))
         qilin::rt::log("settings: %s can't be written (%s): playing with the defaults, and changes made in the menu won't be kept",
                        qilin::utf8_path(file).c_str(), why.c_str());
     else
         qilin::rt::log("settings: wrote the defaults to %s", qilin::utf8_path(file).c_str());
+    s.first_start = true;
     return s;
 }
 

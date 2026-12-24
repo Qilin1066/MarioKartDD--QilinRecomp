@@ -62,6 +62,7 @@
 #include "os.hpp"
 #include "priority.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
 
 namespace mkdd {
 namespace rt = qilin::rt;
@@ -888,7 +889,11 @@ void init_audio() {
         started = true;
         const char* threaded = std::getenv("MKDD_DSP_THREAD");
         g_threaded = threaded && threaded[0] == '1';
-        if (g_threaded) std::thread(dsp_thread).detach();
+        if (g_threaded) try {
+                rt::start_thread(dsp_thread).detach();
+            } catch (const std::system_error&) {
+                g_threaded = false;  // (the game's thread runs it, as without the setting)
+            }
     }
     settle_stopped();
     if (g_threaded) {

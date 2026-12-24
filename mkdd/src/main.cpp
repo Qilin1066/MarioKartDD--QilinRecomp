@@ -22,25 +22,31 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "boot.hpp"
 #include "qilin/disc/disc.hpp"
 #include "audio.hpp"
+#include "background.hpp"
+#include "card.hpp"
 #include "hw.hpp"
 #include "gx.hpp"
 #include "gpu.hpp"
@@ -63,6 +69,7 @@
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/thread.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
@@ -73,8 +80,11 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/host/refresh_rate.hpp"
+#include <SDL3/SDL_cpuinfo.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_messagebox.h>
+#include <SDL3/SDL_platform.h>
+#include <SDL3/SDL_power.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
 #if defined(QILIN_ANDROID)
@@ -94,6 +104,8 @@
 #endif
 #include <windows.h>
 #include <timeapi.h>
+#else
+#include <unistd.h>
 #endif
 #if defined(QILIN_IOS)
 // iPadOS and iOS: SDL's own main starts UIKit and calls this file's main
@@ -218,7 +230,7 @@ static void main_doing(const char* what) { g_main_doing.store(what, std::memory_
 // loop (input, drawing, presenting) stops for 5 s, and when each goes again.
 // It changes nothing: the log is for working out what happened.
 static void start_watchdog() {
-    std::thread([] {
+    try { qilin::rt::start_thread([] {
         namespace rt = qilin::rt;
         mkdd::set_this_thread_priority(mkdd::Priority::background);
         rt::set_thread_role("the watchdog");
@@ -249,6 +261,7 @@ static void start_watchdog() {
             }
         }
     }).detach();
+    } catch (const std::system_error&) {}  // (it only watches)
 }
 
 // Pictures presented (the game's frames, and those between them), for the readout.
@@ -392,6 +405,90 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
     }
 }
 
+namespace {
+// The host asking the program to end other than at the window's close button: Ctrl+C, Ctrl+Break, the
+// console window closed, the session ending (Windows), or SIGINT, SIGTERM or SIGHUP where SDL doesn't
+// turn them into its quit event (elsewhere). They ended the process on the spot: no pipeline cache
+// saved, a memory card write cut off, a pad left rumbling.
+// Counted here, and taken by the main loop as the window's close is (a save under way first; a
+// second request: at once). `g_host_quit_soon`: the system ends the process itself in about 5 s.
+std::atomic<int> g_host_quit{0};
+std::atomic<bool> g_host_quit_soon{false};
+#if defined(_WIN32)
+BOOL WINAPI on_console_event(DWORD event) {
+    if (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT) {
+        g_host_quit.fetch_add(1);
+        return TRUE;  // (handled: the main loop ends the program)
+    }
+    g_host_quit_soon.store(true);
+    g_host_quit.fetch_add(1);
+    // Windows ends the process as soon as this returns: wait for the main loop to end it (it doesn't
+    // return from that), within the 5 s the system gives.
+    Sleep(4800);
+    return TRUE;
+}
+#elif !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+void on_quit_signal(int) {
+    if (g_host_quit.fetch_add(1) >= 2) _exit(130);  // a third: the main loop isn't answering
+}
+void catch_quit_signal(int number) {
+    struct sigaction action {};
+    action.sa_handler = on_quit_signal;
+    sigemptyset(&action.sa_mask);
+    sigaction(number, &action, nullptr);
+}
+#endif
+
+#if defined(_WIN32)
+// The reason the game stopped, in a box waiting for its OK, where nobody sees the log go by: the
+// game started without the launcher, in a console of its own, which closes with it (from The
+// Simpsons: Road Rage QilinRecomp). None where stderr goes to a file or a pipe (the launcher's, a
+// test's) or to a console shared with the shell the game was typed in.
+bool stderr_seen() {
+    const HANDLE out = GetStdHandle(STD_ERROR_HANDLE);
+    if (!out || out == INVALID_HANDLE_VALUE) return false;
+    DWORD mode = 0;
+    if (!GetConsoleMode(out, &mode)) return true;  // a file, a pipe, or thrown away on purpose
+    DWORD processes[2] = {};
+    return GetConsoleProcessList(processes, 2) > 1;
+}
+std::atomic<bool> g_box_up{false};
+char g_stop_reason[1400];
+DWORD WINAPI stop_box(void*) {
+    g_box_up = true;
+    wchar_t wide[1400] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, g_stop_reason, -1, wide, 1399);
+    // (Not owned by the game's window, whose thread may be the one that stopped; above it, as it may fill the screen.)
+    MessageBoxW(nullptr, wide, L"Mario Kart: Double Dash!! has stopped", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    return 0;
+}
+void show_stop_reason(const char* why) {
+    if (stderr_seen()) return;
+    static std::atomic<bool> shown{false};
+    if (shown.exchange(true)) Sleep(INFINITE);  // (the first ends the process, after its box)
+    const char* const build = qilin::rt::build();
+    std::snprintf(g_stop_reason, sizeof g_stop_reason, "%.900s\n\nThis version: %.200s\nThe log, mkdd.log beside the settings, says more.",
+                  why, build ? build : "");
+    // On a thread of its own: a box on the window's thread would run the window's messages, and with
+    // them the renderer that has perhaps just failed. (None can start while the one that failed holds
+    // the system's loader lock: then there's no box, and the game ends without it.)
+    if (const HANDLE box = CreateThread(nullptr, 0, stop_box, nullptr, 0, nullptr)) {
+        if (WaitForSingleObject(box, 5000) == WAIT_TIMEOUT && g_box_up) WaitForSingleObject(box, INFINITE);
+        CloseHandle(box);
+    }
+}
+#endif
+
+// The file a start leaves in the data folder until the game's first picture (main).
+std::filesystem::path starting_file(const std::filesystem::path& folder) { return folder / "mkdd.starting"; }
+bool g_starting = false;  // made by this run, and still there
+void start_done() {
+    if (!std::exchange(g_starting, false)) return;
+    std::error_code ec;
+    std::filesystem::remove(starting_file(qilin::host::user_folder()), ec);
+}
+}  // namespace
+
 #if defined(QILIN_IOS)
 static std::filesystem::path g_ios_log;  // mkdd.log, where ios::start put stderr (empty: kept on stderr)
 #endif
@@ -493,8 +590,12 @@ static int run(int argc, char** argv) {
     // a crash the file is what's left to read (or send).
     rt::install_crash_handler();
     rt::set_thread_role("the main thread (the window, drawing, presenting)");
+#if defined(_WIN32)
+    if (!headless && !offscreen && !bench_dff && !render_dff) rt::on_crash(show_stop_reason), rt::on_fatal(show_stop_reason);
+#endif
     // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal(nullptr, "%s", message); });
+    qilin::host::set_note_handler([](const char* message) { rt::log("%s", message); });
 #if defined(QILIN_IOS)
     // iPadOS: stderr is the log already (ios::start: mkdd.log in the data
     // folder, the one before kept as mkdd.old.log).
@@ -609,6 +710,11 @@ static int run(int argc, char** argv) {
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems;
     mkdd::Settings settings = mkdd::load_settings(data, &settings_problems);
+    // What a report needs of the computer, and what the player has changed.
+    rt::log("computer: %s, %d threads, %d MB of memory%s", SDL_GetPlatform(), SDL_GetNumLogicalCPUCores(), SDL_GetSystemRAM(),
+            SDL_GetPowerInfo(nullptr, nullptr) == SDL_POWERSTATE_ON_BATTERY ? ", on battery" : "");
+    rt::log("settings changed from the defaults: %s", mkdd::changed_settings(settings).c_str());
+    const bool lan_on = settings.lan;  // (from the next start: this run's; its other players go on, so nothing pauses by itself)
     // The files written in play on the file thread (the settings, F9 captures) are waited for at every way out.
     mkdd::g_before_exit_files = [] { (void)qilin::host::file_writes().wait(std::chrono::seconds(10)); };
     rt::on_fatal_exit([] { (void)qilin::host::file_writes().wait(std::chrono::seconds(5)); });
@@ -645,15 +751,59 @@ static int run(int argc, char** argv) {
     unsigned renderer_scale = 1;
     if (!headless) {
         qilin::host::Gpu::prefer(settings.gpu);
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        // Other programs' Vulkan overlays (Steam's, OBS's, RivaTuner's...) load into the game unasked, and
+        // one that misbehaves can keep the window black. A start leaves mkdd.starting in the data folder
+        // until its first picture: the start after one that never got there leaves them out, as
+        // QILIN_VULKAN_LAYERS=off always does (=on: never). (From Ridge Racer 7 QilinRecomp.)
+        std::string layers_note;
+        {
+            const char* asked = std::getenv("QILIN_VULKAN_LAYERS");
+            if (asked && std::strcmp(asked, "on") != 0 && std::strcmp(asked, "off") != 0)
+                rt::fatal(nullptr, "QILIN_VULKAN_LAYERS is on or off, not \"%s\"", asked);
+            std::error_code ec;
+            if (asked && std::strcmp(asked, "off") == 0) layers_note = "QILIN_VULKAN_LAYERS=off";
+            else if (!asked && !offscreen && std::filesystem::exists(starting_file(data), ec))
+                layers_note = "the last start didn't get as far as the game's first picture";
+            if (!layers_note.empty()) qilin::host::Gpu::leave_out_overlays();
+            if (!offscreen)
+                if (std::FILE* f = qilin::rt::open_file(starting_file(data), "wb")) {
+                    std::fputs("The game started and hasn't shown its first picture yet (or it never did: then the next start leaves other "
+                               "programs' Vulkan overlays out of the game). The game deletes this file at its first picture.\n", f);
+                    std::fclose(f);
+                    g_starting = true;
+                }
+        }
+#endif
         qilin::host::Display::Options o;
         o.title = "Mario Kart: Double Dash!!";
         o.headless = offscreen;
         if (!offscreen) o.controller_history = data / "controller-paths";
         if (offscreen) o.width = 1280, o.height = 960;  // what MKDD_DUMP saves: the picture as shown (4:3, the game's 608x448 EFB filling it), 960 lines
+        if (!offscreen && settings.window_width && settings.window_height)
+            o.width = settings.window_width, o.height = settings.window_height, o.size_kept = true;
+        o.x = settings.window_x == mkdd::kWindowCentered ? o.kCentered : settings.window_x;
+        o.y = settings.window_y == mkdd::kWindowCentered ? o.kCentered : settings.window_y;
+        o.maximized = settings.window_maximized;
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
         o.picture = mkdd::picture_of(settings);
         display = std::make_unique<qilin::host::Display>(o);
+        {
+            const qilin::host::Gpu& gpu = display->gpu();
+            rt::log("graphics driver: %s, %s", gpu.name.c_str(), gpu.driver.c_str());
+            std::string offered;
+            for (const std::string& layer : gpu.layers) offered += (offered.empty() ? "" : "; ") + layer;
+            rt::log("Vulkan layers the loader offers (another program's implicit ones load into the game unasked): %s", offered.empty() ? "none" : offered.c_str());
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+            if (!layers_note.empty()) {
+                rt::log("Vulkan: other programs' overlay layers (Steam's, OBS's, RivaTuner's...) are left out of this run: %s", layers_note.c_str());
+                if (layers_note != "QILIN_VULKAN_LAYERS=off")
+                    settings_problems.push_back("The last start didn't get as far as the game's first picture, so this one leaves other programs'\n"
+                                                "overlays (Steam's, OBS's, RivaTuner's...) out of the game. If it works now, one of those was the cause.");
+            }
+#endif
+        }
         if (!display->mode_note().empty()) rt::log("%s", display->mode_note().c_str());
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window()))
             if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w)))
@@ -712,6 +862,14 @@ static int run(int argc, char** argv) {
             static_cast<qilin::host::AudioOut*>(out)->push(lr, frames, rate);
         }, audio.get());
     }
+    // The host's other ways of asking the program to end (g_host_quit): from now, the main loop takes them.
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(on_console_event, TRUE);
+#elif !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    // With a window SDL makes SIGINT and SIGTERM its quit event, the window's close; without one, here.
+    if (headless || offscreen) catch_quit_signal(SIGINT), catch_quit_signal(SIGTERM);
+    catch_quit_signal(SIGHUP);  // (the terminal it was started from closing)
+#endif
     mkdd::run_on_host_thread([](void*) { mkdd::start_game(); }, nullptr);
 
     // Each port's controls, with each key's name looked up once (again when the menu changes them).
@@ -811,6 +969,68 @@ static int run(int argc, char** argv) {
     uint32_t pending_xfb = 0, pending_w = 0, pending_h = 0;
     uint64_t confirm_by = 0;
     bool window_closed = false;                        // (seen by a look at the input between passes)
+    // Quitting (the window closed, the menu's Quit) while the game writes to a memory card: the
+    // write is made when the card's time is up, in game time, which stands still while the game is
+    // parked or once the program has ended, so leaving at once dropped the save. The game runs on
+    // (the menu closed, frames shown) until the card has been quiet a moment, a few seconds at most.
+    std::optional<std::chrono::steady_clock::time_point> quit_by;
+    // The window as it's left (its size, place and whether maximized), for the next start: looked at once
+    // a second, written with the settings (the menu's, or as the game closes).
+    const auto follow_window = [&] {
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+        return false;  // (the whole screen, always)
+#else
+        int x = settings.window_x, y = settings.window_y;
+        uint32_t w = settings.window_width, h = settings.window_height;
+        bool maximized = settings.window_maximized;
+        if (!display || !display->window_geometry(x, y, w, h, maximized)) return false;
+        x = std::clamp(x, -32767, 32767), y = std::clamp(y, -32767, 32767);
+        if (w) w = std::clamp(w, 320u, 9999u), h = std::clamp(h, 240u, 9999u);  // (0: maximized before a size was kept)
+        if (x == settings.window_x && y == settings.window_y && w == settings.window_width && h == settings.window_height &&
+            maximized == settings.window_maximized)
+            return false;
+        settings.window_x = x, settings.window_y = y, settings.window_maximized = maximized;
+        settings.window_width = w, settings.window_height = h;
+        return true;
+#endif
+    };
+    const mkdd::Settings settings_at_start = settings;
+    const auto leave = [&](const char* why) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!quit_by && mkdd::card_saving(mkdd::kCardQuietNs)) {
+            rt::log("%s while the game is saving: it finishes first", why);
+            quit_by = now + (g_host_quit_soon.load() ? std::chrono::milliseconds(2500) : std::chrono::milliseconds(5000));
+            if (menu) menu->close_now();
+            return;
+        }
+        if (quit_by && mkdd::card_saving(mkdd::kCardQuietNs)) {
+            if (now < *quit_by) {
+                if (menu) menu->close_now();  // (opened again meanwhile: the save would stand still)
+                return;
+            }
+            // A change to the card still under way is made whole with the game parked.
+            mkdd::request_background_pause(true);
+            if (!mkdd::game_parked() && now < *quit_by + std::chrono::milliseconds(g_host_quit_soon.load() ? 500 : 2000)) return;
+            const unsigned made = mkdd::game_parked() ? mkdd::card_finish_now() : 0;
+            rt::log("the save didn't finish in time: leaving anyway (%u memory card change%s under way made first)", made, made == 1 ? "" : "s");
+        } else if (quit_by) {
+            rt::log("the save is done");
+        } else {
+            rt::log("%s", why);
+        }
+        // The menu's changes saved, as its own Close saves them: the window closed with the menu open lost them.
+        if (menu) menu->close_now(), menu->finish_pending_capture();
+        if (display) display->rumble_off();  // (a motor told to run outlives the program on some pads)
+        follow_window();
+        if (settings.window_x != settings_at_start.window_x || settings.window_y != settings_at_start.window_y ||
+            settings.window_width != settings_at_start.window_width || settings.window_height != settings_at_start.window_height ||
+            settings.window_maximized != settings_at_start.window_maximized)
+            mkdd::save_settings_later(data, settings);
+        start_done();  // (closed by the player before the first picture: nothing went wrong)
+        mkdd::before_exit();
+        std::fflush(nullptr);
+        std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+    };
     const uint64_t input_lead_ns = [] {
         return uint64_t(std::max(0, rt::env_integer<int>("MKDD_INPUT_LEAD_US").value_or(2000))) * 1000;
     }();
@@ -822,22 +1042,79 @@ static int run(int argc, char** argv) {
     bool audio_muted = false;
     if (display) start_watchdog();
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
-    bool parked_for_background = false;  // the app in the background: the game parked, its sound paused
+    mkdd::Background background;  // the app in the background: the game's sound paused, and the game parked
 #endif
+    // Nothing is held for the game, every controller still plugged in (it mustn't see them go).
+    const auto let_go_controls = [&] {
+        mkdd::g_reset_button.store(false, std::memory_order_relaxed);
+        for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
+            mkdd::GcPad rest = mkdd::gc_pad(int(p));
+            rest = mkdd::GcPad{rest.connected, 0, 0, 0, 0, 0, 0, 0};
+            mkdd::set_gc_pad(int(p), rest);
+            mkdd::GcWheel wheel = mkdd::gc_wheel_axes(int(p));  // a real wheel centred, its pedals up
+            wheel.steer = 0, wheel.gas = wheel.brake = 0, wheel.paddle_l = wheel.paddle_r = false;
+            mkdd::set_gc_wheel_axes(int(p), wheel);
+        }
+    };
+    std::deque<std::unique_ptr<mkdd::gx::Frame>> away_frames;  // the frames of a save finished in the background, to be drawn first
+    const auto take_away = [&] {
+        auto f = std::move(away_frames.front());
+        away_frames.pop_front();
+        return f;
+    };
     // MKDD_EXIT_AFTER=<seconds> (test runs): the program ends itself that long after the game starts, as a
     // closed window does, so what went through C's streams (a Vulkan layer's messages among it) is flushed;
     // a run stopped from outside lost it.
+    // While the window is moved or resized (Display::set_live_resize: Windows holds poll meanwhile), the
+    // frames the game sends are drawn in order and what VI shows is presented, as a pass would: the game,
+    // its pictures and its sound stood still for as long as the window was held.
+    if (display && renderer && display->sdl_window())
+        display->set_live_resize([&] {
+            g_main_passes.fetch_add(1, std::memory_order_relaxed);
+            if (quit_by || display->in_background()) return;
+            if (menu && menu->is_open()) {
+                display->present_again();
+                return;
+            }
+            bool came = false;
+            for (int i = 0; i < 2; ++i) {
+                std::unique_ptr<mkdd::gx::Frame> f = waiting_frame ? std::move(waiting_frame) : mkdd::gx::next_frame(0);
+                if (!f) break;
+                came = true;
+                if (!f->confirming) ++taken;
+                for (const auto& c : f->copies)
+                    if (c.to_xfb) {
+                        xfb_frame[c.dest & 0x1FFFFFFFu] = taken;
+                        xfb_aspects[c.dest & 0x1FFFFFFFu] = f->aspect();
+                        newest_xfb = c.dest, newest_foretold = f->foretold;
+                    }
+                if (was_between) {
+                    renderer->render_held(std::move(f));
+                    arrived_ns = clock_ns();
+                } else {
+                    renderer->render(*f);
+                    renderer->keep_for_motion(std::move(f));
+                }
+            }
+            uint32_t xfb = 0, w = 0, h = 0;
+            if (mkdd::take_xfb(&sequence, 0, xfb, w, h)) vi_xfb = xfb, vi_h = h, vi_pending = false;
+            else if (!came) return;
+            if (const qilin::host::Image* x = vi_xfb && !renderer->cpu_wrote_xfb(vi_xfb) ? renderer->xfb(vi_xfb) : nullptr) {
+                renderer->set_shown(x);
+                if (display->present_image(x->image, x->view, x->width, x->height, aspect_for(vi_xfb), vi_h ? vi_h : x->height / renderer_scale))
+                    ++g_pictures_shown;
+            }
+        });
+    double slept = mkdd::slept_seconds();
+    int joined_pads = 0;
+    [[maybe_unused]] bool focus_paused = false;  // pause_unfocused: the game parked while the window hasn't the focus
     const double exit_after = rt::env_finite_real("MKDD_EXIT_AFTER").value_or(0.0);
     const auto loop_start = std::chrono::steady_clock::now();
     uint64_t main_pass = 0;
     for (;;) {
         g_main_passes.store(++main_pass, std::memory_order_relaxed);
         if (exit_after > 0 && std::chrono::steady_clock::now() - loop_start >= std::chrono::duration<double>(exit_after)) {
-            rt::log("MKDD_EXIT_AFTER: the time is up, closing");
-            if (menu) menu->finish_pending_capture();
-            mkdd::before_exit();
-            std::fflush(nullptr);
-            std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+            if (!quit_by) leave("MKDD_EXIT_AFTER: the time is up, closing");
         }
         main_doing("the window's events, input and settings");
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
@@ -881,35 +1158,86 @@ static int run(int argc, char** argv) {
         if (audio)  // a sound device unplugged: on to the default one
             if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());
         if (display && (window_closed || !display->poll())) {
-            rt::log("window closed");
-            if (menu) menu->finish_pending_capture();
-            mkdd::before_exit();
-            std::fflush(nullptr);
-            std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+            window_closed = false;
+            if (!quit_by) leave("window closed");
         }
+        if (const int asked = g_host_quit.load(std::memory_order_relaxed)) {
+            if (!quit_by) leave("asked to end (Ctrl+C, the console closed, the session ending)");
+            else if (asked > 1) quit_by = std::min(*quit_by, std::chrono::steady_clock::now());  // (asked again: no more waiting)
+        }
+        if (quit_by) leave("");  // (gone once the save is)
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
-        // The app in the background (the display saw it at its poll): the
-        // game parks at its next retrace with its time stopped (os.hpp), its
-        // sound pauses and nothing is drawn (the system allows no GPU work
-        // there); nothing extra is saved. In front again, it goes on where it
-        // was (the display makes its images again at the next present). The
-        // settings menu, if open, keeps its own pause.
-        if (display && display->in_background()) {
-            if (!parked_for_background) {
-                parked_for_background = true;
-                mkdd::request_background_pause(true);
+        // The app in the background (the display saw it at its poll): its sound
+        // pauses, nothing is drawn (the system allows no GPU work there), and the
+        // game parks at its next retrace with its time stopped (os.hpp), once a
+        // save under way is done (background.hpp). In front again, it goes on
+        // where it was (the display makes its images again at the next present).
+        // The settings menu, if open, keeps its own pause.
+        if (display) {
+            const mkdd::Background::Act act =
+                background.look({display->in_background(), mkdd::card_saving(mkdd::kCardQuietNs), mkdd::game_parked(), SDL_GetTicks()});
+            if (act.enter) {
+#if defined(QILIN_IOS)
+                qilin::host::ios::background_time(true);
+#endif
+                // The menu's changes saved now: the system may end an app in the background without
+                // a word, and they were saved only as the menu closed.
+                if (menu) menu->save_now();
                 if (audio) audio->set_paused(true);
                 display->rumble_off();
             }
-            SDL_Delay(50);  // the system suspends the app meanwhile: this only runs on the way in and out
-            continue;
-        }
-        if (parked_for_background) {
-            parked_for_background = false;
-            mkdd::request_background_pause(false);
-            if (audio) audio->set_paused(false);
+            if (act.go_on) {
+                rt::log("the app is in the background while the game is saving: it finishes first");
+                let_go_controls();  // (what was held as the app was left would be held till the save's end)
+            }
+            if (act.park) mkdd::request_background_pause(true);
+            if (act.finish)
+                if (const unsigned made = mkdd::card_finish_now())
+                    rt::log("in the background: %u memory card change%s under way made", made, made == 1 ? "" : "s");
+#if defined(QILIN_IOS)
+            if (act.over || act.back) qilin::host::ios::background_time(false);
+#endif
+            if (act.back) {
+                mkdd::request_background_pause(false);
+                if (audio) audio->set_paused(false);
+            }
+            if (display->in_background()) {
+                // The save's frames are taken, as the game waits once two are queued, and drawn on the
+                // way back: textures and copies later frames use come with them.
+                if (!away_frames.empty() || background.going_on())
+                    while (auto f = mkdd::gx::next_frame(0)) away_frames.push_back(std::move(f));
+                SDL_Delay(background.going_on() ? 5 : 50);  // the system suspends the app meanwhile: this only runs on the way in and out
+                continue;
+            }
         }
 #endif
+        // [controls] pause_on_disconnect: a controller being played with goes (its battery, a cable): the
+        // settings menu opens over the paused game. [display] pause_asleep: the same once the computer
+        // has slept. (From Punch-Out!! Wii and Grabbed by the Ghoulies QilinRecomp.)
+        if (display && menu) {
+            const int joined = display->joined_pads();
+            if (joined < joined_pads && settings.pause_on_disconnect && !lan_on && !menu->is_active()) {
+                rt::log("a controller that was playing was disconnected: the settings menu opens (pause_on_disconnect)");
+                menu->request_toggle();
+                menu->notify("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).");
+            }
+            joined_pads = joined;
+            if (const double now = mkdd::slept_seconds(); now > slept + 2.0) {
+                rt::log("the computer slept for %.0f s", now - slept);
+                slept = now;
+                if (settings.pause_asleep && !lan_on && !menu->is_active()) {
+                    menu->request_toggle();
+                    menu->notify("Paused: the computer slept.");
+                }
+            }
+        }
+        {
+            static auto next_look = std::chrono::steady_clock::time_point{};
+            if (const auto t = std::chrono::steady_clock::now(); display && t >= next_look) {
+                next_look = t + std::chrono::seconds(1);
+                follow_window();
+            }
+        }
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
         if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
             settings.fullscreen = display->fullscreen();
@@ -923,34 +1251,42 @@ static int run(int argc, char** argv) {
 #if defined(QILIN_ANDROID)
             mkdd::android_touch::update_ui(menu->is_active(), menu->is_active() || wait_control_release);
 #endif
-            if (menu->quit_requested()) {
-                rt::log("quit from the settings menu");
-                if (menu) menu->finish_pending_capture();
-                mkdd::before_exit();
-                std::fflush(nullptr);
-                std::_Exit(0);
-            }
+            if (menu->quit_requested() && !quit_by) leave("quit from the settings menu");
             if (menu->take_controls_changed()) look_up_controls();
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 wait_control_release = true;
-                mkdd::g_reset_button.store(false, std::memory_order_relaxed);
-                // Every controller at rest (and still plugged in: the game mustn't see them go).
-                for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
-                    mkdd::GcPad rest = mkdd::gc_pad(int(p));
-                    rest = mkdd::GcPad{rest.connected, 0, 0, 0, 0, 0, 0, 0};
-                    mkdd::set_gc_pad(int(p), rest);
-                    mkdd::GcWheel wheel = mkdd::gc_wheel_axes(int(p));  // a real wheel centred, its pedals up
-                    wheel.steer = 0, wheel.gas = wheel.brake = 0, wheel.paddle_l = wheel.paddle_r = false;
-                    mkdd::set_gc_wheel_axes(int(p), wheel);
-                }
+                let_go_controls();
                 display->rumble_off();
                 display->present_again();
                 if (!settings.vsync) SDL_Delay(8);  // without vsync the menu needn't spin
                 continue;
             }
         }
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        // [display] pause_unfocused: another window has the focus, the game parks (its time stopped, its
+        // sound paused) as for the menu, the last picture kept on screen; back when it has the focus again.
+        if (display && display->sdl_window()) {
+            const bool away = settings.pause_unfocused && !lan_on && !quit_by && !display->focused();
+            if (away != focus_paused) {
+                focus_paused = away;
+                mkdd::request_focus_pause(away);
+                if (audio) audio->set_paused(away);
+                rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");
+            }
+            if (focus_paused && mkdd::game_parked()) {  // (until then its frames are taken, below)
+                wait_control_release = true;
+                let_go_controls();
+                display->rumble_off();
+                display->present_again();
+                SDL_Delay(16);
+                continue;
+            }
+        }
+#endif
         if (renderer) {
+            if (menu)
+                if (const std::string note = renderer->take_notice(); !note.empty()) menu->notify(note);
             renderer->set_texture_filtering(settings.anisotropy, float(settings.lod_bias) / 4.0f);
             renderer->set_true_color(settings.true_color);
         }
@@ -996,7 +1332,9 @@ static int run(int argc, char** argv) {
             qilin::host::PadState states[mkdd::kPlayers];
             bool any = false;
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
-                const qilin::host::PadState pad = states[p] = display ? display->pad_state(int(p)) : qilin::host::PadState{};
+                qilin::host::PadState pad = display ? display->pad_state(int(p)) : qilin::host::PadState{};
+                if (menu && pad.connected) pad.buttons = menu->game_pad_buttons(pad.id, pad.buttons);  // (Back and Start: the menu's shortcut)
+                states[p] = pad;
                 pads[p] = mkdd::map_gc_pad(bound[p], pad, keys, settings.stick_deadzone, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
                 // A PC wheel on a wheel port is the game's wheel itself: its steering the whole way,
@@ -1119,7 +1457,7 @@ static int run(int argc, char** argv) {
         mkdd::gx::set_copy_kept(!between);  // (the game's own rate: the picture shown is always the real copy's)
         // Draw what the guest recorded, then show what VI shows.
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
-            if (auto f = waiting_frame ? std::move(waiting_frame) : mkdd::gx::next_frame_us(between ? 0 : i == 0 ? [&]() -> uint64_t {
+            if (auto f = waiting_frame ? std::move(waiting_frame) : !away_frames.empty() ? take_away() : mkdd::gx::next_frame_us(between ? 0 : i == 0 ? [&]() -> uint64_t {
                     // Up to 4 ms, ending at the input's time before the retrace if that comes first;
                     // at a retrace waiting for a foretold copy's real one, until that wait ends.
                     const uint64_t now = clock_ns();
@@ -1320,6 +1658,7 @@ static int run(int argc, char** argv) {
                 }
             }
         }
+        if (presented) start_done();
         if (presented && !dump.empty() && ++shown % every == 0) {
             const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
                 const auto path = dump / name;

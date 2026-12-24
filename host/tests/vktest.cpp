@@ -2,6 +2,7 @@
 // 2:1 aspect must land letterboxed, with black bars above and below.
 // Exit 77 (skipped) where there's no Vulkan 1.3 device.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <SDL3/SDL.h>
 
 #include "qilin/host/display.hpp"
+#include "qilin/host/linux_pads.hpp"
 #include "qilin/host/vulkan.hpp"
 
 namespace {
@@ -136,6 +138,74 @@ int surface_format_test() {
     expect({}, VK_FORMAT_UNDEFINED, "none");
     return failures;
 }
+// The present mode: FIFO with vsync; without, immediate on a variable-refresh display (mailbox turns it off),
+// else mailbox, else immediate, else FIFO.
+int present_mode_test() {
+    using qilin::host::present_mode;
+    constexpr VkPresentModeKHR fifo = VK_PRESENT_MODE_FIFO_KHR, mailbox = VK_PRESENT_MODE_MAILBOX_KHR, immediate = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    int failures = 0;
+    const auto expect = [&](const std::vector<VkPresentModeKHR>& offered, bool vsync, bool vrr, VkPresentModeKHR want, const char* what) {
+        if (const VkPresentModeKHR got = present_mode(offered, vsync, vrr); got != want)
+            std::printf("vktest: the present mode, %s: %d, not %d\n", what, int(got), int(want)), ++failures;
+    };
+    expect({fifo, mailbox, immediate}, true, false, fifo, "vsync");
+    expect({fifo, mailbox, immediate}, true, true, fifo, "vsync, variable refresh");
+    expect({fifo, mailbox, immediate}, false, false, mailbox, "no vsync");
+    expect({fifo, mailbox, immediate}, false, true, immediate, "no vsync, variable refresh");
+    expect({fifo, mailbox}, false, true, mailbox, "no vsync, variable refresh, no immediate");
+    expect({fifo, immediate}, false, false, immediate, "no vsync, no mailbox");
+    expect({fifo}, false, false, fifo, "FIFO alone");
+    return failures;
+}
+
+// A window made to fit its display, its shape kept, and the count of a surface lost again and again.
+int window_test() {
+    using qilin::host::fit_window;
+    using qilin::host::SurfaceTries;
+    int failures = 0;
+    const auto expect = [&](qilin::host::WindowSize got, uint32_t w, uint32_t h, const char* what) {
+        if (got.width != w || got.height != h) std::printf("vktest: a window, %s: %ux%u, not %ux%u\n", what, got.width, got.height, w, h), ++failures;
+    };
+    expect(fit_window(960, 720, 1920, 1040, 0.9), 960, 720, "that fits");
+    expect(fit_window(960, 720, 1280, 400, 0.9), 480, 360, "too high for the display");
+    expect(fit_window(1600, 400, 1000, 1000, 0.8), 800, 240, "never under 240 lines");
+    expect(fit_window(960, 720, 0, 0, 0.9), 960, 720, "on a display that doesn't say");
+    SurfaceTries tries;
+    std::chrono::steady_clock::time_point now{};
+    bool ok = true;
+    for (int i = 0; i < 5; ++i) ok = ok && tries.lost(now) == SurfaceTries::Next::again;
+    for (int i = 0; i < 300; ++i) ok = ok && tries.lost(now += std::chrono::milliseconds(100)) == SurfaceTries::Next::wait;
+    ok = ok && tries.lost(now += std::chrono::milliseconds(100)) == SurfaceTries::Next::give_up;
+    ok = ok && tries.lost(now += std::chrono::minutes(10)) == SurfaceTries::Next::again && tries.count() == 1;  // (asleep in between)
+    tries.shown();
+    if (!ok || tries.count() != 0) std::puts("vktest: a surface lost again and again isn't counted by time"), ++failures;
+    return failures;
+}
+
+// Which device is taken first, and which layers are another program's overlay.
+int device_choice_test() {
+    using qilin::host::Gpu;
+    int failures = 0;
+    const int discrete = Gpu::score(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU), integrated = Gpu::score(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU),
+              virtual_gpu = Gpu::score(VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU), software = Gpu::score(VK_PHYSICAL_DEVICE_TYPE_CPU);
+    if (!(discrete > integrated && integrated > virtual_gpu && virtual_gpu > software)) std::puts("vktest: the devices' order"), ++failures;
+    if (!Gpu::overlay_layer("VK_LAYER_OBS_HOOK") || !Gpu::overlay_layer("vk_layer_reshade_64") || Gpu::overlay_layer("VK_LAYER_KHRONOS_validation"))
+        std::puts("vktest: the overlays' layers"), ++failures;
+    return failures;
+}
+
+// Linux's list of input devices: a gamepad, a keyboard that says it is a joystick too, and a mouse.
+int linux_pads_test() {
+    const auto pads = qilin::host::listed_pads(
+        "I: Bus=0003 Vendor=045e Product=028e Version=0114\nN: Name=\"Microsoft X-Box 360 pad\"\nH: Handlers=event7 js0 \n"
+        "B: EV=20000b\nB: KEY=7cdb000000000000 0 0 0 0\n\n"
+        "I: Bus=0003 Vendor=1b1c Product=1b13 Version=0111\nN: Name=\"A \"gaming\" keyboard\"\nH: Handlers=sysrq kbd event3 js1 \n"
+        "B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe\n\n"
+        "I: Bus=0003 Vendor=046d Product=c52b Version=0111\nN: Name=\"A mouse\"\nH: Handlers=mouse0 event5 \nB: KEY=ffff0000 0 0 0 0\n");
+    if (pads.size() == 1 && pads[0].name == "Microsoft X-Box 360 pad" && pads[0].event == "event7" && qilin::host::listed_pads("").empty()) return 0;
+    std::printf("vktest: Linux's list of input devices gives %zu controllers\n", pads.size());
+    return 1;
+}
 }  // namespace
 
 // Saving the pipelines into a folder that can't take them: told once, at the third failure in a row,
@@ -152,7 +222,9 @@ int save_failures_test() {
 }
 
 int main() {
-    if (const int failures = controller_db_test() + save_failures_test() + controller_key_test() + surface_format_test()) return failures;
+    if (const int failures = controller_db_test() + save_failures_test() + controller_key_test() + surface_format_test() + present_mode_test() + window_test() +
+                             device_choice_test() + linux_pads_test())
+        return failures;
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
@@ -337,7 +409,6 @@ int main() {
             ++failures;
         }
     }
-    std::printf("vktest: %s on %s\n", failures ? "FAILED" : "passed", d.device_name().c_str());
     // Saved pipeline cache data: the device's own fits; another device's or driver's (its cache
     // UUID), a cut-off header or none doesn't.
     {
@@ -358,5 +429,37 @@ int main() {
             ++failures;
         }
     }
+    // No memory for an image the game can do without: an empty one, and the next is made as usual.
+    {
+        using qilin::host::Image;
+        const qilin::host::Gpu& g = d.gpu();
+        Image::refuse_for_test = 1;
+        const Image none = Image::try_create(g, 16, 16, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT);
+        Image made = Image::try_create(g, 16, 16, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (none.image || !made.image) std::puts("vktest: an image refused, or the one after it"), ++failures;
+        if (made.image) made.destroy(g);
+        // SMAA's images refused: the picture is shown without it.
+        pic = qilin::host::Picture{};
+        pic.scaling = qilin::host::Scaling::stretch, pic.smooth = false, pic.smaa = true;
+        qilin::host::Display::Options small = o;
+        qilin::host::Display t(small);
+        Image::refuse_for_test = 1;
+        t.set_picture(pic);
+        t.present(64, 36, stairs.data(), 64.0f / 36.0f, 36);
+        const std::vector<uint8_t> s = t.read_back();
+        Image::refuse_for_test = 0;
+        if (s[(30 * 64 + 2) * 4] != 0 || s[(2 * 64 + 60) * 4] != 255) std::puts("vktest: no memory for SMAA: no picture"), ++failures;
+    }
+    // A fence signalled a moment later is waited for, past the first step.
+    {
+        const qilin::host::Gpu& g = d.gpu();
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        VkFence fence;
+        qilin::host::check(vkCreateFence(g.device, &fci, nullptr, &fence), "vkCreateFence");
+        qilin::host::wait_fence(g.device, fence, "the test's work", 1000);
+        vkDestroyFence(g.device, fence, nullptr);
+    }
+    std::printf("vktest: %s on %s\n", failures ? "FAILED" : "passed", d.device_name().c_str());
     return failures ? 1 : 0;
 }

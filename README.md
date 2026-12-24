@@ -24,7 +24,7 @@ The European release is taken **unchecked**: its `main.dol` must be the one the 
 - **The European release's console:** a PAL console, at 50 Hz, or at 60 Hz (EuRGB60) with the settings menu's **60 Hz** switch (`mkdd.ini`'s `[console]` `pal60 = true`), set at start-up without the game's own question; it has that switch in place of progressive scan. It has five languages, English, German, French, Spanish and Italian: `[console] language = english|german|french|spanish|italian` in `mkdd.ini`, or the settings menu. The USA release has English only.
 
 - **File types:** a disc image, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`, read by this download itself (GameCube discs aren't encrypted): no Dolphin or anything else to install, and nothing is uploaded.
-- **Not read:** an NKit image (convert it back to a full ISO with NKit), and a `.wbfs`, which holds a Wii game.
+- **Not read:** an NKit image of a later format than its first (turn it back into an ISO with NKit), and a `.wbfs`, which holds a Wii game.
 - **From your own console:** dump your disc as in [Dolphin's guide to ripping games](https://dolphin-emu.org/docs/guides/ripping-games/) (Dolphin's Properties, Info tab, shows the disc's ID and revision).
 - **Checking a dump:** the launcher checks it when you choose it, and so can you, in the download folder: `kit\qilin.exe identify <image> --json --build "Mario Kart: Double Dash!! (USA)"` (`kit/qilin` on Linux and macOS). It checks the disc header and `main.dol`'s SHA-256, and for the European release its SHA-1 (above). The right disc says `This is Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0: the right disc.`; the European release says `This is Mario Kart: Double Dash!! (Europe), disc GM4P01 revision 0: unchecked. Its main.dol matches the decompilation's (SHA-1 f3bf225d…), but this port has never played it: …`, with its SHA-256 to report; anything else says what it is, its `main.dol`'s SHA-256 and SHA-1, and what is needed, for example `This is Mario Kart: Double Dash!! for Japan (GM4J01 revision 0), main.dol SHA-256 … (SHA-1 …). Please report it with its SHA-256. This download is for Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0.`
 
@@ -116,7 +116,7 @@ The same requirements and scope as the author's other recompilations (Grabbed by
 
 The game's code is built on your own computer from your own disc, and never distributed. The downloads do that for you; the source build is for working on the project.
 
-Your disc is an image of it as it is: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). WIA and RVZ also support bzip2 compression. Convert NKit images back to full images with NKit. The launcher says which it is and what to do. The launcher can also build and play from an extracted folder containing `sys` and `files`.
+Your disc is an image of it as it is: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). WIA and RVZ also support bzip2 compression. NKit's first format is read too, but hasn't been tried with a real image. The launcher says which it is and what to do. The launcher can also build and play from an extracted folder containing `sys` and `files`.
 
 ### The downloads
 
@@ -199,6 +199,7 @@ The pad's buttons go by where they are, not by their letters: the GameCube's B i
 | F1 or Esc; Back + Start on a controller | The settings menu (the game pauses) |
 | F3 | Frame times, top left |
 | F9 | Capture the next frames for a bug report (`captures/` in the data folder) |
+| F12 | A screenshot, as a PNG (`screenshots/` in the data folder) |
 | F11 or Alt+Enter | Full screen |
 
 Any control can be given other keys or controller buttons in the settings menu's Controls page: *Add*, then press the key, button, stick direction or trigger (Esc cancels); click one to remove it, and *Back to the defaults* restores the table above. The choices are kept in `mkdd.ini` in the data folder.
@@ -287,7 +288,7 @@ Releases are tagged `vX.Y.Z`, and every release is recorded in [`CHANGELOG.md`](
 
 ## Licence
 
-All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. The dependencies CMake fetches keep their own: SDL3 (zlib), the Vulkan headers (Apache-2.0 or MIT), volk (MIT), Dear ImGui (MIT), SMAA (MIT; Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro, Diego Gutierrez) and AMD FidelityFX FSR 1 (MIT). The last two are also in the repository in compiled form, as SPIR-V (`host/src/post_shaders.inc`), as is AMD FSR 3.1.6 from the FidelityFX SDK v2.4.0 (MIT, `third_party/fsr3`: `mkdd/src/fsr3/`, compiled by `tools/fsr3_sdk.py`). Each download carries each licence under `LICENSES/`, with those of what it adds: the compiler it brings (LLVM-MinGW, zig with the libraries it bundles), MoltenVK in the Mac's app, and the PAL symbol lists in `third_party/mkdd` (CC0) that the library plan's names were checked against.
+All rights reserved. No licence is granted for this project's own code or documentation: nobody may use, copy, change or distribute it without the owner's explicit written permission ([LICENSE](LICENSE)). Previously released versions remain subject to the licenses under which they were distributed. The dependencies CMake fetches keep their own: SDL3 (zlib), the Vulkan headers (Apache-2.0 or MIT), volk (MIT), Dear ImGui (MIT), SMAA (MIT; Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro, Diego Gutierrez) and AMD FidelityFX FSR 1 (MIT). The last two are also in the repository in compiled form, as SPIR-V (`host/src/post_shaders.inc`), as is AMD FSR 3.1.6 from the FidelityFX SDK v2.4.0 (MIT, `third_party/fsr3`: `mkdd/src/fsr3/`, compiled by `tools/fsr3_sdk.py`). Each download carries each licence under `LICENSES/`, with those of what it adds: the compiler it brings (LLVM-MinGW, zig with the libraries it bundles), MoltenVK in the Mac's app, and the PAL symbol lists in `third_party/mkdd` (CC0) that the library plan's names were checked against.
 
 The Quiver launcher icon (`assets/quiver/icon.png`) is *Mario Kart Double Dash Dock Icon* by [LexiLoo826](https://www.deviantart.com/lexiloo826/art/Mario-Kart-Double-Dash-Dock-Icon-1070862677), used with the artist's permission and credited at their request (`assets/quiver/CREDITS.md`).
 

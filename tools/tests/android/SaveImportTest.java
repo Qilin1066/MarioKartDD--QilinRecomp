@@ -1,0 +1,84 @@
+package io.github.qilin1066.mkdd;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+// The Android app's "Import saves" (SaveImport.java) on a desktop JVM, with zips SaveExport makes and
+// ones it never would.
+public final class SaveImportTest {
+    static final String PREFIX = "qilin/mkdd/";
+    static int checks;
+    static void check(boolean value, String message) {
+        ++checks;
+        if (!value) throw new AssertionError(message);
+    }
+    static void put(Path file, String text) throws IOException {
+        Files.createDirectories(file.getParent());
+        Files.write(file, text.getBytes(StandardCharsets.UTF_8));
+    }
+    static String read(Path file) throws IOException { return new String(Files.readAllBytes(file), StandardCharsets.UTF_8); }
+    static byte[] zip(String... namesAndTexts) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
+            for (int i = 0; i < namesAndTexts.length; i += 2) {
+                zip.putNextEntry(new ZipEntry(namesAndTexts[i]));
+                zip.write(namesAndTexts[i + 1].getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        }
+        return bytes.toByteArray();
+    }
+    static int restore(byte[] archive, Path root) throws IOException {
+        return SaveImport.read(new ByteArrayInputStream(archive), root, PREFIX, "1");
+    }
+    static boolean refused(byte[] archive, Path root) {
+        try {
+            restore(archive, root);
+            return false;
+        } catch (IOException e) {
+            return true;
+        }
+    }
+    public static void main(String[] args) throws Exception {
+        Path dir = Files.createTempDirectory("qilin-import");
+        try {
+            Path phone = dir.resolve("phone"), other = dir.resolve("other");
+            Path from = phone.resolve("qilin/mkdd"), to = other.resolve("qilin/mkdd");
+            put(from.resolve("card-a/kart.gci"), "gold");
+            put(from.resolve("mkdd.ini"), "[video]");
+            put(from.resolve("mkdd.log"), "log");
+            ByteArrayOutputStream exported = new ByteArrayOutputStream();
+            SaveExport.write(from.toFile(), PREFIX, exported);
+            put(to.resolve("card-a/kart.gci"), "older");
+            put(to.resolve("card-b/keep.gci"), "kept");
+            check(restore(exported.toByteArray(), other) == 2, "the card and the settings restored");
+            check(read(to.resolve("card-a/kart.gci")).equals("gold"), "a save replaces the older one");
+            check(read(to.resolve("before-restore/1/card-a/kart.gci")).equals("older"), "... which is kept");
+            check(read(to.resolve("card-b/keep.gci")).equals("kept"), "a file the zip doesn't hold is left alone");
+            check(!Files.exists(other.resolve("saves.restoring")), "no staging folder left behind");
+            exported.reset();
+            check(SaveExport.write(to.toFile(), PREFIX, exported) == 3, "the replaced files aren't exported");
+
+            check(refused(zip("../evil.so", "x"), other) && !Files.exists(dir.resolve("evil.so")), "a path out of the folder is refused");
+            check(refused(zip(PREFIX + "../../evil", "x"), other), "a path that climbs out is refused");
+            check(refused(zip("qilin/other/x", "x"), other), "another folder's file is refused");
+            check(refused(zip(PREFIX + "card-a/kart.gci", "new", "other/x", "y"), other)
+                  && read(to.resolve("card-a/kart.gci")).equals("gold"), "a refused zip leaves the saves as they were");
+            check(refused(zip(PREFIX + "NO-SAVES-YET.txt", "x"), other), "an export with no saves in it says so");
+            check(refused("not a zip".getBytes(StandardCharsets.UTF_8), other), "a file that isn't a zip is refused");
+            check(restore(zip(PREFIX + "card-a/b.gci", "s", PREFIX + "x.log", "l"), other) == 1 && !Files.exists(to.resolve("x.log")),
+                  "a zip with a log restores the rest");
+        } finally {
+            try (var files = Files.walk(dir)) {
+                files.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+            }
+        }
+        System.out.println("save import: " + checks + " checks passed");
+    }
+}

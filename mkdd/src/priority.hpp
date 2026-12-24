@@ -79,4 +79,8 @@ void tune_process();
 // the compositor (Windows: DwmGetCompositionTimingInfo). False where there are none.
 bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns);
 
+// How long the computer has slept since it started, in seconds, on the clocks that tell (one that
+// counts sleep against one that doesn't); 0 where there are none. A growth is a sleep.
+double slept_seconds();
+
 }  // namespace mkdd

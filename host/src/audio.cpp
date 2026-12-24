@@ -9,6 +9,9 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 namespace qilin::host {
@@ -33,7 +36,34 @@ void lose(std::atomic<bool>& lost, const char* what) {
     if (!lost.exchange(true, std::memory_order_acq_rel))
         std::fprintf(stderr, "mkdd: sound: %s: %s: opening the device again\n", what, SDL_GetError());
 }
+// SDL_EVENT_AUDIO_DEVICE_REMOVED: SDL keeps a removed device's streams going (a "zombie" that takes the sound and
+// drops it), so the callback never falls silent for keep_playing to see; SDL says so only with this event, which may
+// come on any thread: it only sets a flag here.
+bool SDLCALL removal_watch(void* self, SDL_Event* event) {
+    if (event->type == SDL_EVENT_AUDIO_DEVICE_REMOVED && !event->adevice.recording)
+        static_cast<AudioOut*>(self)->device_removed(event->adevice.which);
+    return true;
+}
 }  // namespace
+
+void AudioOut::device_removed(uint32_t which) {
+    if (which == 0 || which != stream_device_.load(std::memory_order_acquire)) return;
+    if (!lost_.exchange(true, std::memory_order_acq_rel))
+        std::fprintf(stderr, "mkdd: sound: the output device was disconnected: opening another\n");
+}
+
+// The device at `at` of the system's list, by the name the settings know it by: the second of two of one
+// name (two equal monitors or headsets) is "Name (2)", the first keeps its plain name. Empty: no name.
+static std::string numbered_name(const SDL_AudioDeviceID* ids, int at) {
+    const char* const name = SDL_GetAudioDeviceName(ids[at]);
+    if (!name || !*name) return {};
+    std::string out = name;  // (the next call may reuse SDL's text)
+    unsigned same = 1;
+    for (int i = 0; i < at; ++i)
+        if (const char* other = SDL_GetAudioDeviceName(ids[i]); other && out == other) ++same;
+    if (same > 1) out += " (" + std::to_string(same) + ")";
+    return out;
+}
 
 std::vector<std::string> AudioOut::playback_devices() {
     std::vector<std::string> out;
@@ -41,13 +71,31 @@ std::vector<std::string> AudioOut::playback_devices() {
     int n = 0;
     if (SDL_AudioDeviceID* ids = started ? SDL_GetAudioPlaybackDevices(&n) : nullptr) {
         for (int i = 0; i < n; ++i)
-            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && *name &&
-                std::ranges::find(out, name) == out.end()) out.push_back(name);
+            if (std::string name = numbered_name(ids, i); !name.empty()) out.push_back(std::move(name));
         SDL_free(ids);
     }
     if (started) SDL_QuitSubSystem(SDL_INIT_AUDIO);
     return out;
 }
+
+// What one opening asks for and gives. The thread that opens it owns it until `done`.
+struct AudioOut::Opening {
+    enum class Why { start, stopped, failed, preferred };
+    Why why = Why::start;
+    std::string was;        // the device before
+    std::string wanted;     // the settings' device
+    unsigned rate = 32000;
+    bool paused = false;
+    bool default_first = false;
+    // The answer: the stream (null: none), and on what. `refused`: the settings' device is listed but wouldn't open.
+    SDL_AudioStream* stream = nullptr;
+    unsigned channels = 2;
+    std::string name, error;
+    bool refused = false;
+    std::atomic<bool> done{false};
+    std::thread thread;
+};
+std::atomic<unsigned> AudioOut::open_delay_ms_for_test{0};
 
 AudioOut::AudioOut() : AudioOut(Options{}) {}
 
@@ -56,49 +104,49 @@ AudioOut::AudioOut(const Options& options) : options_(options) {
     // No sound device (none connected, its driver stuck) or no sound system at all doesn't stop
     // the game, as in Toy Commander QilinRecomp's host: it plays silent, and keep_playing tries
     // again every few seconds, as it does once the last device is unplugged.
+    (void)SDL_AddEventWatch(removal_watch, this);
     started_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
-    // The settings' device is connected but won't open (taken by another program in exclusive
-    // mode, say): the system's default, as for one that isn't connected (from Billy Hatcher).
-    if (started_ && !open(false) && !options_.device.empty() && device_name_ == options_.device) {
-        std::fprintf(stderr, "mkdd: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n",
-                     options_.device.c_str(), SDL_GetError());
-        preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);  // (try_preferred_device's wait)
-        (void)open(true);
+    device_name_ = "none";
+    std::string error = started_ ? std::string() : SDL_GetError();
+    if (started_) {
+        opening_ = std::make_unique<Opening>();
+        opening_->wanted = options_.device, opening_->rate = requested_rate_;
+        open_all(*opening_);  // (here: the game hasn't started)
+        error = opening_->error;
+        opening_->done.store(true, std::memory_order_release);
+        (void)finish_opening();
     }
-    if (!started_ || !stream_) {
+    if (!stream_)
         std::fprintf(stderr, "mkdd: no sound output (%s: %s): silent until a device is connected\n",
-                     started_ ? "no sound output device" : "SDL audio can't start", SDL_GetError());
-        device_name_ = "none";
-    }
+                     started_ ? "no sound output device" : "SDL audio can't start", error.c_str());
 }
 
-// The stream on the device the options name (or, `fallback`, the system's
-// default whatever they name), at the current rate. Under device_lock_ once
-// running.
 static std::vector<SDL_AudioDeviceID> playback_candidates(const std::string& wanted) {
     std::vector<SDL_AudioDeviceID> candidates;
     int n = 0;
     if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
         for (int i = 0; i < n; ++i)
-            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted == name) candidates.push_back(ids[i]);
+            if (const char* name = SDL_GetAudioDeviceName(ids[i]); (name && wanted == name) || numbered_name(ids, i) == wanted)
+                candidates.push_back(ids[i]);
         SDL_free(ids);
     }
     return candidates;
 }
 
-SDL_AudioStream* AudioOut::start_shared_stream(uint32_t on, unsigned channels, unsigned rate) {
+SDL_AudioStream* AudioOut::start_shared_stream(uint32_t on, unsigned channels, unsigned rate, bool paused) const {
     const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels), static_cast<int>(rate)};
     const SDL_AudioStreamCallback feed_it = [](void* self, SDL_AudioStream* stream, int additional, int) {
-        static_cast<AudioOut*>(self)->feed(stream, additional);
+        static_cast<AudioOut*>(self)->feed(stream, additional);  // (nothing until the stream is adopted)
     };
+    void* const self = const_cast<AudioOut*>(this);
     // A latency under the default needs a device that takes less at a time than the system's usual
     // 10 ms (the target is at least twice a period and 10 ms: audio_limits): a period that fits the
     // latency asked for, 2 to 10 ms in whole milliseconds of the device's rate, which WASAPI's shared
     // mode grants down to its driver's least (IAudioClient3) and the other systems' drivers likewise.
     // One that refuses it is opened with its own. (SDL_AUDIO_DEVICE_SAMPLE_FRAMES set by hand wins.)
     // (From Billy Hatcher QilinRecomp.)
-    const auto start = [this](SDL_AudioStream* candidate) -> SDL_AudioStream* {
-        if (!candidate || paused_ || SDL_ResumeAudioStreamDevice(candidate)) return candidate;
+    const auto start = [paused](SDL_AudioStream* candidate) -> SDL_AudioStream* {
+        if (!candidate || paused || SDL_ResumeAudioStreamDevice(candidate)) return candidate;
         const std::string error = SDL_GetError();
         SDL_DestroyAudioStream(candidate);
         SDL_SetError("%s", error.c_str());
@@ -109,11 +157,11 @@ SDL_AudioStream* AudioOut::start_shared_stream(uint32_t on, unsigned channels, u
         const int freq = SDL_GetAudioDeviceFormat(on, &own, nullptr) && own.freq > 0 ? own.freq : 48000;
         const int ms = std::clamp((int(options_.latency_ms) - 10) / 2, 2, 10);
         SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(freq * ms / 1000).c_str());
-        SDL_AudioStream* candidate = SDL_OpenAudioDeviceStream(on, &spec, feed_it, this);
+        SDL_AudioStream* candidate = SDL_OpenAudioDeviceStream(on, &spec, feed_it, self);
         SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
         if (auto* started = start(candidate)) return started;
     }
-    return start(SDL_OpenAudioDeviceStream(on, &spec, feed_it, this));
+    return start(SDL_OpenAudioDeviceStream(on, &spec, feed_it, self));
 }
 
 void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, unsigned rate) {
@@ -122,6 +170,7 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, u
     callback_stream_.store(nullptr, std::memory_order_release);
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = stream;
+    stream_device_.store(SDL_GetAudioStreamDevice(stream_), std::memory_order_release);
     channels_ = channels;
     rate_ = rate;
     lost_.store(false, std::memory_order_release);
@@ -136,6 +185,11 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, u
     transitions_.set_rate(rate_);
     gain_ramp_.set_rate(rate_);
     gain_ramp_.jump(gain_);
+    pause_ramp_.set_rate(rate_);
+    pause_ramp_.jump(paused_ ? 0.0f : 1.0f);
+    pause_faded_.store(paused_, std::memory_order_relaxed);
+    pushed_ns_ = 0;
+    ran_dry_.store(false, std::memory_order_relaxed);
     discontinuity_ = false;
     silent_ = 0;
     opened_ns_ = SDL_GetTicksNS();
@@ -145,28 +199,65 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, u
     callback_stream_.store(stream_, std::memory_order_release);
 }
 
-bool AudioOut::try_preferred_device(uint64_t now) {
+// The settings' device while the default stands in for it: listed again, it is opened (aside), and the
+// sound goes back to it. True: an opening was started, or made at once, with `note` for the log.
+bool AudioOut::look_for_preferred_device(uint64_t now, std::string& note) {
     if (!stream_ || paused_ || options_.device.empty() || device_name_ != "the system's default device" || now < preferred_probe_ns_) return false;
     preferred_probe_ns_ = now + 1'000'000'000;
-    const auto candidates = playback_candidates(options_.device);
-    for (const auto id : candidates) {
-        const unsigned channels = output_channels(id);
-        if (SDL_AudioStream* candidate = start_shared_stream(id, channels, requested_rate_)) {
-            device_name_ = options_.device;  // (the wait is cleared once it has played: keep_playing)
-            adopt_shared_stream(candidate, channels, requested_rate_);
-            return true;
-        }
-    }
-    // Listed but refusing to open (held by another program, say): each try is an open on the main
-    // thread, which can take long enough to hold up a frame, so the tries come further apart.
-    // Gone from the list: the next one listed is a fresh connection, looked for every second.
-    if (!candidates.empty()) {
-        preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);
-        preferred_probe_ns_ = now + (uint64_t{1'000'000'000} << preferred_backoff_);
-    } else {
+    if (playback_candidates(options_.device).empty()) {
+        // Gone from the list: the next one listed is a fresh connection, looked for every second.
         preferred_backoff_ = 0;
+        return false;
     }
-    return false;
+    auto o = std::make_unique<Opening>();
+    o->why = Opening::Why::preferred;
+    note = start_opening(std::move(o));
+    return true;
+}
+
+// `o` opened on a thread of its own; where the system has none to give, here.
+std::string AudioOut::start_opening(std::unique_ptr<Opening> o) {
+    o->wanted = options_.device, o->rate = requested_rate_, o->paused = paused_, o->was = device_name_;
+    opening_ = std::move(o);
+    Opening* const job = opening_.get();
+    const auto work = [this, job] {
+        if (const unsigned ms = open_delay_ms_for_test.load(std::memory_order_relaxed)) SDL_Delay(ms);
+        open_all(*job);
+        job->done.store(true, std::memory_order_release);
+    };
+    try {
+        job->thread = std::thread(work);
+    } catch (const std::system_error&) {
+        work();
+        return finish_opening();
+    }
+    return {};
+}
+
+// The opening's answer taken: the stream adopted, or the next try set. Under device_lock_ (but at the start).
+std::string AudioOut::finish_opening() {
+    const std::unique_ptr<Opening> o = std::move(opening_);
+    if (o->thread.joinable()) o->thread.join();
+    const bool preferred = o->why == Opening::Why::preferred;
+    if (o->refused) {
+        // Listed but refusing to open (held by another program, say): the tries come further apart.
+        preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);
+        preferred_probe_ns_ = SDL_GetTicksNS() + (uint64_t{1'000'000'000} << preferred_backoff_);
+    }
+    if (!o->stream) {
+        if (preferred) return {};  // (the default goes on)
+        device_name_ = "none";
+        return o->was == "none" ? std::string() : "sound: " + o->was + " stopped, and there is no other sound device: silent until one is connected";
+    }
+    if (preferred) fade_out();  // (the default is playing: faded out, not cut off)
+    device_name_ = o->name;  // (a named device's wait is cleared once it has played: keep_playing)
+    adopt_shared_stream(o->stream, o->channels, o->rate);
+    if (paused_ != o->paused && !(paused_ ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_)))
+        lose(lost_, "the device can't be paused or resumed");
+    if (preferred) return "sound: returned to the preferred output " + device_name_;
+    const std::string now_on = device_name_ + (channels_ == 6 ? ", 5.1" : ", stereo");
+    if (o->was == "none") return "sound: a device is connected: now on " + now_on;
+    return "sound: " + o->was + (o->why == Opening::Why::failed ? " failed" : " stopped (unplugged?)") + ": now on " + now_on;
 }
 
 unsigned AudioOut::output_channels(uint32_t id) const {
@@ -176,32 +267,55 @@ unsigned AudioOut::output_channels(uint32_t id) const {
            SDL_GetAudioDeviceFormat(id, &output, nullptr) && output.channels >= 6 ? 6 : 2;
 }
 
-bool AudioOut::open(bool fallback, bool allow_default) {
-    rate_ = requested_rate_;
+// The stream on the settings' device (or, `fallback`, the system's default whatever they name).
+bool AudioOut::open_one(Opening& o, bool fallback, bool allow_default) const {
     // The device asked for, if it's there; else the system's default, which SDL
     // moves to the new default device when the system's changes.
-    auto choices = fallback || options_.device.empty() ? std::vector<SDL_AudioDeviceID>{} : playback_candidates(options_.device);
-    device_name_ = "the system's default device";
+    auto choices = fallback || o.wanted.empty() ? std::vector<SDL_AudioDeviceID>{} : playback_candidates(o.wanted);
+    o.name = "the system's default device";
     if (choices.empty()) {
-        if (!fallback && !options_.device.empty()) {
+        if (!fallback && !o.wanted.empty()) {
             if (!allow_default) return false;
-            std::fprintf(stderr, "mkdd: the settings' sound device \"%s\" isn't connected: using the system's default\n", options_.device.c_str());
+            std::fprintf(stderr, "mkdd: the settings' sound device \"%s\" isn't connected: using the system's default\n", o.wanted.c_str());
         }
         choices.push_back(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
     } else {
-        device_name_ = options_.device;
+        o.name = o.wanted;
     }
     for (const auto candidate : choices) {
-        const unsigned channels = output_channels(candidate);
-        if (SDL_AudioStream* stream = start_shared_stream(candidate, channels, rate_)) {
-            adopt_shared_stream(stream, channels, rate_);
-            return true;
-        }
+        o.channels = output_channels(candidate);
+        if ((o.stream = start_shared_stream(candidate, o.channels, o.rate, o.paused))) return true;
     }
+    o.error = SDL_GetError();
     return false;
 }
 
+// Every device this opening may end on, in its order. On the opening's thread: only `o` is written.
+void AudioOut::open_all(Opening& o) const {
+    if (o.why == Opening::Why::preferred) {
+        o.refused = !open_one(o, false, false) && !playback_candidates(o.wanted).empty();
+        return;
+    }
+    if (open_one(o, o.default_first)) return;
+    if (o.default_first) {
+        (void)open_one(o, false, false);
+        return;
+    }
+    if (o.wanted.empty() || o.name != o.wanted) return;
+    // The settings' device is connected but won't open (taken by another program in exclusive
+    // mode, say): the system's default, as for one that isn't connected (from Billy Hatcher).
+    o.refused = true;
+    std::fprintf(stderr, "mkdd: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n", o.wanted.c_str(), o.error.c_str());
+    (void)open_one(o, true);
+}
+
 AudioOut::~AudioOut() {
+    SDL_RemoveEventWatch(removal_watch, this);
+    if (opening_) {
+        if (opening_->thread.joinable()) opening_->thread.join();
+        if (opening_->stream) SDL_DestroyAudioStream(opening_->stream);
+    }
+    fade_out();
     callback_stream_.store(nullptr, std::memory_order_release);
     if (stream_) SDL_DestroyAudioStream(stream_);
     if (started_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -209,22 +323,33 @@ AudioOut::~AudioOut() {
 
 // The queue's target and cap for the latency asked for on this device, the queue emptied (open).
 void AudioOut::set_target() {
-    const AudioLimits limits = audio_limits(double(std::clamp(options_.latency_ms, kLeastLatencyMs, kMostLatencyMs)), device_period_ms_);
-    target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
+    const AudioLimits now = limits();
+    target_ms_ = now.target_ms, cap_ms_ = now.cap_ms;
     smoothed_ms_ = target_ms_;
     ratio_ = 1.0;
     ratio_ppm_ = 1000000;
     queue_.clear();
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
+    queue_.set_crossfade(frames_of(kCrossfadeMs, rate_));
+}
+// Those for the latency asked for, the device's period and what crackling added (cushion_).
+AudioLimits AudioOut::limits() const {
+    const double base = audio_limits(double(std::clamp(options_.latency_ms, kLeastLatencyMs, kMostLatencyMs)), device_period_ms_).target_ms;
+    return audio_limits(base + double(cushion_ms_), device_period_ms_);
 }
 
 // The main thread, each pass: a device that has stopped asking for sound (its
 // callback silent for a second while the program ran) was unplugged or lost
 // (a Bluetooth headset gone, a USB card pulled, the driver restarted): SDL
 // moves a stream on the default device by itself, but one on a device chosen
-// by name just goes quiet. Try the default after a named device is lost.
+// by name just goes quiet (or is said to be gone: device_removed). Try the default after a named device is lost.
 // If no device can open, retry the configured device first.
 std::string AudioOut::keep_playing() {
+    if (opening_) {  // (nothing else to look at until it is there or has failed)
+        if (!opening_->done.load(std::memory_order_acquire)) return {};
+        const std::lock_guard lock(device_lock_);
+        return finish_opening();
+    }
     constexpr uint64_t kCheckIntervalNs = 500'000'000;
     const uint64_t last = checked_ns_.load(std::memory_order_relaxed);
     if (SDL_GetTicksNS() - last < kCheckIntervalNs) return {};
@@ -234,7 +359,7 @@ std::string AudioOut::keep_playing() {
     if (since < kCheckIntervalNs) return {};
     // A stream SDL failed on (lose): opened again now, paused or not.
     const bool lost = lost_.load(std::memory_order_acquire);
-    if (!lost && try_preferred_device(now)) return "sound: returned to the preferred output " + device_name_;
+    if (std::string note; !lost && look_for_preferred_device(now, note)) return note;
     if (lost) {
         checked_ns_.store(now, std::memory_order_relaxed);
         feeds_seen_ = feeds_.load(std::memory_order_relaxed);
@@ -255,35 +380,41 @@ std::string AudioOut::keep_playing() {
             if (moved && stream_ && !options_.device.empty() && device_name_ == options_.device &&
                 now - opened_ns_ >= kPreferredHealthyNs)
                 preferred_backoff_ = 0;
-            return moved ? follow_device_format() : std::string();
+            if (!moved) return {};
+            if (std::string note = follow_device_format(); !note.empty()) return note;
+            return cushion_note();
         }
         if (stream_ && ++silent_ < 2) return {};
         if (!stream_ && now - retry_ns_ < 3'000'000'000) return {};
     }
     retry_ns_ = now;
-    const std::string was = device_name_;
     callback_stream_.store(nullptr, std::memory_order_release);
+    stream_device_.store(0, std::memory_order_release);
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
     silent_ = 0;
     lost_.store(false, std::memory_order_release);  // (the old stream is gone: nothing more of it)
     if (!started_) started_ = SDL_InitSubSystem(SDL_INIT_AUDIO);  // (it didn't start with the game)
-    const bool default_first = !options_.device.empty() && was == options_.device;
+    auto o = std::make_unique<Opening>();
+    o->why = lost ? Opening::Why::failed : Opening::Why::stopped;
+    o->default_first = !options_.device.empty() && device_name_ == options_.device;
     // A named device that opened but failed or went quiet waits longer before it is taken back
     // (a listed device that never asks for sound would otherwise swap with the default every ~2 s).
-    if (default_first && now - opened_ns_ < kPreferredHealthyNs) preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);
-    bool opened = started_ && open(default_first);
-    if (started_ && !opened && default_first) opened = open(false, false);
-    if (started_ && !opened && !default_first && !options_.device.empty() && device_name_ == options_.device) {
-        preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);  // (listed, but it won't open: try_preferred_device's wait)
-        opened = open(true);
-    }
-    if (!opened) {
-        device_name_ = "none";
-        return was == "none" ? std::string() : "sound: " + was + " stopped, and there is no other sound device: silent until one is connected";
-    }
-    if (was == "none") return "sound: a device is connected: now on " + device_name_ + (channels_ == 6 ? ", 5.1" : ", stereo");
-    return "sound: " + was + (lost ? " failed" : " stopped (unplugged?)") + ": now on " + device_name_ + (channels_ == 6 ? ", 5.1" : ", stereo");
+    if (o->default_first && now - opened_ns_ < kPreferredHealthyNs) preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);
+    if (started_) return start_opening(std::move(o));
+    const std::string was = std::exchange(device_name_, "none");
+    return was == "none" ? std::string() : "sound: " + was + " stopped, and there is no other sound device: silent until one is connected";
+}
+
+// What crackling has added to the queue or a calm spell has taken off again, once a change, for the log.
+std::string AudioOut::cushion_note() {
+    if (cushion_ms_ == cushion_said_) return {};
+    const bool more = cushion_ms_ > cushion_said_;
+    cushion_said_ = cushion_ms_;
+    char note[160];
+    std::snprintf(note, sizeof note, "sound: %s: aiming for %.0f ms queued (%d ms of it added)",
+                  more ? "the queue keeps running dry, so more is held" : "no gap for a while, so less is held again", target_ms_, cushion_ms_);
+    return note;
 }
 
 // SDL moves a stream on the system's default device to the new default when the system's
@@ -314,8 +445,6 @@ std::string AudioOut::follow_device_format() {
             }
             channels_ = channels;
             surround_.set_rate(rate_);
-            transitions_.set_rate(rate_);
-            discontinuity_ = false;
             layout_note = channels_ == 6 ? "sound: output layout is now 5.1" : "sound: output layout is now stereo";
         }
     }
@@ -333,9 +462,9 @@ std::string AudioOut::follow_device_format() {
 // The queue's target and cap for a device period, without emptying it.
 void AudioOut::set_device_period(double period_ms) {
     device_period_ms_ = period_ms;
-    const AudioLimits limits = audio_limits(double(std::clamp(options_.latency_ms, kLeastLatencyMs, kMostLatencyMs)), period_ms);
+    const AudioLimits now = limits();
     if (!stream_) {
-        target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
+        target_ms_ = now.target_ms, cap_ms_ = now.cap_ms;
         return;
     }
     const StreamLock stream_lock(stream_);
@@ -343,11 +472,11 @@ void AudioOut::set_device_period(double period_ms) {
         lose(lost_, "cannot lock the audio stream");
         return;
     }
-    target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
+    target_ms_ = now.target_ms, cap_ms_ = now.cap_ms;
     const size_t before = queue_.size();
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
     if (const size_t dropped = before - queue_.size()) {
-        discontinuity_ = true;
+        if (!queue_.crossfaded()) discontinuity_ = true;  // (crossfaded: nothing is left to bridge)
         ++dropped_;
         dropped_us_ += static_cast<uint64_t>(double(dropped) * 1e6 / double(rate_));
         smoothed_ms_ = target_ms_;
@@ -375,7 +504,7 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
         if (!SDL_PutAudioStreamData(stream, data, static_cast<int>(frames * frame_bytes)))
             lose(lost_, "the sound callback can't queue data");
     };
-    if (channels_ == 2 && !discontinuity_ && transitions_.can_pass_through() && gain_ramp_.unity() &&
+    if (channels_ == 2 && !discontinuity_ && transitions_.can_pass_through() && gain_ramp_.unity() && pause_ramp_.unity() &&
         queue_.drain_contiguous(frames, [&](const int16_t* data) {
             transitions_.remember_last(data + 2 * (frames - 1));
             put(data);  // SDL copies the samples while the callback still holds the stream lock.
@@ -384,10 +513,12 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     if (feeding_.size() < frames * 2) feeding_.resize(frames * 2);
     bool ran_dry;
     const size_t n = queue_.pull(feeding_.data(), frames, ran_dry);
-    if (ran_dry) empty_.fetch_add(1, std::memory_order_relaxed);
+    if (ran_dry) empty_.fetch_add(1, std::memory_order_relaxed), ran_dry_.store(true, std::memory_order_relaxed);
     transitions_.process(feeding_.data(), n, frames, discontinuity_);
     discontinuity_ = false;
     gain_ramp_.process(feeding_.data(), frames);  // (the volume)
+    pause_ramp_.process(feeding_.data(), frames);  // (a pause's or a close's fade)
+    pause_faded_.store(pause_ramp_.now() == 0.0f, std::memory_order_relaxed);
     const int16_t* data = feeding_.data();
     if (channels_ == 6) {
         if (decoded_.size() < frames * 6) decoded_.resize(frames * 6);
@@ -413,27 +544,39 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     }
     size_t before, dropped;
     {
-        if (rate != rate_) {  // what is queued was made for the old rate: it goes
-            if (!SDL_ClearAudioStream(stream_)) return lose(lost_, "the old sound format can't be cleared");
-            smoothed_ms_ = target_ms_;
+        if (rate != rate_) {
+            // The game's DMA rate changed (32 <-> 48 kHz). What is queued was made at the old rate: it
+            // is made again at the new one (AudioQueue::resample) and plays on, as do the edges' ramp,
+            // the surround's delay and filter and the volume's ramp. (All of it was dropped: a gap of
+            // the whole queue at every change.) What SDL's stream still holds stays as it is: SDL
+            // converts it in the format it was put in.
             const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels_), static_cast<int>(rate)};
             if (!SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) return lose(lost_, "the sound rate can't change");
-            if (!SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) return lose(lost_, "the sound speed can't reset");
-            ratio_ = 1.0;
-            ratio_ppm_ = 1000000;
+            queue_.resample(rate_, rate);
             rate_ = rate;
-            surround_.set_rate(rate_);
-            transitions_.set_rate(rate_);
+            surround_.change_rate(rate_);
+            transitions_.retime(rate_);
             gain_ramp_.set_rate(rate_);
-            discontinuity_ = false;
-            queue_.clear();
+            pause_ramp_.set_rate(rate_);
+            queue_.set_crossfade(frames_of(kCrossfadeMs, rate_));
+            // (Trimmed to the cap in frames of the new rate: crossfaded, else bridged.)
+            if (queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_)) && !queue_.crossfaded()) discontinuity_ = true;
+        }
+        // A queue that keeps running dry holds more, and less again once it is calm (AudioCushion).
+        const uint64_t now = SDL_GetTicksNS(), since = pushed_ns_ ? now - pushed_ns_ : 0;
+        pushed_ns_ = now;
+        if (ran_dry_.exchange(false, std::memory_order_relaxed) && since) cushion_.dry(now / 1'000'000, double(since) / 1e6);
+        if (const int more = cushion_.ms(now / 1'000'000); more != cushion_ms_) {
+            cushion_ms_ = more;
+            const AudioLimits held = limits();
+            target_ms_ = held.target_ms, cap_ms_ = held.cap_ms;
             queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
         }
         before = queue_.size();
         dropped = queue_.push(lr, frames);
     }
     if (dropped) {
-        discontinuity_ = true;
+        if (!queue_.crossfaded()) discontinuity_ = true;  // (crossfaded: nothing is left to bridge)
         ++dropped_;
         dropped_us_ += static_cast<uint64_t>(double(dropped) * 1e6 / double(rate));
         smoothed_ms_ = target_ms_;
@@ -481,6 +624,14 @@ void AudioOut::set_paused(bool paused) {
         (void)follow_device_format();
         if (lost_.load(std::memory_order_acquire)) return;
     }
+    // A pause fades the sound out over 10 ms before the device stops, and playing again fades it
+    // in: the device stopped and started in the middle of a waveform, a click each way.
+    if (paused) {
+        fade_out();
+    } else if (const StreamLock stream_lock(stream_); stream_lock) {
+        pause_ramp_.set(1.0f);
+        pause_faded_.store(false, std::memory_order_relaxed);
+    }
     if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_))) {
         if (paused) lose(lost_, "cannot pause the device");
         else lose(lost_, "cannot resume the device");
@@ -499,10 +650,30 @@ void AudioOut::set_paused(bool paused) {
     ratio_ppm_ = 1000000;
     transitions_.set_rate(rate_);
     gain_ramp_.jump(gain_);
+    pause_ramp_.jump(0.0f);
+    pause_faded_.store(true, std::memory_order_relaxed);
+    pushed_ns_ = 0;
+    ran_dry_.store(false, std::memory_order_relaxed);
     discontinuity_ = false;
     surround_.set_rate(rate_);
     if (!SDL_ClearAudioStream(stream_)) lose(lost_, "cannot clear audio on pause");
     if (!SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) lose(lost_, "cannot reset playback speed on pause");
+}
+
+// The sound brought to silence by feed over 10 ms, then a device period for that to be heard
+// before the caller stops the device: at most about 60 ms, for one that has stopped asking.
+// Under device_lock_.
+void AudioOut::fade_out() {
+    if (!stream_ || lost_.load(std::memory_order_acquire) || pause_faded_.load(std::memory_order_relaxed)) return;
+    {
+        const StreamLock stream_lock(stream_);
+        if (!stream_lock) return;
+        pause_ramp_.set(0.0f);
+        pause_faded_.store(false, std::memory_order_relaxed);
+    }
+    const uint64_t start = SDL_GetTicksNS();
+    while (!pause_faded_.load(std::memory_order_relaxed) && SDL_GetTicksNS() - start < 40'000'000) SDL_Delay(1);
+    if (pause_faded_.load(std::memory_order_relaxed)) SDL_DelayNS(static_cast<uint64_t>(std::clamp(device_period_ms_, 1.0, 20.0) * 1e6));
 }
 
 AudioOut::Stats AudioOut::take_stats() {

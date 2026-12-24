@@ -4,8 +4,11 @@
 // descriptor sets are rewritten and the images remade in place.
 #include "post.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "fsr_constants.hpp"
@@ -251,8 +254,15 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
         if (smaa_images_[0].width != w || smaa_images_[0].height != h)
             for (Image& im : smaa_images_) {
                 im.destroy(gpu);
-                im = Image::create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                im = Image::try_create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
+        // No graphics memory for them: the picture without SMAA (tried again at the next change of size).
+        if (!std::all_of(std::begin(smaa_images_), std::end(smaa_images_), [](const Image& im) { return im.image != VK_NULL_HANDLE; })) {
+            for (Image& im : smaa_images_) im.destroy(gpu);
+            if (!std::exchange(smaa_refused_, true)) note("no graphics memory for SMAA at %ux%u: the picture is shown without it", w, h);
+            return prepare(source, w, h, false, fsr, out_w, out_h, sharpness);
+        }
+        smaa_refused_ = false;
         // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
         const VkImageView inputs[3][3] = {{source, area_.view, search_.view},
                                           {smaa_images_[0].view, area_.view, search_.view},
@@ -267,8 +277,14 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
         if (resized) {
             for (Image& im : fsr_images_) {
                 im.destroy(gpu);
-                im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                im = Image::try_create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
+            if (!fsr_images_[0].image || !fsr_images_[1].image) {  // no graphics memory for them: without FSR
+                for (Image& im : fsr_images_) im.destroy(gpu);
+                if (!std::exchange(fsr_refused_, true)) note("no graphics memory for FSR 1 at %ux%u: the picture is shown without it", out_w, out_h);
+                return prepare(source, w, h, smaa, false, out_w, out_h, sharpness);
+            }
+            fsr_refused_ = false;
             for (auto& push : fsr_push_) push[16] = out_w, push[17] = out_h;
         }
         if (resized || fsr_source_w_ != w || fsr_source_h_ != h) {

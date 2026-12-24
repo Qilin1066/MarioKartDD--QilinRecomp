@@ -578,6 +578,40 @@ int cmd_lift(const Args& a) {
             if (other != start && (g.tails.contains(start) || g.falls_into == start))
                 throw Failure{std::format("can't wrap {:08X}: {:08X} {} it, so it isn't only called", start, other, g.falls_into == start ? "falls into" : "branches to")};
     }
+    // Whether anything that runs as guest code can set XER[SO] or XER[OV] (LiftInput::xer_sticky_zero): only
+    // the overflow-enable forms and mtxer do. Replaced and dropped code isn't lifted.
+    const auto lifted_here = [&](uint32_t start) {
+        const PlanRange* r = plan_of(start);
+        return !r || r->plan == "lift" || r->plan == "wrap";
+    };
+    bool xer_sticky_zero = !a.full_sync;  // (--full-sync: everything as it was, to measure against)
+    for (const auto& [start, f] : cfg.functions()) {
+        if (!lifted_here(start)) continue;
+        for (uint32_t at : f.insns) {
+            const ppc::Insn in = cfg.insn(at);
+            if (((ppc::spec(in.op).flags & ppc::kOe) && in.oe()) || (in.op == ppc::Op::mtspr && in.spr() == 1)) xer_sticky_zero = false;
+        }
+    }
+    // The small data bases (LiftInput::small_data_fixed): __init_registers' values, which the runtime sets
+    // before any lifted code runs and gives every new thread, where no lifted function writes r2 or r13.
+    // The lifted main checks them once, as it starts.
+    const uint32_t r2_value = build ? build->address("_SDA2_BASE_") : 0, r13_value = build ? build->address("_SDA_BASE_") : 0;
+    bool small_data_fixed = !a.full_sync && r2_value && r13_value;
+    for (const auto& [start, f] : cfg.functions()) {
+        if (!small_data_fixed) break;
+        if (!lifted_here(start)) continue;
+        const auto it = summaries.find(start);
+        const uint32_t writes = it != summaries.end() ? it->second.assigned : summarize(lift_input(cfg, f)).assigned;
+        if (writes & (1u << 2 | 1u << 13)) {
+            std::println(stderr, "qilin: {:08X} writes r2 or r13: the small data bases stay registers", start);
+            small_data_fixed = false;
+        }
+    }
+    const uint32_t main_at = build ? build->address("main") : 0;
+    const auto program_wide = [&](LiftInput& input) {
+        input.xer_sticky_zero = xer_sticky_zero;
+        input.small_data_fixed = small_data_fixed, input.r2_value = r2_value, input.r13_value = r13_value;
+    };
     auto flush = [&] {
         if (chunk.empty() && !a.files) return;
         write(std::format("lifted_{:03}.cpp", files++),
@@ -595,6 +629,7 @@ int cmd_lift(const Args& a) {
             LiftInput input = lift_input(cfg, f);
             input.callee_regs = callee_regs;
             input.name = fn_name(start) + "_wrapped";
+            program_wide(input);
             const Lifted l = lift(input);
             if (!l.ok) throw Failure{std::format("can't wrap {:08X}: {} at {:08X}", start, l.why, l.why_at)};
             header += std::format("void {}(::qilin::rt::Cpu& c);\n", input.name);
@@ -620,8 +655,12 @@ int cmd_lift(const Args& a) {
         input.single_leaf_only = a.leaf_single;  // (single mode as it was, to measure against)
         input.paired_vectors = !a.no_ps_vectors;  // (paired singles as floats, to measure against)
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
+        program_wide(input);
         const char* native = a.full_sync ? nullptr : native_memory_helper(dol, build, f);
         if (native) input.native_entry = std::format("    if ({}(c)) return;\n", native);
+        if (small_data_fixed && start == main_at)  // (the runtime's small data bases against these, once, as the game starts)
+            input.native_entry += std::format("    if (c.r[2] != 0x{:08X}u || c.r[13] != 0x{:08X}u) [[unlikely]] c.hooks->trap(c, 0x{:08X}u, \"r2 or r13 isn't the small data base the program was lifted with\");\n",
+                                              r2_value, r13_value, start);
         const Lifted l = lift(input);
         if (l.ok) {
             chunk += l.code + "\n";

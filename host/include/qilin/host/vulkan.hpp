@@ -10,6 +10,7 @@
 
 #include <volk.h>
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -23,6 +24,13 @@ const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unk
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
 void set_fatal_handler(void (*handler)(const char* message));
+// A line for the log, and where it goes (unset: stderr).
+void note(const char* format, ...);
+void set_note_handler(void (*handler)(const char* message));
+// Waits for a frame's fence. A GPU that doesn't finish is said in the log after 5 s and ends the program
+// after 30, with what to do: it waited for ever, a frozen window with nothing said. (`step_ns`: a
+// second; shorter in a test.)
+void wait_fence(VkDevice device, VkFence fence, const char* what, uint64_t step_ns = 1'000'000'000);
 
 namespace detail {
 // A driver's list can grow between counting and filling it. Discard partial
@@ -84,6 +92,11 @@ struct Gpu {
     float max_anisotropy = 1.0f;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
+    // For the start-up log: the driver ("NVIDIA 566.36, Vulkan 1.3.289, loader 1.4.304") and every Vulkan layer the
+    // loader offers, "<name> (<what it says it is>)". Another program's implicit layer (an overlay, a recorder, a
+    // shader cache: Steam's, OBS's, RivaTuner's...) is loaded into the game without being asked for.
+    std::string driver;
+    std::vector<std::string> layers;
 
     // `instance_extensions`: what the window system needs (none when headless).
     // `surface`: if given, the queue must be able to present to it.
@@ -95,6 +108,15 @@ struct Gpu {
     // The device to use when it's there (by its name; empty: the best one).
     // Set before create.
     static void prefer(const std::string& name);
+    // Other programs' overlay and capture layers (Steam's overlay and Fossilize, OBS, RivaTuner, Overwolf, Bandicam,
+    // ReShade, Epic's overlay, MangoHud) left out of the game, through the loader's own switches, for when one stops
+    // the game starting. Set before create (it sets the loader's environment variables for this process).
+    static void leave_out_overlays();
+    static bool overlays_left_out();
+    // Whether a layer's name is one of those (any case).
+    static bool overlay_layer(const std::string& name);
+    // How a kind of device ranks when none is asked for: a software renderer (the CPU) last.
+    static int score(VkPhysicalDeviceType type);
 
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) const;
     // Whether saved pipeline cache data (vkGetPipelineCacheData's) is this device's and driver's, by its
@@ -116,14 +138,19 @@ struct SaveFailures {
     }
 };
 
-// A buffer or image with its own memory (the renderer will pool these).
+// A buffer with its own memory; an image with its own or a range of a shared block.
 struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     void* mapped = nullptr;
     VkDeviceSize size = 0;
     static Buffer host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
+    // The same for what the CPU reads back: from cached memory where the device has it.
+    static Buffer readback(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
     void destroy(const Gpu& gpu);
+
+private:
+    static Buffer make(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, bool read);
 };
 struct Image {
     VkImage image = VK_NULL_HANDLE;
@@ -131,11 +158,26 @@ struct Image {
     VkImageView view = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0, height = 0, levels = 1;
+    // Where its memory is part of a shared block (vulkan.cpp's image pool): the block, and the range in
+    // it; `memory` is then the block's, not to be freed with the image.
+    void* pool_block = nullptr;
+    VkDeviceSize pool_offset = 0, pool_size = 0;
     // Depth formats get a depth view; others a colour view of every level. `samples`: a
     // multisampled image's, for drawing into (one level).
+    // `shared`: its memory may be a range of a block shared with other images (a texture, an EFB
+    // copy's); otherwise, and for an image the driver wants alone, memory of its own.
     static Image create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
-                        uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
+                        uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool shared = false);
+    // The same, but empty (no `image`) where the device has no memory left for it, rather than the end
+    // of the program: for what the game can do without, or at a smaller size.
+    static Image try_create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                            uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool shared = false);
+    static std::atomic<int> refuse_for_test;  // tests: how many try_creates from now on are refused
     void destroy(const Gpu& gpu);
+
+private:
+    static Image make(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t levels,
+                      VkSampleCountFlagBits samples, bool shared, VkResult& result);
 };
 
 // Make the same synchronization2 barrier for either a single transition or a batch.

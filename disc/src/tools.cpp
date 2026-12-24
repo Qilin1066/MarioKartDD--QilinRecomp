@@ -100,6 +100,12 @@ Result<void> write_dol(const Disc& disc, const fs::path& file) {
     return {};
 }
 
+Result<void> write_file(const Disc& disc, const Entry& entry, const fs::path& file) {
+    if (!valid_path(file)) return fail("invalid output path");
+    if (entry.directory) return fail(entry.path + ": is a folder on the disc, not a file");
+    return copy_out(disc, entry.offset, entry.size, file);
+}
+
 namespace {
 struct ExtractedFolders {
     bool root = false, system = false, files = false;

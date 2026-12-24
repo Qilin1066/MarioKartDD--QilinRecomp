@@ -6,6 +6,8 @@
 #include <TargetConditionals.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -184,6 +186,21 @@ void on_signal(int sig) {
 }
 }  // namespace
 
+void background_time(bool on) {
+    static unsigned long task = UIBackgroundTaskInvalid;  // a UIBackgroundTaskIdentifier
+    if (on == (task != UIBackgroundTaskInvalid)) return;
+    const id app = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("UIApplication")),
+                                                                    sel_registerName("sharedApplication"));
+    if (on) {
+        // (No handler for the time running out, which UIKit allows: the task is ended long before, and a
+        // main thread stuck until then couldn't run one, as that is where it is called.)
+        task = reinterpret_cast<unsigned long (*)(id, SEL, void*)>(objc_msgSend)(app, sel_registerName("beginBackgroundTaskWithExpirationHandler:"), nullptr);
+    } else {
+        reinterpret_cast<void (*)(id, SEL, unsigned long)>(objc_msgSend)(app, sel_registerName("endBackgroundTask:"), task);
+        task = UIBackgroundTaskInvalid;
+    }
+}
+
 void self_test_display() {
     for (int sig : {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGTRAP, SIGPIPE}) std::signal(sig, on_signal);
     std::atexit([] { say_where("exit()"); });
@@ -191,6 +208,9 @@ void self_test_display() {
     o.fullscreen = true;
     Display display(o);
     std::fprintf(stderr, "QILIN_IOS_SELFTEST: drawing with %s\n", display.device_name().c_str());
+    background_time(true);  // (its calls into UIKit, made once as an app that is left makes them)
+    background_time(false);
+    std::fprintf(stderr, "QILIN_IOS_SELFTEST: background time asked for and given back\n");
     static const uint8_t grey[4] = {48, 48, 48, 255};
     const char* failure = nullptr;
     int shown = 0;

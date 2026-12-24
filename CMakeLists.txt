@@ -230,7 +230,7 @@ foreach(library IN LISTS QILIN_DECOMPRESSORS)
         target_compile_options(${library} PRIVATE -w)
     endif()
 endforeach()
-add_library(qilin_compressed STATIC disc/src/compressed_disc.cpp)
+add_library(qilin_compressed STATIC disc/src/compressed_disc.cpp disc/src/unpack.cpp disc/src/zip_member.cpp)
 target_include_directories(qilin_compressed PUBLIC disc/src)
 target_include_directories(qilin_compressed SYSTEM PRIVATE ${libchdr_SOURCE_DIR}/deps/lzma-25.01/include
                            ${libchdr_SOURCE_DIR}/deps/miniz-3.1.1 ${libchdr_SOURCE_DIR}/deps/zstd-1.5.7)
@@ -243,14 +243,14 @@ set(QILIN_DISC_LIBRARIES qilin_compressed ${QILIN_DECOMPRESSORS})
 # miniz's notice at the top of miniz.c are in ${libchdr_SOURCE_DIR}).
 set(QILIN_ZSTD_LICENSE "${CMAKE_BINARY_DIR}/_deps/zstd-LICENSE.txt")
 if(NOT EXISTS "${QILIN_ZSTD_LICENSE}")
-    file(DOWNLOAD https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
-         EXPECTED_HASH SHA256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
+    qilin_download(https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
+                   7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
 endif()
 
 # ---- The disc: >>> the disc block (docs/disc.md) ----
-# A GameCube image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or extracted folder, read in place.
+# A GameCube image (.iso, .gcm, .ciso, .gcz, .wia, .rvz, .tgc), alone, in parts or in an archive, or an extracted folder.
 # Runtime code too (no std::format): the game reads its files through it.
-add_library(qilin_disc STATIC disc/src/disc.cpp disc/src/file.cpp disc/src/tools.cpp)
+add_library(qilin_disc STATIC disc/src/container.cpp disc/src/disc.cpp disc/src/file.cpp disc/src/image_check.cpp disc/src/tools.cpp)
 target_include_directories(qilin_disc PUBLIC disc/include)
 target_link_libraries(qilin_disc PRIVATE qilin_compressed qilin_warnings)
 
@@ -267,6 +267,14 @@ target_link_libraries(qilin_disc_tests PRIVATE qilin_disc qilin_compressed qilin
 qilin_tool(qilin_disc_tests)
 add_test(NAME qilin_disc_tests COMMAND qilin_disc_tests)
 set_tests_properties(qilin_disc_tests PROPERTIES TIMEOUT 120)
+# Damaged and made-up files, a few thousand of each format from a fixed seed (runtime/tests/fuzz.hpp);
+# the time limit is for a reader that never ends.
+add_executable(qilin_disc_fuzz_test disc/tests/fuzz_test.cpp)
+target_include_directories(qilin_disc_fuzz_test PRIVATE runtime/tests)
+target_link_libraries(qilin_disc_fuzz_test PRIVATE qilin_disc qilin_compressed qilin_bzip2 qilin_warnings)
+qilin_tool(qilin_disc_fuzz_test)
+add_test(NAME qilin_disc_fuzz_test COMMAND qilin_disc_fuzz_test)
+set_tests_properties(qilin_disc_fuzz_test PROPERTIES TIMEOUT 300)
 # ---- <<< the disc block ----
 
 # qilin identify (recomp/src/identify.hpp): what a disc image is, for the
@@ -513,6 +521,8 @@ if(QILIN_HOST)
     add_test(NAME mkdd_display_list_copy_test COMMAND mkdd_render_test --display-list-copy-test)
     set_tests_properties(mkdd_display_list_copy_test PROPERTIES TIMEOUT 60 ENVIRONMENT "MKDD_GPU_THREAD=1")
     set_tests_properties(mkdd_cpu_copy_test PROPERTIES TIMEOUT 60)
+    add_test(NAME mkdd_compute_rules_test COMMAND mkdd_render_test --compute-rules)  # (FSR 3's passes against a device's limits; no GPU)
+    set_tests_properties(mkdd_compute_rules_test PROPERTIES TIMEOUT 60)
     add_test(NAME mkdd_pack_test COMMAND mkdd_render_test --pack-test)  # (texture packs: names, PNG files, dumps, replacements; no GPU)
     set_tests_properties(mkdd_pack_test PROPERTIES TIMEOUT 60)
     # More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer
@@ -595,6 +605,22 @@ if(NOT QILIN_SANITIZE)
     add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
     set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
+    foreach(kind abort purecall throw two-threads)
+        add_test(NAME qilin_crash_report_test_${kind} COMMAND qilin_crash_report_test ${kind})
+        set_tests_properties(qilin_crash_report_test_${kind} PROPERTIES TIMEOUT 30)
+    endforeach()
+    set_tests_properties(qilin_crash_report_test_abort PROPERTIES PASS_REGULAR_EXPRESSION "crashed: an abort")
+    # (Outside Windows the C++ library's own message, then its abort.)
+    set_tests_properties(qilin_crash_report_test_purecall PROPERTIES PASS_REGULAR_EXPRESSION "crashed: an? (pure virtual|abort|error nothing caught)")
+    set_tests_properties(qilin_crash_report_test_throw PROPERTIES
+        PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught[^\n]*: the test's own words")
+    set_tests_properties(qilin_crash_report_test_two-threads PROPERTIES
+        PASS_REGULAR_EXPRESSION "crashed: [^\n]*\n  .not on a guest thread[^\n]*\n  build: " FAIL_REGULAR_EXPRESSION "crashed: .*crashed: ")
+    add_test(NAME qilin_crash_report_test_memory COMMAND qilin_crash_report_test memory)
+    set_tests_properties(qilin_crash_report_test_memory PROPERTIES TIMEOUT 30)
+    if(NOT WIN32)
+        add_test(NAME qilin_crash_report_test_no_reader COMMAND qilin_crash_report_test no-reader)
+    endif()
     # The log file stops at 64 MiB, but for a crash report after it.
     add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
     set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
@@ -633,6 +659,8 @@ target_include_directories(mkdd_threads_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_threads_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_threads_test)
 add_test(NAME mkdd_threads_test COMMAND mkdd_threads_test)
+add_test(NAME mkdd_refused_threads_test COMMAND mkdd_threads_test --refused-threads)
+set_tests_properties(mkdd_refused_threads_test PROPERTIES TIMEOUT 10)
 # The thread model's tests: 0.3 s on an idle computer, 107 s measured (2026-12-17, Wii Sports) while a
 # parallel build (-j 32 on 16 cores) loaded every core: each guest thread switch waits for a host thread
 # to be woken. 300 s leaves room for a slower runner.
@@ -662,6 +690,11 @@ qilin_tool(mkdd_weak_device_test)
 add_test(NAME mkdd_weak_device_test COMMAND mkdd_weak_device_test)
 set_tests_properties(mkdd_weak_device_test PROPERTIES TIMEOUT 30)
 # The guest's clock: pauses and host stops (sleep, a debugger) left out of the time base.
+add_executable(mkdd_background_test mkdd/tests/background_test.cpp)
+target_include_directories(mkdd_background_test PRIVATE mkdd/src)
+target_link_libraries(mkdd_background_test PRIVATE qilin_warnings)
+qilin_tool(mkdd_background_test)
+add_test(NAME mkdd_background_test COMMAND mkdd_background_test)
 add_executable(mkdd_guest_clock_test mkdd/tests/guest_clock_test.cpp)
 target_include_directories(mkdd_guest_clock_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_guest_clock_test PRIVATE qilin_warnings)
@@ -1164,6 +1197,16 @@ target_include_directories(qilin_wheel_test PRIVATE host/include)
 target_link_libraries(qilin_wheel_test PRIVATE qilin_warnings)
 qilin_tool(qilin_wheel_test)
 add_test(NAME qilin_wheel_test COMMAND qilin_wheel_test)
+# Back + Start: neither reaches the game on the way to the menu.
+add_executable(qilin_menu_shortcut_test host/tests/menu_shortcut_test.cpp)
+target_include_directories(qilin_menu_shortcut_test PRIVATE host/include)
+target_link_libraries(qilin_menu_shortcut_test PRIVATE qilin_warnings)
+qilin_tool(qilin_menu_shortcut_test)
+add_test(NAME qilin_menu_shortcut_test COMMAND qilin_menu_shortcut_test)
+# A download tried again, its SHA-256 checked, and a clear stop after the last try (local files only).
+add_test(NAME qilin_download_test COMMAND ${CMAKE_COMMAND} "-DFOLDER=${CMAKE_CURRENT_BINARY_DIR}/download-test"
+         -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/download_test.cmake")
+set_tests_properties(qilin_download_test PROPERTIES TIMEOUT 60)
 add_executable(qilin_audio_transition_test host/tests/audio_transition_test.cpp)
 target_include_directories(qilin_audio_transition_test PRIVATE host/include)
 target_link_libraries(qilin_audio_transition_test PRIVATE qilin_warnings)

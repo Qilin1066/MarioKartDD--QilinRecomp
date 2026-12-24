@@ -21,8 +21,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFICATIONS = 3, EXPORT_SAVES = 4;
-    private Button play, choose, log, saves;
+    private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFICATIONS = 3, EXPORT_SAVES = 4, IMPORT_SAVES = 5;
+    private Button play, choose, log, saves, restore;
     private TextView status;
     // A copy, build or self-test runs on its own thread and can outlast this screen (Android
     // re-creates it, or the player leaves and comes back): its state is the process's, and its
@@ -108,7 +108,7 @@ public final class LauncherActivity extends Activity {
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
-            startActivityForResult(i, IMPORT);
+            pick(i, IMPORT);
         });
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
@@ -133,14 +133,28 @@ public final class LauncherActivity extends Activity {
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         // Everything in one file (AppLog.save): this phone, the app's events, the build's and the
         // game's logs, and the app's logcat. Always there, even before a build.
-        log.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+        log.setOnClickListener(v -> pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
             .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "double-dash-troubleshooting.txt"), EXPORT_LOG));
         // The saves (the memory cards' .gci files, which Dolphin reads too, the previous saves and
         // mkdd.ini) in one zip kept where the player likes: the app's own folder goes with the app
         // when it is uninstalled (SaveExport).
         saves = new Button(this); saves.setText("Export saves"); saves.setAllCaps(false); view.addView(saves);
-        saves.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
+        saves.setOnClickListener(v -> pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
             .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "double-dash-saves.zip"), EXPORT_SAVES));
+        // And that zip read back, on this phone or another (SaveImport). Not under a running game,
+        // which would write its own saves over them.
+        restore = new Button(this); restore.setText("Import saves"); restore.setAllCaps(false); view.addView(restore);
+        restore.setOnClickListener(v -> {
+            if (gameRunning()) {
+                message("Close the game first", "The game is still open. Quit it from its settings menu, then import the saves.");
+                return;
+            }
+            new AlertDialog.Builder(this).setTitle("Import saves")
+                .setMessage("Choose a zip made by Export saves. Its saves and settings replace the ones here; the replaced files are kept in the app's before-restore folder.")
+                .setPositiveButton("Choose the zip", (dialog, which) -> pick(
+                    new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
+                .setNegativeButton("Cancel", null).show();
+        });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
@@ -175,7 +189,7 @@ public final class LauncherActivity extends Activity {
         // app's work, and Android may close it in the background, losing the build.
         if (busy) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        choose.setEnabled(!busy); log.setEnabled(!busy); saves.setEnabled(!busy);
+        choose.setEnabled(!busy); log.setEnabled(!busy); saves.setEnabled(!busy); restore.setEnabled(!busy);
         if (busy) { play.setEnabled(false); status.setText(busyStatus); return; }
         boolean supported = hasVulkan13();
         boolean imported = discFile(this).isFile();
@@ -208,6 +222,46 @@ public final class LauncherActivity extends Activity {
     private Intent gameIntent() {
         return new Intent(this, GameActivity.class)
             .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", true));
+    }
+    // Android's own file screen. (A few devices have none: that closed the app.)
+    private void pick(Intent intent, int request) {
+        try {
+            startActivityForResult(intent, request);
+        } catch (android.content.ActivityNotFoundException e) {
+            AppLog.event(this, "no file screen: " + e.getMessage());
+            message("No file screen", "This device has no app to choose or save files with. Turn on or install Android's Files app, then try again.");
+        }
+    }
+    // Room for the copy, before it starts. Android counts the space its cached data holds (other
+    // apps', freed when asked) as taken: the free space alone refused a copy that fits once that
+    // cache is cleared. What can be allocated is checked, then the system asked to free that much.
+    private static void makeRoom(Context c, File folder, long size) throws java.io.IOException {
+        if (folder == null || size < 0) return;
+        long free = folder.getUsableSpace();
+        android.os.storage.StorageManager storage = c.getSystemService(android.os.storage.StorageManager.class);
+        java.util.UUID volume = null;
+        if (storage != null) {
+            try {
+                volume = storage.getUuidForPath(folder);
+                free = Math.max(free, storage.getAllocatableBytes(volume));
+            } catch (java.io.IOException e) {
+                android.util.Log.w("QilinImport", "Cannot ask what storage can be freed", e);
+                volume = null;
+            }
+        }
+        String shortfall = Troubleshooting.spaceShortfall(size, free);
+        if (shortfall != null) throw new java.io.IOException(shortfall);
+        long needed = size + Troubleshooting.SPARE;
+        if (volume != null && folder.getUsableSpace() < needed) storage.allocateBytes(volume, needed);
+    }
+    // The game's own process (:game) is there.
+    private boolean gameRunning() {
+        android.app.ActivityManager manager = getSystemService(android.app.ActivityManager.class);
+        java.util.List<android.app.ActivityManager.RunningAppProcessInfo> all = manager != null ? manager.getRunningAppProcesses() : null;
+        if (all != null)
+            for (android.app.ActivityManager.RunningAppProcessInfo p : all)
+                if (p.processName != null && p.processName.endsWith(":game")) return true;
+        return false;
     }
     private boolean foreground() {
         return resumed && current == this && !isFinishing() && !isDestroyed();
@@ -263,9 +317,9 @@ public final class LauncherActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
-        if (busy || (request != IMPORT && request != EXPORT_LOG && request != EXPORT_SAVES)) return;
+        if (busy || (request != IMPORT && request != EXPORT_LOG && request != EXPORT_SAVES && request != IMPORT_SAVES)) return;
         Uri uri = data.getData();
-        start(request == IMPORT ? "Copying your game image…" : request == EXPORT_SAVES ? "Exporting your saves…" : "Saving the troubleshooting log…",
+        start(request == IMPORT ? "Copying your game image…" : request == EXPORT_SAVES ? "Exporting your saves…" : request == IMPORT_SAVES ? "Importing your saves…" : "Saving the troubleshooting log…",
             request == IMPORT);
         Context app = getApplicationContext();
         new Thread(() -> {
@@ -276,8 +330,7 @@ public final class LauncherActivity extends Activity {
                     DeviceBuild.clearStaleImports(app, destination, "disc.importing");
                     // The whole image is copied before the old one goes: it must fit beside it.
                     File folder = destination.getParentFile();
-                    String shortfall = Troubleshooting.spaceShortfall(size, folder != null ? folder.getUsableSpace() : -1);
-                    if (shortfall != null) throw new java.io.IOException(shortfall);
+                    makeRoom(app, folder, size);
                     DeviceBuild.importImage(app, destination, "disc.importing", temporary -> {
                         try (InputStream in = app.getContentResolver().openInputStream(uri);
                              OutputStream out = new FileOutputStream(temporary)) {
@@ -318,6 +371,16 @@ public final class LauncherActivity extends Activity {
                     finished(files == 0 ? "No saves yet" : "Saves exported",
                         files == 0 ? "The game hasn't saved anything yet: play it first." : files + " files saved in the zip: the memory cards (.gci, which Dolphin reads too), previous saves and settings.");
                     return;
+                } else if (request == IMPORT_SAVES) {
+                    int files;
+                    try (InputStream in = app.getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new java.io.IOException("Cannot open the saves' file.");
+                        files = SaveImport.read(in, app.getFilesDir().toPath(), "qilin/mkdd/",
+                            new java.text.SimpleDateFormat("yyyy-MM-dd HH-mm-ss", java.util.Locale.ROOT).format(new java.util.Date()));
+                    }
+                    AppLog.event(app, "saves imported (" + files + " files)");
+                    finished("Saves imported", files + " files restored. The game uses them the next time you play.");
+                    return;
                 } else {
                     try (OutputStream out = app.getContentResolver().openOutputStream(uri)) {
                         if (out == null) throw new java.io.IOException("Cannot write the log.");
@@ -326,9 +389,9 @@ public final class LauncherActivity extends Activity {
                 }
                 finished(null, null);
             } catch (Exception e) {
-                AppLog.event(app, (request == IMPORT ? "the image copy failed: " : request == EXPORT_SAVES ? "exporting saves failed: " : "saving the log failed: ")
+                AppLog.event(app, (request == IMPORT ? "the image copy failed: " : request == EXPORT_SAVES ? "exporting saves failed: " : request == IMPORT_SAVES ? "importing saves failed: " : "saving the log failed: ")
                     + Troubleshooting.describe(e));
-                finished(request == IMPORT ? "Could not copy the game image" : request == EXPORT_SAVES ? "Could not export the saves" : "Could not save the troubleshooting log",
+                finished(request == IMPORT ? "Could not copy the game image" : request == EXPORT_SAVES ? "Could not export the saves" : request == IMPORT_SAVES ? "Could not import the saves" : "Could not save the troubleshooting log",
                     Troubleshooting.errorText(e));
             }
         }, "disc-copy").start();

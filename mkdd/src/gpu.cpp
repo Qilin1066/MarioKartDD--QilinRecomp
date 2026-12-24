@@ -49,6 +49,7 @@
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
 
 namespace mkdd {
 namespace rt = qilin::rt;
@@ -1335,7 +1336,7 @@ void init_gpu() {
     map_mmio({0xCC008000u, 0xCC008020u, "the write-gather pipe", read_reg, write_reg});
     rt::g_pipe_write = pipe_write;  // the stores' direct route (cpu.hpp)
     add_timer_source(poll_pe, pe_deadline);
-    if (g_gpu_threaded) std::thread(gpu_thread).detach();  // runs until the process exits
+    if (g_gpu_threaded) rt::needed_thread("the GPU's commands", gpu_thread).detach();  // runs until the process exits
 }
 uint64_t fifo_wait_ns() { return g_fifo_wait_ns.load(std::memory_order_relaxed); }
 
