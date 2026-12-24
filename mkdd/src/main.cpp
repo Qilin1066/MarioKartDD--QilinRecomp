@@ -780,9 +780,21 @@ static int run(int argc, char** argv) {
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     bool parked_for_background = false;  // the app in the background: the game parked, its sound paused
 #endif
+    // MKDD_EXIT_AFTER=<seconds> (test runs): the program ends itself that long after the game starts, as a
+    // closed window does, so what went through C's streams (a Vulkan layer's messages among it) is flushed;
+    // a run stopped from outside lost it.
+    const double exit_after = rt::env_finite_real("MKDD_EXIT_AFTER").value_or(0.0);
+    const auto loop_start = std::chrono::steady_clock::now();
     uint64_t main_pass = 0;
     for (;;) {
         g_main_passes.store(++main_pass, std::memory_order_relaxed);
+        if (exit_after > 0 && std::chrono::steady_clock::now() - loop_start >= std::chrono::duration<double>(exit_after)) {
+            rt::log("MKDD_EXIT_AFTER: the time is up, closing");
+            if (menu) menu->finish_pending_capture();
+            mkdd::before_exit();
+            std::fflush(nullptr);
+            std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+        }
         main_doing("the window's events, input and settings");
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
             const auto take_change = [](std::atomic<int>& setting) {
