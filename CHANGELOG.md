@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- `--bench-record` also gives the recording thread's CPU time (median, lower quarter, fastest), which a busy machine moves less than the clock's times.
 - Pipelines: the ones first met in the last 20 s before the program ends (window closed, quit from the menu, the game ending itself) are now written to pipelines.keys too, and compiled ahead at the next start instead of on the drawing thread. The end's save also waits for a periodic save under way, so the two can no longer write the file at once and lose a batch.
 - Loading: the disc is read on a thread of its own while the drive's time passes, instead of on the game's thread when the read ends. With a disc image the system had not cached yet (on a hard disk, the first play after starting the PC), every read stopped the whole game for as long as the host took: in a 50-second attract-loop run, 10 s in all, up to 0.84 s at a time, the movie and frames freezing with it. Now the game waits 0.07 s in all, 3 ms at most. A read the host is still making when the drive's time is up ends when it is done, as a slower drive's would. `MKDD_DVD_TRACE=1` logs each read's host time and wait.
 - Test runs: `MKDD_EXIT_AFTER=<seconds>` ends the program by itself after that long, flushing the log and a Vulkan validation layer's messages, which a run stopped from outside lost.
