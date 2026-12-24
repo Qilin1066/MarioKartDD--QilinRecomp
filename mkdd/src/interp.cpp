@@ -561,7 +561,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     // projection and paired matrix as the frame before had them, and no texture scrolling or turning.
     // Each picture between would be the frame drawn again, bit for bit, at a whole frame's GPU cost (from
     // Wii Sports QilinRecomp). Anything new, gone or jumping since (a load) is a change too.
-    stirred |= counts_.alone || counts_.jumped || counts_.cuts || prev.loads.size() != cur.loads.size();
+    stirred |= counts_.alone || counts_.texture_snaps || counts_.jumped || counts_.cuts || prev.loads.size() != cur.loads.size();
     if (!stirred && tex_.empty()) {
         counts_.still = true;
         return false;

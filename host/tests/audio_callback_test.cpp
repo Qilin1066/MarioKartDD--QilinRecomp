@@ -77,6 +77,19 @@ bool consistent_audio_stats() {
 }
 }  // namespace
 
+// keep_playing's note about the device. (More sound held because the queue keeps running dry, on a busy
+// computer, is another matter: audio_transition_test has that.)
+static std::string device_note(qilin::host::AudioOut& out) {
+    std::string note = out.keep_playing();
+    return note.find("is held") == std::string::npos ? note : std::string();
+}
+// The queue's target for the least latency and `period`, whatever was added for running dry.
+static bool target_follows(const qilin::host::AudioOut& out, double period) {
+    for (unsigned more = 0; more <= 40; more += 10)
+        if (std::fabs(out.target_ms() - qilin::host::audio_limits(qilin::host::AudioOut::kLeastLatencyMs + more, period).target_ms) < 1e-9) return true;
+    return false;
+}
+
 int main(int argc, char** argv) {
     using qilin::host::AudioOut;
     if (argc == 2 && std::string_view(argv[1]) == "--stats-only") {
@@ -143,13 +156,13 @@ int main(int argc, char** argv) {
             }
         });
         std::string note;
-        for (int i = 0; i < 120 && note.empty(); ++i) note = out.keep_playing(), SDL_Delay(10);  // 1.2 s of a live device
+        for (int i = 0; i < 120 && note.empty(); ++i) note = device_note(out), SDL_Delay(10);  // 1.2 s of a live device
         if (!note.empty()) {
             std::printf("FAIL a playing device was taken for lost: %s\n", note.c_str());
             return 1;
         }
         out.stop_device_for_test();
-        for (int i = 0; i < 400 && note.empty(); ++i) note = out.keep_playing(), SDL_Delay(10);
+        for (int i = 0; i < 400 && note.empty(); ++i) note = device_note(out), SDL_Delay(10);
         if (note.find("now on") == std::string::npos) {
             std::printf("FAIL a silent device wasn't replaced (%s)\n", note.c_str());
             return 1;
@@ -210,7 +223,7 @@ int main(int argc, char** argv) {
         out.set_volume(50);
         SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
         std::string note;
-        for (int i = 0; i < 800 && note.empty(); ++i) note = out.keep_playing(), SDL_Delay(10);
+        for (int i = 0; i < 800 && note.empty(); ++i) note = device_note(out), SDL_Delay(10);
         if (note.find("now on") == std::string::npos || out.device_name() == "none") {
             std::printf("FAIL sound didn't start once there was a device (%s)\n", note.c_str());
             return 1;
@@ -254,13 +267,13 @@ int main(int argc, char** argv) {
         SDL_Delay(300);
         const double own = out.device_period_ms(), own_target = out.target_ms();
         out.set_device_period_for_test(21.3);
-        const bool followed = out.device_period_ms() == 21.3 && out.target_ms() == qilin::host::audio_limits(10, 21.3).target_ms;
+        const bool followed = out.device_period_ms() == 21.3 && target_follows(out, 21.3);
         std::string note;
-        for (int i = 0; i < 120 && note.empty(); ++i) note = out.keep_playing(), SDL_Delay(10);
+        for (int i = 0; i < 120 && note.empty(); ++i) note = device_note(out), SDL_Delay(10);
         stop.store(true);
         producer.join();
         if (own <= 0 || own > 10 || !followed || note.find("period is now") == std::string::npos || out.device_period_ms() != own ||
-            out.target_ms() != own_target) {
+            !target_follows(out, own)) {
             std::printf("FAIL the device's period isn't followed: %.1f ms (target %.1f), then %s, %.1f ms (target %.1f)\n", own, own_target,
                         followed ? "followed" : "not followed", out.device_period_ms(), out.target_ms());
             return 1;

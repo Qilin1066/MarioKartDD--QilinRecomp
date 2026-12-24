@@ -127,6 +127,10 @@ Result<void> extract(const Disc& disc, const fs::path& folder) {
         if (ec) return fail(show(folder) + ": cannot inspect: " + ec.message());
         if (!empty) return fail(show(folder) + ": is not empty: extract into a new folder");
     }
+    // The folders above it that aren't there yet: made for it, and taken away again if it fails.
+    std::vector<fs::path> made;
+    for (fs::path above = target.parent_path(); !above.empty() && above != above.parent_path() && !fs::exists(above, ec); above = above.parent_path())
+        made.push_back(above);
     ExtractedFolders owned;
     auto done = extract_into(disc, target, owned);
     if (!done) {
@@ -134,6 +138,7 @@ Result<void> extract(const Disc& disc, const fs::path& folder) {
         if (owned.system) fs::remove_all(target / "sys", ignored);
         if (owned.files) fs::remove_all(target / "files", ignored);
         if (owned.root) fs::remove(target, ignored);
+        for (const fs::path& above : made) fs::remove(above, ignored);  // (the deepest first; one with other files in it stays)
     }
     return done;
 }

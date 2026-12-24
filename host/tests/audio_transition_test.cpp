@@ -204,18 +204,23 @@ int main() {
         for (size_t i = 0; i < 240; ++i) loudest = std::max(loudest, std::abs(int(six[6 * i + 4])));
         check(loudest > 4000, "the rear goes on sounding through a rate change");
     }
-    // What is held beyond the latency asked for while the queue keeps running dry (audio_cushion.hpp).
+    // More held while the queue keeps running dry (audio_cushion.hpp).
     {
-        qilin::host::AudioCushion cushion;
-        cushion.dry(1000, 10), cushion.dry(1010, 10), cushion.dry(2000, 10);
-        check(cushion.ms(2100) == 0, "two dry moments add nothing");
-        cushion.dry(3000, 400), cushion.dry(3300, 400);
-        check(cushion.ms(3400) == 0, "nor do stalls of the whole game");
-        cushion.dry(4000, 10);
-        check(cushion.ms(4100) == 10, "a third within 10 s holds 10 ms more");
-        for (uint64_t t = 5000; t < 60'000; t += 1000) cushion.dry(t, 10);
-        check(cushion.ms(60'000) == 40, "never more than 40 ms");
-        check(cushion.ms(125'000) < 40 && cushion.ms(1'000'000) < 40, "less again once it has been calm");
+        using qilin::host::AudioCushion;
+        AudioCushion c;
+        check(c.ms(0) == 0 && !c.dry(1'000, 60) && !c.dry(5'000, 60) && c.ms(5'000) == 0, "two dry moments add nothing");
+        check(c.dry(9'000, 60) && c.ms(9'000) == 10, "a third within ten seconds adds 10 ms");
+        check(!c.dry(9'100, 60) && !c.dry(9'200, 60) && c.dry(9'300, 60), "counted afresh after each");
+        for (int i = 0; i < 20; ++i) c.dry(9'400 + unsigned(i), 60);
+        check(c.ms(9'500) == AudioCushion::kMostMs, "40 ms at most");
+        check(c.ms(69'000) == 40 && c.ms(69'500) == 30 && c.ms(100'000) == 30, "a minute with none takes 10 ms back");
+        c.dry(100'000, 60), c.dry(100'100, 60);
+        check(c.dry(100'200, 60) && c.ms(100'200) == 40 && c.ms(161'000) == 40 && c.ms(220'200) == 30, "too soon: the next wait is longer");
+        AudioCushion apart;
+        bool grew = false;
+        for (uint64_t t = 0; t < 100'000; t += 6'000) grew |= apart.dry(t, 60);
+        for (uint64_t t = 200'000; t < 201'000; t += 100) grew |= apart.dry(t, 400);
+        check(!grew && apart.ms(201'000) == 0, "far apart, or stalls no queue covers: nothing is added");
     }
     {
         AudioQueue queue(2, 6);

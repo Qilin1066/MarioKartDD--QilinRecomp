@@ -205,7 +205,7 @@ int main() {
           "an unknown control is reported with its line");
     check(error_of("[player1]\na = pad:Q\n").rfind("line 2: 'Q' isn't a pad input", 0) == 0, "an unknown pad input");
     check(error_of("[player1]\na = pad:Q\n").find("(Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3 LSUp LSDown LSLeft "
-                                                    "LSRight RSUp RSDown RSLeft RSRight)") != std::string::npos,
+                                                    "LSRight RSUp RSDown RSLeft RSRight Misc P1 P2 P3 P4 Touchpad)") != std::string::npos,
           "and every pad input the file takes is named");
     check(error_of("[player1]\na = Z\n").rfind("line 2: 'Z' isn't an input", 0) == 0, "an input without its kind");
     check(error_of("[player1]\na = wheel:3\n").rfind("line 2: 'wheel' isn't a kind of input", 0) == 0, "an unknown kind of input");

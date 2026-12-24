@@ -762,7 +762,7 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         CHECK(!over && fs::file_size(kept) == 5);
         // Nor is the folder's own main.dol written over (it was cut to nothing as the copy began).
         const auto own = disc ? write_dol(*disc, bad / "sys" / "main.dol") : Result<void>{};
-        CHECK(!own && own.error().contains("somewhere else") && fs::file_size(bad / "sys" / "main.dol") == 0x20);
+        CHECK(!own && own.error().contains("must be separate") && fs::file_size(bad / "sys" / "main.dol") == 0x20);
         const fs::path given = dir / "given empty folder";
         fs::create_directory(given);
         const auto into = disc ? extract(*disc, given) : Result<void>{};
@@ -782,7 +782,7 @@ void test_malformed(const fs::path& dir, const Bytes& good, const Node& root, co
         const auto disc = Disc::open(iso);
         const auto size = fs::file_size(iso);
         const auto r = disc ? write_dol(*disc, iso) : Result<void>{};
-        CHECK(disc && !r && r.error().contains("own image") && fs::file_size(iso) == size && reads(*disc, good, 0x4000, 100));
+        CHECK(disc && !r && r.error().contains("must be separate") && fs::file_size(iso) == size && reads(*disc, good, 0x4000, 100));
     }
     // A compressed image of a disc too short for its header says the disc's size, not the file's.
     {

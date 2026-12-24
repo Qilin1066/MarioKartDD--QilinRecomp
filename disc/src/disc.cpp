@@ -648,7 +648,7 @@ Result<Disc> Opener::folder(const fs::path& path) {
     impl->format = Format::folder;
     // A whole small file; `size` if it must be exactly that long.
     const auto load = [&](const char* leaf, uint64_t size) -> Result<std::vector<uint8_t>> {
-        const auto file = names.child(*sys, leaf);
+        auto file = names.child(*sys, leaf);
         if (!file) return fail(std::move(file.error()));
         impl->input_files.push_back(*file);
         auto opened = File::open(*file);
