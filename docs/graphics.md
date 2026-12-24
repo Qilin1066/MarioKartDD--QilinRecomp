@@ -157,7 +157,7 @@ A phone's GPU reads a pass's area from memory as the pass begins and writes it b
 | 4 views, whole passes | 50 | 128.9 | 128.9 |
 | 4 views, planned | 5 | 6.2 | 7.3 |
 
-A wide picture has twice the columns and twice these numbers. The pictures are the same byte for byte. With multisampling, FSR 3 or `MKDD_PROBE` the passes stay whole. Barriers between passes hold back only pixels, not the next pass's vertices. At the game's own frame rate the real copy after a foretold one is not made again when they agree (`Renderer::Impl::confirmed`). What this gains on a phone in milliseconds hasn't been measured.
+A wide picture has twice the columns and twice these numbers. The pictures are the same byte for byte. With multisampling, FSR 3 or `MKDD_PROBE` the passes stay whole. Barriers between passes hold back only pixels, not the next pass's vertices. At the game's own frame rate the real copy after a foretold one is not made again when they agree (`Renderer::Impl::confirmed`); a foretold copy doesn't clear, so there the frame's last depth is still written (2.6 MB of a wide picture at 1x). What this gains on a phone in milliseconds hasn't been measured.
 
 `gpu_load.hpp`: what a phone whose GPU can't keep up gives up, and when it comes back. `MKDD_GPU_LOAD=1` turns it on elsewhere than Android, `=0` off there.
 
