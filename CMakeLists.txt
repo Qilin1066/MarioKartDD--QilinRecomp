@@ -621,7 +621,8 @@ add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
 # A capture's files: the PNG and tar writers (no window, no GPU).
 add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
 target_include_directories(qilin_capture_test PRIVATE host/include runtime/include)
-target_link_libraries(qilin_capture_test PRIVATE qilin_warnings)
+find_package(Threads REQUIRED)  # (F9's PNGs made on a thread of their own, as the file thread does)
+target_link_libraries(qilin_capture_test PRIVATE qilin_warnings Threads::Threads)
 qilin_tool(qilin_capture_test)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 
@@ -786,7 +787,7 @@ endif()
 # The runtime's floating-point helpers against exact rational arithmetic
 # (recomp/tests/fp/fp_check.py): rounding, the NI flush, round25, the single
 # multiply-add's one rounding, conversions, quantisation, and fres/frsqrte
-# (with hardware results for frsqrte). Built with this compiler and run on this
+# (with exact results from Andrew Church's tests). Built with this compiler and run on this
 # CPU, so each CI platform checks its own FPU's part in the results.
 add_executable(qilin_fp_eval recomp/tests/fp/fp_eval.cpp)
 target_link_libraries(qilin_fp_eval PRIVATE qilin_rt qilin_warnings)
@@ -1049,6 +1050,23 @@ target_include_directories(mkdd_audio_dma_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_audio_dma_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_audio_dma_test)
 add_test(NAME mkdd_audio_dma_test COMMAND mkdd_audio_dma_test)
+
+# The DSP's boot and control (dsp.cpp) with two small microcodes of the test's own, with and without
+# the DSP's thread; and what must stop with a message, each by the text it has to have.
+add_executable(mkdd_dsp_control_test mkdd/tests/dsp_control_test.cpp mkdd/src/dsp.cpp mkdd/src/dsp_core.cpp mkdd/src/dsp_trace.cpp)
+target_include_directories(mkdd_dsp_control_test PRIVATE mkdd/src)
+target_link_libraries(mkdd_dsp_control_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(mkdd_dsp_control_test)
+add_test(NAME mkdd_dsp_control_test COMMAND mkdd_dsp_control_test)
+add_test(NAME mkdd_dsp_control_test_thread COMMAND mkdd_dsp_control_test)
+set_tests_properties(mkdd_dsp_control_test_thread PROPERTIES ENVIRONMENT "MKDD_DSP_THREAD=1")
+foreach(stop name:12345678 parameter:80F3D002 place:00000123 data:00000456 "program:62 bytes at 00100000" rom:8123)
+    string(REPLACE ":" ";" stop "${stop}")
+    list(GET stop 0 what)
+    list(GET stop 1 text)
+    add_test(NAME mkdd_dsp_control_test_${what} COMMAND mkdd_dsp_control_test ${what})
+    set_tests_properties(mkdd_dsp_control_test_${what} PROPERTIES PASS_REGULAR_EXPRESSION "${text}")
+endforeach()
 
 # The DSP core and the microcode lifter: a program written for the test, lifted at build time.
 add_custom_command(

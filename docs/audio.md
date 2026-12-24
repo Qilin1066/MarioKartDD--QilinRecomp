@@ -144,7 +144,7 @@ Details that matter (`dsp_core.hpp`):
 - Multiplies double unless `M0`; with `SET15`, an `ax?.l` operand of the `MULX` family is unsigned.
 - The variable shifts: `LSRNRX`, `ASRNRX`, `LSRNR`, `ASRNR` shift left by a plain count and right with bit 6 set; `LSRN` and `ASRN` the other way round.
 - `MOVPZ`, `MULxMVZ`, `ADDPAXZ` round the product to even.
-- Address registers step with Dolphin's formulas for the wrap registers (verified in the test against plain masking for power-of-two rings).
+- Address registers step inside rings of the wrap register plus one words: by plain masking when that is a power of two (the DSP manual), otherwise in a ring that ends just under a multiple of the next power of two, a rule taken from one known case (`prior-art.md`, Dolphin).
 - Extensions: loads and stores happen with the values from before the instruction; a load into the accumulator the instruction itself writes is refused at lift time (hardware ORs the two; nothing here does it).
 - The two-register extended loads (`'LD`, `'LDAX`) read the first word twice when both addresses are in one 1 K page, as hardware does.
 

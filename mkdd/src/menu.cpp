@@ -520,11 +520,13 @@ void Menu::frame_shown() {
 
 bool Menu::take_capture_frame() {
     uint32_t w = 0, h = 0;
-    const std::vector<uint8_t> rgba = display_.capture(w, h);
-    auto png = host::png_rgb(rgba, w, h);
-    if (png.empty()) return false;
-    frames_.push_back(std::move(png));
-    return true;
+    std::vector<uint8_t> rgba = display_.capture(w, h);
+    // Kept as read back: the PNG is made on the file thread with the archive (capture.hpp's CaptureFrames).
+    const host::CaptureFrames::Kept kept = frames_.add(std::move(rgba), w, h);
+    if (kept == host::CaptureFrames::Kept::first_encoded)
+        qilin::rt::log("capture: the pictures are large: the rest are made into PNGs as they are taken (%zu MB kept raw)",
+                       frames_.raw_bytes() >> 20);
+    return kept != host::CaptureFrames::Kept::none;
 }
 
 // captures/capture-<date>-<time>.tar in the data folder: the pictures, the
@@ -557,16 +559,17 @@ void Menu::finish_capture(bool exiting) {
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "game frames so far: " + std::to_string(frame_count()) + "\n";
-    qilin::host::file_writes().post([folder = folder_, frames = std::move(frames_), ini = settings_text(s_), text = std::move(info)]() -> std::string {
+    qilin::host::file_writes().post([folder = folder_, frames = std::exchange(frames_, {}), ini = settings_text(s_), text = std::move(info)]() mutable -> std::string {
         const std::filesystem::path dir = folder / "captures";
         std::error_code ec;
         std::filesystem::create_directories(qilin::rt::storage_path(dir), ec);  // (a long path on Windows, as the archive is opened)
         if (ec) qilin::rt::log("capture: the folder %s can't be made: %s", qilin::utf8_path(dir).c_str(), ec.message().c_str());
         const std::string name = qilin::host::capture_archive_name();
         const std::filesystem::path file = dir / (name + ".tar");
+        const std::vector<std::vector<uint8_t>> pngs = frames.take_pngs();
         host::TarWriter tar(file);
-        for (size_t i = 0; i < frames.size(); ++i)
-            tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames[i].data(), frames[i].size());
+        for (size_t i = 0; i < pngs.size(); ++i)
+            tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", pngs[i].data(), pngs[i].size());
         tar.add_text(name + "/mkdd.ini", ini);
         tar.add_text_file(name + "/mkdd.log", folder / "mkdd.log");  // (a run with MKDD_SAVE_DIR elsewhere has none here: left out)
         tar.add_text(name + "/info.txt", text);
@@ -575,7 +578,6 @@ void Menu::finish_capture(bool exiting) {
         qilin::rt::log("%s", banner.c_str());
         return banner;
     });
-    frames_.clear();
 }
 
 // F3: how evenly frames reach the screen, top left. The lows are the frame
