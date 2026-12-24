@@ -85,8 +85,9 @@ static std::string device_note(qilin::host::AudioOut& out) {
 }
 // The queue's target for the least latency and `period`, whatever was added for running dry.
 static bool target_follows(const qilin::host::AudioOut& out, double period) {
-    for (unsigned more = 0; more <= 40; more += 10)
-        if (std::fabs(out.target_ms() - qilin::host::audio_limits(qilin::host::AudioOut::kLeastLatencyMs + more, period).target_ms) < 1e-9) return true;
+    const double base = qilin::host::audio_limits(qilin::host::AudioOut::kLeastLatencyMs, period).target_ms;
+    for (int more = 0; more <= qilin::host::AudioCushion::kMostMs; more += qilin::host::AudioCushion::kStepMs)
+        if (std::fabs(out.target_ms() - (base + more)) < 1e-9) return true;
     return false;
 }
 

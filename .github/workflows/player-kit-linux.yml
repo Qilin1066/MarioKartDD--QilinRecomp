@@ -95,7 +95,7 @@ jobs:
       - name: Launcher and recompiler tests (zig)
         run: |
           cmake --build build-player-kit-linux --target qilin_launcher_cleanup_test qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub qilin_tests \
-            qilin_identify_test qilin_disc_tests --parallel
+            qilin_identify_test qilin_disc_tests qilin_disc_fuzz_test --parallel
           ctest --test-dir build-player-kit-linux -R 'qilin_launcher|qilin_tests|qilin_identify|qilin_disc' --output-on-failure --no-tests=error
       - name: Smoke test (the unpacked download)
         run: tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR" "$VERSION"

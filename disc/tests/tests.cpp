@@ -1175,14 +1175,14 @@ void test_containers(const fs::path& parent, const Bytes& image, const Disc& iso
         one.resize(image.size() + 400'000);
         const auto raw = [&](uint8_t mark) {
             one[image.size() + 100'000] = mark;
-            Bytes b = m::pack7(Coder::zstd, one);
-            b[4] &= 0xFB;  // (no checksum)
-            return b;
+            Bytes packed = m::pack7(Coder::zstd, one);
+            packed[4] &= 0xFB;  // (no checksum)
+            return packed;
         };
         const auto marked = [&] {
             const auto c = open_container(dir / "same.zst");
-            uint8_t b = 0;
-            return c && c->file->read_at(image.size() + 100'000, std::span(&b, 1)) ? b : uint8_t{0};
+            uint8_t mark = 0;
+            return c && c->file->read_at(image.size() + 100'000, std::span(&mark, 1)) ? mark : uint8_t{0};
         };
         write(dir / "same.zst", raw(1));
         const auto date = fs::last_write_time(dir / "same.zst");
