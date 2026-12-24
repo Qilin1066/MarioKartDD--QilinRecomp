@@ -203,6 +203,116 @@ void arithmetic() {
     CHECK_EQ(mkdd::dsp::ector_hash(reinterpret_cast<const uint8_t*>("\x01\x02"), 2), 0x50);
 }
 
+// round_low at the half way points: to the even multiple, below zero too.
+void rounding() {
+    using mkdd::dsp::round_low;
+    constexpr int64_t k = 0x10000;
+    for (int64_t whole = -6; whole <= 6; ++whole) {
+        const int64_t even = whole % 2 == 0 ? whole : whole + 1;  // of whole and whole + 1
+        CHECK_EQ(round_low(whole * k), whole * k);
+        CHECK_EQ(round_low(whole * k + 0x7FFF), whole * k);
+        CHECK_EQ(round_low(whole * k + 0x8000), even * k);
+        CHECK_EQ(round_low(whole * k + 0x8001), (whole + 1) * k);
+    }
+    CHECK_EQ(round_low((int64_t{1} << 39) - 1), int64_t{1} << 39);  // (40 bits are kept elsewhere)
+}
+
+// The address registers against their rule: a ring of w + 1 words that ends just under a multiple of the
+// smallest power of two not under w + 1.
+void address_rings() {
+    using namespace mkdd::dsp;
+    std::vector<uint32_t> wraps = {2, 4, 5, 6, 0x27, 0x9F, 0x140, 0x1234, 0x7FFE, 0x8000, 0xFFFE};
+    for (uint32_t size = 1; size <= 0x10000; size *= 2) wraps.push_back(size - 1);
+    const auto u16 = [](int64_t v) { return static_cast<uint16_t>(v); };
+    for (const uint32_t w : wraps) {
+        const int failed_before = g_failed;
+        const uint32_t size = w + 1;
+        uint32_t block = 1;
+        while (block < size) block *= 2;
+
+        // Every index, from a few places: one word at a time round the ring, both ways.
+        const uint32_t under = block - size;  // the words of the block before the ring
+        const uint32_t last_block = 0x10000 - block, middle_block = 0x8000 / block * block;
+        for (const uint32_t start : {under, middle_block + under + w / 2, last_block + under + w}) {
+            const uint32_t first = start / block * block + under, last = first + w;
+            uint32_t ahead = start, behind = start;
+            for (int32_t n = 0; n <= 0x8000 && g_failed == failed_before; ++n) {
+                if (n < 0x8000) {
+                    CHECK_EQ(ar_add(start, w, u16(n)), ahead);
+                    CHECK_EQ(ar_sub(start, w, u16(n)), behind);
+                }
+                CHECK_EQ(ar_add(start, w, u16(-n)), behind);
+                CHECK_EQ(ar_sub(start, w, u16(-n)), ahead);
+                ahead = ahead == last ? first : ahead + 1;
+                behind = behind == first ? last : behind - 1;
+            }
+        }
+
+        // Addresses throughout, by the remainder.
+        for (uint32_t at = 0; at <= 0xFFFF && g_failed == failed_before; at += 17) {
+            const int64_t offset = int64_t{at % block} - under, first = at - offset;
+            const auto moved = [&](int64_t step) { return first + ((offset + step) % size + size) % size; };
+            // Under the ring the rule says nothing: the result stays in the block.
+            const bool inside = offset >= 0;
+            if (inside) {
+                CHECK_EQ(ar_inc(at, w), moved(1));
+                CHECK_EQ(ar_dec(at, w), moved(-1));
+            } else {
+                CHECK_EQ(ar_inc(at, w) / block, at / block);
+                CHECK_EQ(ar_dec(at, w) / block, at / block);
+            }
+            for (const int step : {0, 1, -1, 2, -3, 0x7F, -0x140, 0x7FFF, -0x7FFF, -0x8000}) {
+                if (inside) {
+                    CHECK_EQ(ar_add(at, w, u16(step)), moved(step));
+                    CHECK_EQ(ar_sub(at, w, u16(step)), moved(-int64_t{step}));
+                } else {
+                    CHECK_EQ(ar_add(at, w, u16(step)) / block, at / block);
+                    CHECK_EQ(ar_sub(at, w, u16(step)) / block, at / block);
+                }
+            }
+        }
+        if (g_failed != failed_before) {
+            std::printf("address_rings: failed with w = %X\n", static_cast<unsigned>(w));
+            return;
+        }
+    }
+
+    // By hand. 128 words at 0x1F80, one word, all of memory.
+    CHECK_EQ(ar_inc(0x1FFF, 0x7F), 0x1F80);
+    CHECK_EQ(ar_dec(0x1F80, 0x7F), 0x1FFF);
+    CHECK_EQ(ar_add(0x1FFF, 0x7F, 2), 0x1F81);
+    CHECK_EQ(ar_sub(0x1F81, 0x7F, 2), 0x1FFF);
+    CHECK_EQ(ar_inc(0x1234, 0), 0x1234);
+    CHECK_EQ(ar_sub(0x1234, 0xFFFF, 0x8000), 0x9234);
+    // The Wii's sound microcode: five words at 0x0D03 (the one step known is the first line's).
+    CHECK_EQ(ar_inc(0x0D07, 4), 0x0D03);
+    for (uint16_t at = 0x0D03; at < 0x0D07; ++at) {
+        CHECK_EQ(ar_inc(at, 4), at + 1);
+        CHECK_EQ(ar_dec(at + 1u, 4), at);
+    }
+    CHECK_EQ(ar_dec(0x0D03, 4), 0x0D07);
+    CHECK_EQ(ar_add(0x0D06, 4, 3), 0x0D04);
+    CHECK_EQ(ar_add(0x0D04, 4, 0xFFFD), 0x0D06);
+    CHECK_EQ(ar_sub(0x0D04, 4, 3), 0x0D06);
+    CHECK_EQ(ar_sub(0x0D06, 4, 0xFFFD), 0x0D04);
+    CHECK_EQ(ar_add(0x0D05, 4, 5), 0x0D05);
+    CHECK_EQ(ar_add(0x0D05, 4, 12), 0x0D07);
+    // Forty words at 0x0458, where 0x8000 steps are 819 rounds and 8 words.
+    CHECK_EQ(ar_add(0x0458, 0x27, 40), 0x0458);
+    CHECK_EQ(ar_sub(0x0458, 0x27, 0x8000), 0x0460);
+    CHECK_EQ(ar_add(0x0458, 0x27, 0x8000), 0x0478);
+    // Forty-eight, up to a multiple of 64. Mario Kart: Double Dash!!'s microcode has its queue of 48 at
+    // 0x0280: by this rule it goes through 0x02BF once and then round 0x0290 to 0x02BF, the writer and
+    // the reader alike. (Whether the console does so is not known.)
+    CHECK_EQ(ar_inc(0x02BF, 0x2F), 0x0290);
+    CHECK_EQ(ar_dec(0x0290, 0x2F), 0x02BF);
+    uint16_t at = 0x0280;
+    for (unsigned i = 0; i < 64; ++i, at = ar_inc(at, 0x2F)) CHECK_EQ(at, 0x0280 + i);
+    CHECK_EQ(at, 0x0290);
+    for (unsigned i = 0; i < 48; ++i) at = ar_inc(at, 0x2F);
+    CHECK_EQ(at, 0x0290);
+}
+
 void dma_registers() {
     Core c;
     uint8_t mem[] = {0x12, 0x34, 0xAB, 0xCD};
@@ -319,6 +429,8 @@ void program() {
 int main() {
     dma_registers();
     arithmetic();
+    rounding();
+    address_rings();
     program();
     if (g_failed) {
         std::printf("%d checks failed\n", g_failed);

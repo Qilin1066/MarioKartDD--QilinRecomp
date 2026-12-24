@@ -3,7 +3,7 @@
 # MoltenVK's): project_licenses <LICENSES folder>, with $root (the source),
 # $build (the build folder) and $PACKAGE set; crlf=1 gives the project's own
 # texts Windows line ends.
-#   <PACKAGE>/LICENSE.txt      this project (GPL-3.0)
+#   <PACKAGE>/LICENSE.txt      this project (all rights reserved)
 #   mkdd-decomp/               third_party/mkdd (CC0 1.0): the PAL build's
 #                              symbols and splits, a check on the names that
 #                              placed kit/plan.tsv's and kit/plans/'s libraries
@@ -29,7 +29,7 @@ project_licenses() (
         printf '%s\n' "${source_dir:-$deps_dir/$2-src}"
     }
     mkdir -p "$lic/$PACKAGE" "$lic/mkdd-decomp" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/SMAA" "$lic/FidelityFX-FSR" "$lic/FidelityFX-SDK" "$lic/libchdr"
-    to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"  # GPL-3.0
+    to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"  # all rights reserved
     to_text "$root/third_party/mkdd/LICENSE" > "$lic/mkdd-decomp/LICENSE.txt"  # CC0 1.0
     {
         echo "kit/plan.tsv and kit/plans/<ID>/plan.tsv, the plans of which parts of main.dol"

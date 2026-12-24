@@ -13,9 +13,8 @@
 // in the Core, every store to data memory made the compiler reload them.)
 //
 // The instruction set and its flags are those of the "GameCube DSP User's
-// Manual" kept with Dolphin; details the manual leaves out (the address
-// registers' wrapping, the product's rounding, the multiplier's unsigned modes,
-// the extended loads' shared bus) are Dolphin's facts. The code is ours.
+// Manual" kept with Dolphin; details the manual leaves out (the
+// multiplier's unsigned modes, the extended loads' shared bus) are Dolphin's facts. The code is ours.
 //
 // Nothing here knows the game's runtime: tests drive a Core on its own.
 //
@@ -27,6 +26,7 @@
 #pragma once
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -197,44 +197,51 @@ MKDD_DSP_INLINE int64_t mul(uint16_t sr, uint16_t a, uint16_t b, int mode = 0) {
     else p = int64_t(static_cast<int16_t>(a)) * static_cast<int16_t>(b);
     return (sr & kAM) ? p : p * 2;
 }
-// The product with its low word rounded away, to even.
-MKDD_DSP_INLINE int64_t round_low(int64_t p) { return ((p & 0x10000) ? p + 0x8000 : p + 0x7FFF) & ~int64_t(0xFFFF); }
+// p to a multiple of 65536, the nearest, a half way to the even one: half is added and the low word
+// dropped; a low word of zero then means p lay half way, and an odd multiple gives one back.
+MKDD_DSP_INLINE int64_t round_low(int64_t p) {
+    const int64_t up = p + 0x8000;
+    return up & ((up & 0xFFFF) ? ~int64_t{0xFFFF} : ~int64_t{0x1FFFF});
+}
 
-// Address registers: stepping wraps by the wrap register.
-MKDD_DSP_INLINE uint16_t ar_inc(uint32_t a, uint32_t w) {
-    uint32_t n = a + 1;
-    if ((n ^ a) > ((w | 1) << 1)) n -= w + 1;
-    return static_cast<uint16_t>(n);
-}
-MKDD_DSP_INLINE uint16_t ar_dec(uint32_t a, uint32_t w) {
-    uint32_t n = a + w;
-    if (((n ^ a) & ((w | 1) << 1)) > w) n -= w + 1;
-    return static_cast<uint16_t>(n);
-}
-MKDD_DSP_INLINE uint16_t ar_add(uint32_t a, uint32_t w, uint16_t index) {
-    const int32_t ix = static_cast<int16_t>(index);
-    const uint32_t mx = (w | static_cast<uint32_t>(ix)) << 1;
-    uint32_t n = a + static_cast<uint32_t>(ix);
-    const uint32_t d = (n ^ a ^ static_cast<uint32_t>(ix)) & mx;
-    if (ix >= 0) {
-        if (d > w) n -= w + 1;
-    } else if ((((n + w + 1) ^ n) & d) <= w) {
-        n += w + 1;
+// The address registers. Each steps inside a ring of w + 1 words, w being its wrap register. With
+// w = 2^k - 1 the low k bits go round and the rest stay (the DSP manual; 0xFFFF is the whole memory,
+// no ring). Of other sizes one case is known: the Wii's sound microcode has five words at 0D03 to
+// 0D07 with w = 4, and after 0D07 comes 0D03. So the ring is taken to be the last w + 1 words before
+// a multiple of the next power of two, there where the low bits carry; for 2^k words that is the
+// same rule. Not known, but this project's extension of it: steps back and by an index, and going
+// round as often as a step longer than the ring needs.
+
+#if defined(_MSC_VER)
+#define MKDD_DSP_COLD __declspec(noinline) inline
+#elif defined(__GNUC__) || defined(__clang__)
+#define MKDD_DSP_COLD inline __attribute__((noinline, cold))
+#else
+#define MKDD_DSP_COLD inline
+#endif
+
+// The step when w + 1 is not a power of two.
+MKDD_DSP_COLD uint16_t ar_step_odd(uint32_t a, uint32_t w, int32_t step) {
+    const uint32_t power = std::bit_ceil(w + 1), low = a & (power - 1);
+    const auto size = static_cast<int32_t>(w + 1), end = static_cast<int32_t>(power), first = end - size;
+    int32_t to = static_cast<int32_t>(low) + step;
+    // (An address under the ring, of which nothing is known, steps up into it: only the carry sends it round.)
+    const int32_t lowest = step >= 0 && static_cast<int32_t>(low) < first ? 0 : first;
+    if (to < lowest || to >= end) {
+        const int32_t left = (to - first) % size;  // has the sign of what it divides
+        to = first + (left < 0 ? left + size : left);
     }
-    return static_cast<uint16_t>(n);
+    return static_cast<uint16_t>(a - low + static_cast<uint32_t>(to));
 }
-MKDD_DSP_INLINE uint16_t ar_sub(uint32_t a, uint32_t w, uint16_t index) {
-    const int32_t ix = static_cast<int16_t>(index);
-    const uint32_t mx = (w | static_cast<uint32_t>(ix)) << 1;
-    uint32_t n = a - static_cast<uint32_t>(ix);
-    const uint32_t d = (n ^ a ^ ~static_cast<uint32_t>(ix)) & mx;
-    if (static_cast<uint32_t>(ix) > 0xFFFF8000u) {
-        if (d > w) n -= w + 1;
-    } else if ((((n + w + 1) ^ n) & d) <= w) {
-        n += w + 1;
-    }
-    return static_cast<uint16_t>(n);
+// a moved by step words, -0x8000 to 0x8000. With w = 2^k - 1 only the bits under w change.
+MKDD_DSP_INLINE uint16_t ar_step(uint32_t a, uint32_t w, int32_t step) {
+    if ((w & (w + 1)) != 0) [[unlikely]] return ar_step_odd(a, w, step);
+    return static_cast<uint16_t>((a & ~w) | ((a + static_cast<uint32_t>(step)) & w));
 }
+MKDD_DSP_INLINE uint16_t ar_inc(uint32_t a, uint32_t w) { return ar_step(a, w, 1); }
+MKDD_DSP_INLINE uint16_t ar_dec(uint32_t a, uint32_t w) { return ar_step(a, w, -1); }
+MKDD_DSP_INLINE uint16_t ar_add(uint32_t a, uint32_t w, uint16_t index) { return ar_step(a, w, static_cast<int16_t>(index)); }
+MKDD_DSP_INLINE uint16_t ar_sub(uint32_t a, uint32_t w, uint16_t index) { return ar_step(a, w, -int32_t{static_cast<int16_t>(index)}); }
 
 struct Core {
     Regs r;

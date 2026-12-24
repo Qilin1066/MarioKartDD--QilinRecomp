@@ -106,7 +106,7 @@ struct State {
         float cosatt[4], distatt[4], pos[4], dir[4];
     } lights[8];
     float projection[4][4];  // rows
-    float pixel_center[4];   // xy: half-pixel correction; z, w: depth range terms
+    float pixel_center[4];   // xy: the pixel centre's correction, signed as the viewport's half sizes; z, w: depth range terms
     int32_t materials[4][4];  // ambient 0, 1, material 0, 1 (RGBA 0-255)
     uint32_t xf[8][4];       // see the shader: channel controls, texgens, post matrices
     uint32_t bp[64][4];      // the BP registers, all 256
@@ -115,9 +115,16 @@ struct State {
     int32_t konst[4][4];     // the konstant colours
     int32_t indmtx[6][4];    // indirect matrices: two rows each, scale in .w
     int32_t misc[4][4];      // [0]: alpha refs, fog; [1]: fog colour; [2]: z texture
-    float fog[2][4];         // a, b magnitude, b shift; range: center, ... (see shader)
-    float fog_range[3][4];
+    float fog[2][4];         // [0]: a, c (the fog's own terms), the range adjustment's centre in EFB pixels
+    float fog_range[3][4];   // the range adjustment's ten factors (BP 0xE9-0xED over 256), four a vector
 };
+// Where state.glsl finds each member, in 16-byte vectors (its AT_ constants).
+static_assert(sizeof(State) == 312 * 16 && offsetof(State, nrmmtx) == 64 * 16 && offsetof(State, postmtx) == 96 * 16 &&
+              offsetof(State, lights) == 160 * 16 && offsetof(State, projection) == 200 * 16 && offsetof(State, pixel_center) == 204 * 16 &&
+              offsetof(State, materials) == 205 * 16 && offsetof(State, xf) == 209 * 16 && offsetof(State, bp) == 217 * 16 &&
+              offsetof(State, texdims) == 281 * 16 && offsetof(State, tev_regs) == 289 * 16 && offsetof(State, konst) == 293 * 16 &&
+              offsetof(State, indmtx) == 297 * 16 && offsetof(State, misc) == 303 * 16 && offsetof(State, fog) == 307 * 16 &&
+              offsetof(State, fog_range) == 309 * 16);
 
 // What a pipeline is made from: everything Vulkan 1.3 can't change dynamically.
 struct PipelineKey {
