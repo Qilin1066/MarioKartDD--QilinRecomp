@@ -8,7 +8,12 @@
 // normal and the gap comes from the background threads alone.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
+#if defined(__ANDROID__)
+#include <sched.h>
+#endif
 
 namespace mkdd {
 
@@ -23,6 +28,43 @@ bool set_this_thread_priority(Priority p);
 // slower ones, so background work (shader compiles) never takes a fast core from the game.
 // True if it was; false where every core is the same, or elsewhere than Android.
 bool keep_off_fastest_cores();
+// The other way round, for the threads that pace everything else (the game's): kept to the cores
+// faster than the slowest kind, so the scheduler can't put one back on a slow core after a wait.
+// Only where there are at least two of those.
+bool keep_on_fast_cores();
+// A thread takes the cores of the one that starts it: a worker the game's thread may start calls
+// this first, so it isn't kept to the game's cores. (Here: the tests of its callers link no
+// priority.cpp.)
+inline void run_on_any_core() {
+#if defined(__ANDROID__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < CPU_SETSIZE; ++i) CPU_SET(i, &set);
+    (void)sched_setaffinity(0, sizeof set, &set);  // (the system leaves out those there aren't)
+#endif
+}
+// The choice itself, from each core's top clock (kHz; 0: unknown): the cores to run on, a bit each,
+// or 0 to leave the thread alone (one kind of core, too few of them, or clocks that can't be read).
+constexpr uint64_t slower_cores(std::span<const unsigned long> clocks) {
+    unsigned long top = 0;
+    for (const unsigned long khz : clocks) top = khz > top ? khz : top;
+    uint64_t set = 0;
+    for (size_t i = 0; i < clocks.size() && i < 64; ++i)
+        if (clocks[i] != 0 && clocks[i] < top) set |= uint64_t{1} << i;
+    return set;
+}
+constexpr uint64_t faster_cores(std::span<const unsigned long> clocks) {
+    unsigned long low = 0;
+    for (const unsigned long khz : clocks) {
+        if (khz == 0) return 0;
+        low = low == 0 || khz < low ? khz : low;
+    }
+    uint64_t set = 0;
+    unsigned n = 0;
+    for (size_t i = 0; i < clocks.size() && i < 64; ++i)
+        if (clocks[i] > low) set |= uint64_t{1} << i, ++n;
+    return n >= 2 ? set : 0;
+}
 // How many background compile threads to run on a machine with `cores` (at least one).
 unsigned background_workers(unsigned cores);
 

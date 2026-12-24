@@ -2062,6 +2062,7 @@ static bool early_copy_made(const Copy& c, Frame& f) {
                        g_foretold_kept ? ": the real one is shown" : "");
     if (g_foretold_kept) {  // made, ending a frame of its own: the picture shown
         f.confirming = true;
+        f.as_foretold = right;
         return false;
     }
     note_xfb_copy(c);

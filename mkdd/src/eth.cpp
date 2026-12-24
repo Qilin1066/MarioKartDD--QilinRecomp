@@ -53,6 +53,7 @@
 #include "lan.hpp"
 #include "later.hpp"
 #include "os.hpp"
+#include "priority.hpp"
 
 namespace mkdd {
 namespace rt = qilin::rt;
@@ -195,6 +196,7 @@ uint64_t adapter_deadline() {
 }
 
 void receive_loop(lan::Link* link) {
+    run_on_any_core();
     Adapter& a = adapter();
     std::vector<uint8_t> frame;
     for (;;) {

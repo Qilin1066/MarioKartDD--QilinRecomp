@@ -89,18 +89,34 @@ std::vector<unsigned long> core_clocks() {
 }  // namespace
 #endif
 
-bool keep_off_fastest_cores() {
 #if defined(__ANDROID__)
+namespace {
+const std::vector<unsigned long>& known_clocks() {
     static const std::vector<unsigned long> clocks = core_clocks();
-    unsigned long top = 0;
-    for (const unsigned long khz : clocks) top = khz > top ? khz : top;
+    return clocks;
+}
+bool run_on(uint64_t cores) {
+    if (!cores) return false;
     cpu_set_t set;
     CPU_ZERO(&set);
-    unsigned slower = 0;
-    for (size_t i = 0; i < clocks.size(); ++i)
-        if (clocks[i] != 0 && clocks[i] < top) CPU_SET(static_cast<int>(i), &set), ++slower;
-    if (top == 0 || slower == 0 || slower == clocks.size()) return false;  // one kind of core (or unknown)
+    for (int i = 0; i < 64; ++i)
+        if (cores >> i & 1) CPU_SET(i, &set);
     return sched_setaffinity(0, sizeof set, &set) == 0;  // (0: the calling thread)
+}
+}  // namespace
+#endif
+
+bool keep_off_fastest_cores() {
+#if defined(__ANDROID__)
+    return run_on(slower_cores(known_clocks()));
+#else
+    return false;
+#endif
+}
+
+bool keep_on_fast_cores() {
+#if defined(__ANDROID__)
+    return run_on(faster_cores(known_clocks()));
 #else
     return false;
 #endif

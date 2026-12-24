@@ -146,6 +146,21 @@ What changed, in order of effect:
 - **The vertex format, its plan and the vertex size are kept between CP writes** instead of being rebuilt for each primitive.
 - **Recording is timed a batch of commands at a time**: two clock readings a primitive cost as much as the primitive.
 
+### Passes, for a tiled GPU (2026-12-24)
+
+A phone's GPU reads a pass's area from memory as the pass begins and writes it back as it ends, so the EFB's passes are planned (`begin_planned` in renderer.cpp): one begins at the first draw that needs it, covers the scissors of its draws and the clear before it, starts from that clear where it covers the area, and leaves out writing what the next copy clears unread. The game's race copies eleven 2x2 squares of depth a view for the CPU, and each used to end and begin a pass over the whole EFB. Captured frames at 1x (`mkdd_render_test --render-dff`, 1,200 times; the renderer logs these numbers as it runs):
+
+| | passes | read, MB a frame | written, MB a frame |
+|---|---|---|---|
+| 1 view, whole passes (`MKDD_EFB_PASSES=whole`) | 17 | 43.8 | 43.8 |
+| 1 view, planned | 4 | 6.2 | 7.3 |
+| 4 views, whole passes | 50 | 128.9 | 128.9 |
+| 4 views, planned | 5 | 6.2 | 7.3 |
+
+A wide picture has twice the columns and twice these numbers. The pictures are the same byte for byte. With multisampling, FSR 3 or `MKDD_PROBE` the passes stay whole. Barriers between passes hold back only pixels, not the next pass's vertices. At the game's own frame rate the real copy after a foretold one is not made again when they agree (`Renderer::Impl::confirmed`); a foretold copy doesn't clear, so there the frame's last depth is still written (2.6 MB of a wide picture at 1x). What this gains on a phone in milliseconds hasn't been measured.
+
+`gpu_load.hpp`: what a phone whose GPU can't keep up gives up, and when it comes back. `MKDD_GPU_LOAD=1` turns it on elsewhere than Android, `=0` off there.
+
 ### Real race frames (2026-11-26)
 
 Captured with `MKDD_DFF` on Luigi Circuit (`frame_rate = original`, the devices work's scripts), then `mkdd_render_test --bench-dff <file.dff>` (the same as `mkdd --bench-record`, without the game). A four-view frame is 30,000 primitives of 4.6 vertices (28,000 of them from 1,950 display lists), 137,000 vertices, 843 draws after joining and as many states, 1.3 MB of textures hashed; one view, 9,200 primitives, 41,600 vertices, 314 draws. Commands: 36,000 BP writes, 30,000 NOPs (the lists' padding), 23,000 CP writes and 9,000 XF loads a four-view frame. Decode and record, best median of alternated runs (the machine shared with other builds):

@@ -44,6 +44,7 @@
 #include "hw.hpp"
 #include "gx.hpp"
 #include "gpu.hpp"
+#include "gpu_load.hpp"
 #include "enhance.hpp"
 #include "eth.hpp"
 #include "lan.hpp"
@@ -253,8 +254,45 @@ static void start_watchdog() {
 // Pictures presented (the game's frames, and those between them), for the readout.
 static uint64_t g_pictures_shown = 0;  // counted and reported on the render thread
 
+// What a phone's GPU can't keep up with (gpu_load.hpp), on Android or with MKDD_GPU_LOAD=1. On the render thread.
+static mkdd::GpuLoad g_gpu_load;
+static bool gpu_load_watched() {
+#if defined(QILIN_ANDROID)
+    static const bool on = [] { const char* e = std::getenv("MKDD_GPU_LOAD"); return !e || std::strcmp(e, "0") != 0; }();
+#else
+    static const bool on = [] { const char* e = std::getenv("MKDD_GPU_LOAD"); return e && std::strcmp(e, "1") == 0; }();
+#endif
+    return on;
+}
+// The frame rate asked for, less what the load has taken.
+static mkdd::FrameRate frame_rate_now(const mkdd::Settings& s) {
+    return g_gpu_load.between_off() ? mkdd::FrameRate::original : s.frame_rate;
+}
+static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned frames, double gpu_ms, mkdd::Menu* menu) {
+    using Change = mkdd::GpuLoad::Change;
+    if (!gpu_load_watched()) return;
+    static std::pair<mkdd::FrameRate, unsigned> chosen{s.frame_rate, s.scale};
+    if (const std::pair now{s.frame_rate, s.scale}; now != chosen) chosen = now, g_gpu_load.reset();
+    const double field_hz = mkdd::vi_field_hz();
+    mkdd::GpuLoad::Second second;
+    second.frames = frames, second.gpu_ms = gpu_ms, second.field_hz = field_hz;
+    // (Unlimited is as many as the GPU can draw: there is no telling how many it would be; taken as twice.)
+    second.picture_hz = s.frame_rate == mkdd::FrameRate::display ? std::max(display_hz, field_hz) : 2 * field_hz;
+    second.between = !g_gpu_load.between_off() && mkdd::interp::between_frames(field_hz);
+    second.wide = s.scale == 0 && !g_gpu_load.columns_off() && mkdd::enhance::widening() > 1.01f;
+    const Change c = g_gpu_load.second(second);
+    if (menu) menu->set_given_up(g_gpu_load.between_off(), g_gpu_load.columns_off());
+    if (c == Change::none) return;
+    const char* const what = c == Change::drop_between      ? "pictures between frames off (frame_rate)"
+                             : c == Change::drop_columns    ? "half the columns for the wide picture (render_resolution = auto)"
+                             : c == Change::restore_columns ? "all the wide picture's columns again"
+                                                            : "pictures between frames on again";
+    qilin::rt::log("GPU load: %u frames in the last second, %.1f ms of GPU each: %s, for now; mkdd.ini is not changed", frames, gpu_ms, what);
+}
+
 // The F3 readout's details (each second) and the timing log (each 5 s).
-static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin::host::AudioOut* audio, mkdd::Renderer* renderer = nullptr) {
+static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin::host::AudioOut* audio, mkdd::Renderer* renderer = nullptr,
+                          const mkdd::Settings* settings = nullptr, double display_hz = 0) {
     namespace rt = qilin::rt;
     using clock = std::chrono::steady_clock;
     static auto next = clock::now() + std::chrono::seconds(1);
@@ -265,17 +303,19 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
     // Per frame over the last second: the game's recording, the main thread's
     // drawing, the GPU's own time, and waiting to present.
     struct Totals {
-        uint64_t frames, record, rendered, render, gpu_ns, gpu_timed;
+        uint64_t frames, record, rendered, render, gpu_ns, gpu_timed, between_ns;
     };
     const mkdd::gx::RecorderStats& g = mkdd::gx::recorder_stats();
     const auto rd = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
-    const Totals now{rd(g.frames), rd(g.record_ns), rd(g.rendered), rd(g.render_ns), rd(g.gpu_ns), rd(g.gpu_timed)};
+    const Totals now{rd(g.frames), rd(g.record_ns), rd(g.rendered) - rd(g.confirmed), rd(g.render_ns), rd(g.gpu_ns), rd(g.gpu_timed),
+                     renderer ? renderer->between_gpu_ns() : 0};
     static Totals last = now;
     const auto per = [](uint64_t a, uint64_t b, uint64_t n) { return n ? double(a - b) / 1e6 / double(n) : 0.0; };
     const double record = per(now.record, last.record, now.frames - last.frames);
     const double draw = per(now.render, last.render, now.rendered - last.rendered);
     const double gpu_ms = per(now.gpu_ns, last.gpu_ns, now.gpu_timed - last.gpu_timed);
     const unsigned logic_fps = unsigned(now.rendered - last.rendered);  // the game's frames drawn in this second
+    if (settings && renderer) watch_gpu_load(*settings, display_hz, logic_fps, gpu_ms + per(now.between_ns, last.between_ns, logic_fps), menu);
     last = now;
     // Pictures between frames: how many were shown, and what the newest frame's matrices paired with.
     static uint64_t shown_last = 0;
@@ -1045,7 +1085,7 @@ static int run(int argc, char** argv) {
         // display's rate (or as fast as they draw, without vsync). The display's refresh as last
         // looked at (below), or the stand-in.
         const double present_hz = present_hz_override > 0 ? present_hz_override : mkdd::g_display_hz.load(std::memory_order_relaxed);
-        if (mkdd::enhance::frame_rate_supported()) mkdd::enhance::set_frame_rate(settings.frame_rate, present_hz);
+        if (mkdd::enhance::frame_rate_supported()) mkdd::enhance::set_frame_rate(frame_rate_now(settings), present_hz);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
         const double field_hz = mkdd::vi_field_hz();
@@ -1146,7 +1186,7 @@ static int run(int argc, char** argv) {
                 match_retrace_to_display(*display);
                 // And the render resolution follows the settings and, on auto, the window (looked at
                 // once a second, so a window being dragged to a new size settles first).
-                renderer->request_widening(mkdd::enhance::widening());  // (the EFB's columns follow the picture's shape)
+                renderer->request_widening(g_gpu_load.columns_off() ? 1.0f : mkdd::enhance::widening());  // (the EFB's columns follow the picture's shape)
                 if (!scale_override) {
                     int ww = 0, wh = 0;
                     if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
@@ -1162,7 +1202,7 @@ static int run(int argc, char** argv) {
         }
         // Every second: where a frame's time goes, for the F3 readout; every
         // 5 s, the log has it with how evenly frames reached the screen.
-        if (display) report_timing(display.get(), menu.get(), audio.get(), renderer.get());
+        if (display) report_timing(display.get(), menu.get(), audio.get(), renderer.get(), &settings, present_hz);
         uint32_t xfb, w, h;
         bool vi_new = mkdd::take_xfb(&sequence, 0, xfb, w, h);
         if (vi_new) vi_xfb = xfb, vi_h = h;

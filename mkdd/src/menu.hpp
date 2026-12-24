@@ -65,6 +65,8 @@ public:
     void set_running_scale(unsigned scale) { running_scale_ = scale; }
     // Lines under the frame-time graph (where the time goes), from the main loop.
     void set_frame_details(std::vector<std::string> lines) { frame_details_ = std::move(lines); }
+    // What the GPU's load has given up for now (gpu_load.hpp), said beside the settings concerned.
+    void set_given_up(bool between, bool columns) { between_off_ = between, columns_off_ = columns; }
     bool frame_times_shown() const;
 
     void finish_pending_capture();
@@ -119,6 +121,7 @@ private:
     std::vector<std::string> sound_devices_;
     bool sound_devices_loaded_ = false;
     unsigned running_scale_ = 1;
+    bool between_off_ = false, columns_off_ = false;
     // F9: the frames still to take, and those taken (PNG).
     unsigned frames_wanted_ = 0;
     std::vector<std::vector<uint8_t>> frames_;

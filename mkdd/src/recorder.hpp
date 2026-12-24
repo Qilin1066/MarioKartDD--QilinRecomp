@@ -65,6 +65,7 @@ struct RecorderStats {
     std::atomic<uint64_t> gpu_wait_ns{0};             // ... of which waiting for the GPU to finish an older frame
     std::atomic<uint64_t> gpu_ns{0}, gpu_timed{0};    // the GPU's own time on frames (timestamps), and how many were timed
     std::atomic<uint64_t> gpu_textures{0}, gpu_spares{0};  // images the renderer holds now: in use, and kept to reuse
+    std::atomic<uint64_t> confirmed{0};               // ... of `rendered`, those with nothing to draw: a real copy as foretold
     std::atomic<uint64_t> images_made{0};             // images created since boot (the rest are reused)
 };
 RecorderStats& recorder_stats();

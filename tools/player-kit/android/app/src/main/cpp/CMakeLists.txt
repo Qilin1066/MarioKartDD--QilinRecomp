@@ -16,4 +16,5 @@ target_include_directories(main PRIVATE "${kit}/include")
 target_compile_options(main PRIVATE -O2 -w -ffp-contract=off)
 target_link_libraries(main PRIVATE -Wl,--whole-archive "${kit}/lib/libmkdd_android_kit.a" -Wl,--no-whole-archive
                       android log OpenSLES dl m)
-target_link_options(main PRIVATE -Wl,--no-undefined -Wl,-z,max-page-size=16384)
+# -Bsymbolic: direct calls and reads within the library, as DeviceBuild.java links it on the phone.
+target_link_options(main PRIVATE -Wl,-Bsymbolic -Wl,--no-undefined -Wl,-z,max-page-size=16384)
