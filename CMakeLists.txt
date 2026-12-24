@@ -618,7 +618,8 @@ add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
 # A capture's files: the PNG and tar writers (no window, no GPU).
 add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
 target_include_directories(qilin_capture_test PRIVATE host/include runtime/include)
-target_link_libraries(qilin_capture_test PRIVATE qilin_warnings)
+find_package(Threads REQUIRED)  # (F9's PNGs made on a thread of their own, as the file thread does)
+target_link_libraries(qilin_capture_test PRIVATE qilin_warnings Threads::Threads)
 qilin_tool(qilin_capture_test)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 
