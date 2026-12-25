@@ -418,7 +418,7 @@ def validate_disc(disc, tools):
     if not isinstance(identified, dict):
         raise RuntimeError("The game image could not be read. Choose a complete ISO, GCM, CISO, GCZ, RVZ or WIA image.")
     if result.returncode or not identified.get("ok"):
-        raise RuntimeError(identified.get("message", "Choose the USA GM4E01 revision 0 game image (or the European GM4P01 revision 0, unchecked)."))
+        raise RuntimeError(identified.get("message", "Choose the USA GM4E01 revision 0 game image (or the European GM4P01 revision 0, experimental)."))
 
 
 def install_apk(root, apk):

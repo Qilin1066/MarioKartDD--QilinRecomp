@@ -21,6 +21,8 @@ import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
 public final class GameActivity extends SDLActivity {
+    // How long the game is given to end in when Android closes its screen (onDestroy).
+    private static final long EXIT_WAIT_MS = 5000;
     // Whether the touch controls are shown, from the launcher's "Use touch controls".
     static final String TOUCH = "io.github.qilin1066.mkdd.touch";
     // Their size and strength in percent, from its sliders. (TouchLayoutTest checks both ends of the size.)
@@ -168,6 +170,18 @@ public final class GameActivity extends SDLActivity {
     }
     @Override protected void onDestroy() {
         AppLog.event(this, isFinishing() ? "the game closes" : "Android closes the game's screen (not finishing)");
+        // The game is told to end and given EXIT_WAIT_MS to do so (a save under way) before SDL's
+        // onDestroy, which waits 1 s only and then frees what a running SDL thread would use.
+        Thread game = mSDLThread;
+        if (isFinishing() && !mBrokenLibraries && game != null && game.isAlive()) {
+            nativeSendQuit();
+            try {
+                game.join(EXIT_WAIT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (!game.isAlive()) mSDLThread = null;  // (SDL's onDestroy then doesn't tell it again)
+        }
         super.onDestroy();
         // The game's own process (the manifest's :game, both APKs): SDL runs its main once per
         // process, so the next Play starts a fresh one.

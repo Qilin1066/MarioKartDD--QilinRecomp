@@ -1091,20 +1091,25 @@ static int run(int argc, char** argv) {
     const mkdd::Settings settings_at_start = settings;
     const auto leave = [&](const char* why) {
         const auto now = std::chrono::steady_clock::now();
-        if (!quit_by && mkdd::card_saving(mkdd::kCardQuietNs)) {
+        // An app swiped away while it is in the background (Android) is given some five seconds, as a session that ends.
+        // Its game is parked there by then, and runs no more: what it had under way is made whole at once.
+        const bool put_away = display && display->in_background(), still = put_away && mkdd::game_parked();
+        const bool soon = g_host_quit_soon.load() || put_away;
+        if (still) (void)mkdd::card_finish_now();
+        if (!still && !quit_by && mkdd::card_saving(mkdd::kCardQuietNs)) {
             rt::log("%s while the game is saving: it finishes first", why);
-            quit_by = now + (g_host_quit_soon.load() ? std::chrono::milliseconds(2500) : std::chrono::milliseconds(5000));
+            quit_by = now + (soon ? std::chrono::milliseconds(2500) : std::chrono::milliseconds(5000));
             if (menu) menu->close_now();
             return;
         }
-        if (quit_by && mkdd::card_saving(mkdd::kCardQuietNs)) {
+        if (!still && quit_by && mkdd::card_saving(mkdd::kCardQuietNs)) {
             if (now < *quit_by) {
                 if (menu) menu->close_now();  // (opened again meanwhile: the save would stand still)
                 return;
             }
             // A change to the card still under way is made whole with the game parked.
             mkdd::request_background_pause(true);
-            if (!mkdd::game_parked() && now < *quit_by + std::chrono::milliseconds(g_host_quit_soon.load() ? 500 : 2000)) return;
+            if (!mkdd::game_parked() && now < *quit_by + std::chrono::milliseconds(soon ? 500 : 2000)) return;
             const unsigned made = mkdd::game_parked() ? mkdd::card_finish_now() : 0;
             rt::log("the save didn't finish in time: leaving anyway (%u memory card change%s under way made first)", made, made == 1 ? "" : "s");
         } else if (quit_by) {
@@ -1201,6 +1206,17 @@ static int run(int argc, char** argv) {
                     ++g_pictures_shown;
             }
         });
+    // Put away, the app may be ended without another word (iPadOS, Android): the menu's changes and the log's last lines
+    // are written before the system hears that it is ready for it, and iPadOS is asked for the time a save under way needs.
+    if (display)
+        display->set_background_step([&] {
+#if defined(QILIN_IOS)
+            qilin::host::ios::background_time(true);
+#endif
+            if (menu) menu->save_now();
+            (void)qilin::host::file_writes().wait(std::chrono::seconds(1));
+            rt::flush_log();
+        });
     [[maybe_unused]] double slept = mkdd::slept_seconds();
     if (menu) mkdd::watch_screen_dark();
     int joined_pads = 0;
@@ -1273,13 +1289,7 @@ static int run(int argc, char** argv) {
         if (display) {
             const mkdd::Background::Act act =
                 background.look({display->in_background(), mkdd::card_saving(mkdd::kCardQuietNs), mkdd::game_parked(), SDL_GetTicks()});
-            if (act.enter) {
-#if defined(QILIN_IOS)
-                qilin::host::ios::background_time(true);
-#endif
-                // The menu's changes saved now: the system may end an app in the background without
-                // a word, and they were saved only as the menu closed.
-                if (menu) menu->save_now();
+            if (act.enter) {  // (the menu's changes are saved already: set_background_step)
                 if (audio) audio->set_paused(true);
                 display->rumble_off();
             }
@@ -1288,11 +1298,15 @@ static int run(int argc, char** argv) {
                 let_go_controls();  // (what was held as the app was left would be held till the save's end)
             }
             if (act.park) mkdd::request_background_pause(true);
-            if (act.finish)
+            if (act.finish) {
                 if (const unsigned made = mkdd::card_finish_now())
                     rt::log("in the background: %u memory card change%s under way made", made, made == 1 ? "" : "s");
+                if (renderer) renderer->save_now();  // (the pipelines made since the cache was last written)
+                rt::flush_log();
+            }
 #if defined(QILIN_IOS)
-            if (act.over || act.back) qilin::host::ios::background_time(false);
+            // (Also with the app gone and back within one poll, which nothing here saw.)
+            if (act.over || !display->in_background()) qilin::host::ios::background_time(false);
 #endif
             if (act.back) {
                 mkdd::request_background_pause(false);

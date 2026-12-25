@@ -899,7 +899,7 @@ endif()
 # cmake -DQILIN_GAME_DOL=<extracted disc>/sys/main.dol: qilin lift turns it
 # into C++ at build time (into the build tree, never the source tree), with the
 # library plan in data/GM4E01, and the mkdd executable is built from that.
-set(QILIN_GAME_DOL "" CACHE FILEPATH "Mario Kart: Double Dash!! main.dol (GM4E01; GM4P01 derived, unchecked): builds the mkdd executable")
+set(QILIN_GAME_DOL "" CACHE FILEPATH "Mario Kart: Double Dash!! main.dol (GM4E01; GM4P01 derived, experimental): builds the mkdd executable")
 if(QILIN_GAME_DOL)
     if(NOT QILIN_HOST)
         message(FATAL_ERROR "the game needs the host platform layer: configure with QILIN_HOST=ON")

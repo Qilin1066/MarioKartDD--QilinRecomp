@@ -280,12 +280,25 @@ int main() {
     if (gn) SDL_CloseGamepad(gn);
     SDL_CloseJoystick(jn); SDL_DetachVirtualJoystick(nintendo);
 
+    {
+        // A phone's or tablet's app sent to the background and back: SDL tells only its event watches, which may be all the
+        // app still runs. (Those calls are its own, on every system.)
+        int kept = 0;
+        d.set_background_step([&] { ++kept; });
+        SDL_OnApplicationWillEnterBackground();
+        SDL_OnApplicationDidEnterBackground();
+        check(d.in_background() && kept == 1, "leaving the front: what is only in memory is kept at once, and once");
+        d.poll();
+        check(d.in_background(), "... and it is still away after the next poll");
+        SDL_OnApplicationWillEnterForeground();
+        SDL_OnApplicationDidEnterForeground();
+        check(!d.in_background(), "in front again");
+        d.poll();
+        check(!d.in_background() && kept == 1, "... and after the next poll");
+        d.set_background_step({});
+    }
+
 #if defined(QILIN_ANDROID)
-    const auto lifecycle = [](SDL_EventType type) {
-        SDL_Event event{};
-        event.type = type;
-        SDL_PushEvent(&event);
-    };
     const auto key_tap = [&](SDL_Scancode code, SDL_Keycode key) {
         SDL_Event event{};
         event.type = SDL_EVENT_KEY_DOWN;
@@ -296,9 +309,11 @@ int main() {
         event.type = SDL_EVENT_KEY_UP;
         SDL_PushEvent(&event);
     };
-    lifecycle(SDL_EVENT_DID_ENTER_BACKGROUND);
+    SDL_OnApplicationWillEnterBackground();
+    SDL_OnApplicationDidEnterBackground();
     key_tap(SDL_SCANCODE_LEFT, SDLK_LEFT);
-    lifecycle(SDL_EVENT_DID_ENTER_FOREGROUND);
+    SDL_OnApplicationWillEnterForeground();
+    SDL_OnApplicationDidEnterForeground();
     key_tap(SDL_SCANCODE_RIGHT, SDLK_RIGHT);
     d.poll();
     check(!d.key_down(SDL_SCANCODE_LEFT) && d.key_down(SDL_SCANCODE_RIGHT),

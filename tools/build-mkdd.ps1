@@ -6,7 +6,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\build-mkdd.ps1 [-Disc <image or folder>] [-Run] [-Pull] [-ChooseDisc]
 #
 # The disc is your own copy (USA, GM4E01; the European GM4P01 is taken too,
-# unchecked: never played here): an image (.iso, .gcm, .ciso, .gcz, .rvz, .wia) as
+# experimental): an image (.iso, .gcm, .ciso, .gcz, .rvz, .wia) as
 # it is, or a folder extracted from one (docs/disc.md).
 #
 # On Windows, "Play Double Dash.bat" and "Update Double Dash.bat" in the

@@ -323,7 +323,7 @@ constexpr Build kBuilds[] = {
         .sha256 = "",
         // doldecomp/mkdd's config/Release_eu/config.yml (hash of sys/main.dol).
         .sha1 = "f3bf225dd81cd9eb094fa9f8415f95f6bbcb9d10",
-        .source = "unchecked: derived from the decomp's config/Release_eu and from GM4E01, never run",
+        .source = "experimental: derived from the decomp's config/Release_eu and from GM4E01",
         .places = kGm4p01Places,
         .memory_routines = kGm4p01Memory,
         .video = Video::Pal,  // 50 Hz, or 60 (EuRGB60) by the settings

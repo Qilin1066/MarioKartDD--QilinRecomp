@@ -6,7 +6,7 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Mario Kart: Double Dash!! (GM4E01, revision 0) — USA; or Europe (GM4P01, revision 0), unchecked",
+      "label": "Mario Kart: Double Dash!! (GM4E01, revision 0) — USA; or Europe (GM4P01, revision 0), experimental",
       "help": "Select your GameCube disc image, its extracted folder containing sys and either files or root, or sys/main.dol inside that folder. Keep it for play and updates.",
       "role": "game",
       "formats": [

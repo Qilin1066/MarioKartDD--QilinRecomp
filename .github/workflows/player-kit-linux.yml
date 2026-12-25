@@ -30,7 +30,7 @@ env:
   GLIBC_FLOOR: "2.35"     # Ubuntu 22.04's: the smoke test fails anything that needs newer
   PACKAGE: MarioKartDD--QilinRecomp
   TITLE: Double Dash
-  DISC: "the USA release (disc GM4E01, revision 0; the European GM4P01, revision 0, is taken too, unchecked), as a disc image: an .iso, .gcm, .ciso, .gcz, .rvz or .wia file"
+  DISC: "the USA release (disc GM4E01, revision 0; the European GM4P01, revision 0, is taken too, experimental), as a disc image: an .iso, .gcm, .ciso, .gcz, .rvz or .wia file"
 
 jobs:
   package:

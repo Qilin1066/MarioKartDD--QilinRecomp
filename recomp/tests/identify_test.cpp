@@ -255,8 +255,8 @@ int main() {
         const Identity i = identify(scratch / "europe.iso", want, builds, described);
         check_shape(i, scratch);
         CHECK(i.code == 0 && i.ok && !i.checked && i.id == "GM4P01" && i.version == "0" && i.title == "Mario Kart: Double Dash!! (Europe)");
-        CHECK(i.message == "This is Mario Kart: Double Dash!! (Europe), disc GM4P01 revision 0: unchecked. Its main.dol matches the "
-                           "decompilation's (SHA-1 " + europe_sha1 + "), but this port has never played it: anything its description "
+        CHECK(i.message == "This is Mario Kart: Double Dash!! (Europe), disc GM4P01 revision 0: experimental. Its main.dol matches the "
+                           "decompilation's (SHA-1 " + europe_sha1 + "): anything its description "
                            "gets wrong stops with a message. Please report how it goes, with its main.dol's SHA-256, " + dol_sha(europe) + ".");
         CHECK(has(to_json(i), "\"checked\": false"));
         CHECK(identify(scratch / "europe.iso", "", builds, described).code == 0);  // without --build too

@@ -140,8 +140,8 @@ public final class LauncherActivity extends Activity {
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Double Dash",
             (DeviceBuild.installed(this)
-              ? "Choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; the European GM4P01 revision 0 is taken too, unchecked) and tap Build game. The app copies it, so it needs that much free space. The build takes a while; it goes on if you switch to another app (its notification shows how far it is), and if it is interrupted, Build game goes on from where it stopped.\n\n"
-              : "Game image: choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; or the European GM4P01 revision 0, unchecked), the same one used to create this app.\n\n")
+              ? "Choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; the European GM4P01 revision 0 is taken too, experimental) and tap Build game. The app copies it, so it needs that much free space. The build takes a while; it goes on if you switch to another app (its notification shows how far it is), and if it is interrupted, Build game goes on from where it stopped.\n\n"
+              : "Game image: choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; or the European GM4P01 revision 0, experimental), the same one used to create this app.\n\n")
             + "Touch driving accelerates automatically. Hold B during the countdown to release the accelerator, then let go at your boost timing. B also brakes. Drift handles drifting; Item uses an item; Swap switches characters.\n\n"
             + "In game menus, steer to choose and tap Confirm; B goes back. Tap Settings in-game for the touch-operated settings menu.\n\n"
             + "With a controller in use the touch controls step aside until you touch the screen again; they can also be switched off altogether. Settings stays available either way.\n\n"

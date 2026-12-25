@@ -82,7 +82,7 @@ try {
     }
     [IO.File]::WriteAllLines($discTool, @(
         'if ($args.Count -ne 3 -or $args[0] -ne "identify" -or $args[2] -ne "--json") { exit 6 }',
-        '''{"ok":true,"id":"GM4E01","version":"1","checked":false,"message":"an untested revision"}''', 'exit 0'))
+        '''{"ok":true,"id":"GM4E01","version":"1","checked":false,"message":"an experimental revision"}''', 'exit 0'))
     if (Test-Disc $discTool $image) {
         throw "The source wrapper rejected a revision supported by the shared recompiler check"
     }

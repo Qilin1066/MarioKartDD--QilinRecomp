@@ -27,7 +27,7 @@ env:
   LLVM_MINGW_WINDOWS_SHA256: 552191b5754c49a5a20723276a6fc56541ea1922c4c50b7b669022333fc1b40f
   PACKAGE: MarioKartDD--QilinRecomp
   TITLE: Double Dash
-  DISC: "the USA release (disc GM4E01, revision 0; the European GM4P01, revision 0, is taken too, unchecked), as a disc image: an .iso, .gcm, .ciso, .gcz, .rvz or .wia file"
+  DISC: "the USA release (disc GM4E01, revision 0; the European GM4P01, revision 0, is taken too, experimental), as a disc image: an .iso, .gcm, .ciso, .gcz, .rvz or .wia file"
 
 jobs:
   package:

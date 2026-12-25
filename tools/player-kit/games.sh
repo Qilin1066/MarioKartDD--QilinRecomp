@@ -17,7 +17,7 @@ IOS_MINIMUM=16.0
 # with its own plan (--plans kit/plans: GM4E01/plan.tsv, GM4P01/plan.tsv). The
 # game chooses its build from main.dol at start, so one kit serves both.
 BUILD_TITLE="Mario Kart: Double Dash!! (USA)"; PRODUCT="GM4E01"; DISC_VERSION="0"
-RELEASE="the USA release, disc GM4E01, revision 0 (the European release, GM4P01 revision 0, is taken too, unchecked)"
+RELEASE="the USA release, disc GM4E01, revision 0 (the European release, GM4P01 revision 0, is taken too, experimental)"
 STUDIO="Nintendo, GameCube, 2003"
 # The game's full name, for the READMEs' prose; TITLE (the launcher's "Play
 # Double Dash", the app, the menu entry) is the first downloads' "Play Double

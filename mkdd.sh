@@ -9,7 +9,7 @@
 #   ./mkdd.sh --disc <path>      use this disc (remembered for next time)
 #
 # The disc is your own copy of the game (USA, GM4E01; the European GM4P01 is
-# taken too, unchecked: never played here): an image (.iso, .gcm,
+# taken too, experimental): an image (.iso, .gcm,
 # .ciso, .gcz, .rvz or .wia) as it is, or a folder extracted from one (the one with sys/ and
 # files/). The build is optimised for this machine's own
 # CPU (QILIN_NATIVE) and runs as many compiles at once as the memory allows

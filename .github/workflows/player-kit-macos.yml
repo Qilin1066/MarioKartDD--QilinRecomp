@@ -47,7 +47,7 @@ env:
   CEREAL_LICENSE_SHA256: 58604a126af6a671ea390ee3d5b3e42228aa59b2858fb7af1d5b20b31739ccbb
   PACKAGE: MarioKartDD--QilinRecomp
   TITLE: Double Dash
-  DISC: "the USA release (disc GM4E01, revision 0; the European GM4P01, revision 0, is taken too, unchecked), as a disc image: an .iso, .gcm, .ciso, .gcz, .rvz or .wia file"
+  DISC: "the USA release (disc GM4E01, revision 0; the European GM4P01, revision 0, is taken too, experimental), as a disc image: an .iso, .gcm, .ciso, .gcz, .rvz or .wia file"
 
 jobs:
   # The iOS kit (iPadOS and iOS): built for a device, which the download

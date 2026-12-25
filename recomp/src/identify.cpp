@@ -307,8 +307,8 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
                                         id, h.revision, unchecked->title, unchecked->disc_id, unchecked->revision, sha1);
                 return i;
             }
-            i = answer(0, std::format("This is {}, disc {} revision {}: unchecked. Its main.dol matches the decompilation's (SHA-1 {}), "
-                                      "but this port has never played it: anything its description gets wrong stops with a message. "
+            i = answer(0, std::format("This is {}, disc {} revision {}: experimental. Its main.dol matches the decompilation's (SHA-1 {}): "
+                                      "anything its description gets wrong stops with a message. "
                                       "Please report how it goes, with its main.dol's SHA-256, {}.",
                                       unchecked->title, unchecked->disc_id, h.revision, sha1, sha));
             i.title = std::string(unchecked->title);
@@ -354,8 +354,8 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     } else if (h.revision != build->revision) {
         i.checked = false;
         i.version = std::to_string(h.revision);
-        i.message = std::format("This is {}, disc {} revision {}. Its main.dol matches revision {} exactly. The port can build it; "
-                                "the rest of this revision's disc data is untested.", build->title, build->disc_id, h.revision, build->revision);
+        i.message = std::format("This is {}, disc {} revision {}. Its main.dol matches revision {} exactly. The port can build it, "
+                                "but this revision isn't officially supported.", build->title, build->disc_id, h.revision, build->revision);
     }
     return i;
 }

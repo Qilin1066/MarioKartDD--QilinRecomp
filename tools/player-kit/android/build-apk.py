@@ -99,7 +99,7 @@ def main():
     from android_setup import NDK, valid_ndk
 
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("disc", type=Path, help="your USA GM4E01 revision 0 .iso/.gcm/.ciso/.gcz/.rvz/.wia (the European GM4P01 revision 0 is taken unchecked)")
+    p.add_argument("disc", type=Path, help="your USA GM4E01 revision 0 .iso/.gcm/.ciso/.gcz/.rvz/.wia (the European GM4P01 revision 0 is experimental)")
     p.add_argument("--tools", required=True, type=Path, help="kit/ from the matching desktop download")
     p.add_argument("--work", required=True, type=Path, help="a new, writable folder for the Android project")
     p.add_argument("--jobs", type=int, default=2, help="parallel compiles (about 2.4 GB RAM each; default 2)")
