@@ -25,6 +25,7 @@
 #include "boot.hpp"
 #include "os.hpp"
 #include "threads.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/thread.hpp"
 
@@ -114,6 +115,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTa
                    kFnChainWaiter = 0x800040E0u, kFnNothing = 0x800040F0u, kFnResumeA = 0x80004100u,
                    kFnLoopingHandler = 0x80004110u, kFnReset = 0x80004120u, kFnRanInReset = 0x80004130u;
 constexpr uint32_t kFnPeriodic = 0x80004140u, kFnWakeQuietly = 0x80004150u, kFnWhichAlarm = 0x80004160u;
+constexpr uint32_t kFnCancelInterrupted = 0x800041A0u, kFnCancelledByAlarm = 0x800041B0u, kFnRemakesMutex = 0x800041C0u;
 constexpr uint32_t kFnCancelSelf = 0x80004170u, kFnResumeCaller = 0x80004180u, kFnAlarmSends = 0x80004190u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
@@ -270,6 +272,25 @@ void fn_alarm_sends(Cpu& c) {  // an alarm handler that sends main its message
     os(c, kSendMessage, kQueue, 7, 0);
 }
 
+void fn_cancel_interrupted(Cpu& c) {  // an alarm handler that cancels the thread it interrupted
+    note("alarm-cancels");
+    os(c, kCancelThread, kThreadA);
+    note("handler-done");
+}
+void fn_cancelled_by_alarm(Cpu& c) {  // loops until an alarm's handler cancels it
+    note("looping");
+    os(c, kCreateAlarm, kAlarm + 0x40);
+    c.r[3] = kAlarm + 0x40, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(mkdd::kTimerHz / 500), c.r[7] = kFnCancelInterrupted;
+    rt::call(c, kSetAlarm);
+    lifted_loop(c, 5000);
+    note("FAIL a thread cancelled by an interrupt ran on");
+}
+void fn_remakes_mutex(Cpu& c) {  // holds the mutex as it is made again, then ends once main has it
+    os(c, kLockMutex, kMutex);
+    os(c, kInitMutex, kMutex);
+    os(c, kSuspendThread, os(c, kGetCurrentThread));
+}
+
 // What qilin lift generates for a replaced function: a stub in the function
 // table that hands the call to the runtime's registry.
 template <uint32_t A>
@@ -305,6 +326,9 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnCancelSelf, fn_cancel_self},
     {kFnResumeCaller, fn_resume_caller},
     {kFnAlarmSends, fn_alarm_sends},
+    {kFnCancelInterrupted, fn_cancel_interrupted},
+    {kFnCancelledByAlarm, fn_cancelled_by_alarm},
+    {kFnRemakesMutex, fn_remakes_mutex},
     {kDVDInit, fn_nothing},  // OSInit calls these four: other libraries', or lifted
     {kInitAudioSystem, fn_nothing},
     {kEXIInit, fn_nothing},
@@ -767,6 +791,33 @@ void test_interrupt_thread_calls(Cpu& c) {
     os(c, kYieldThread);
     join(c, kThreadA);
     expect("sleep inside an interrupt defers the switch to the waking thread", {"handler-returned", "alarm-wakes"});
+}
+
+// An alarm's handler cancels the thread it interrupted: the thread ends once the interrupt is over
+// (its joiner reads -1), and interrupts go on being delivered after it.
+void test_cancel_from_interrupt(Cpu& c) {
+    create(c, kThreadA, kFnCancelledByAlarm, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);  // above main: it runs at once, until the alarm's handler cancels it
+    const uint32_t value = join(c, kThreadA);
+    note(value == 0xFFFFFFFFu ? "joined -1" : "joined " + std::to_string(value));
+    os(c, kCreateAlarm, kAlarm);
+    c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(mkdd::kTimerHz / 1000), c.r[7] = kFnWhichAlarm;
+    rt::call(c, kSetAlarm);
+    lifted_loop_until(c, "alarm A");
+    expect("a thread cancelled by an interrupt's handler ends when the interrupt is over; interrupts go on",
+           {"looping", "alarm-cancels", "handler-done", "joined -1", "alarm A"});
+}
+
+// A mutex made again while a thread held it isn't that thread's any more: its end leaves it alone.
+void test_mutex_made_again(Cpu& c) {
+    create(c, kThreadA, kFnRemakesMutex, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);
+    os(c, kLockMutex, kMutex);
+    os(c, kResumeThread, kThreadA);
+    join(c, kThreadA);
+    note(rt::peek32(kMutex + 8) == os(c, kGetCurrentThread) ? "still main's" : "taken away");
+    os(c, kUnlockMutex, kMutex);
+    expect("a mutex made again isn't released by the end of the thread that held it before", {"still main's"});
 }
 
 // Alarms due together (no safe point came between their times) fire in the order of their times,
@@ -1312,6 +1363,8 @@ int main(int argc, char** argv) {
     test_thread_results(c);
     test_deferred_reschedule(c);
     test_interrupt_thread_calls(c);
+    test_cancel_from_interrupt(c);
+    test_mutex_made_again(c);
     test_alarm_and_sleep(c);
     test_alarm_order(c);
     test_periodic_alarm(c);
@@ -1327,5 +1380,6 @@ int main(int argc, char** argv) {
     test_locked_cache_dma(c);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(nullptr);
+    qilin::rt::flush_log();
     std::_Exit(g_failures ? 1 : 0);  // other guest threads are parked on host threads
 }

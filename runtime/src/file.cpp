@@ -15,6 +15,7 @@
 #include <process.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -31,14 +32,25 @@ void rename_file(const std::filesystem::path& from, const std::filesystem::path&
     // A replacement fails for a moment with ACCESS_DENIED or SHARING_VIOLATION while the file it
     // replaces is held: by a virus scanner or the search indexer reading the save just written, a
     // sync client, or another program's rename to the same name. Tried again for up to a second, as
-    // cache_file's, not for a folder or a read-only file in its place, which no wait undoes. (One such
-    // moment failed the save.)
+    // cache_file's, not for a folder in its place, which no wait undoes. (One such moment failed the save.)
+    // A read-only file in the way (a save copied from a disc, an archive or another PC keeps the
+    // attribute) is replaced as elsewhere, where a rename doesn't ask the file it replaces: here it was
+    // refused for good, and every later save of that file failed. Its attribute is put back if the
+    // replacement still fails.
+    DWORD cleared = 0;
     for (int tries = 0;; ++tries) {
         if (MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
         const DWORD error = GetLastError();
         const DWORD attributes = GetFileAttributesW(destination.c_str());
+        if (!cleared && error == ERROR_ACCESS_DENIED && attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & FILE_ATTRIBUTE_READONLY) && !(attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            SetFileAttributesW(destination.c_str(), attributes & ~DWORD{FILE_ATTRIBUTE_READONLY})) {
+            cleared = attributes;
+            continue;
+        }
         if (tries == 100 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
             (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)))) {
+            if (cleared) (void)SetFileAttributesW(destination.c_str(), cleared);
             ec.assign(static_cast<int>(error), std::system_category());
             return;
         }
@@ -65,16 +77,23 @@ bool remove_file(const std::filesystem::path& path, std::error_code& ec) {
     }
 #if defined(_WIN32)
     const auto target = storage_path(path);
+    DWORD cleared = 0;  // (a read-only file is deleted too, as elsewhere)
     for (int tries = 0;; ++tries) {
         if (DeleteFileW(target.c_str())) return true;
         const DWORD error = GetLastError();
         if (tries == 100 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION)) {
+            if (cleared) (void)SetFileAttributesW(target.c_str(), cleared);
             ec = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
                      ? std::make_error_code(std::errc::no_such_file_or_directory)
                      : std::error_code(static_cast<int>(error), std::system_category());
             return false;
         }
         const DWORD attributes = GetFileAttributesW(target.c_str());
+        if (!cleared && attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) &&
+            !(attributes & FILE_ATTRIBUTE_DIRECTORY) && SetFileAttributesW(target.c_str(), attributes & ~DWORD{FILE_ATTRIBUTE_READONLY})) {
+            cleared = attributes;
+            continue;
+        }
         if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))) {
             ec.assign(static_cast<int>(error), std::system_category());
             return false;
@@ -222,6 +241,14 @@ bool write_stream_atomically(const std::filesystem::path& path, const std::funct
         std::error_code ignored;
         std::filesystem::remove(storage_path(tmp), ignored);
     };
+#if !defined(_WIN32)
+    // The file it replaces keeps its permissions: the copy was made with the process's default, so a
+    // file the player had kept to themselves (0600) was opened to every user of the machine.
+    if (struct stat before; stat(destination.c_str(), &before) == 0 && S_ISREG(before.st_mode) &&
+                            fchmod(fileno(out), before.st_mode & 07777) != 0) {
+        // (Kept as made: the write itself goes on.)
+    }
+#endif
     errno = 0;
     try {
         if (!write(out) || !sync_file(out))

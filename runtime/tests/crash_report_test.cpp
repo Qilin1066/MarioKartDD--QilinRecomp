@@ -31,6 +31,7 @@
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
+#include "qilin/rt/writes_under_way.hpp"
 
 namespace {
 bool g_fail_allocations = false;
@@ -77,8 +78,35 @@ void operator delete(void* data, std::size_t) noexcept { std::free(data); }
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|log|abort|purecall|throw|two-threads|memory|no-reader|out-of-memory|fatal-out-of-memory\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|saving|writes|log|abort|purecall|throw|two-threads|memory|no-reader|out-of-memory|fatal-out-of-memory\n");
         return 2;
+    }
+    if (std::strcmp(argv[1], "writes") == 0) {  // (writes_under_way.hpp)
+        using std::chrono::milliseconds;
+        int failures = 0;
+        const auto check = [&](bool ok, const char* what) {
+            std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+            if (!ok) ++failures;
+        };
+        const auto settled = [](milliseconds limit, bool& done) {
+            const auto from = std::chrono::steady_clock::now();
+            done = rt::settle_writes(limit);
+            return std::chrono::duration_cast<milliseconds>(std::chrono::steady_clock::now() - from).count();
+        };
+        bool done = false;
+        settled(milliseconds(2000), done);
+        check(done, "nothing is being written");
+        rt::write_posted();
+        auto took = settled(milliseconds(200), done);
+        check(!done && took >= 190 && took < 2000, "a write that never ends is waited for no longer than the limit");
+        {
+            const rt::WriteRunning running;
+            took = settled(milliseconds(5000), done);
+            check(!done && took < 2000, "the thread that crashed while it wrote doesn't wait for itself");
+        }
+        settled(milliseconds(2000), done);
+        check(done, "and nothing is left after it");
+        return failures ? 1 : 0;
     }
     if (std::strcmp(argv[1], "log") == 0) {
         // Named for this run: the sister projects' tests, run at once, wrote one file of that name.
@@ -126,6 +154,17 @@ int main(int argc, char** argv) {
         rt::fatal(nullptr, "memory exhausted while preparing this game buffer: %s", operation.c_str());
     }
     if (std::strcmp(argv[1], "abort") == 0) std::abort();
+    if (std::strcmp(argv[1], "saving") == 0) {  // a crash while another thread writes a save
+        rt::write_posted();
+        std::thread([] {
+            const rt::WriteRunning running;
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            std::fputs("the save is written\n", stderr);
+            std::fflush(stderr);
+        }).detach();
+        *g_nowhere = 1;
+        return 1;
+    }
     if (std::strcmp(argv[1], "purecall") == 0) {
         const Derived d;
         return 1;
@@ -159,6 +198,7 @@ int main(int argc, char** argv) {
         if (pipe(ends) != 0 || dup2(ends[1], 2) < 0) return 1;
         close(ends[0]), close(ends[1]);
         for (int i = 0; i < 3; ++i) rt::log("a line nobody reads");
+        rt::flush_log();  // (its thread has tried by now, and the program is still here)
         return std::puts("ok the log's reader gone doesn't end the program"), 0;
     }
 #endif

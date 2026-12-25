@@ -83,4 +83,9 @@ bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns);
 // counts sleep against one that doesn't); 0 where there are none. A growth is a sleep.
 double slept_seconds();
 
+// Whether the screens were turned off by the system since the last call, having been on (Windows; elsewhere
+// never). Told from watch_screen_dark on, called once.
+void watch_screen_dark();
+bool take_screen_dark();
+
 }  // namespace mkdd

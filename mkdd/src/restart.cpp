@@ -23,6 +23,7 @@
 #include "os.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
@@ -72,6 +73,7 @@ void restart_program() {
     } else {
         qilin::rt::log("reset: cannot request another launch (%s); closing to the launcher", error.message().c_str());
     }
+    qilin::rt::flush_log();
     std::fflush(nullptr);
     std::_Exit(0);
 #elif defined(QILIN_IOS)
@@ -81,6 +83,7 @@ void restart_program() {
     qilin::rt::log("reset: an iPad app can't start itself again: closing, to be opened again");
     qilin::host::ios::tell("Mario Kart: Double Dash!!",
                            "The game starts again when you next open it: it closes now. Open it again from the Home Screen.");
+    qilin::rt::flush_log();
     std::fflush(nullptr);
     std::_Exit(0);  // guest threads are parked on host threads: no static destructors
 #elif defined(_WIN32)
@@ -95,16 +98,59 @@ void restart_program() {
     if (!length || length >= executable.size())
         qilin::rt::fatal(nullptr, "reset: cannot resolve the running executable (error %lu)", GetLastError());
     const wchar_t* directory = g_launch_directory.empty() ? nullptr : g_launch_directory.c_str();
+    // The same output as this process: the launcher sends the game's to run.log and run-errors.log,
+    // and everything after a reset (its fatal message too) was lost. Only those handles are inherited.
+    HANDLE std_handles[3] = {GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE)};
+    HANDLE inherit[3];
+    DWORD inherit_count = 0;
+    for (HANDLE h : std_handles) {
+        DWORD flags = 0;
+        if (h && h != INVALID_HANDLE_VALUE && GetHandleInformation(h, &flags) &&
+            SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+            bool seen = false;
+            for (DWORD k = 0; k < inherit_count; ++k) seen = seen || inherit[k] == h;
+            if (!seen) inherit[inherit_count++] = h;
+        }
+    }
+    STARTUPINFOEXW six{};
+    six.StartupInfo.cb = sizeof six;
+    std::vector<unsigned char> attributes;
+    SIZE_T attributes_size = 0;
+    bool with_handles = false;
+    if (inherit_count) {
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attributes_size);
+        attributes.resize(attributes_size);
+        auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+        if (InitializeProcThreadAttributeList(list, 1, 0, &attributes_size)) {
+            if (UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, inherit_count * sizeof(HANDLE), nullptr, nullptr)) {
+                six.lpAttributeList = list;
+                six.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                six.StartupInfo.hStdInput = std_handles[0];
+                six.StartupInfo.hStdOutput = std_handles[1];
+                six.StartupInfo.hStdError = std_handles[2];
+                with_handles = true;
+            }
+        }
+    }
     // The data folder's lock goes first: the new process starts before this one ends, and
     // waits for the lock (main.cpp).
     if (g_before_restart) g_before_restart();
-    if (!CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, directory, &si, &pi))
+    qilin::rt::flush_log();
+    std::fflush(nullptr);
+    const bool started = with_handles
+        ? CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT, nullptr, directory,
+                         &six.StartupInfo, &pi)
+        : CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, directory, &si, &pi);
+    if (six.lpAttributeList) DeleteProcThreadAttributeList(six.lpAttributeList);
+    if (!started)
         qilin::rt::fatal(nullptr, "reset: cannot start the program again (error %lu)", GetLastError());
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     std::_Exit(0);
 #else
     if (g_args.empty()) qilin::rt::fatal(nullptr, "reset: the command line wasn't recorded");
+    qilin::rt::flush_log();
+    std::fflush(nullptr);
     std::vector<char*> argv;
     for (std::string& a : g_args) argv.push_back(a.data());
     argv.push_back(nullptr);

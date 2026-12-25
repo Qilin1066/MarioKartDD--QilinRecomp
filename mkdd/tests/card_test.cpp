@@ -250,6 +250,10 @@ int main() {
               "a write whose copy can't be written fails, and the save stands");
         check(rt::peek32(info + 8) == previous_offset, "a failed write does not advance the caller's offset");
         fs::remove(tmp_of(save));
+        fs::permissions(save, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+        const bool written = call("CARDWrite", info, buffer, 0x2000, 0) == 0;
+        fs::permissions(save, fs::perms::owner_write, fs::perm_options::add);
+        check(written && bytes(save) != standing, "a save made read-only on the computer is written over");
     }
 
     // ---- safe writes

@@ -10,10 +10,12 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>  // the types only: the function is looked up at run time
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #elif defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -187,14 +189,57 @@ bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns) {
 #endif
 }
 
+#if defined(_WIN32)
+namespace {
+// Told by the system, on a thread of its own, as the screens go dark or light up, from Windows 8 on.
+// (WM_POWERBROADCAST goes to the window's procedure alone, SDL's.)
+std::atomic<bool> g_screen_dark{false};
+ULONG CALLBACK on_power(void*, ULONG type, void* setting) {
+    const auto* const now = static_cast<const POWERBROADCAST_SETTING*>(setting);
+    if (type == PBT_POWERSETTINGCHANGE && now && now->DataLength >= sizeof(DWORD)) {
+        DWORD state = 1;  // 0: off, 1: on, 2: dimmed
+        std::memcpy(&state, now->Data, sizeof state);
+        // (How it is now comes at once: dark from the start, it isn't one gone dark.)
+        static std::atomic<bool> lit{false};
+        const bool was = lit.exchange(state != 0);
+        g_screen_dark.store(state == 0 && was);
+    }
+    return 0;
+}
+}  // namespace
+void watch_screen_dark() {
+    // GUID_SESSION_DISPLAY_STATUS, and what powrprof.h has (not linked: it is there on every Windows).
+    static constexpr GUID kDisplay{0x2B84C20E, 0xAD23, 0x4DDF, {0x93, 0xDB, 0x05, 0xFF, 0xBD, 0x7E, 0xFC, 0xA5}};
+    struct Subscribe {
+        ULONG(CALLBACK* callback)(void*, ULONG, void*);
+        void* context;
+    };
+    static Subscribe subscribe{on_power, nullptr};
+    static bool asked = false;
+    if (std::exchange(asked, true)) return;
+    const HMODULE lib = LoadLibraryExA("powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) return;
+    using Register = DWORD(WINAPI*)(const GUID*, DWORD, HANDLE, void**);
+    const auto ask = reinterpret_cast<Register>(reinterpret_cast<void*>(GetProcAddress(lib, "PowerSettingRegisterNotification")));
+    void* registered = nullptr;  // (for as long as the program runs)
+    constexpr DWORD kCallback = 2;  // DEVICE_NOTIFY_CALLBACK
+    if (ask) (void)ask(&kDisplay, kCallback, &subscribe, &registered);
+}
+bool take_screen_dark() { return g_screen_dark.exchange(false); }
+#else
+void watch_screen_dark() {}
+bool take_screen_dark() { return false; }
+#endif
+
 double slept_seconds() {
 #if defined(_WIN32)
     ULONGLONG awake = 0;  // 100 ns
     if (!QueryUnbiasedInterruptTime(&awake)) return 0;
     return double(GetTickCount64()) / 1000.0 - double(awake) / 1e7;
 #elif defined(__APPLE__)
-    // (Darwin's monotonic clock goes on through a sleep, its uptime one doesn't.)
-    return (double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) - double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))) / 1e9;
+    // (Darwin's monotonic clock goes on through a sleep, its uptime one doesn't. The raw one of each: the
+    // other is slewed to the time servers', and the difference grew without a sleep.)
+    return (double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) - double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))) / 1e9;
 #elif defined(CLOCK_BOOTTIME)
     timespec all{}, awake{};
     if (clock_gettime(CLOCK_BOOTTIME, &all) != 0 || clock_gettime(CLOCK_MONOTONIC, &awake) != 0) return 0;

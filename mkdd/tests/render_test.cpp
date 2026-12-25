@@ -59,6 +59,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace rt = qilin::rt;
@@ -3808,6 +3809,7 @@ int render_dff(const char* path, const char* out, unsigned loops) {
         for (uint32_t x = 0; x < shown_w; ++x) std::fwrite(&px[(size_t(y0 + y) * kReadW + x0 + x) * 4], 1, 3, fp);
     std::fclose(fp);
     std::fflush(nullptr);
+    qilin::rt::flush_log();
     std::_Exit(0);  // (as main.cpp: the renderer's threads aren't waited for)
 }
 
@@ -4261,6 +4263,7 @@ int display_list_copy_test() {
           "3 from the one written again, not its new 5)");
     std::puts(g_failures ? "FAILED" : "all passed");
     std::fflush(nullptr);
+    qilin::rt::flush_log();
     std::_Exit(g_failures ? 1 : 0);  // (the GPU thread is detached and waiting)
 }
 
@@ -4527,6 +4530,7 @@ int main(int argc, char** argv) {
         mkdd::init_gpu();
         const int code = mkdd::bench_handover(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
         std::fflush(nullptr);
+        qilin::rt::flush_log();
         std::_Exit(code);  // (the GPU thread is detached and waiting)
     }
     if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0)

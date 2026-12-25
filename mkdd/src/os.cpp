@@ -287,6 +287,7 @@ void PPCSync(Cpu&) {}
 void PPCHalt(Cpu&) {  // where exit() ends
     rt::log("the game exited");
     before_exit();
+    rt::flush_log();
     std::fflush(nullptr);
     std::_Exit(0);  // other guest threads are parked on host threads: no static destructors
 }
@@ -487,6 +488,7 @@ bool call_reset_functions(Cpu& c, bool final) {
 [[noreturn]] void leave(const char* why) {
     rt::log("the game chose %s: closing", why);
     before_exit();
+    rt::flush_log();
     std::fflush(nullptr);
     std::_Exit(0);  // guest threads are parked on host threads: no static destructors
 }
@@ -531,6 +533,7 @@ void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; res
 #else
     setenv("MKDD_RESET_CODE", value, 1);
 #endif
+    rt::flush_log();
     std::fflush(nullptr);
     restart_program();
 }

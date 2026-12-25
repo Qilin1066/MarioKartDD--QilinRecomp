@@ -169,7 +169,8 @@ target_link_libraries(qilin-dsp PRIVATE qilin_dol qilin_warnings)
 qilin_tool(qilin-dsp)
 
 # ---- Runtime (what players run: no std::format) ----
-add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp)
+add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp
+            runtime/src/writes_under_way.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
 target_link_libraries(qilin PRIVATE qilin_rt)
@@ -417,7 +418,7 @@ if(QILIN_HOST)
     endif()
 
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-                host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp host/src/image.cpp)
+                host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/session_end.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES} runtime/include)  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
     add_executable(qilin_image_test host/tests/image_test.cpp)
@@ -461,6 +462,20 @@ if(QILIN_HOST)
     if(WIN32)  # without LOCALAPPDATA: USERPROFILE's AppData\Local
         add_test(NAME qilin_paths_profile_test COMMAND qilin_paths_test --profile)
     endif()
+
+    # What the window's side decides from time alone (window_watch.hpp), and the choice of card (card_choice.hpp).
+    add_executable(qilin_window_watch_test host/tests/window_watch_test.cpp)
+    target_include_directories(qilin_window_watch_test PRIVATE host/include)
+    target_link_libraries(qilin_window_watch_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_window_watch_test COMMAND qilin_window_watch_test)
+
+    # Signing out of Windows (session_end.hpp): its messages, sent to the test's own hidden window.
+    add_executable(qilin_session_end_test host/tests/session_end_test.cpp host/src/session_end.cpp)
+    target_include_directories(qilin_session_end_test PRIVATE host/include)
+    target_link_libraries(qilin_session_end_test PRIVATE qilin_warnings)
+    qilin_tool(qilin_session_end_test)
+    add_test(NAME qilin_session_end_test COMMAND qilin_session_end_test)
+    set_tests_properties(qilin_session_end_test PROPERTIES TIMEOUT 60)
 
     # One copy of the game to a data folder (paths.hpp's lock).
     add_executable(qilin_folder_lock_test host/tests/folder_lock_test.cpp)
@@ -607,10 +622,13 @@ if(NOT QILIN_SANITIZE)
     add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
     set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
-    foreach(kind abort purecall throw two-threads)
+    add_test(NAME qilin_crash_report_test_writes COMMAND qilin_crash_report_test writes)
+    set_tests_properties(qilin_crash_report_test_writes PROPERTIES TIMEOUT 30)
+    foreach(kind abort purecall throw two-threads saving)
         add_test(NAME qilin_crash_report_test_${kind} COMMAND qilin_crash_report_test ${kind})
         set_tests_properties(qilin_crash_report_test_${kind} PROPERTIES TIMEOUT 30)
     endforeach()
+    set_tests_properties(qilin_crash_report_test_saving PROPERTIES PASS_REGULAR_EXPRESSION "crashed: .*the save is written")
     set_tests_properties(qilin_crash_report_test_abort PROPERTIES PASS_REGULAR_EXPRESSION "crashed: an abort")
     # (Outside Windows the C++ library's own message, then its abort.)
     set_tests_properties(qilin_crash_report_test_purecall PROPERTIES PASS_REGULAR_EXPRESSION "crashed: an? (pure virtual|abort|error nothing caught)")
@@ -714,7 +732,7 @@ add_test(NAME mkdd_settings_test COMMAND mkdd_settings_test)
 find_package(Threads REQUIRED)
 add_executable(qilin_file_worker_test host/tests/file_worker_test.cpp)
 target_include_directories(qilin_file_worker_test PRIVATE host/include)
-target_link_libraries(qilin_file_worker_test PRIVATE qilin_warnings Threads::Threads)
+target_link_libraries(qilin_file_worker_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 qilin_tool(qilin_file_worker_test)
 add_test(NAME qilin_file_worker_test COMMAND qilin_file_worker_test)
 set_tests_properties(qilin_file_worker_test PROPERTIES TIMEOUT 60)

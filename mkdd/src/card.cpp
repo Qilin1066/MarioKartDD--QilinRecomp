@@ -56,6 +56,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/writes_under_way.hpp"
 #include "qilin/rt/options.hpp"
 
 namespace mkdd {
@@ -143,6 +144,7 @@ bool read_whole(const fs::path& p, std::vector<uint8_t>& out) {
 // `image` becomes the file at `target`: complete, or not at all. `why` is the system's reason
 // when not (a full disk, a read-only or protected folder: what the player can put right).
 bool replace_file(const fs::path& target, const std::vector<uint8_t>& image, std::string& why) {
+    const rt::WriteHere writing;  // (another thread's crash waits for it)
     fs::path temporary = target;
     temporary += kTempSuffix;
     const auto os_error = [] { return std::error_code(errno ? errno : EIO, std::generic_category()); };

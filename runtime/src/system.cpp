@@ -2,15 +2,22 @@
 // Runtime code: no std::format (macOS 10.15, see CMakeLists.txt).
 #include "qilin/rt/system.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/writes_under_way.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "qilin/rt/memory.hpp"
@@ -43,6 +50,125 @@ constexpr uint64_t kLogMost = uint64_t{64} << 20;
 std::atomic<uint64_t> g_log_bytes{0};
 thread_local bool tl_last_words = false;
 
+// The log's two outlets, each written by a thread of its own (Sink). A line was written and flushed
+// to stderr and to the log file by the thread that said it: the main thread's five-second report,
+// the GPU thread's and the game's own lines all waited for the console, which is slow to take text
+// (the Play .bat files' window), and stopped dead while a selection was being made in it (Windows'
+// QuickEdit holds every write until it ends). Now a line is queued and the caller goes on.
+// A console that stops taking text drops lines past 1 MiB queued (the log file has them, and the
+// console is told how many); a log file falling 8 MiB behind holds the callers back, so the file
+// stays whole. A fatal error's and a crash's last words wait for what was queued (a second for
+// each outlet at most), then are written straight out; flush_log waits likewise before an exit.
+// Without a thread to be had, the lines are written by whoever says them, as before.
+class Sink {
+public:
+    Sink(bool is_file, size_t most) : file_(is_file), most_(most) {}
+
+    // False: it couldn't be queued (no thread): the caller writes it.
+    bool put(const char* text, size_t length) {
+        std::unique_lock l(lock_);
+        if (!started_) {
+            try {
+                std::thread([this] { loop(); }).detach();
+            } catch (const std::system_error&) {
+                return false;  // (asked for again at the next line)
+            }
+            started_ = true;
+        }
+        if (pending_.size() + length > most_) {
+            if (!file_) {
+                ++dropped_;
+                return true;
+            }
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);  // (a disk that stopped: on, past the limit)
+            room_.wait_until(l, until, [&] { return pending_.size() + length <= most_; });
+        }
+        try {
+            pending_.append(text, length);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        ++queued_;
+        l.unlock();
+        work_.notify_one();
+        return true;
+    }
+    // Wait until what was queued before this call is written, up to `most`. Never blocks on the
+    // lock for long (a crash's handler may run while a thread holds it): tried, then given up.
+    void drain(std::chrono::milliseconds most) {
+        const auto until = std::chrono::steady_clock::now() + most;
+        uint64_t target = 0;
+        for (;;) {
+            if (std::unique_lock l(lock_, std::try_to_lock); l.owns_lock()) {
+                target = queued_;
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= until) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        while (written_.load(std::memory_order_acquire) < target && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+private:
+    void loop() {
+        std::string out;
+        for (;;) {
+            uint64_t upto = 0;
+            size_t dropped = 0;
+            {
+                std::unique_lock l(lock_);
+                work_.wait(l, [&] { return !pending_.empty() || dropped_ != 0; });
+                out.swap(pending_);
+                pending_.clear();
+                upto = queued_;
+                dropped = std::exchange(dropped_, size_t{0});
+            }
+            room_.notify_all();
+            if (std::FILE* f = file_ ? g_log_file.load(std::memory_order_acquire) : stderr) {
+                std::fputs(out.c_str(), f);
+                if (dropped) std::fprintf(f, "(%zu lines not shown here while this window wasn't taking text: they are in the log file)\n", dropped);
+                std::fflush(f);
+            }
+            out.clear();
+            written_.store(upto, std::memory_order_release);
+        }
+    }
+    const bool file_;
+    const size_t most_;
+    std::mutex lock_;
+    std::condition_variable work_, room_;
+    std::string pending_;
+    uint64_t queued_ = 0;  // lines queued in all (under lock_)
+    size_t dropped_ = 0;   // lines the console was too far behind for (under lock_)
+    bool started_ = false;
+    std::atomic<uint64_t> written_{0};  // queued_ as of the last write
+};
+// Made at their first line, whichever file's start-up says it, and never destroyed: their threads are
+// detached and may be writing at exit.
+Sink& console_sink() {
+    static Sink& sink = *new Sink(false, size_t{1} << 20);
+    return sink;
+}
+Sink& file_sink() {
+    static Sink& sink = *new Sink(true, size_t{8} << 20);
+    return sink;
+}
+// Ordinary lines queued, or written at once (QILIN_LOG_DIRECT=1).
+bool log_direct() {
+    static const bool direct = [] {
+        const char* e = std::getenv("QILIN_LOG_DIRECT");
+        return e && *e && *e != '0';
+    }();
+    return direct;
+}
+// This thread's last words from here on: what was queued is written first, so they come after it.
+void begin_last_words() {
+    if (std::exchange(tl_last_words, true)) return;
+    console_sink().drain(std::chrono::milliseconds(1000));
+    file_sink().drain(std::chrono::milliseconds(1000));
+}
+
 // One line (or more) to stderr and the log file.
 void vemit(const char* format, va_list args) {
     char small[1024];
@@ -63,7 +189,13 @@ void vemit(const char* format, va_list args) {
     }
     va_end(again);
     if (n < 0) text = format;
-    std::fputs(text, stderr);
+    const size_t length = std::strlen(text);
+    const bool now = tl_last_words || log_direct();
+    if (!now) {  // (a program that returns from main or calls exit writes what is queued first)
+        static const bool at_exit = [] { return std::atexit([] { flush_log(); }) == 0; }();
+        (void)at_exit;
+    }
+    if (now || !console_sink().put(text, length)) std::fputs(text, stderr);
 #if defined(__ANDROID__)
     // An app's stderr goes nowhere on Android: the log's lines go to logcat as well, which the
     // app's troubleshooting log takes, so what was said before mkdd.log opened (or where it can't
@@ -71,10 +203,12 @@ void vemit(const char* format, va_list args) {
     __android_log_write(tl_last_words ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, "mkdd", text);
 #endif
     if (std::FILE* f = g_log_file.load(std::memory_order_acquire)) {
-        const uint64_t length = std::strlen(text), before = g_log_bytes.fetch_add(length, std::memory_order_relaxed);
-        if (before + length <= kLogMost || tl_last_words) std::fputs(text, f);
-        else if (before <= kLogMost)
-            std::fputs("(the log has reached 64 MiB: what follows is only on stderr, but for a fatal error or a crash)\n", f);
+        const uint64_t before = g_log_bytes.fetch_add(length, std::memory_order_relaxed);
+        const char* const line = before + length <= kLogMost || tl_last_words ? text
+                                 : before <= kLogMost
+                                     ? "(the log has reached 64 MiB: what follows is only on stderr, but for a fatal error or a crash)\n"
+                                     : nullptr;
+        if (line && (now || !file_sink().put(line, std::strlen(line)))) std::fputs(line, f);
     }
 }
 void emit(const char* format, ...) QILIN_PRINTF(1, 2);
@@ -85,6 +219,7 @@ void emit(const char* format, ...) {
     va_end(args);
 }
 void flush_all() {
+    if (!tl_last_words && !log_direct()) return;  // (queued lines: their threads flush them)
     std::fflush(stderr);
     if (std::FILE* f = g_log_file.load(std::memory_order_acquire)) std::fflush(f);
 }
@@ -283,7 +418,15 @@ uint32_t function_containing(uint32_t address) {
     return it == f.begin() ? 0 : std::prev(it)->address;
 }
 
+void flush_log() {
+    console_sink().drain(std::chrono::milliseconds(2000));
+    file_sink().drain(std::chrono::milliseconds(2000));
+    std::fflush(stderr);
+    if (std::FILE* f = g_log_file.load(std::memory_order_acquire)) std::fflush(f);
+}
+
 void set_log_file(std::FILE* file) {
+    file_sink().drain(std::chrono::milliseconds(5000));  // (the old file's lines in it, before it is let go)
     g_log_bytes.store(0, std::memory_order_relaxed);
     g_log_file.store(file, std::memory_order_release);
 }
@@ -338,7 +481,7 @@ std::atomic<void (*)(const char*)> g_show_crash{nullptr};  // on_crash
 void on_crash(void (*show)(const char* what)) { g_show_crash.store(show, std::memory_order_release); }
 
 void report_crash(const char* what) {
-    tl_last_words = true;
+    begin_last_words();
     // Keep crash messages below the formatter's stack buffer, even after an allocation failure.
     emit("mkdd: crashed: %.900s\n", what);
     if (tl_cpu && g) {
@@ -350,6 +493,9 @@ void report_crash(const char* what) {
     if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
     if (!g_log_path.empty()) emit("  this is in the log: %.900s\n", g_log_path.c_str());
     flush_all();
+    // A save or settings file another thread is writing is finished first: the program ends with this
+    // report. (Before the message: the player may end the program with it open.)
+    (void)settle_writes();
     if (const auto show = g_show_crash.load(std::memory_order_acquire)) show(what);
 }
 
@@ -362,7 +508,7 @@ void on_fatal(void (*show)(const char* message)) { g_show_fatal.store(show, std:
 void on_fatal_exit(void (*finish)()) { g_finish_fatal.store(finish, std::memory_order_release); }
 
 void fatal(Cpu* c, const char* format, ...) {
-    tl_last_words = true;
+    begin_last_words();
     va_list args;
     va_start(args, format);
     const auto show = g_show_fatal.load(std::memory_order_acquire);

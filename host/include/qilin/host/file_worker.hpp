@@ -10,9 +10,10 @@
 // - A job posted with a slot replaces a job of the same slot that hasn't begun: of several settings
 //   saves in a row only the newest is written, and an older copy is never written after it.
 // - wait() returns once every job posted before it has run (at exit, before a restart, and in the
-//   fatal handlers, so nothing asked for is lost).
+//   fatal handlers, so nothing asked for is lost). A crash waits for them too, without the lock
+//   (qilin/rt/writes_under_way.hpp).
 // - With no thread to be had (std::system_error), a job runs on the caller's thread, as before.
-// Header only: the settings code and its tests use it without another library.
+// Header only, but for the runtime library's count of files being written.
 #pragma once
 
 #include <chrono>
@@ -27,6 +28,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include "qilin/rt/writes_under_way.hpp"
 
 namespace qilin::host {
 
@@ -69,6 +72,7 @@ public:
             }
             if (thread_.joinable()) {
                 jobs_.push_back(Entry{std::move(job), slot});
+                rt::write_posted();
                 job = nullptr;
             }
         }
@@ -76,6 +80,7 @@ public:
             wake_.notify_one();
             return;
         }
+        const rt::WriteHere here;
         note(run_job(job));  // (no thread: here)
     }
 
@@ -130,7 +135,11 @@ private:
             jobs_.pop_front();
             busy_ = true;
             hold.unlock();
-            std::string said = run_job(job);
+            std::string said;
+            {
+                const rt::WriteRunning running;
+                said = run_job(job);
+            }
             job = nullptr;  // (what it holds let go of off the lock too)
             hold.lock();
             if (!said.empty()) {

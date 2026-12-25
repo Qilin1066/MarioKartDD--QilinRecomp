@@ -68,6 +68,7 @@
 #include "build.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/host/session_end.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/thread.hpp"
 #include "qilin/rt/file.hpp"
@@ -427,6 +428,11 @@ BOOL WINAPI on_console_event(DWORD event) {
     Sleep(4800);
     return TRUE;
 }
+// Signing out and shutting down don't come that way to a program with a window (session_end.hpp).
+void on_session_end() {
+    g_host_quit_soon.store(true);
+    g_host_quit.fetch_add(1);
+}
 #elif !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
 void on_quit_signal(int) {
     if (g_host_quit.fetch_add(1) >= 2) _exit(130);  // a third: the main loop isn't answering
@@ -435,6 +441,10 @@ void catch_quit_signal(int number) {
     struct sigaction action {};
     action.sa_handler = on_quit_signal;
     sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;  // (a read or write under way goes on)
+    struct sigaction before {};
+    // (nohup's, or a shell's for a program in the background: left ignored)
+    if (sigaction(number, nullptr, &before) == 0 && before.sa_handler == SIG_IGN) return;
     sigaction(number, &action, nullptr);
 }
 #endif
@@ -636,6 +646,7 @@ static int run(int argc, char** argv) {
     if (bench_dff || render_dff) qilin::set_running_build(*qilin::build_named("GM4E01"));
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
         const int code = mkdd::bench_recording(bench_dff, bench_times);
+        rt::flush_log();
         std::fflush(nullptr);
         std::_Exit(code);
     }
@@ -677,6 +688,7 @@ static int run(int argc, char** argv) {
         const std::vector<uint8_t> px = display.read_back();
         if (!rt::write_ppm(qilin::native_path(render_out), px, kReadW, kReadH, shown_w, shown_h))
             rt::fatal(nullptr, "--render-dff: %s can't be written", render_out);
+        rt::flush_log();
         std::fflush(nullptr);
         std::_Exit(0);
     }
@@ -865,6 +877,7 @@ static int run(int argc, char** argv) {
     // The host's other ways of asking the program to end (g_host_quit): from now, the main loop takes them.
 #if defined(_WIN32)
     SetConsoleCtrlHandler(on_console_event, TRUE);
+    qilin::host::watch_session_end(on_session_end);  // (the window is made by now)
 #elif !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
     // With a window SDL makes SIGINT and SIGTERM its quit event, the window's close; without one, here.
     if (headless || offscreen) catch_quit_signal(SIGINT), catch_quit_signal(SIGTERM);
@@ -1028,7 +1041,9 @@ static int run(int argc, char** argv) {
             mkdd::save_settings_later(data, settings);
         start_done();  // (closed by the player before the first picture: nothing went wrong)
         mkdd::before_exit();
+        rt::flush_log();
         std::fflush(nullptr);
+        qilin::host::quit_done();  // (a session that is ending: the system may go on)
         std::_Exit(0);  // guest threads are parked on host threads: no static destructors
     };
     const uint64_t input_lead_ns = [] {
@@ -1105,7 +1120,8 @@ static int run(int argc, char** argv) {
                     ++g_pictures_shown;
             }
         });
-    double slept = mkdd::slept_seconds();
+    [[maybe_unused]] double slept = mkdd::slept_seconds();
+    if (menu) mkdd::watch_screen_dark();
     int joined_pads = 0;
     [[maybe_unused]] bool focus_paused = false;  // pause_unfocused: the game parked while the window hasn't the focus
     const double exit_after = rt::env_finite_real("MKDD_EXIT_AFTER").value_or(0.0);
@@ -1222,14 +1238,18 @@ static int run(int argc, char** argv) {
                 menu->notify("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).");
             }
             joined_pads = joined;
-            if (const double now = mkdd::slept_seconds(); now > slept + 2.0) {
-                rt::log("the computer slept for %.0f s", now - slept);
-                slept = now;
-                if (settings.pause_asleep && !lan_on && !menu->is_active()) {
-                    menu->request_toggle();
-                    menu->notify("Paused: the computer slept.");
-                }
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+            // (A phone or tablet: the app's way into the background does this, above.) The screen gone
+            // dark counts too: on many laptops it comes long before the sleep, and nobody plays then.
+            const double now = mkdd::slept_seconds();
+            const bool woke = now > slept + 2.0, dark = mkdd::take_screen_dark();
+            if (woke) rt::log("the computer slept for %.0f s", now - slept), slept = now;
+            if (dark) rt::log("the screen was turned off");
+            if ((woke || dark) && settings.pause_asleep && !lan_on && !menu->is_active()) {
+                menu->request_toggle();
+                menu->notify(woke ? "Paused: the computer slept." : "Paused: the screen was turned off.");
             }
+#endif
         }
         {
             static auto next_look = std::chrono::steady_clock::time_point{};
@@ -1783,6 +1803,7 @@ std::string disc_in_documents() {
             return {};
         }
         if (!qilin::host::ios::ask(found.empty() ? "No disc" : "More than one disc", text.c_str(), "Check again", "Quit")) {
+            rt::flush_log();
             std::fflush(nullptr);
             std::_Exit(0);
         }

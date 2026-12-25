@@ -15,8 +15,13 @@ namespace qilin::rt {
 
 struct Cpu;
 
-// Mirror the messages to `file` (open for writing; nullptr: stderr only).
+// Mirror the messages to `file` (open for writing; nullptr: stderr only). What was said before
+// is written to the old file first.
 void set_log_file(std::FILE* file);
+// Lines are queued and written by threads of their own (system.cpp): this waits (two seconds at
+// most for each outlet) for what was said so far to be written and flushed. Before std::_Exit,
+// which skips atexit.
+void flush_log();
 // The guest CPU this host thread runs (for a crash's call stack).
 void set_thread_cpu(Cpu* c);
 Cpu* thread_cpu();
@@ -31,7 +36,8 @@ void set_build(const char* text);
 const char* build();
 // What this runtime was compiled for: "<OS> <arch>" ("Windows x86-64", "macOS ARM64").
 const char* platform();
-// Report a crash: `what`, then this thread's guest registers and call stack.
+// Report a crash: `what`, then this thread's guest registers and call stack. Files other threads are
+// writing are waited for, two seconds at most (writes_under_way.hpp).
 void report_crash(const char* what);
 // What this host thread is, for a crash or fatal error on it ("the GPU
 // thread"): a string that lives as long as the program.
