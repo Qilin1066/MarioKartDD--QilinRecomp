@@ -113,6 +113,11 @@ public final class GameActivity extends SDLActivity {
         else AppLog.event(this, "the game starts: " + launchDisc);
         created = true;
         super.onCreate(state);
+        if (stale) {
+            if (isTaskRoot()) startActivity(new android.content.Intent(this, LauncherActivity.class));
+            finish();
+            return;
+        }
         if (mLayout == null) {
             AppLog.event(this, "SDL couldn't start the game (its library didn't load, or the screen was re-created)");
             return;
@@ -233,7 +238,13 @@ public final class GameActivity extends SDLActivity {
         nativeSettings();
     }
     @Override protected String[] getLibraries() { return new String[] { "main" }; }
+    // Opened again from the recent apps after the game was removed, or after an update that needs a new build: there is
+    // nothing to start, and the app's own screen says what to do.
+    private boolean stale;
+
     @Override public void loadLibraries() {
+        stale = !DeviceBuild.ready(this);
+        if (stale) throw new UnsatisfiedLinkError("The game has to be built first.");  // (SDL starts nothing then)
         if (DeviceBuild.installed(this)) System.load(getMainSharedObject());
         else super.loadLibraries();
     }

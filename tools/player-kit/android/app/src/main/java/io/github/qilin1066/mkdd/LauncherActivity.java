@@ -244,6 +244,12 @@ public final class LauncherActivity extends Activity {
             main.post(() -> { busy = false; WorkService.stop(); if (current != null) { current.update(); current.status.setText(shown); } });
         }, "self-test").start();
     }
+    // The game was built here and its disc's copy is on the shared storage, which Android doesn't give now. The app
+    // asked for the disc again, as if it had never been there.
+    private boolean storageAway() {
+        return getExternalFilesDir(null) == null && DeviceBuild.library(this).isFile();
+    }
+    static final String STORAGE_AWAY = "The device's storage isn't available right now, and the game is on it. If this stays so, restart the device.";
     private void update() {
         // The screen stays on while a copy or build runs: a phone that goes to sleep stops the
         // app's work, and Android may close it in the background, losing the build.
@@ -256,9 +262,10 @@ public final class LauncherActivity extends Activity {
         if (busy) { play.setEnabled(false); status.setText(busyStatus); return; }
         boolean supported = hasVulkan13();
         boolean imported = discFile(this).isFile();
-        boolean ready = imported && DeviceBuild.ready(this);
+        boolean ready = imported && DeviceBuild.ready(this), away = !imported && storageAway();
+        if (away) choose.setEnabled(false);
         status.setText(!supported ? Troubleshooting.vulkanMissing(vulkan)
-            : ready ? "Ready to play" : imported ? "Ready to build your game" : "Choose your game to get started");
+            : ready ? "Ready to play" : imported ? "Ready to build your game" : away ? STORAGE_AWAY : "Choose your game to get started");
         choose.setText(imported ? "Change game image" : "Choose game image");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
         play.setEnabled(supported && imported && presentation.canLaunch());
@@ -366,7 +373,22 @@ public final class LauncherActivity extends Activity {
     }
     private void launchGame() {
         if (!presentation.beginLaunch(foreground())) return;
+        startGame(80);
+    }
+    private Runnable waiting;  // for the last game's end
+
+    // The game just left takes some seconds to end (its save is written last), and one started in its process
+    // meanwhile ended with it: that end is waited for, eight seconds at most.
+    private void startGame(int looks) {
+        waiting = null;
+        if (busy) { presentation.resume(); return; }
         play.setEnabled(false);
+        if (looks > 0 && gameRunning()) {
+            status.setText("The last game is still ending…");
+            waiting = () -> startGame(looks - 1);
+            play.postDelayed(waiting, 100);
+            return;
+        }
         startActivity(gameIntent());
     }
     // The game's reset (or a save restore) ends the game's process after writing this file
@@ -408,6 +430,7 @@ public final class LauncherActivity extends Activity {
         if (shown != null) message(shown.title, shown.text);
     }
     @Override protected void onPause() {
+        play.removeCallbacks(waiting);
         resumed = false;
         super.onPause();
     }

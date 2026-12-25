@@ -19,6 +19,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # These production classes must also compile with the APK's Java 8 source target.
     subprocess.run([a.javac,'--release','8','-encoding','UTF-8','-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/Troubleshooting.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/LostSource.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/NativeBuildTools.java')],check=True)
     subprocess.run([a.javac,'-encoding','UTF-8','-cp',tmp,'-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/LauncherPresentation.java'),
@@ -35,6 +36,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/tests/android/SaveImportTest.java')],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.SaveExportTest'],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.SaveImportTest'],check=True)
+    # A card or drive taken out, told as that (LostSource).
+    subprocess.run([a.javac,'--release','8','-encoding','UTF-8','-d',tmp,
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/LostSource.java'),
+                    str(root/'tools/tests/android/LostSourceTest.java')],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.LostSourceTest'],check=True)
     # What a power cut or a program Android ends would spoil (Durable, WorkNote).
     subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/Durable.java'),

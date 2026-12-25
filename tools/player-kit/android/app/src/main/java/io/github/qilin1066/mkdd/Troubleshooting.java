@@ -191,6 +191,7 @@ final class Troubleshooting {
 
     // An error's own words, never an empty dialog: its message, or its kind when it has none.
     static String errorText(Throwable error) {
+        if (LostSource.is(error)) return LostSource.TEXT;
         String text = error.getMessage();
         if (text != null && !text.trim().isEmpty()) {
             // Android's file errors read "write failed: ENOSPC (No space left on device)".
