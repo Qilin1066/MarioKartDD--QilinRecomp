@@ -55,7 +55,10 @@ int deeper(int n) {
 struct Base {
     Base() { call(); }
     virtual ~Base() = default;
-    void call() { act(); }  // (from the constructor: no derived act yet)
+    void call() {  // (from the constructor: no derived act yet; through a pointer no compiler sees behind)
+        Base* volatile self = this;
+        self->act();
+    }
     virtual void act() = 0;
 };
 struct Derived : Base {

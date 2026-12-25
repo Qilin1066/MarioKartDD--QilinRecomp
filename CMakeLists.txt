@@ -598,6 +598,8 @@ endif()
 if(NOT QILIN_SANITIZE)
     add_executable(qilin_crash_report_test runtime/tests/crash_report_test.cpp)
     target_link_libraries(qilin_crash_report_test PRIVATE qilin_rt qilin_warnings)
+    # (GCC sees that one class alone has an act() and calls it directly: no pure virtual call then.)
+    target_compile_options(qilin_crash_report_test PRIVATE $<$<CXX_COMPILER_ID:GNU>:-fno-devirtualize>)
     qilin_tool(qilin_crash_report_test)
     add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
     set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
