@@ -485,6 +485,7 @@ VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, bool sur
         VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &has13};
         vkGetPhysicalDeviceFeatures2(g.physical, &q);
         f13.shaderDemoteToHelperInvocation = has13.shaderDemoteToHelperInvocation;
+        f13.shaderTerminateInvocation = has13.shaderTerminateInvocation;  // (SMAA's first pass: OpTerminateInvocation)
     }
     // Timeline semaphores (every 1.2 device has them): the renderer's copies the CPU reads.
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
