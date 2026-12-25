@@ -10,10 +10,12 @@ as a disc image.
 
 Your disc image
 ---------------
-An image of your disc as it is: an .iso, .gcm, .ciso, .gcz, .rvz or .wia
-file, read by this download itself (GameCube discs aren't encrypted, so
-nothing has to be extracted first, and nothing needs installing). WIA and RVZ also support bzip2 compression.
-Convert NKit images back to full images with NKit.
+An image of your disc as it is: an .iso, .gcm, .ciso, .gcz, .rvz, .wia or
+.tgc file (NKit's first format too), also in an archive (.zip, .7z, .gz, .xz,
+.zst, .bz2) or in parts (.001, .part1, .z01), read by this download itself:
+GameCube discs aren't encrypted, so nothing has to be extracted first, and
+nothing needs installing. (An NKit image of a later format has to be turned
+back into an ISO with NKit.)
 
 
 Playing
@@ -44,6 +46,13 @@ build's in work\build.log; the game also keeps mkdd.log beside its settings
 If Windows says "Windows protected your PC": More info, then Run anyway.
 (The download isn't signed.) Or before unpacking, right-click the zip,
 Properties, tick Unblock, OK.
+
+If Windows 11's Smart App Control blocks the launcher or the game: it
+refuses programs nobody has signed, this download and the game it builds
+among them, and has no exception for a single one. It can only be turned
+off as a whole (Windows Security, App & browser control). It protects the
+whole computer, and some versions of Windows can't turn it on again without
+being reset: that is for you to decide.
 
 Needs: Windows 10 or 11, 64-bit, and a graphics driver with Vulkan 1.3
 (any recent NVIDIA, AMD or Intel driver).

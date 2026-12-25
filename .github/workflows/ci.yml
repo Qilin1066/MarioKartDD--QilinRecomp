@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**']   # (text; a tag runs whatever changed)
   pull_request:
 
 permissions:
@@ -103,7 +104,7 @@ jobs:
           if [ "${{ runner.os }}" = Windows ]; then
             args+=(-DQILIN_REQUIRE_LAUNCHER_TESTS=ON)   # the downloads' launcher's build test, natively
           fi
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
+          bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
         run: cmake --build build --config Release --parallel ${{ matrix.cxx == 'g++-14' && '1' || '' }}
       - name: Test
@@ -171,7 +172,7 @@ jobs:
           lvp=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
           test -f "$lvp"
           # (Warnings are the build job's: GCC's flow warnings under the sanitizers' instrumentation aren't ours.)
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=address,undefined \
+          bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=address,undefined \
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             "-DQILIN_GRAPHICS_TEST_ENV=LD_PRELOAD=$(gcc-14 -print-file-name=libasan.so):$lvp"
       - name: Build
@@ -210,7 +211,7 @@ jobs:
           sudo apt-get install -y -qq g++-14 clang-19 ninja-build
       - name: Configure
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQILIN_HOST=OFF -DQILIN_WERROR=ON \
+          bash tools/player-kit/try-again.sh cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQILIN_HOST=OFF -DQILIN_WERROR=ON \
             -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
             -DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3 \
             "-DCMAKE_C_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG"
@@ -232,7 +233,7 @@ jobs:
           sudo sysctl vm.mmap_rnd_bits=28
       - name: Configure
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=thread -DQILIN_HOST=OFF \
+          bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=thread -DQILIN_HOST=OFF \
             -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
       - name: Build
         run: cmake --build build --parallel --target mkdd_threads_test mkdd_guest_clock_test mkdd_interp_test

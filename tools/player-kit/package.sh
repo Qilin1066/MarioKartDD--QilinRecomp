@@ -65,11 +65,12 @@ if [ -f "$build/CMakeCache.txt" ] &&
     set -- --fresh "$@"
 fi
 # shellcheck disable=SC2086
-cmake -S "$root" -B "$build" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$here/mingw-cross.cmake" \
+bash "$here/try-again.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$here/mingw-cross.cmake" \
       -DQILIN_WINDOWS_CROSS_ID:INTERNAL="$cross_identity" \
       -DCMAKE_BUILD_TYPE=Release -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-} "$@"
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher mkdd_kit mkdd_kit_link_check --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
+python3 "$here/check-kit-includes.py" "$pkg/kit/include"
 cmake --install "$build" --component mkdd_arcade --prefix "$pkg"
 cp "$build/qilin_launcher.exe" "$pkg/Play $TITLE.exe"
 cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"

@@ -194,8 +194,14 @@ enable_testing()
 # points nowhere) so its test programs stay out of the build; its CHD library
 # is never built (nothing links it). Runtime code: no std::format.
 include(FetchContent)
+# (Downloaded by qilin_download, which asks a server that refuses again; FetchContent's own tries end at the first refusal.)
+set(libchdr_archive ${CMAKE_BINARY_DIR}/third_party/libchdr.tar.gz)
+if(NOT FETCHCONTENT_SOURCE_DIR_LIBCHDR)
+    qilin_download(https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
+                   ${libchdr_archive} f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657)
+endif()
 FetchContent_Declare(libchdr
-    URL https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
+    URL ${libchdr_archive}
     URL_HASH SHA256=f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657
     SOURCE_SUBDIR no-cmake)
 FetchContent_MakeAvailable(libchdr)
@@ -207,8 +213,13 @@ set(WITH_LZMA_ASM OFF CACHE BOOL "" FORCE)  # plain C: no assembler needed on an
 add_subdirectory(${libchdr_SOURCE_DIR} ${libchdr_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)
 set(BUILD_SHARED_LIBS ${qilin_saved_shared})
 # bzip2 is a separate dependency for WIA and RVZ. Build the library only.
+set(bzip2_archive ${CMAKE_BINARY_DIR}/third_party/bzip2-1.0.8.tar.gz)
+if(NOT FETCHCONTENT_SOURCE_DIR_BZIP2)
+    qilin_download(https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+                   ${bzip2_archive} ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269)
+endif()
 FetchContent_Declare(bzip2
-    URL https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+    URL ${bzip2_archive}
     URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
     SOURCE_SUBDIR no-cmake)
 FetchContent_MakeAvailable(bzip2)

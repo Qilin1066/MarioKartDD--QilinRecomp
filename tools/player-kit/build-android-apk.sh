@@ -140,7 +140,7 @@ build_apk() {
     local -a projects
     shift 2
     build=$builds/$abi
-    cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    bash "$here/try-again.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$ndk_toolchain" \
         -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
         -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON

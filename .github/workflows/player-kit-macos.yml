@@ -85,7 +85,7 @@ jobs:
           tools/player-kit/package-ios-kit.sh "$version" "$PWD/ios-kit-simulator" simulator
       - name: qilin-dsp for this Mac (its output is one of the check's stand-ins)
         run: |
-          cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release -DQILIN_HOST=OFF
+          bash tools/player-kit/try-again.sh cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release -DQILIN_HOST=OFF
           cmake --build build-host --target qilin-dsp --parallel
           echo "QILIN_DSP=$PWD/build-host/qilin-dsp" >> "$GITHUB_ENV"
       - name: Check (an app for a device and for the Simulator, run there)

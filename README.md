@@ -23,7 +23,7 @@ The European release is taken **unchecked**: its `main.dol` must be the one the 
 - **Saves:** the memory cards (`.gci` files in the data folder's card folders, below, "Settings") are shared between the releases: a release opens another region's save of the game (`GM4E01-*.gci`, `GM4P01-*.gci`) when it has none of its own, so a save carries over. Whether the European release reads the USA save's data, and the reverse, is still to confirm.
 - **The European release's console:** a PAL console, at 50 Hz, or at 60 Hz (EuRGB60) with the settings menu's **60 Hz** switch (`mkdd.ini`'s `[console]` `pal60 = true`), set at start-up without the game's own question; it has that switch in place of progressive scan. It has five languages, English, German, French, Spanish and Italian: `[console] language = english|german|french|spanish|italian` in `mkdd.ini`, or the settings menu. The USA release has English only.
 
-- **File types:** a disc image, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`, read by this download itself (GameCube discs aren't encrypted): no Dolphin or anything else to install, and nothing is uploaded.
+- **File types:** a disc image, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz`, `.wia` or `.tgc` (NKit's first format too), one in an archive (`.zip`, `.7z`, `.gz`, `.xz`, `.zst`, `.bz2`) or in parts (`.001`, `.part1`, `.z01`), read by this download itself (GameCube discs aren't encrypted): no Dolphin or anything else to install, and nothing is uploaded.
 - **Not read:** an NKit image of a later format than its first (turn it back into an ISO with NKit), and a `.wbfs`, which holds a Wii game.
 - **From your own console:** dump your disc as in [Dolphin's guide to ripping games](https://dolphin-emu.org/docs/guides/ripping-games/) (Dolphin's Properties, Info tab, shows the disc's ID and revision).
 - **Checking a dump:** the launcher checks it when you choose it, and so can you, in the download folder: `kit\qilin.exe identify <image> --json --build "Mario Kart: Double Dash!! (USA)"` (`kit/qilin` on Linux and macOS). It checks the disc header and `main.dol`'s SHA-256, and for the European release its SHA-1 (above). The right disc says `This is Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0: the right disc.`; the European release says `This is Mario Kart: Double Dash!! (Europe), disc GM4P01 revision 0: unchecked. Its main.dol matches the decompilation's (SHA-1 f3bf225d…), but this port has never played it: …`, with its SHA-256 to report; anything else says what it is, its `main.dol`'s SHA-256 and SHA-1, and what is needed, for example `This is Mario Kart: Double Dash!! for Japan (GM4J01 revision 0), main.dol SHA-256 … (SHA-1 …). Please report it with its SHA-256. This download is for Mario Kart: Double Dash!! (USA), disc GM4E01 revision 0.`
@@ -82,7 +82,7 @@ The game plays from the disc through the opening movie, the title and every menu
 
 | Part | State |
 |---|---|
-| Disc reader | ✅ `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` and `.wia` images and extracted folders, read in place (`docs/disc.md`) |
+| Disc reader | ✅ `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz`, `.wia` and `.tgc` images, split ones and extracted folders, read in place; archives unpacked once (`docs/disc.md`) |
 | Recompiler (decoder, function discovery, lifter) | ✅ every one of the DOL's 13,472 functions accounted for: 12,755 lifted to C++, 511 replaced, 206 dropped, 0 stubs; differential tests against a reference interpreter: 0 differences (`docs/recompiler-core.md`) |
 | Names and the library plan (`data/GM4E01/plan.tsv`) | ✅ names ported from the disc's own map of its debug build; what is lifted, replaced or dropped, library by library (`docs/code-analysis.md`) |
 | Runtime: OS, threads, disc, video | ✅ boots and runs every scene tried; a 15-minute unattended run without a stop and without memory growth (`docs/runtime.md`) |
@@ -116,7 +116,7 @@ The same requirements and scope as the author's other recompilations (Grabbed by
 
 The game's code is built on your own computer from your own disc, and never distributed. The downloads do that for you; the source build is for working on the project.
 
-Your disc is an image of it as it is: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia` (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). WIA and RVZ also support bzip2 compression. NKit's first format is read too, but hasn't been tried with a real image. The launcher says which it is and what to do. The launcher can also build and play from an extracted folder containing `sys` and `files`.
+Your disc is an image of it as it is: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz`, `.wia` or `.tgc`, also in an archive or in parts (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). WIA and RVZ also support bzip2 compression. NKit's first format is read too, but hasn't been tried with a real image. The launcher says which it is and what to do. The launcher can also build and play from an extracted folder containing `sys` and `files`.
 
 ### The downloads
 

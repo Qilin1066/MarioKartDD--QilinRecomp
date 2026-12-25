@@ -6,6 +6,11 @@
 game=mkdd
 REPO="Qilin1066/MarioKartDD--QilinRecomp"
 TITLE="Double Dash"; PACKAGE="MarioKartDD--QilinRecomp"; EXE="Double Dash.exe"; BOOT="main.dol"
+# The oldest macOS the Mac download is for (README.md; Xcode 16's command line tools need it):
+# package-macos.sh writes it as the app's LSMinimumSystemVersion, so Finder says it, and check-macos.sh
+# fails any binary in the app that needs a newer one. And the iOS kit's.
+MACOS_MINIMUM=14.5
+IOS_MINIMUM=16.0
 # BUILD_TITLE and PRODUCT name the pinned build, which `qilin identify
 # --build` is asked for; it also takes the European release (GM4P01 revision
 # 0, by its main.dol's SHA-1: unchecked, builds.hpp), and step.2 lifts either

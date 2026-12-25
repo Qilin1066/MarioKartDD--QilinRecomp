@@ -97,11 +97,12 @@ kit="$contents/Resources/kit"
 launcher="Play $TITLE"
 
 # shellcheck disable=SC2086
-cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
+bash "$here/try-again.sh" cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-} "$@"
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher mkdd_kit mkdd_kit_link_check --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component "$game" --prefix "$contents/Resources"
+python3 "$here/check-kit-includes.py" "$contents/Resources/kit/include"
 for f in qilin qilin-disc qilin-dsp "lib/lib${game}_kit.a" build-flags.txt plan.tsv \
          plans/GM4E01/plan.tsv plans/GM4P01/plan.tsv include/dsp_core.hpp include/qilin/rt/system.hpp; do
     [ -f "$kit/$f" ] || { echo "package-macos.sh: kit/$f is missing from the kit" >&2; exit 1; }
@@ -150,7 +151,7 @@ cat > "$contents/Info.plist" <<EOF
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.games</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>13.3</string>
+	<string>$MACOS_MINIMUM</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>

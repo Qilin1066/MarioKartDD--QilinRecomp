@@ -127,7 +127,7 @@ jobs:
   release:
     needs: [apk, emulator]
     if: startsWith(github.ref, 'refs/tags/v')
-    timeout-minutes: 60
+    timeout-minutes: 200
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -140,12 +140,14 @@ jobs:
         run: |
           apk="apk/MarioKartDD--QilinRecomp-${GITHUB_REF_NAME#v}-android.apk"
           [[ -s "$apk" ]] || { echo "Missing or empty release APK: $apk" >&2; exit 1; }
-          # Another platform's workflow creates the release.
-          for attempt in $(seq 1 60); do
+          # Another platform's workflow makes the release once its download is built and checked, which can
+          # wait hours for a runner: waited for, rather than giving up after half an hour with the APK
+          # never attached.
+          for attempt in $(seq 1 180); do
             if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
               exec gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber "$apk"
             fi
-            if [ "$attempt" -lt 60 ]; then sleep 30; fi
+            sleep 60
           done
-          echo "GitHub release $GITHUB_REF_NAME did not become available" >&2
+          echo "GitHub release $GITHUB_REF_NAME did not appear in three hours: attach $apk by hand" >&2
           exit 1
