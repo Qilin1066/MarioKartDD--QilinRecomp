@@ -71,6 +71,13 @@ public final class SaveImportTest {
             check(refused(zip(PREFIX + "card-a/kart.gci", "new", "other/x", "y"), other)
                   && read(to.resolve("card-a/kart.gci")).equals("gold"), "a refused zip leaves the saves as they were");
             check(refused(zip(PREFIX + "NO-SAVES-YET.txt", "x"), other), "an export with no saves in it says so");
+            Files.write(to.resolve("file"), new byte[] {'y'});
+            check(refused(zip(PREFIX + "card-a/kart.gci", "half", PREFIX + "new.gci", "n", PREFIX + "file/x.gci", "z"), other)
+                  && read(to.resolve("card-a/kart.gci")).equals("gold") && !Files.exists(to.resolve("new.gci")) && read(to.resolve("file")).equals("y"),
+                  "an import that fails half way puts everything back");
+            check(refused(zip(PREFIX + "card-a/kart.gci", "half", PREFIX + "card-b", "z"), other)
+                  && read(to.resolve("card-a/kart.gci")).equals("gold") && read(to.resolve("card-b/keep.gci")).equals("kept"),
+                  "a folder in a save's place is left alone, and nothing else changed");
             check(refused("not a zip".getBytes(StandardCharsets.UTF_8), other), "a file that isn't a zip is refused");
             check(restore(zip(PREFIX + "card-a/b.gci", "s", PREFIX + "x.log", "l"), other) == 1 && !Files.exists(to.resolve("x.log")),
                   "a zip with a log restores the rest");

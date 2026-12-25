@@ -63,6 +63,8 @@ final class SaveImport {
                 }
             }
             if (files.isEmpty()) throw new IOException("This saves file holds no saves.");
+            for (Path relative : files)
+                if (Files.isDirectory(base.resolve(relative))) throw new IOException("A folder stands where the file " + relative + " goes.");
             Path data = base.resolve(prefix), kept = data.resolve(BEFORE).resolve(when);
             for (Path relative : files) {
                 Path destination = base.resolve(relative);
@@ -71,10 +73,25 @@ final class SaveImport {
                 Files.createDirectories(copy.getParent());
                 Files.copy(destination, copy, StandardCopyOption.REPLACE_EXISTING);
             }
-            for (Path relative : files) {
-                Path destination = base.resolve(relative);
-                Files.createDirectories(destination.getParent());
-                Files.move(staging.resolve(relative.toString()), destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            java.util.ArrayDeque<Path> moved = new java.util.ArrayDeque<>();
+            try {
+                for (Path relative : files) {
+                    Path destination = base.resolve(relative);
+                    Files.createDirectories(destination.getParent());
+                    moved.push(destination);
+                    Files.move(staging.resolve(relative.toString()), destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                }
+            } catch (IOException e) {  // (a full phone: the saves as they were, not half of each)
+                for (Path destination : moved) {
+                    Path copy = kept.resolve(data.relativize(destination).toString());
+                    try {  // (one that can't be put back doesn't keep the others from it; its copy stays)
+                        if (Files.exists(copy)) Files.copy(copy, destination, StandardCopyOption.REPLACE_EXISTING);
+                        else Files.deleteIfExists(destination);
+                    } catch (IOException again) {
+                        e.addSuppressed(again);
+                    }
+                }
+                throw e;
             }
             return files.size();
         } finally {
