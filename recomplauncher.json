@@ -33,6 +33,18 @@
             "dol"
           ]
         }
+      ],
+      "dumps": [
+        {
+          "name": "Mario Kart - Double Dash!! (USA)",
+          "size": 1459978240,
+          "crc32": "099e2c6d"
+        },
+        {
+          "name": "Mario Kart - Double Dash!! (Europe, Australia) (En,Fr,De,Es,It)",
+          "size": 1459978240,
+          "crc32": "a211edb6"
+        }
       ]
     },
     {
