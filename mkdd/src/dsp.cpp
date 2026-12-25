@@ -651,9 +651,18 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
     switch (off) {
         case 0x00: g_cpu_mail_high = v; return;
         case 0x02: mail_to_dsp(c, (uint32_t(g_cpu_mail_high) << 16) | v); return;
-        case 0x04: case 0x06: rt::fatal(&c, "the CPU wrote %04X to the DSP's outgoing mailbox", v);
+        case 0x04: case 0x06: {
+            // The mailbox from the DSP is the DSP's to write: on the console the CPU's stores to it go
+            // nowhere and the mail waiting stays as it is (this stopped the game). Said once.
+            static bool said = false;
+            if (!std::exchange(said, true)) rt::log("dsp: the CPU wrote %04X to the DSP's outgoing mailbox (%02X): ignored", v, off);
+            return;
+        }
         case 0x0A: {
-            if (v & 0xF000) rt::fatal(&c, "DSP control written with %04X: the top bits must be 0", v);
+            // Bits 12-15 have nothing behind them: a write to them does nothing (it stopped the game). Said once.
+            static bool said_top = false;
+            if ((v & 0xF000) && !std::exchange(said_top, true)) rt::log("dsp: DSP control written with %04X: its top four bits do nothing", v);
+            v &= 0x0FFF;
             poll_aram_dma();
             // Flags first (a 1 clears one; ARAM busy kept; the enables from the write): the DSP may run
             // on this write and raise its interrupt anew.

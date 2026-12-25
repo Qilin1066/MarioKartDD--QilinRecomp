@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -329,6 +330,20 @@ void pe_token(uint16_t token, bool interrupt) {
 thread_local bool tl_gpu_thread = false;
 Cpu* reported(Cpu& c) { return tl_gpu_thread ? nullptr : &c; }
 
+// A command the GPU can't follow, from the game's data (a bad pointer, a stale list): said once for
+// each kind and left out, where it stopped the game.
+void skipped(unsigned kind, const char* format, ...) QILIN_PRINTF(2, 3);
+void skipped(unsigned kind, const char* format, ...) {
+    static std::atomic<uint32_t> said{0};
+    if (said.fetch_or(1u << kind, std::memory_order_relaxed) & (1u << kind)) return;
+    char text[256];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    rt::log("gpu: %s: left out (said once)", text);
+}
+
 void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
     // A BP write is masked by the mask register (0xFE), which then resets.
     if (reg == 0xFE) {
@@ -361,7 +376,8 @@ void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
         gx::record_copy(regs(), value);
         break;
     case 0x63:                                                      // TMEM preload
-        if (value & 0x7FFF) rt::fatal(reported(c), "GX preloads TMEM (BP 63 = %06X): not handled", value);
+        // (Textures are read from memory, never from TMEM's preloaded regions, so the preload itself is left out.)
+        if (value & 0x7FFF) skipped(0, "GX preloads TMEM (BP 63 = %06X)", value);
         break;
     case 0x65: gx::record_tlut_load(regs(), value); break;          // palette load
     default: break;
@@ -378,7 +394,10 @@ void call_display_list(Cpu& c, uint32_t address, uint32_t size, const uint8_t* c
     // caller's pointer) reaches the same memory.
     const uint32_t physical = address & 0x03FFFFE0u;
     size &= ~31u;
-    if (!gx::in_memory(physical, size)) rt::fatal(reported(c), "GX display list at %08X (%u bytes) is outside MEM1", address, size);
+    if (!gx::in_memory(physical, size)) {
+        skipped(1, "GX display list at %08X (%u bytes) is outside MEM1", address, size);
+        return;
+    }
     ++g_stats.display_lists;
     size_t used = 0;
     g_dl_address = physical, g_dl_size = size, g_dl_copied = copy != nullptr;
@@ -865,13 +884,16 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
             const uint32_t v = be32(p + 1), index = v >> 16, words = ((v >> 12) & 15) + 1, addr = v & 0xFFF;
             const unsigned array = 12 + (op - 0x20) / 8;
             const uint32_t src = (g_cpmem[0xA0 + array] + index * g_cpmem[0xB0 + array]) & 0x03FFFFFFu;
-            if (!gx::in_memory(src, 4 * words)) rt::fatal(reported(c), "GX indexed load from %08X is outside MEM1", src);
+            n = 5;
+            if (!gx::in_memory(src, 4 * words)) {
+                skipped(2, "GX indexed load from %08X is outside MEM1", src);
+                break;
+            }
             if (g_dff_recording) gx::dff_use_memory(src, 4 * words);
             const uint8_t* m = rt::guest_ptr(0x80000000u | src);
             const bool changed = write_xf(addr, m, words);
             if (changed || addr < 120) gx::xf_changed(addr, words);
             if (addr < 120 && words == 12) gx::matrix_loaded(addr, &g_xf[addr], src | 1u, nullptr);  // tagged by where it comes from
-            n = 5;
             break;
         }
         case 0x40 >> 3:  // CALL_DL: address, size; 0x44: metrics
@@ -881,7 +903,11 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
             }
             if (op != 0x40) bad_command(c, data, used, left, in_display_list);
             if (left < 9) return;
-            if (in_display_list) rt::fatal(reported(c), "GX display list calls another display list");
+            if (in_display_list) {  // (the command processor doesn't nest display lists: the call is passed over)
+                skipped(3, "a GX display list calls another display list (at %08X)", unsigned(be32(p + 1)));
+                n = 9;
+                break;
+            }
             if (g_dff_recording) {
                 char line[96];
                 g_dl_call_at = g_dff->bytes.size();

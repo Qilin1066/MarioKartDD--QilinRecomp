@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -100,6 +101,7 @@ struct Thread {
     uint32_t entry = 0;
     bool started = false, go = false;
     bool cancelled = false;  // under g_lock: wake a parked host so it can unwind
+    bool cancel_pending = false;  // cancelled by an interrupt's handler while it ran: it ends when the interrupt is over
     std::condition_variable cv;
     std::vector<uint32_t> mutexes;  // held, for OSExitThread's unlock
     uint64_t ran_ns = 0;            // the time it has had the guest CPU, less idle waits (log_threads)
@@ -233,6 +235,14 @@ void switch_to(Thread* next, bool leaving = false) {
 bool g_wait_for_thread = false;  // the wait in progress is for another thread (lock_mutex)
 constexpr uint64_t kHeldWaitLimit = kTimerHz;
 
+// A thread an interrupt's handler cancelled while it ran (OSCancelThread) ends as it gets the CPU
+// back with the interrupt over, its exit value left as it was, as the OS's cancel leaves it.
+void end_if_cancelled(Thread* t) {
+    if (!t->cancel_pending || in_interrupt()) return;
+    t->cancel_pending = false;
+    throw ThreadExit{rt::peek32(t->guest + kVal)};
+}
+
 // The running thread can't go on (it waits, is suspended, or has exited): run
 // another, or, with none ready, act as the OS's idle loop until an interrupt
 // readies one. Returns when this thread runs again (never if `leaving`).
@@ -251,6 +261,7 @@ void block(Cpu& c, bool leaving = false) {
             unready(me);
             me->state = kRunning;
             store(me);
+            end_if_cancelled(me);
             return;
         }
         if (Thread* next = best_ready()) {
@@ -258,11 +269,13 @@ void block(Cpu& c, bool leaving = false) {
                 unready(me);
                 me->state = kRunning;
                 store(me);
+                end_if_cancelled(me);
                 return;
             }
             if (hold && time_base() >= hold_until) let_go("lasted a second");
             if (!hold) {
                 switch_to(next, leaving);
+                if (!leaving) end_if_cancelled(me);
                 return;
             }
         }
@@ -562,7 +575,22 @@ void OSCancelThread(Cpu& c) {
     // The main thread runs on the program's own host thread, with nothing past it to end into: said
     // plainly, rather than an exception nothing catches (as OSExitThread on it is).
     if (t->guest == default_thread()) rt::fatal(&c, "the main thread was cancelled (OSCancelThread)");
-    if (t == g_current) throw ThreadExit{rt::peek32(t->guest + kVal)};
+    if (t == g_current) {
+        if (in_interrupt()) {
+            // An interrupt's handler (an alarm's) cancels the thread it interrupted. That thread's stack
+            // is under the handler's: unwound from here, it took the interrupt's own end with it, and
+            // none was delivered again (the game stood still). It ends when the interrupt is over, as
+            // the OS's reschedule there leaves it; asleep or suspended, it is readied to end.
+            t->cancel_pending = true;
+            if (t->state == kWaiting || (t->state == kReady && t->suspend)) {
+                leave_queue(t);
+                t->suspend = 0;
+                make_ready(t);
+            }
+            return;
+        }
+        throw ThreadExit{rt::peek32(t->guest + kVal)};
+    }
     if (t->state == kReady) unready(t);
     leave_queue(t);
     // Unlock and wake without switching until cancellation is fully recorded.
@@ -662,6 +690,9 @@ void OSInitMutex(Cpu& c) {
     std::memset(rt::guest_ptr(m), 0, kMutexSize);
     g_waiters.erase(m);
     g_owned.erase(m);
+    // A mutex made again while a thread still held it is no longer that thread's: left on its list,
+    // the thread's end (or cancel) released it again later, taking it from whoever held it by then.
+    for (auto& entry : g_threads) std::erase(entry.second->mutexes, m);
 }
 void lock_mutex(Cpu& c, uint32_t m) {
     Thread* me = g_current;
@@ -905,14 +936,19 @@ void run_on_host_thread(void (*fn)(void*), void* arg) {
     };
     auto* s = new Start{fn, arg};
 #if defined(_WIN32)
-    HANDLE h = CreateThread(nullptr, kHostStack, [](LPVOID p) -> DWORD {
-        std::unique_ptr<Start> st(static_cast<Start*>(p));
-        set_this_thread_priority(Priority::high);  // the game's threads pace its frames
-        rt::prepare_crash_stack();                 // lifted calls nest deep: an overflow is reported too
-        st->fn(st->arg);
-        return 0;
-    }, s, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (!h) rt::fatal(nullptr, "cannot start a host thread");
+    // (Refused, for want of memory say: asked again for up to five seconds, as rt::needed_thread.)
+    HANDLE h = nullptr;
+    for (int tries = 0; !h && tries <= 100; ++tries) {
+        if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        h = CreateThread(nullptr, kHostStack, [](LPVOID p) -> DWORD {
+            std::unique_ptr<Start> st(static_cast<Start*>(p));
+            set_this_thread_priority(Priority::high);  // the game's threads pace its frames
+            rt::prepare_crash_stack();                 // lifted calls nest deep: an overflow is reported too
+            st->fn(st->arg);
+            return 0;
+        }, s, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    }
+    if (!h) rt::fatal(nullptr, "cannot start a host thread (error %lu): close other programs and try again", GetLastError());
     CloseHandle(h);
 #else
     pthread_attr_t a;
@@ -920,7 +956,10 @@ void run_on_host_thread(void (*fn)(void*), void* arg) {
     pthread_attr_setstacksize(&a, kHostStack);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_t id;
-    if (pthread_create(&id, &a, [](void* p) -> void* {
+    int refused = EAGAIN;
+    for (int tries = 0; refused == EAGAIN && tries <= 100; ++tries) {
+        if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        refused = pthread_create(&id, &a, [](void* p) -> void* {
             std::unique_ptr<Start> st(static_cast<Start*>(p));
             set_this_thread_priority(Priority::high);  // the game's threads pace its frames
             if (keep_on_fast_cores()) {
@@ -930,14 +969,17 @@ void run_on_host_thread(void (*fn)(void*), void* arg) {
             rt::prepare_crash_stack();                 // lifted calls nest deep: an overflow is reported too
             st->fn(st->arg);
             return nullptr;
-        }, s) != 0)
-        rt::fatal(nullptr, "cannot start a host thread");
+        }, s);
+    }
+    if (refused) rt::fatal(nullptr, "cannot start a host thread (%s): close other programs and try again", std::strerror(refused));
     pthread_attr_destroy(&a);
 #endif
 }
 
 void preempt(Cpu& c) {
-    if (!g_current || g_scheduler_off > 0) return;
+    if (!g_current) return;
+    end_if_cancelled(g_current);  // (the interrupts' work is over here)
+    if (g_scheduler_off > 0) return;
     if (g_current->state != kRunning) {  // it slept or suspended itself while the scheduler was off
         block(c);
         return;

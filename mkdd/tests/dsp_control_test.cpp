@@ -139,6 +139,10 @@ int main(int argc, char** argv) {
     check(read(0x0A) == (kInit | kHalt), "a reset is over at once; the DSP stays halted");
     write(0x00, 0);
     check(!mail_waits(), "a halted DSP has sent no mail");
+    write(0x04, 0x8123), write(0x06, 0x4567);
+    check(!mail_waits(), "the CPU's stores to the DSP's outgoing mailbox go nowhere");
+    control(0xF000 | read(0x0A));
+    check(read(0x0A) == (kInit | kHalt), "the control register's top four bits do nothing");
     for (int i = 0; i < 2; ++i) {
         write(0x20, kFirstImage >> 16), write(0x22, kFirstImage & 0xFFFF), write(0x24, 0), write(0x26, 0), write(0x28, 0), write(0x2A, 32);
         advance(c, ms(1));
