@@ -282,6 +282,8 @@ build/qilin-dsp lift path/to/main.dol -o dsp_ucode.cpp     # the DSP microcode i
 | `tools/` | Checks, analysis scripts, the shader build, the downloads' packaging and their launcher (`tools/player-kit/`), launcher tests |
 | `docs/` | Design targets and roadmap, naming, prior art, and a note for each part |
 
+Before changing anything, read [docs/shared-lessons.md](docs/shared-lessons.md): how faults are found, how improvements are judged, and what each fault taught, for all 18 sister ports.
+
 ## Versions and changes
 
 Releases are tagged `vX.Y.Z`, and every release is recorded in [`CHANGELOG.md`](CHANGELOG.md). The version lives in one place, `project(... VERSION ...)` in `CMakeLists.txt`, and `qilin --version` prints it. 1.0.0 will be the first build that plays the whole game.
