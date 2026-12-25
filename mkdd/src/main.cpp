@@ -115,6 +115,7 @@
 #include <SDL3/SDL_main.h>
 #include <cctype>
 #include <exception>
+#include <tuple>
 #include "qilin/host/ios.hpp"
 #include "qilin/rt/memory.hpp"
 #endif
@@ -285,13 +286,15 @@ static mkdd::FrameRate frame_rate_now(const mkdd::Settings& s) {
 static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned frames, double gpu_ms, mkdd::Menu* menu) {
     using Change = mkdd::GpuLoad::Change;
     if (!gpu_load_watched()) return;
-    static std::pair<mkdd::FrameRate, unsigned> chosen{s.frame_rate, s.scale};
-    if (const std::pair now{s.frame_rate, s.scale}; now != chosen) chosen = now, g_gpu_load.reset();
+    const auto asked = [&s] { return std::tuple{s.frame_rate, s.frame_rate_hz, s.scale}; };
+    static auto chosen = asked();
+    if (const auto now = asked(); now != chosen) chosen = now, g_gpu_load.reset();
     const double field_hz = mkdd::vi_field_hz();
     mkdd::GpuLoad::Second second;
     second.frames = frames, second.gpu_ms = gpu_ms, second.field_hz = field_hz;
     // (Unlimited is as many as the GPU can draw: there is no telling how many it would be; taken as twice.)
-    second.picture_hz = s.frame_rate == mkdd::FrameRate::display ? std::max(display_hz, field_hz) : 2 * field_hz;
+    second.picture_hz = s.frame_rate == mkdd::FrameRate::display ? std::max(display_hz, field_hz)
+                      : s.frame_rate == mkdd::FrameRate::custom ? double(s.frame_rate_hz) : 2 * field_hz;
     second.between = !g_gpu_load.between_off() && mkdd::interp::between_frames(field_hz);
     second.wide = s.scale == 0 && !g_gpu_load.columns_off() && mkdd::enhance::widening() > 1.01f;
     const Change c = g_gpu_load.second(second);
@@ -1442,7 +1445,11 @@ static int run(int argc, char** argv) {
         // The frame rate (enhance.hpp): the game's own, or pictures between its frames at the
         // display's rate (or as fast as they draw, without vsync). The display's refresh as last
         // looked at (below), or the stand-in.
-        const double present_hz = present_hz_override > 0 ? present_hz_override : mkdd::g_display_hz.load(std::memory_order_relaxed);
+        const double display_hz = present_hz_override > 0 ? present_hz_override : mkdd::g_display_hz.load(std::memory_order_relaxed);
+        // (A number of the player's own; with vsync no more than the display's refresh, which it waits for.)
+        const double present_hz = settings.frame_rate != mkdd::FrameRate::custom ? display_hz
+                                  : display_hz > 0 && settings.vsync && display->sdl_window() ? std::min(double(settings.frame_rate_hz), display_hz)
+                                                                                                : double(settings.frame_rate_hz);
         if (mkdd::enhance::frame_rate_supported()) mkdd::enhance::set_frame_rate(frame_rate_now(settings), present_hz);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
@@ -1461,7 +1468,7 @@ static int run(int argc, char** argv) {
             arrived_ns = next_present_ns = 0;
             vi_pending = false;
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
-                    !between ? "" : mkdd::interp::unlimited() ? "unlimited, no vsync" : "the display's refresh rate");
+                    !between ? "" : mkdd::interp::unlimited() ? "unlimited, no vsync" : mkdd::interp::custom() ? "a number of the player's own" : "the display's refresh rate");
             was_between = between;
         }
         if (mkdd::interp::unlimited() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
@@ -1590,14 +1597,17 @@ static int run(int argc, char** argv) {
         if (newest && vi_xfb && !renderer->cpu_wrote_xfb(vi_xfb)) {
             const bool vsynced = display->sdl_window() && display->picture().vsync;
             uint64_t now = clock_ns(), seen = now;
+            // A rate of the player's own below the display's is paced by the clock below, vsync or not.
+            const bool clocked = mkdd::interp::custom() && (display_hz <= 0 || present_hz < display_hz - 0.5);
             if (mkdd::interp::unlimited()) {
                 // as fast as they draw
-            } else if (vsynced) {
+            } else if (vsynced && !clocked) {
                 // The present itself waits for the display; the picture is seen at the next vblank.
                 uint64_t vblank = 0, period = 0;
                 if (mkdd::display_vblank(vblank, period)) seen = qilin::host::next_vblank(now, vblank, period);
             } else {
-                // No vsync, or no window: a clock at the display's rate, or the game's if that isn't known.
+                // No vsync, or no window, or a rate of the player's own: a clock at the display's rate (the
+                // game's if that isn't known) or the player's.
                 const uint64_t period = static_cast<uint64_t>(1e9 / (present_hz > 0 ? present_hz : field_hz));
                 if (next_present_ns == 0 || now > next_present_ns + 4 * period) next_present_ns = now;  // the start, or after a stall
                 // Until the present: a frame that comes meanwhile is drawn at once (the pass again,
@@ -1612,6 +1622,8 @@ static int run(int argc, char** argv) {
                 if (now < next_present_ns) std::this_thread::sleep_for(std::chrono::nanoseconds(next_present_ns - now));
                 seen = next_present_ns;
                 next_present_ns += period;
+                uint64_t vblank = 0, refresh = 0;  // (with vsync, a clocked present is seen at the vblank after it)
+                if (vsynced && mkdd::display_vblank(vblank, refresh)) seen = qilin::host::next_vblank(seen, vblank, refresh);
             }
             const double phase = mkdd::interp::phase(arrived_ns, seen, field_hz);
             float picture_aspect = newest->aspect();

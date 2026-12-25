@@ -950,8 +950,20 @@ if(QILIN_GAME_DOL)
         target_link_options(mkdd PRIVATE /STACK:16777216)
         # MSBuild compiles one project's files one at a time without this: the lifted files take long.
         # Bounded: a lifted file's compiler takes up to about 1 GB, and unbounded /MP with several
-        # builds at once ran a 32 GB PC out of memory.
-        target_compile_options(mkdd PRIVATE /MP6)
+        # builds at once ran a 32 GB PC out of memory. At most 6, no more than the processor has threads,
+        # and as the memory holds at 1 GB each beside about 3 GB for Windows and Visual Studio.
+        cmake_host_system_information(RESULT qilin_memory_mb QUERY TOTAL_PHYSICAL_MEMORY)
+        cmake_host_system_information(RESULT qilin_threads QUERY NUMBER_OF_LOGICAL_CORES)
+        math(EXPR qilin_mp "(${qilin_memory_mb} - 3000) / 1000")
+        foreach(most IN ITEMS 6 ${qilin_threads})
+            if(qilin_mp GREATER most)
+                set(qilin_mp ${most})
+            endif()
+        endforeach()
+        if(qilin_mp LESS 1)
+            set(qilin_mp 1)
+        endif()
+        target_compile_options(mkdd PRIVATE /MP${qilin_mp})
     else()
         if(QILIN_SANITIZE AND NOT QILIN_SANITIZE_LIFTED)
             set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "-w;-fno-sanitize=all;-g0")

@@ -332,6 +332,24 @@ static bool read_legacy_preset(Settings& s, const std::string& name) {
     return true;
 }
 
+void apply_preset(Settings& s, bool low_end) {
+    read_legacy_preset(s, low_end ? "low-end" : "desktop");
+    s.fsr3 = Fsr3::off;
+    s.aspect_w = low_end ? 4 : 0, s.aspect_h = low_end ? 3 : 0;
+    s.frame_rate = low_end ? FrameRate::original : FrameRate::display;
+}
+
+void picture_defaults(Settings& s) {
+    const Settings d = default_settings();
+    s.aspect_w = d.aspect_w, s.aspect_h = d.aspect_h;
+    s.hud = d.hud, s.hud_placement = d.hud_placement, s.hud_inset_x = d.hud_inset_x, s.hud_inset_y = d.hud_inset_y;
+    s.scaling = d.scaling, s.smooth = d.smooth, s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness;
+    s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
+    s.scale = d.scale, s.anisotropy = d.anisotropy, s.msaa = d.msaa, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
+    s.draw_distance = d.draw_distance, s.lod_bias = d.lod_bias, s.true_color = d.true_color;
+    s.vsync = d.vsync, s.low_latency = d.low_latency, s.frame_rate = d.frame_rate, s.frame_rate_hz = d.frame_rate_hz;
+}
+
 host::Picture picture_of(const Settings& s) {
     host::Picture p;
     p.scaling = s.scaling;
@@ -624,9 +642,24 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!boolean(s.vsync)) return false;
             } else if (name == "frame_rate") {
                 // (Earlier versions offered "60", which was the same as original for this game.)
-                if (v == "60") s.frame_rate = FrameRate::original;
-                else if (!choice(kFrameRates, pick)) return false;
-                else s.frame_rate = FrameRate(pick);
+                unsigned hz = 0;
+                bool digits = !v.empty() && v.size() <= 4;
+                for (char ch : v) digits = digits && settings_digit(ch), hz = digits ? hz * 10 + unsigned(ch - '0') : 0;
+                if (v == "60") {
+                    s.frame_rate = FrameRate::original;
+                } else if (digits && hz >= kFrameRateLeast && hz <= kFrameRateMost) {
+                    s.frame_rate = FrameRate::custom, s.frame_rate_hz = hz;
+                } else {
+                    pick = unsigned(std::size(kFrameRates));
+                    for (unsigned i = 0; i < std::size(kFrameRates); ++i)
+                        if (v == kFrameRates[i]) pick = i;
+                    if (pick == std::size(kFrameRates))
+                        return fail("frame_rate is original, display, unlimited or a whole number from " + std::to_string(kFrameRateLeast) + " to " +
+                                    std::to_string(kFrameRateMost));
+                    s.frame_rate = FrameRate(pick);
+                }
+            } else if (name == "menu_scale") {
+                if (!number(s.menu_scale, kMenuScaleLeast, kMenuScaleMost, "%")) return false;
             } else if (name == "low_latency") {
                 if (!boolean(s.low_latency)) return false;
             } else if (name == "gpu") {
@@ -670,7 +703,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask "
-                            "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay "
+                            "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay menu_scale "
                             "match_refresh variable_refresh texture_dump texture_load window_width window_height window_x window_y "
                             "window_maximized pause_unfocused pause_asleep)");
             }
@@ -911,13 +944,16 @@ std::string settings_text(const Settings& s) {
         "low_latency = " + b(s.low_latency) + "\n"
         "# Frames a second: original (the game's own 59.94, each shown as it comes), display (pictures drawn\n"
         "# between the game's frames, one for each refresh of a faster display) or unlimited (as fast as they\n"
-        "# draw, without vsync). The last two show the game one frame (17 ms) later.\n"
+        "# draw, without vsync), or a number of your own, 31 to 1000 (with vsync, no more than the display's\n"
+        "# refresh). All but the first show the game one frame (17 ms) later.\n"
         "# On Android they stop, for as long as needed, when the GPU can't keep up with the game itself.\n"
-        "frame_rate = " + kFrameRates[unsigned(s.frame_rate)] + "\n"
+        "frame_rate = " + (s.frame_rate == FrameRate::custom ? std::to_string(s.frame_rate_hz) : std::string(kFrameRates[unsigned(s.frame_rate)])) + "\n"
         "# The graphics device, by name (empty: the best one).\n"
         "gpu = " + q(s.gpu) + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
         "performance_overlay = " + b(s.performance_overlay) + "\n"
+        "# The settings menu's and the frame times' size, 75 to 200 percent of the usual.\n"
+        "menu_scale = " + std::to_string(s.menu_scale) + "\n"
         "# Fullscreen on a display whose refresh isn't a multiple of 60 Hz (75, 144, 165 Hz): switch to the\n"
         "# highest refresh at the same resolution that is (120 Hz on a 144 Hz monitor), so frames are even.\n"
         "match_refresh = " + b(s.match_refresh) + "\n"

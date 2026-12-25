@@ -81,8 +81,15 @@ void remove_abandoned(const std::filesystem::path& folder) {
 std::atomic<unsigned> serial{0};
 std::mutex cache_updates;
 template <typename Write>
-bool replace(const std::filesystem::path& path, Write write_contents) {
-    if (!valid_path(path)) return false;
+bool replace(const std::filesystem::path& link, Write write_contents) {
+    if (!valid_path(link)) return false;
+    // A file that is a symbolic link (a cache kept on another drive) is replaced where it points: renaming
+    // over the link itself made it a plain file on the drive it was moved off.
+    std::filesystem::path path = link;
+    if (std::error_code ec; std::filesystem::is_symlink(std::filesystem::symlink_status(link, ec))) {
+        auto target = std::filesystem::weakly_canonical(link, ec);
+        if (!ec && !target.empty()) path = std::move(target);
+    }
     remove_abandoned(path.parent_path());
 #ifdef _WIN32
     const int pid = _getpid();

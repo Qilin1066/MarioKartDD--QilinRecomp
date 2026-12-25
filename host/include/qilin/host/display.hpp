@@ -90,6 +90,8 @@ public:
     // Where a stick's direction and a trigger count as buttons (percent of their travel, 5-95).
     void set_input_thresholds(unsigned stick, unsigned trigger);
     void set_rumble_strength(unsigned percent);
+    // Half a second of rumble at that strength on every controller (the menu's Try it).
+    void try_rumble(unsigned percent);
     // A key by its SDL name ("X", "Space", "Left Shift"): a code for key_down,
     // or -1 if there's no such key. Whether it's held, as of the last poll
     // (never, headless).

@@ -40,7 +40,7 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
         a.scale != b.scale || a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
-        a.frame_rate != b.frame_rate || a.low_latency != b.low_latency || a.gpu != b.gpu ||
+        a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.menu_scale != b.menu_scale || a.low_latency != b.low_latency || a.gpu != b.gpu ||
         a.performance_overlay != b.performance_overlay || a.match_refresh != b.match_refresh ||
         a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.mute_unfocused != b.mute_unfocused ||
         a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.stick_deadzone != b.stick_deadzone ||
@@ -374,7 +374,28 @@ int main() {
                   mkdd::parse_settings("[display]\nframe_rate = unlimited\nlow_latency = false\n", s, e) &&
                   s.frame_rate == mkdd::FrameRate::unlimited && !s.low_latency,
               "the frame rates, and low latency");
-        check(error_has("[display]\nframe_rate = 120\n", "frame_rate is original, display or unlimited"), "a frame rate that isn't offered");
+        {
+            mkdd::Settings own, back;
+            check(mkdd::parse_settings("[display]\nframe_rate = 144\n", own, e) && own.frame_rate == mkdd::FrameRate::custom &&
+                      own.frame_rate_hz == 144 && mkdd::parse_settings(mkdd::settings_text(own), back, e) && same(own, back),
+                  "a frame rate of the player's own, written and read back");
+            check(error_has("[display]\nframe_rate = 30\n", "a whole number from 31 to 1000") &&
+                      error_has("[display]\nframe_rate = 1001\n", "a whole number from 31 to 1000") &&
+                      error_has("[display]\nframe_rate = fast\n", "frame_rate is original, display, unlimited"),
+                  "a frame rate that isn't offered");
+            check(mkdd::parse_settings("[display]\nmenu_scale = 150\n", own, e) && own.menu_scale == 150 &&
+                      error_has("[display]\nmenu_scale = 74\n", "from 75 to 200"),
+                  "the menu's size");
+            mkdd::apply_preset(own, true);
+            check(own.scale == 1 && own.aspect_w == 4 && own.frame_rate == mkdd::FrameRate::original && own.menu_scale == 150, "the low-end preset");
+            mkdd::apply_preset(own, false);
+            check(own.scale == 0 && own.anisotropy == 16 && own.msaa == 4 && own.aspect_w == 0 && own.frame_rate == mkdd::FrameRate::display, "the desktop preset");
+            own.gpu = "a card";
+            mkdd::picture_defaults(own);
+            const mkdd::Settings usual = mkdd::default_settings();
+            check(own.msaa == usual.msaa && own.anisotropy == usual.anisotropy && own.frame_rate == usual.frame_rate && own.gpu == "a card" && own.menu_scale == 150,
+                  "the picture back to the defaults, and nothing else");
+        }
         check(error_has("[display]\nlow_latency = 1\n", "low_latency is true or false"), "low latency is a switch");
         check(error_has("[display]\nsmaa = on\n", "smaa is true or false") && error_has("[display]\nfsr = yes\n", "fsr is true or false"),
               "SMAA and FSR are switches");
@@ -562,7 +583,7 @@ int main() {
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
         s.fsr3 = mkdd::Fsr3::balanced, s.fsr3_frame_generation = true;
         s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.draw_distance = 16, s.msaa = 8, s.true_color = false, s.vsync = false;
-        s.frame_rate = mkdd::FrameRate::unlimited, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
+        s.frame_rate = mkdd::FrameRate::unlimited, s.menu_scale = 125, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;
         s.window_width = 1600, s.window_height = 900, s.window_x = -1200, s.window_y = 40, s.window_maximized = true;

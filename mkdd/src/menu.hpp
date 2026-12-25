@@ -119,6 +119,7 @@ private:
     uint64_t restart_by_ = 0;  // a restart waiting for the game's save, until these SDL ticks at the latest (0: none)
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool sdl_backend_ = false, vulkan_backend_ = false;
+    unsigned zoom_ = 100;  // ... and the player's own size of it (Settings::menu_scale)
     float dpi_ = 1.0f;  // the display's scale the menu is drawn at
     bool drawn_ = false, peek_ = false, controls_changed_ = false, reload_textures_ = false;
     std::vector<std::string> frame_details_;

@@ -835,14 +835,17 @@ void set_frame_rate(FrameRate rate, double display_hz) {
 bool between_frames(double field_hz) {
     const FrameRate r = FrameRate(g_rate.load(std::memory_order_relaxed));
     const double display_hz = g_display_hz.load(std::memory_order_relaxed);
-    return supported() && (r == FrameRate::unlimited || (r == FrameRate::display && display_hz > std::round(field_hz) + 0.5));
+    return supported() && (r == FrameRate::unlimited || (r == FrameRate::display && display_hz > std::round(field_hz) + 0.5) ||
+                           // (a number that comes to the game's own rate: its frames as they come, no tick later)
+                           (r == FrameRate::custom && display_hz > 0 && std::fabs(display_hz - std::round(field_hz)) > 0.5));
 }
 bool unlimited() { return supported() && FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::unlimited; }
+bool custom() { return supported() && FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::custom; }
 double phase(uint64_t arrived_ns, uint64_t now_ns, double field_hz) {
     const double tick_ns = 1e9 / field_hz;
     double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / tick_ns : 0.0;
-    if (FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::display) {
-        // A display at n times the game's rate (within half a percent): n even steps.
+    if (const FrameRate r = FrameRate(g_rate.load(std::memory_order_relaxed)); r == FrameRate::display || r == FrameRate::custom) {
+        // Presents at n times the game's rate (within half a percent): n even steps.
         const double per_tick = g_display_hz.load(std::memory_order_relaxed) / field_hz, n = std::round(per_tick);
         if (n >= 1 && std::fabs(per_tick - n) < 0.005 * n) p = std::ceil(p * n - 0.5) / n;
     }

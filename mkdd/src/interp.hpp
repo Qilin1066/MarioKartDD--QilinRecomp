@@ -57,13 +57,16 @@ bool supported();
 // original: every frame is shown as it comes, nothing is held back
 // and nothing blended. display and unlimited: the newest frame is held for
 // one logic tick while pictures blended from the one before towards it are
-// shown, one a refresh (display) or as fast as they draw (unlimited).
+// shown, one a refresh (display), as fast as they draw (unlimited) or at `display_hz`,
+// the player's own number then (custom).
 void set_frame_rate(FrameRate rate, double display_hz);
 // Display or unlimited interpolation is supported and enabled at the current
 // VI rate. Display mode also needs a refresh rate faster than the game.
 bool between_frames(double field_hz);
 // unlimited: present without waiting for the retrace.
 bool unlimited();
+// custom: at a number of the player's own, by a clock where that is below the display's refresh.
+bool custom();
 // The phase of the picture to present at `now_ns` (the time it will reach the
 // screen, as near as the caller knows: the retrace clock), the newest frame
 // having come at `arrived_ns`: above 0, the frame before, up to 1, the newest

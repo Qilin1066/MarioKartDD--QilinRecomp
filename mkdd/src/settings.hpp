@@ -74,7 +74,10 @@ struct Player {
 // own they are pictures drawn between its frames (interp.hpp,
 // docs/graphics.md). (Older files' "60" was the same as original for this
 // game and still reads as it.)
-enum class FrameRate : uint8_t { original, display, unlimited };
+// custom: a number of the player's own, Settings::frame_rate_hz (the file's frame_rate = 144).
+enum class FrameRate : uint8_t { original, display, unlimited, custom };
+inline constexpr unsigned kFrameRateLeast = 31, kFrameRateMost = 1000;  // custom's range
+inline constexpr unsigned kMenuScaleLeast = 75, kMenuScaleMost = 200;   // percent (Settings::menu_scale)
 // AMD FSR 3 (docs/graphics.md, "FSR 3"): off; native, temporal anti-aliasing of the 3D scene at the
 // render resolution; quality, balanced and performance, the scene drawn 1.5, 1.7 or 2 times
 // smaller and upscaled to it.
@@ -123,6 +126,8 @@ struct Settings {
     bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (Original comparison)
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     FrameRate frame_rate = FrameRate::display;
+    unsigned frame_rate_hz = 120;     // custom: pictures a second, kFrameRateLeast-kFrameRateMost
+    unsigned menu_scale = 100;        // the settings menu's and the overlay's size, in percent of the usual
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
     std::string gpu;                  // the graphics device's name (empty: the best one)
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)
@@ -181,6 +186,12 @@ Settings default_settings();
 // every player, the keyboard's for the first.
 void default_controls(Settings& s, unsigned player);
 void set_original_display(Settings& s, bool original);
+// The menu's presets: low_end the console's own picture (1x, its shape and frame rate, 24-bit colour), else a
+// desktop GPU's (the window's resolution, 16x filtering, 4x MSAA, the screen's shape, the display's frame rate).
+void apply_preset(Settings& s, bool low_end);
+// Every setting of the picture itself back to its default; the window, the display and its refresh, the
+// graphics device, the overlay and the texture packs stay.
+void picture_defaults(Settings& s);
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);
 // The shape asked for: width over height, or `screen` (the screen's own, at

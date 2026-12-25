@@ -38,6 +38,10 @@ void pal_frame_pacing() {
           "a 100 Hz display uses two even phases for a PAL field");
     interp::set_frame_rate(mkdd::FrameRate::display, 50.0);
     check(!interp::between_frames(pal), "a 50 Hz display shows each PAL frame as it arrives");
+    interp::set_frame_rate(mkdd::FrameRate::custom, 45.0);
+    check(interp::between_frames(60.0) && interp::custom(), "a number of the player's own below the game's rate");
+    interp::set_frame_rate(mkdd::FrameRate::custom, 60.0);
+    check(!interp::between_frames(59.94), "one that comes to the game's rate: its frames as they come");
     interp::set_frame_rate(mkdd::FrameRate::unlimited, 0.0);
     check(interp::between_frames(pal), "unlimited interpolation can run without a known display rate");
     interp::set_frame_rate(mkdd::FrameRate::original, 0.0);

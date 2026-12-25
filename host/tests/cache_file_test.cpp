@@ -43,6 +43,18 @@ int main() {
     if (!fs::create_directory(root, ec)) return 1;
     const auto path = root / fs::path(u8"cache-\u00e9-\u4fdd\u5b58.bin"), blocked = root / "blocked";
     check(cache::write(path, "old") && cache::write(path, "new") && read(path) == "new", "replace a cache completely");
+    {
+        // A link is written where it points (skipped where this account can't make one: Windows without developer mode).
+        const auto link = root / "link.bin", target = root / "elsewhere.bin";
+        std::error_code no;
+        check(cache::write(target, "old"), "the link's target");
+        fs::create_symlink(target, link, no);
+        if (!no)
+            check(cache::write(link, "new") && fs::is_symlink(fs::symlink_status(link)) && read(target) == "new",
+                  "a cache that is a link is replaced where it points, and stays a link");
+        fs::remove(link, no);
+        fs::remove(target, no);
+    }
     check(cache::append(path, "tail") && read(path) == "newtail", "append a whole key batch");
     auto bad_name = path.native();
     bad_name.push_back(fs::path::value_type{});

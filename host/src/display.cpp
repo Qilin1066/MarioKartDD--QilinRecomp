@@ -1734,6 +1734,11 @@ uint32_t Display::pad_buttons_for_menu(int place) const {
     return p ? p->state.buttons | p->menu_buttons : 0;
 }
 
+void Display::try_rumble(unsigned percent) {
+    const auto strength = static_cast<Uint16>(65535u * std::min(percent, 100u) / 100u);
+    for (const auto& pad : impl_->pads) SDL_RumbleGamepad(pad.pad, strength, strength, 500);
+}
+
 // SDL's rumble runs for a set time: each call asks for a quarter of a second,
 // renewed every 100 ms while it's on, so a program that stops stops the rumble.
 void Display::rumble_pad(int place, bool on) {
