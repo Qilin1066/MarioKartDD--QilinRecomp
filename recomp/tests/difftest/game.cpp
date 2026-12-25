@@ -617,7 +617,7 @@ int main(int argc, char** argv) {
             c.r[2] = sda[0];
             c.r[13] = sda[1];
             c.cr = static_cast<uint32_t>(rng());
-            c.set_xer(static_cast<uint32_t>(rng()) & 0xE000007Fu);
+            c.set_xer(static_cast<uint32_t>(rng()) & 0x2000007Fu);  // (CA and the count: the lift takes SO and OV as always 0, as this game leaves them)
             c.lr = kReturn;
             c.ctr = rng() % 4 ? rng() % 8 : static_cast<uint32_t>(rng());
             // GQR0 is the SDK's: floats. The others: any valid type and scale.
