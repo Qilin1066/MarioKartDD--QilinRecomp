@@ -1815,7 +1815,7 @@ std::string disc_in_documents() {
             return {};
         }
         if (!qilin::host::ios::ask(found.empty() ? "No disc" : "More than one disc", text.c_str(), "Check again", "Quit")) {
-            rt::flush_log();
+            qilin::rt::flush_log();
             std::fflush(nullptr);
             std::_Exit(0);
         }

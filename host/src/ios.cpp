@@ -22,6 +22,8 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
 
+extern "C" const unsigned long UIBackgroundTaskInvalid;  // (UIKit's)
+
 // Calls fn(arg) with the stack pointer at `top` (rounded down to 16 bytes),
 // and puts the caller's back after it. The frame pointer chain runs on into
 // the caller's frame, so backtraces cross over. fn must not throw.
