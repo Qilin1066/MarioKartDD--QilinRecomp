@@ -635,6 +635,7 @@ int main() {
     // saves stay as last seen, rather than the card reading as empty and the game offering a new save.
     // (Not as root, whom permissions don't stop.)
     if (geteuid() != 0) {
+        set(name2, "Copied");
         call("CARDUnmount", 0);
         check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info) == 0, "mounted again: the copy left out is now the save");
         call("CARDUnmount", 0);

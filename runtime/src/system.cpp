@@ -70,7 +70,7 @@ public:
         if (!started_) {
             try {
                 std::thread([this] { loop(); }).detach();
-            } catch (const std::system_error&) {
+            } catch (const std::exception&) {  // (no thread, or no memory for one)
                 return false;  // (asked for again at the next line)
             }
             started_ = true;
@@ -147,11 +147,13 @@ private:
 // Made at their first line, whichever file's start-up says it, and never destroyed: their threads are
 // detached and may be writing at exit.
 Sink& console_sink() {
-    static Sink& sink = *new Sink(false, size_t{1} << 20);
+    alignas(Sink) static unsigned char room[sizeof(Sink)];  // (not `new`: the first line may be a crash for want of memory)
+    static Sink& sink = *::new (static_cast<void*>(room)) Sink(false, size_t{1} << 20);
     return sink;
 }
 Sink& file_sink() {
-    static Sink& sink = *new Sink(true, size_t{8} << 20);
+    alignas(Sink) static unsigned char room[sizeof(Sink)];
+    static Sink& sink = *::new (static_cast<void*>(room)) Sink(true, size_t{8} << 20);
     return sink;
 }
 // Ordinary lines queued, or written at once (QILIN_LOG_DIRECT=1).
