@@ -33,18 +33,18 @@ installing an APK update, tap Build game to use the new runtime.
 Your saves are in the app's private storage and go with it if you uninstall
 it: tap Export saves first to keep them (a zip with the memory card's .gci
 files, which Dolphin reads too, the previous saves and your settings).
-The APK is experimental and untested on a physical device: please report
+The APK is experimental: please report
 how it goes (REPORTING RESULTS below).
 
 OLDER: BUILD THE APP ON A WINDOWS PC
 Requires a 64-bit Intel/AMD Windows PC, an internet connection, several GB
 of free storage, and your own USA game image (GM4E01, revision 0); the
-European one (GM4P01, revision 0) is taken too, unchecked: never played here.
+European one (GM4P01, revision 0) is taken too.
 Your phone needs Android 13+, ARM64 and a Vulkan 1.3 GPU driver.
 This is an experimental Android build; physical-device testing is needed.
 Simpler: each release has an APK (-android.apk) that builds the game on
 the phone itself, without a PC. Uninstall the older on-device preview APK
-before installing it. It is untested on a physical device too.
+before installing it. It is experimental too.
 
 1. Download android-setup-windows-x64.zip and extract the WHOLE ZIP.
    Not every release has it: v0.7.0 is the latest one that does. Open

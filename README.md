@@ -1,6 +1,6 @@
 # MarioKartDD--QilinRecomp
 
-**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone. Android (ARM64) is experimental: each release has an APK that builds the game on the phone itself, from your own disc image, with no PC step. It hasn't been tested on a physical Android device yet.
+**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone. Android (ARM64) is experimental: each release has an APK that builds the game on the phone itself, from your own disc image, with no PC step.
 
 A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 14.5 or later, Apple silicon or Intel).
 
@@ -8,17 +8,17 @@ A static recompilation of **Mario Kart: Double Dash!!** (Nintendo, GameCube, 200
 
 ## Your disc
 
-**Expanded support.** Later `GM4E01` and `GM4P01` revisions can use their matching executable build. The European build and disc data from later revisions are untested. The Windows companion launcher opens Arcade GP (USA) and Arcade GP 2 (USA and Japan) in Dolphin's Triforce emulator.
+**Expanded support.** Later `GM4E01` and `GM4P01` revisions can use their matching executable build. The European build and later revisions are experimental. The Windows companion launcher opens Arcade GP (USA) and Arcade GP 2 (USA and Japan) in Dolphin's Triforce emulator.
 
-Later revisions of GM4E01 or GM4P01 can use the corresponding build if their executable digest matches. Their disc data remains untested.
+Later revisions of GM4E01 or GM4P01 can use the corresponding build if their executable digest matches.
 
 | Game | Release | Disc ID | Revision | `main.dol` | Standing |
 |---|---|---|---|---|---|
 | Mario Kart: Double Dash!! | USA | `GM4E01` | 0 | SHA-256 `e96b8578451b9157e2b68fe5e918ebb572940c3ea54d6c8c7d45c24382bf12ae` | supported: played and checked here |
-| Mario Kart: Double Dash!! | Europe | `GM4P01` | 0 | SHA-1 `f3bf225dd81cd9eb094fa9f8415f95f6bbcb9d10` | unchecked: described from the [decompilation](https://github.com/doldecomp/mkdd), never played here |
+| Mario Kart: Double Dash!! | Europe | `GM4P01` | 0 | SHA-1 `f3bf225dd81cd9eb094fa9f8415f95f6bbcb9d10` | unchecked: described from the [decompilation](https://github.com/doldecomp/mkdd) |
 | Mario Kart: Double Dash!! | Japan `GM4J01` or a different executable | | | | refused, named with its `main.dol`'s SHA-256 and SHA-1 |
 
-The European release is taken **unchecked**: its `main.dol` must be the one the decompilation records (its SHA-1 above, the decomp's `config/Release_eu`), and every address the port uses in it is described from the decompilation's symbols, or from the USA build's where the decompilation has none (`recomp/src/builds.cpp`, `builds_gm4p01.inc`), with its own library plan (`data/GM4P01/plan.tsv`). The lift and the game check that description against the build's own code, and anything it gets wrong stops with a message naming it rather than playing on. It hasn't been played here: please [open an issue](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues) saying how it goes, with the SHA-256 `qilin identify` prints for it, so that a working copy can be pinned. One download serves both releases: the game chooses its build from `main.dol` when it starts.
+The European release is taken **unchecked**: its `main.dol` must be the one the decompilation records (its SHA-1 above, the decomp's `config/Release_eu`), and every address the port uses in it is described from the decompilation's symbols, or from the USA build's where the decompilation has none (`recomp/src/builds.cpp`, `builds_gm4p01.inc`), with its own library plan (`data/GM4P01/plan.tsv`). The lift and the game check that description against the build's own code, and anything it gets wrong stops with a message naming it rather than playing on. Please [open an issue](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues) saying how it goes, with the SHA-256 `qilin identify` prints for it, so that a working copy can be pinned. One download serves both releases: the game chooses its build from `main.dol` when it starts.
 
 - **Saves:** the memory cards (`.gci` files in the data folder's card folders, below, "Settings") are shared between the releases: a release opens another region's save of the game (`GM4E01-*.gci`, `GM4P01-*.gci`) when it has none of its own, so a save carries over. Whether the European release reads the USA save's data, and the reverse, is still to confirm.
 - **The European release's console:** a PAL console, at 50 Hz, or at 60 Hz (EuRGB60) with the settings menu's **60 Hz** switch (`mkdd.ini`'s `[console]` `pal60 = true`), set at start-up without the game's own question; it has that switch in place of progressive scan. It has five languages, English, German, French, Spanish and Italian: `[console] language = english|german|french|spanish|italian` in `mkdd.ini`, or the settings menu. The USA release has English only.
@@ -102,7 +102,7 @@ The game plays from the disc through the opening movie, the title and every menu
 
 **Limitations:**
 
-- LAN play is there (the settings' `[network]`: an emulated Broadband Adapter whose frames go over UDP between copies of the game, `docs/input.md`), but a LAN race has not been played through yet.
+- LAN play is there (the settings' `[network]`: an emulated Broadband Adapter whose frames go over UDP between copies of the game, `docs/input.md`); it is experimental.
 - The steering wheel is the Logitech Speed Force as the game knows it (`device = wheel`), played with a PC steering wheel (its wheel, pedals and force feedback; `docs/input.md`) or with a controller's stick, A, B, L and R.
 - A pipeline the recorded runs never met (a course or effect outside them) is still built the first time it's drawn.
 
@@ -116,7 +116,7 @@ The same requirements and scope as the author's other recompilations (Grabbed by
 
 The game's code is built on your own computer from your own disc, and never distributed. The downloads do that for you; the source build is for working on the project.
 
-Your disc is an image of it as it is: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz`, `.wia` or `.tgc`, also in an archive or in parts (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). WIA and RVZ also support bzip2 compression. NKit's first format is read too, but hasn't been tried with a real image. The launcher says which it is and what to do. The launcher can also build and play from an extracted folder containing `sys` and `files`.
+Your disc is an image of it as it is: `.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz`, `.wia` or `.tgc`, also in an archive or in parts (GameCube discs aren't encrypted, so nothing has to be extracted first, and the download reads each itself). WIA and RVZ also support bzip2 compression. NKit's first format is read too. The launcher says which it is and what to do. The launcher can also build and play from an extracted folder containing `sys` and `files`.
 
 ### The downloads
 
@@ -144,7 +144,7 @@ For Android 13 or newer on ARM64, with your own USA disc image (GM4E01, revision
 - **The APK (every release).** Download `MarioKartDD--QilinRecomp-<version>-android.apk` from the [latest release](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/releases/latest) to the phone and tap it to install (allow installs from your browser or file manager if Android asks). Open **Double Dash**, choose your disc image (`.iso`, `.gcm`, `.ciso`, `.gcz`, `.rvz` or `.wia`) and tap **Build game**: the app copies the image, recompiles the game and compiles it on the phone (several files at a time where the phone has the cores and memory), which takes a while and about 600 MB of free storage. The build goes on in the background, with a notification, if you switch app; if it is interrupted, **Build game** goes on from where it stopped. Then tap **Play**. If the app closes, or the game stops (on the Nintendo logo, say), tap **Save troubleshooting log** on the app's start screen and attach the file it saves to an [issue](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues), with the phone's model: it holds the build's and the game's logs and what the phone says about the app. The APK is signed with the project's key, the same for every release, so a new release installs over the old one and keeps your build, saves and settings. If you installed the earlier on-device preview (`MarioKartDD-on-device-preview.apk`, debug-signed), uninstall it first: Android won't install over it. Before each release CI builds the APK and runs its on-device toolchain (the recompiler, compiler and linker) in an Android emulator (`.github/workflows/android-apk.yml`, `tools/player-kit/build-android-apk.sh`).
 - **Build the APK on a Windows PC (older).** [v0.7.0](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/releases/tag/v0.7.0) is the latest release with `MarioKartDD--QilinRecomp-0.7.0-android-setup-windows-x64.zip` (and `-android-arm64.zip` for manual builds on Windows, Linux or macOS, with the 0.7.0 desktop download's tools). Extract the whole zip, open **Set up Double Dash for Android.exe**, choose your game and click **Create Android app**; save **DoubleDash-Android.apk** and install it on your phone. See the [Android instructions](tools/player-kit/android/README.txt).
 
-**Android disclaimer:** a device GPU driver supporting **Vulkan 1.3 is required**. The Android builds are experimental and have not been tested on a physical Android device by the maintainer. Touch driving with auto-acceleration can be toggled in the Android launcher. A separate Settings button (or Back) opens the F1 menu, which accepts touch. Hold B to release the accelerator and let B go at your chosen start timing. A single Drift button handles drifting; Confirm appears in the game's menus. There is no A button in the driving layout. Controllers are supported too. Neither download contains game code: the APK and the Windows setup both build the game from your own supported disc. Thanks to [JimmyMota for requesting Android support](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues/1).
+**Android disclaimer:** a device GPU driver supporting **Vulkan 1.3 is required**. The Android builds are experimental. Touch driving with auto-acceleration can be toggled in the Android launcher. A separate Settings button (or Back) opens the F1 menu, which accepts touch. Hold B to release the accelerator and let B go at your chosen start timing. A single Drift button handles drifting; Confirm appears in the game's menus. There is no A button in the driving layout. Controllers are supported too. Neither download contains game code: the APK and the Windows setup both build the game from your own supported disc. Thanks to [JimmyMota for requesting Android support](https://github.com/Qilin1066/MarioKartDD--QilinRecomp/issues/1).
 
 ### From the source on Windows
 
