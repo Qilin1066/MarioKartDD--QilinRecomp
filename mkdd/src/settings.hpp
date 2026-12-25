@@ -88,6 +88,10 @@ enum class Hud : uint8_t { edges, middle, stretched };
 // The HUD's place on the screen: as the game puts it, or moved in from the
 // screen's edges by Settings::hud_inset_x and hud_inset_y (hud.hpp's insets).
 enum class HudPlacement : uint8_t { original, custom };
+// A low-end GPU (phone.hpp): the wide picture's doubled columns and the pictures between frames
+// given up from the start, each taken back when the GPU's times show room (gpu_load.hpp). auto: on
+// Android for the GPUs and memory phone.hpp names, never elsewhere.
+enum class LowEndGpu : uint8_t { automatic, on, off };
 inline constexpr unsigned kHudInsetMost = 25;  // percent of the picture's width or height
 
 // Settings::window_x and window_y for a window centred on its display.
@@ -122,6 +126,7 @@ struct Settings {
     unsigned anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     unsigned msaa = 1;                // multisampling, samples a pixel: 1 (off, the console's), 2, 4 or 8
     unsigned draw_distance = 1;     // race camera visibility multiplier
+    LowEndGpu low_end_gpu = LowEndGpu::automatic;
     int lod_bias = 0;                 // texture_lod_bias in quarters (-8 to 8: -2 to +2), added to each mipmapped texture's own
     bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (Original comparison)
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
@@ -200,6 +205,10 @@ float aspect_ratio(const Settings& s, float screen);
 // The HUD's insets across and down as fractions of the picture (hud.hpp's
 // set_insets): 0, 0 for the original placement.
 void hud_insets(const Settings& s, float& across, float& down);
+// Whether the low-end GPU's start is in effect: the setting, with auto's answer for this device.
+inline bool low_end_in_effect(const Settings& s, bool automatic) {
+    return s.low_end_gpu == LowEndGpu::on || (s.low_end_gpu == LowEndGpu::automatic && automatic);
+}
 // The render resolution for a window `height_pixels` high: the setting, or
 // for auto the smallest whole multiple whose 480 lines fill it (1-8).
 unsigned render_scale(const Settings& s, int height_pixels);

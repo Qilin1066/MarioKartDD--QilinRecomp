@@ -61,6 +61,7 @@
 #include "latency.hpp"
 #include "menu.hpp"
 #include "os.hpp"
+#include "phone.hpp"
 #include "priority.hpp"
 #include "profile.hpp"
 #include "settings.hpp"
@@ -201,6 +202,15 @@ void match_retrace_to_display(qilin::host::Display& display) {
         const auto refresh = qilin::host::display_refresh(m->refresh_rate_numerator, m->refresh_rate_denominator, m->refresh_rate);
         n = refresh.num, d = refresh.den;
     }
+#if defined(QILIN_ANDROID)
+    // What Android's display listener said (GameActivity.java): SDL's mode keeps the refresh the
+    // screen had as it opened, not the one asked for since (ask_for_refresh).
+    if (const float hz = mkdd::display_refresh_hz(); hz > 0) {
+        static float said = 0;
+        if (hz != said) rt::log("the display refreshes at %.2f Hz (Android)", double(said = hz));
+        n = uint32_t(std::lround(double(hz) * 1000.0)), d = 1000;
+    }
+#endif
     const double display_hz = n && d ? double(n) / double(d) : 0;
     const double field_hz = mkdd::vi_field_hz();  // (50 on a PAL console showing PAL)
     const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, display.picture().vsync, display.picture().variable_refresh, field_hz);
@@ -271,6 +281,8 @@ static uint64_t g_pictures_shown = 0;  // counted and reported on the render thr
 
 // What a phone's GPU can't keep up with (gpu_load.hpp), on Android or with MKDD_GPU_LOAD=1. On the render thread.
 static mkdd::GpuLoad g_gpu_load;
+// Whether this device's GPU is taken for a low-end one (phone.hpp; Android only), for low_end_gpu = auto.
+static bool g_low_end_auto = false;
 static bool gpu_load_watched() {
 #if defined(QILIN_ANDROID)
     static const bool on = [] { const char* e = std::getenv("MKDD_GPU_LOAD"); return !e || std::strcmp(e, "0") != 0; }();
@@ -285,10 +297,22 @@ static mkdd::FrameRate frame_rate_now(const mkdd::Settings& s) {
 }
 static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned frames, double gpu_ms, mkdd::Menu* menu) {
     using Change = mkdd::GpuLoad::Change;
+    // A setting chosen starts afresh: a low-end GPU with both given up (low_end_gpu), else with neither.
+    const bool low_end = mkdd::low_end_in_effect(s, g_low_end_auto);
+    const auto asked = [&s, low_end] { return std::tuple{s.frame_rate, s.frame_rate_hz, s.scale, low_end}; };
+    static std::optional<decltype(asked())> chosen;
+    if (const auto now = asked(); now != chosen) {
+        const bool first = !chosen;
+        chosen = now;
+        if (low_end) g_gpu_load.start_given_up(s.scale == 0);
+        else g_gpu_load.reset();
+        if (low_end && (first || !gpu_load_watched()))
+            qilin::rt::log("low-end GPU (low_end_gpu = %s): %sno pictures between frames, from the start%s",
+                           s.low_end_gpu == mkdd::LowEndGpu::on ? "on" : "auto", s.scale == 0 ? "half the wide picture's columns and " : "",
+                           gpu_load_watched() ? "; each back when the GPU has room" : "");
+        if (menu) menu->set_given_up(g_gpu_load.between_off(), g_gpu_load.columns_off(), low_end);
+    }
     if (!gpu_load_watched()) return;
-    const auto asked = [&s] { return std::tuple{s.frame_rate, s.frame_rate_hz, s.scale}; };
-    static auto chosen = asked();
-    if (const auto now = asked(); now != chosen) chosen = now, g_gpu_load.reset();
     const double field_hz = mkdd::vi_field_hz();
     mkdd::GpuLoad::Second second;
     second.frames = frames, second.gpu_ms = gpu_ms, second.field_hz = field_hz;
@@ -298,7 +322,7 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
     second.between = !g_gpu_load.between_off() && mkdd::interp::between_frames(field_hz);
     second.wide = s.scale == 0 && !g_gpu_load.columns_off() && mkdd::enhance::widening() > 1.01f;
     const Change c = g_gpu_load.second(second);
-    if (menu) menu->set_given_up(g_gpu_load.between_off(), g_gpu_load.columns_off());
+    if (menu) menu->set_given_up(g_gpu_load.between_off(), g_gpu_load.columns_off(), low_end);
     if (c == Change::none) return;
     const char* const what = c == Change::drop_between      ? "pictures between frames off (frame_rate)"
                              : c == Change::drop_columns    ? "half the columns for the wide picture (render_resolution = auto)"
@@ -306,6 +330,47 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
                                                             : "pictures between frames on again";
     qilin::rt::log("GPU load: %u frames in the last second, %.1f ms of GPU each: %s, for now; mkdd.ini is not changed", frames, gpu_ms, what);
 }
+
+#if defined(QILIN_ANDROID)
+// Once a second: the refresh the game's frames want of the display, asked of
+// Android for the game's window (phone.hpp's display_rate_to_ask). A 90 Hz phone's screen then runs at
+// 60 for the game's own 59.94 frames a second, each shown for the same time.
+static void ask_for_refresh(qilin::host::Display& display, const mkdd::Settings& s) {
+    auto* window = static_cast<SDL_Window*>(display.sdl_window());
+    void* const native = window ? SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr) : nullptr;
+    const mkdd::FrameRate rate = frame_rate_now(s);
+    const float hz = mkdd::display_rate_to_ask(rate != mkdd::FrameRate::original, rate == mkdd::FrameRate::custom ? double(s.frame_rate_hz) : 0.0,
+                                               mkdd::vi_field_hz());
+    switch (mkdd::ask_display_rate(native, hz)) {
+        case 1:
+            if (hz > 0) qilin::rt::log("display: asked Android for a refresh of %.2f Hz, for the game's frames", double(hz));
+            else qilin::rt::log("display: no refresh asked of Android (pictures between frames at the display's rate)");
+            break;
+        case -1: {
+            static bool said = false;
+            if (!std::exchange(said, true)) qilin::rt::log("display: this Android can't be asked for a refresh");
+            break;
+        }
+        case -2: qilin::rt::log("display: Android refused a refresh of %.2f Hz", double(hz)); break;
+        default: break;
+    }
+}
+// Each retrace, on the game's thread (os.hpp's g_retrace_hook): the game's work since the last, its
+// threads' time not idle, for the performance hint session (priority.hpp).
+static void report_retrace_work() {
+    static uint64_t t_last = 0, idle_last = 0;
+    const auto t = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    const uint64_t idle = mkdd::idle_time_ns();
+    const double field_hz = mkdd::vi_field_hz();
+    const uint64_t target = field_hz > 1 ? uint64_t(1e9 / field_hz) : 16683333;
+    if (t_last && t > t_last) {
+        const uint64_t wall = t - t_last, idled = idle - idle_last;
+        // (A pause, the menu's or the background's, isn't work: at most a few retraces' worth.)
+        mkdd::report_game_work(std::min(wall > idled ? wall - idled : 0, 4 * target), target);
+    }
+    t_last = t, idle_last = idle;
+}
+#endif
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
 static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin::host::AudioOut* audio, mkdd::Renderer* renderer = nullptr,
@@ -585,6 +650,10 @@ static int run(int argc, char** argv) {
     mkdd::tune_process();  // Windows: above-normal priority; no throttling when the window is hidden or covered
     // The main loop presents frames: ahead of shader compiles and cache saves.
     mkdd::set_this_thread_priority(mkdd::Priority::high);
+    mkdd::join_performance_session();  // (Android 13 and up: priority.hpp)
+#if defined(QILIN_ANDROID)
+    mkdd::g_retrace_hook.store(report_retrace_work, std::memory_order_release);
+#endif
 #if !defined(QILIN_IOS)  // (an app runs once, in a container of its own)
     // One copy of the game to a data folder (paths.hpp), taken before the log is turned over. A
     // copy started again by the game's reset (restart.cpp) waits for the old one to let go.
@@ -847,6 +916,14 @@ static int run(int argc, char** argv) {
         saving = renderer.get();
         mkdd::g_before_exit = [] { saving->save_now(); };
         mkdd::gx::set_rendering(true);
+#if defined(QILIN_ANDROID)
+        {
+            const uint64_t memory = mkdd::physical_memory_bytes();
+            g_low_end_auto = mkdd::low_end_gpu(display->device_name(), memory);
+            rt::log("this phone's GPU and %.1f GB of memory: %s (low_end_gpu = auto)", double(memory) / double(uint64_t{1} << 30),
+                    g_low_end_auto ? "a low-end one" : "not a low-end one");
+        }
+#endif
         rt::log("drawing with %s, the EFB at %ux%s%s", display->device_name().c_str(), scale,
                 display->gpu().dynamic_blend ? "; blend state set per draw (no pipeline to build for a new one)" : "",
                 display->gpu().present_wait ? "; waits for each frame to reach the screen" : "");
@@ -854,6 +931,7 @@ static int run(int argc, char** argv) {
         if (!offscreen) {
             menu = std::make_unique<mkdd::Menu>(*display, settings, data);
             menu->set_running_scale(scale);
+            menu->set_low_end_auto(g_low_end_auto);
             if (!settings_problems.empty()) {
                 std::string text;
                 for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
@@ -1548,6 +1626,9 @@ static int run(int argc, char** argv) {
             static auto next_match = std::chrono::steady_clock::time_point{};
             if (const auto t = std::chrono::steady_clock::now(); t >= next_match) {
                 next_match = t + std::chrono::seconds(1);
+#if defined(QILIN_ANDROID)
+                ask_for_refresh(*display, settings);  // (in the background too: no window there, which is noted)
+#endif
                 match_retrace_to_display(*display);
                 // And the render resolution follows the settings and, on auto, the window (looked at
                 // once a second, so a window being dragged to a new size settles first).

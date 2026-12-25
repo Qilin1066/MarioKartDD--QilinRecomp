@@ -1,6 +1,8 @@
 // What is chosen for a weak phone: the steps its GPU's load takes back and gives again
-// (gpu_load.hpp), and which cores the game's threads and the background ones run on (priority.hpp).
+// (gpu_load.hpp), which cores the game's threads and the background ones run on (priority.hpp), and
+// which GPUs start as low-end ones and the refresh asked of a phone's display (phone.hpp).
 #include "gpu_load.hpp"
+#include "phone.hpp"
 #include "priority.hpp"
 
 #include <cstdio>
@@ -56,6 +58,32 @@ int main() {
         GpuLoad g;
         check(run(g, 60, 35, 25.0, false, false) == Change::none, "a 4:3 picture at the game's rate has nothing to give up");
     }
+    {
+        GpuLoad g;
+        g.start_given_up(false);
+        check(g.between_off() && !g.columns_off(), "a low-end GPU at a render resolution of its own keeps its columns");
+        g.start_given_up(true);
+        check(g.between_off() && g.columns_off(), "a low-end GPU starts with both given up");
+        check(run(g, 600, 60, 0.0, true, true) == Change::none && g.columns_off(), "and keeps them so where its GPU can't be timed");
+        unsigned took = 0;
+        check(run(g, 60, 60, 5.0, true, true, &took, 120) == Change::restore_columns && took == 30, "but takes the columns back when its times show room");
+        g.reset();
+        check(!g.between_off() && !g.columns_off(), "a setting chosen starts afresh");
+    }
+    constexpr uint64_t kGiB = uint64_t{1} << 30;
+    static_assert(mkdd::low_end_gpu("Mali-G52", 8 * kGiB), "Redmi 14C's GPU (Vulkan's name)");
+    static_assert(mkdd::low_end_gpu("Mali-G52 MC2", 0) && mkdd::low_end_gpu("Mali-G57 MC2", 0) && mkdd::low_end_gpu("Mali-G31 MP2", 0), "Bifrost's small Malis");
+    static_assert(mkdd::low_end_gpu("Mali-G68 MC2", 0) && !mkdd::low_end_gpu("Mali-G68 MC4", 0) && !mkdd::low_end_gpu("Mali-G76 MC10", 0), "a Mali by its cores");
+    static_assert(!mkdd::low_end_gpu("Mali-G710", 0) && !mkdd::low_end_gpu("Mali-G615 MC6", 0) && !mkdd::low_end_gpu("Immortalis-G720", 0), "the faster Malis");
+    static_assert(mkdd::low_end_gpu("Adreno (TM) 610", 0) && mkdd::low_end_gpu("Adreno (TM) 506", 0) && mkdd::low_end_gpu("Adreno (TM) 702", 0), "small Adrenos");
+    static_assert(!mkdd::low_end_gpu("Adreno (TM) 618", 0) && !mkdd::low_end_gpu("Adreno (TM) 740", 0) && !mkdd::low_end_gpu("Adreno (TM) 710", 0), "the others");
+    static_assert(mkdd::low_end_gpu("PowerVR Rogue GE8320", 0) && mkdd::low_end_gpu("PowerVR B-Series BXM-8-256", 0), "PowerVR");
+    static_assert(mkdd::low_end_gpu("Adreno (TM) 740", 4 * kGiB) && !mkdd::low_end_gpu("Adreno (TM) 740", 6 * kGiB), "a phone with 4 GB of memory");
+    static_assert(!mkdd::low_end_gpu("NVIDIA GeForce RTX 4070", 0) && !mkdd::low_end_gpu("AMD Radeon RX 6600", 0) &&
+                  !mkdd::low_end_gpu("Intel(R) UHD Graphics 620", 0) && !mkdd::low_end_gpu("Samsung Xclipse 940", 0), "no desktop GPU, nor Samsung's");
+    static_assert(mkdd::display_rate_to_ask(false, 0, 59.94) == 59.94f && mkdd::display_rate_to_ask(false, 90, 50) == 50.0f, "the game's own rate: its field rate");
+    static_assert(mkdd::display_rate_to_ask(true, 0, 59.94) == 0.0f && mkdd::display_rate_to_ask(true, 90, 59.94) == 90.0f, "between frames: the rate chosen, or no wish");
+    check(true, "low-end GPUs and the refresh asked (checked as the test compiled)");
     const std::vector<unsigned long> redmi{1700000, 1700000, 1700000, 1700000, 1700000, 1700000, 2000000, 2000000};
     check(mkdd::faster_cores(redmi) == 0xC0 && mkdd::slower_cores(redmi) == 0x3F, "six slow cores and two fast (Helio G81)");
     const std::vector<unsigned long> three{1800000, 1800000, 1800000, 1800000, 2400000, 2400000, 2400000, 3000000};

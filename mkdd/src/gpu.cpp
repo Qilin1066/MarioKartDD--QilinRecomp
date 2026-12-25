@@ -1221,6 +1221,7 @@ void consume(Cpu& c, const uint8_t* bytes, size_t n) {
 
 void gpu_thread() {
     set_this_thread_priority(Priority::high);  // a frame's draws wait on it
+    join_performance_session();                // (Android 13 and up: priority.hpp)
     rt::set_thread_role("the GPU thread (decoding the game's commands)");
     tl_gpu_thread = true;
     std::vector<uint8_t> batch;

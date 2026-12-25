@@ -191,6 +191,7 @@ constexpr const char* kFrameRates[] = {"original", "display", "unlimited"};
 constexpr const char* kFsr3Modes[] = {"off", "native", "quality", "balanced", "performance"};
 constexpr const char* kHuds[] = {"edges", "middle", "stretched"};
 constexpr const char* kHudPlacements[] = {"original", "custom"};
+constexpr const char* kLowEndGpu[] = {"auto", "on", "off"};
 constexpr const char* kOutputs[] = {"stereo", "surround", "device"};
 
 }  // namespace
@@ -346,7 +347,7 @@ void picture_defaults(Settings& s) {
     s.scaling = d.scaling, s.smooth = d.smooth, s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness;
     s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
     s.scale = d.scale, s.anisotropy = d.anisotropy, s.msaa = d.msaa, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
-    s.draw_distance = d.draw_distance, s.lod_bias = d.lod_bias, s.true_color = d.true_color;
+    s.draw_distance = d.draw_distance, s.lod_bias = d.lod_bias, s.true_color = d.true_color, s.low_end_gpu = d.low_end_gpu;
     s.vsync = d.vsync, s.low_latency = d.low_latency, s.frame_rate = d.frame_rate, s.frame_rate_hz = d.frame_rate_hz;
 }
 
@@ -631,6 +632,9 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!number(distance, 1, 16, "x")) return false;
                 if (distance & (distance - 1)) return fail("draw_distance is 1, 2, 4, 8 or 16");
                 s.draw_distance = distance;
+            } else if (name == "low_end_gpu") {
+                if (!choice(kLowEndGpu, pick)) return false;
+                s.low_end_gpu = LowEndGpu(pick);
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
                 int q = 0;
@@ -703,7 +707,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask "
-                            "render_resolution anisotropy msaa draw_distance texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay menu_scale "
+                            "render_resolution anisotropy msaa draw_distance low_end_gpu texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay menu_scale "
                             "match_refresh variable_refresh texture_dump texture_load window_width window_height window_x window_y "
                             "window_maximized pause_unfocused pause_asleep)");
             }
@@ -935,6 +939,11 @@ std::string settings_text(const Settings& s) {
         "texture_lod_bias = " + lod_text(s.lod_bias) + "\n"
         "# Race draw distance multiplier: 1 (original), 2, 4, 8 or 16.\n"
         "draw_distance = " + std::to_string(s.draw_distance) + "\n"
+        "# A low-end GPU: auto (on Android, a Mali-G31, G51, G52 or G57, a smaller Adreno, a PowerVR, or\n"
+        "# a phone with 4 GB of memory or less; never elsewhere), on or off. It starts with half the columns of\n"
+        "# a wide picture (render_resolution = auto) and without pictures between frames, and takes each back\n"
+        "# when the GPU's times show room for it.\n"
+        "low_end_gpu = " + kLowEndGpu[unsigned(s.low_end_gpu)] + "\n"
         "# Colour depth: true, 24-bit colour (smooth gradients); false, the console's 18 bits with its dither\n"
         "# pattern where the game draws that way.\n"
         "true_color = " + b(s.true_color) + "\n"

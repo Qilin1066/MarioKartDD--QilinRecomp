@@ -224,6 +224,7 @@ void dsp_thread() {
     rt::prepare_crash_stack();  // (a crash here: a report, as on the game's threads)
     run_on_any_core();
     set_this_thread_priority(Priority::high);
+    join_performance_session();  // (the game's thread waits on its mails: Android 13 and up, priority.hpp)
     rt::set_thread_role("the DSP worker (the sound microcode)");
     for (;;) {
         if (const uint64_t kicks = g_dsp_kicks.load(); kicks != g_dsp_done.load()) {

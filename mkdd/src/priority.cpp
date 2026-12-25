@@ -29,6 +29,13 @@
 #include <cstdio>
 #include <vector>
 #endif
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#include <jni.h>
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#endif
 
 namespace mkdd {
 
@@ -136,6 +143,145 @@ unsigned background_workers(unsigned cores) {
 #else
     // Leave a core each for the game and the drawing thread; at most 8.
     return cores > 2 ? (cores - 2 < 8 ? cores - 2 : 8u) : 1u;
+#endif
+}
+
+#if defined(__ANDROID__)
+namespace {
+// libandroid's functions newer than some phones' Android, looked up when first needed.
+template <class F>
+bool look_up(F& f, const char* name) {
+    static void* const lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    f = lib ? reinterpret_cast<F>(dlsym(lib, name)) : nullptr;
+    return f != nullptr;
+}
+// The performance hint session (Android 13's APerformanceHint_*; setThreads is Android 14's).
+struct Hint {
+    void* (*get_manager)() = nullptr;
+    void* (*create)(void*, const int32_t*, size_t, int64_t) = nullptr;
+    int (*update_target)(void*, int64_t) = nullptr;
+    int (*report)(void*, int64_t) = nullptr;
+    void (*close)(void*) = nullptr;
+    int (*set_threads)(void*, const int32_t*, size_t) = nullptr;
+    std::mutex lock;
+    void* manager = nullptr;
+    void* session = nullptr;
+    std::vector<int32_t> tids;
+    int64_t target = 0;
+    unsigned refused = 0;
+    bool changed = false, tried = false, usable = false;
+};
+Hint& hint() {
+    static Hint& h = *new Hint;  // never destroyed: threads may join or report as the process ends
+    return h;
+}
+bool thread_alive(int32_t tid) {
+    char path[48];
+    std::snprintf(path, sizeof path, "/proc/self/task/%d", int(tid));
+    return access(path, F_OK) == 0;
+}
+std::atomic<int> g_session_threads{0};
+std::atomic<float> g_display_hz{0.0f};
+}  // namespace
+#endif
+
+void join_performance_session() {
+#if defined(__ANDROID__)
+    Hint& h = hint();
+    const auto tid = static_cast<int32_t>(syscall(SYS_gettid));
+    std::lock_guard l(h.lock);
+    if (std::find(h.tids.begin(), h.tids.end(), tid) != h.tids.end()) return;
+    h.tids.push_back(tid);
+    h.changed = true;
+#endif
+}
+
+void report_game_work(uint64_t busy_ns, uint64_t target_ns) {
+#if defined(__ANDROID__)
+    Hint& h = hint();
+    std::unique_lock l(h.lock, std::try_to_lock);  // (never held up behind a thread joining: next time)
+    if (!l.owns_lock() || target_ns == 0 || busy_ns == 0) return;
+    if (!h.tried) {
+        h.tried = true;
+        h.usable = look_up(h.get_manager, "APerformanceHint_getManager") && look_up(h.create, "APerformanceHint_createSession") &&
+                   look_up(h.update_target, "APerformanceHint_updateTargetWorkDuration") &&
+                   look_up(h.report, "APerformanceHint_reportActualWorkDuration") && look_up(h.close, "APerformanceHint_closeSession");
+        (void)look_up(h.set_threads, "APerformanceHint_setThreads");
+        h.manager = h.usable ? h.get_manager() : nullptr;  // (null where the system has no hint service)
+        h.usable = h.manager != nullptr;
+        if (!h.usable) g_session_threads.store(-1, std::memory_order_relaxed);
+    }
+    if (!h.usable) return;
+    if (h.changed) {
+        h.changed = false;
+        std::erase_if(h.tids, [](int32_t t) { return !thread_alive(t); });  // (a thread that ended can't be in one)
+        if (!(h.session && h.set_threads && h.set_threads(h.session, h.tids.data(), h.tids.size()) == 0)) {
+            if (h.session) h.close(h.session), h.session = nullptr;
+            if (!h.tids.empty()) h.session = h.create(h.manager, h.tids.data(), h.tids.size(), static_cast<int64_t>(target_ns));
+            h.target = static_cast<int64_t>(target_ns);
+            if (!h.session && ++h.refused >= 3) h.usable = false, g_session_threads.store(-1, std::memory_order_relaxed);
+        }
+        if (h.session) g_session_threads.store(int(h.tids.size()), std::memory_order_relaxed);
+    }
+    if (!h.session) return;
+    if (h.target != static_cast<int64_t>(target_ns) && h.update_target(h.session, static_cast<int64_t>(target_ns)) == 0)
+        h.target = static_cast<int64_t>(target_ns);
+    (void)h.report(h.session, static_cast<int64_t>(busy_ns));
+#else
+    (void)busy_ns, (void)target_ns;
+#endif
+}
+
+int performance_session_threads() {
+#if defined(__ANDROID__)
+    return g_session_threads.load(std::memory_order_relaxed);
+#else
+    return -1;
+#endif
+}
+
+uint64_t physical_memory_bytes() {
+#if defined(__linux__)
+    const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGE_SIZE);
+    return pages > 0 && size > 0 ? uint64_t(pages) * uint64_t(size) : 0;
+#else
+    return 0;
+#endif
+}
+
+int ask_display_rate(void* native_window, float hz) {
+#if defined(__ANDROID__)
+    static void* asked_window = nullptr;
+    static float asked_hz = -1.0f;
+    if (!native_window) asked_window = nullptr;  // (the surface gone: its next one, wherever it is, is asked anew)
+    if (!native_window || (native_window == asked_window && hz == asked_hz)) return 0;
+    asked_window = native_window, asked_hz = hz;
+    using WithStrategy = int32_t (*)(void*, float, int8_t, int8_t);  // Android 12
+    using Plain = int32_t (*)(void*, float, int8_t);                 // Android 11
+    static WithStrategy with = nullptr;
+    static Plain plain = nullptr;
+    static const bool found = [] {
+        const bool newer = look_up(with, "ANativeWindow_setFrameRateWithChangeStrategy");
+        const bool older = look_up(plain, "ANativeWindow_setFrameRate");
+        return newer || older;
+    }();
+    if (!found) return -1;
+    // ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE (1): the frames come at this rate whatever the
+    // display does, so a refresh it divides is wanted. ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS (1): even a
+    // switch that isn't seamless (a moment's black, once, as the game's screen opens).
+    const int32_t r = with ? with(native_window, hz, 1, 1) : plain(native_window, hz, 1);
+    return r == 0 ? 1 : -2;
+#else
+    (void)native_window, (void)hz;
+    return 0;
+#endif
+}
+
+float display_refresh_hz() {
+#if defined(__ANDROID__)
+    return g_display_hz.load(std::memory_order_relaxed);
+#else
+    return 0.0f;
 #endif
 }
 
@@ -250,3 +396,10 @@ double slept_seconds() {
 }
 
 }  // namespace mkdd
+
+#if defined(__ANDROID__)
+// GameActivity's display listener: the refresh the display runs at now (after a mode change too).
+extern "C" JNIEXPORT void JNICALL Java_io_github_qilin1066_mkdd_GameActivity_nativeDisplayRefresh(JNIEnv*, jclass, jfloat hz) {
+    mkdd::g_display_hz.store(hz > 1.0f && hz < 1000.0f ? float(hz) : 0.0f, std::memory_order_relaxed);
+}
+#endif

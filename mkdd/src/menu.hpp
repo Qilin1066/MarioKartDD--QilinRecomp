@@ -74,7 +74,10 @@ public:
     // Lines under the frame-time graph (where the time goes), from the main loop.
     void set_frame_details(std::vector<std::string> lines) { frame_details_ = std::move(lines); }
     // What the GPU's load has given up for now (gpu_load.hpp), said beside the settings concerned.
-    void set_given_up(bool between, bool columns) { between_off_ = between, columns_off_ = columns; }
+    // `low_end`: from the start, for a low-end GPU (low_end_gpu), rather than for a GPU seen not keeping up.
+    void set_given_up(bool between, bool columns, bool low_end) { between_off_ = between, columns_off_ = columns, low_end_ = low_end; }
+    // What low_end_gpu = auto makes of this device (main.cpp, phone.hpp).
+    void set_low_end_auto(bool low_end) { low_end_auto_ = low_end; }
     bool frame_times_shown() const;
 
     // What the game may see of a controller's buttons (host's PadButton bits; `controller` is SDL's id): Back
@@ -154,7 +157,7 @@ private:
     std::chrono::steady_clock::time_point refused_read_{};
     bool sound_devices_loaded_ = false;
     unsigned running_scale_ = 1;
-    bool between_off_ = false, columns_off_ = false;
+    bool between_off_ = false, columns_off_ = false, low_end_ = false, low_end_auto_ = false;
     // F9: the frames still to take, and those taken (raw, made into PNGs on the file thread).
     unsigned frames_wanted_ = 0;
     qilin::host::CaptureFrames frames_;

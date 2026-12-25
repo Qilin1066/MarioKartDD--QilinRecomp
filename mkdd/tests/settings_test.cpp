@@ -39,7 +39,7 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
         a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
-        a.scale != b.scale || a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
+        a.scale != b.scale || a.low_end_gpu != b.low_end_gpu || a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
         a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.menu_scale != b.menu_scale || a.low_latency != b.low_latency || a.gpu != b.gpu ||
         a.performance_overlay != b.performance_overlay || a.match_refresh != b.match_refresh ||
         a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.mute_unfocused != b.mute_unfocused ||
@@ -575,6 +575,15 @@ int main() {
     check(error_of("scale = 2\n").rfind("line 1: 'scale' comes before any [section]", 0) == 0, "a setting outside a section");
     check(error_of("[audio]\n").rfind("line 1: there's no section [audio]", 0) == 0, "an unknown section");
     check(error_has("[display\n", "a section is written [name]"), "a section left open");
+    {
+        mkdd::Settings s;
+        std::string e;
+        check(mkdd::parse_settings("[display]\nlow_end_gpu = on\n", s, e) && s.low_end_gpu == mkdd::LowEndGpu::on && mkdd::low_end_in_effect(s, false),
+              "low_end_gpu = on, whatever the device");
+        check(mkdd::parse_settings("[display]\nlow_end_gpu = auto\n", s, e) && mkdd::low_end_in_effect(s, true) && !mkdd::low_end_in_effect(s, false),
+              "low_end_gpu = auto follows the device");
+        check(error_has("[display]\nlow_end_gpu = maybe\n", "low_end_gpu is auto, on or off"), "low_end_gpu's choices");
+    }
     check(error_has("[display]\nfullscreen\n", "expected name = value"), "a line that isn't a setting");
     {
         mkdd::Settings s = d;
@@ -582,7 +591,7 @@ int main() {
         s.hud_placement = mkdd::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
         s.fsr3 = mkdd::Fsr3::balanced, s.fsr3_frame_generation = true;
-        s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.draw_distance = 16, s.msaa = 8, s.true_color = false, s.vsync = false;
+        s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.draw_distance = 16, s.low_end_gpu = mkdd::LowEndGpu::off, s.msaa = 8, s.true_color = false, s.vsync = false;
         s.frame_rate = mkdd::FrameRate::unlimited, s.menu_scale = 125, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;

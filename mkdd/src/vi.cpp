@@ -238,6 +238,7 @@ void poll_retrace() {
             g_retrace_pending = false;
             park_if_requested();  // the settings menu's pause: here, between frames
             ++g_retraces;
+            if (const auto hook = g_retrace_hook.load(std::memory_order_acquire)) hook();
             static const std::vector<double> threads_at = thread_report_times();
             // The watchdog's report of a game that stands still (request_stuck_report): what each
             // guest thread waits on, and the drive, from here, where the guest's state can be read.

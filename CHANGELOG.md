@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Phones with a 90 Hz screen (#8, a Redmi 14C): at the game's own frame rate, Android is asked to run the screen at 60 Hz, so every frame is shown for the same time. At 90 Hz the frames came after one refresh and then two (11 and 22 ms), which feels slower than an even 60. The game then paces itself by the refresh Android reports, which it didn't see change before.
+- Phones on Android 13 and later (#8): the game's threads, the GPU thread, the sound's and the drawing thread tell Android how much work each frame takes, so it gives them fast cores and clocks before a frame runs late, not after.
+- Display: a new "Low-end GPU" choice (`low_end_gpu` in mkdd.ini: auto, on or off) (#8). On a small phone GPU (Mali-G31, G51, G52 or G57, the smaller Adrenos, PowerVR) or a phone with 4 GB of memory or less, auto starts with half the columns of the wide picture and no pictures between frames, and brings each back once the GPU's times show it has room. Before, that only happened after ten slow seconds, and never on a GPU that can't time itself. Computers are left as they were.
+
 ## [0.9.0] - 2026-12-25
 
 - Android: importing saves is all or nothing. If the phone runs full or a file can't be replaced half-way, the saves you had are put back, and a folder where a save belongs is left alone.

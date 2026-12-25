@@ -51,7 +51,8 @@ assert re.search(r"^\s*Machine:\s*AArch64\s*$", elf_header, re.MULTILINE), elf_h
 symbols = subprocess.check_output([a.readelf, '--dyn-syms', '--wide', a.library], text=True)
 for name in ('JNI_OnLoad', 'SDL_main', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeTouch',
              'Java_io_github_qilin1066_mkdd_GameActivity_nativeConfigure', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeResumed',
-             'Java_io_github_qilin1066_mkdd_GameActivity_nativeUiState', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeSettings'):
+             'Java_io_github_qilin1066_mkdd_GameActivity_nativeUiState', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeSettings',
+             'Java_io_github_qilin1066_mkdd_GameActivity_nativeDisplayRefresh'):
     assert re.search(r'\bGLOBAL\s+DEFAULT\s+(?!UND)\S+\s+' + name + r'\b', symbols), name
 headers = subprocess.check_output([a.readelf, '--program-headers', '--wide', a.library], text=True)
 loads = [fields for line in headers.splitlines() if (fields := line.split()) and fields[0] == 'LOAD']

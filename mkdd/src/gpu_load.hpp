@@ -12,6 +12,9 @@
 // Taken back in the opposite order after thirty seconds in which the GPU, by its times now, would do
 // the fuller picture with a quarter to spare. Once each: a scene at the edge mustn't switch
 // to and fro (each switch makes the EFB again).
+//
+// A GPU taken for a low-end one starts with both given up (start_given_up): without timestamps
+// (gpu_ms 0) nothing here could ever see that it is slow.
 #pragma once
 
 namespace mkdd {
@@ -53,6 +56,10 @@ public:
         return between_off_ = false, between_back_ = true, Change::restore_between;
     }
     void reset() { *this = GpuLoad{}; }
+    // A low-end GPU (phone.hpp's low_end_gpu, or the player's setting): both given up from the start,
+    // each taken back as above once its times show room. (A GPU that can't be timed keeps them so.)
+    // `columns`: the columns too (only with render_resolution = auto, as for drop_columns).
+    void start_given_up(bool columns) { *this = GpuLoad{}, between_off_ = true, columns_off_ = columns; }
     bool between_off() const { return between_off_; }
     bool columns_off() const { return columns_off_; }
 

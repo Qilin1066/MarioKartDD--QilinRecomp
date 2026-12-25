@@ -94,6 +94,9 @@ inline std::atomic<bool> g_disc_cover_open{false};
 // A line for the five-second report (vi.cpp) from a device that has one to give: the Broadband
 // Adapter's traffic while LAN play is on (eth.cpp). Set once, before the game runs.
 inline std::atomic<void (*)()> g_device_report{nullptr};
+// Called at each retrace, on the game's thread, as it is taken (main.cpp's, on Android: the game's
+// work for the performance hint session).
+inline std::atomic<void (*)()> g_retrace_hook{nullptr};
 
 // Pausing the game for the settings menu. The main thread asks; the guest's
 // running thread parks at the next retrace (vi.cpp), and since only one

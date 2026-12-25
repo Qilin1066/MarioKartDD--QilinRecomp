@@ -1130,7 +1130,16 @@ void Menu::display_page() {
             ImGui::EndCombo();
         }
         if (columns_off_)
-            ImGui::TextDisabled("Auto has halved the picture's columns for now: this device's GPU couldn't keep up. 1x keeps them all.");
+            ImGui::TextDisabled(low_end_ ? "Auto has halved the picture's columns for a low-end GPU (below); they come back when it has room. 1x keeps them all."
+                                         : "Auto has halved the picture's columns for now: this device's GPU couldn't keep up. 1x keeps them all.");
+        // A low-end GPU (gpu_load.hpp, phone.hpp): starts with what it would likely give up.
+        const char* const low_end_auto = low_end_auto_ ? "Auto (this device's: on)" : "Auto (this device's: off)";
+        const char* const low_end_names[] = {low_end_auto, "On", "Off"};
+        int low_end = int(s_.low_end_gpu);
+        if (ImGui::Combo("Low-end GPU", &low_end, low_end_names, 3)) s_.low_end_gpu = LowEndGpu(low_end);
+        ImGui::TextDisabled("On: half the columns of a wide picture (with Auto resolution) and no pictures between frames from the start,\n"
+                            "each back when the GPU's times show room. Auto is on for small phone GPUs (Mali-G52 and the like) and\n"
+                            "phones with 4 GB of memory or less, never on a computer.");
 #if !defined(QILIN_ANDROID)
         ImGui::TextDisabled(s_.scale == 0 ? "Auto follows the window's height. The GPU's work grows with the square."
                                           : "The GPU's work grows with the square: 4x is 16 times the pixels of 1x.");
@@ -1196,7 +1205,9 @@ void Menu::display_page() {
                                   : s_.frame_rate == FrameRate::custom
                                       ? "(Ctrl+click to type a number; with vsync, no more than the display's refresh; one frame, 17 ms, later)"
                                       : "(each of the game's frames as it comes, as on the console)");
-        if (between_off_) ImGui::TextDisabled("Off for now: this device's GPU couldn't keep up with the game itself. Choose a rate again to retry.");
+        if (between_off_)
+            ImGui::TextDisabled(low_end_ ? "Off for a low-end GPU (Display, Low-end GPU) until the GPU's times show room."
+                                         : "Off for now: this device's GPU couldn't keep up with the game itself. Choose a rate again to retry.");
     }
     ImGui::BeginDisabled(!display_.gpu().present_wait);
     ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency);

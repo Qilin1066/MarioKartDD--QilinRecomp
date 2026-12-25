@@ -966,6 +966,7 @@ void run_on_host_thread(void (*fn)(void*), void* arg) {
                 static std::atomic<bool> said{false};
                 if (!said.exchange(true)) rt::log("threads: the game's run on this phone's faster cores");
             }
+            join_performance_session();  // (Android 13 and up)
             rt::prepare_crash_stack();                 // lifted calls nest deep: an overflow is reported too
             st->fn(st->arg);
             return nullptr;

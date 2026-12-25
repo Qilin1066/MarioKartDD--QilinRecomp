@@ -1,6 +1,7 @@
 package io.github.qilin1066.mkdd;
 
 import org.libsdl.app.SDLActivity;
+import android.hardware.display.DisplayManager;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
@@ -8,6 +9,7 @@ import android.os.Looper;
 import android.graphics.Insets;
 import android.graphics.Color;
 import android.content.res.ColorStateList;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -30,7 +32,35 @@ public final class GameActivity extends SDLActivity {
     static native void nativeResumed(boolean resumed);
     static native int nativeUiState();
     static native void nativeSettings();
+    static native void nativeDisplayRefresh(float hz);
     private TouchControls controls;
+    // The display's refresh, told to the game as it changes (mkdd/src/priority.cpp): the game asks for
+    // 60 Hz on a 90 Hz screen, for frames shown evenly, and paces itself by what the screen then runs at.
+    private DisplayManager displays;
+    private float toldRefresh;
+    private boolean refreshUnknown;  // a game built before the app knew this (built on the phone): not asked again
+    private final DisplayManager.DisplayListener displayChanged = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int id) {}
+        @Override public void onDisplayRemoved(int id) {}
+        @Override public void onDisplayChanged(int id) {
+            Display display = getDisplay();
+            if (display != null && display.getDisplayId() == id) tellRefresh();
+        }
+    };
+    private void tellRefresh() {
+        Display display = getDisplay();
+        if (display == null || refreshUnknown) return;
+        float hz = display.getRefreshRate();
+        if (hz == toldRefresh) return;
+        try {
+            nativeDisplayRefresh(hz);
+        } catch (UnsatisfiedLinkError e) {
+            refreshUnknown = true;
+            return;
+        }
+        toldRefresh = hz;
+        AppLog.event(this, "the display refreshes at " + hz + " Hz");
+    }
     private Button settings;
     private boolean resumed;
     private final GameBackInput backPress = new GameBackInput();
@@ -118,6 +148,9 @@ public final class GameActivity extends SDLActivity {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, systemBack);
             nativeResumed(true);
             handler.post(refresh);
+            if (displays == null) displays = (DisplayManager) getSystemService(DISPLAY_SERVICE);
+            if (displays != null) displays.registerDisplayListener(displayChanged, handler);
+            tellRefresh();
         }
     }
     @Override protected void onPause() {
@@ -129,6 +162,7 @@ public final class GameActivity extends SDLActivity {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(systemBack);
             controls.release();
             nativeResumed(false);
+            if (displays != null) displays.unregisterDisplayListener(displayChanged);
         }
         super.onPause();
     }
