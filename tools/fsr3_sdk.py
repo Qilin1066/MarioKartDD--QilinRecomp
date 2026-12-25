@@ -31,11 +31,10 @@ import sys
 import tarfile
 import tempfile
 import urllib.error
-import urllib.request
 import zipfile
 from pathlib import Path
 
-from shader_build_common import checked_words, validate_spirv, write_bytes, write_generated
+from shader_build_common import download, checked_words, validate_spirv, write_bytes, write_generated
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "mkdd/src/fsr3"
@@ -186,12 +185,6 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def download(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "fsr3_sdk.py"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read()
-
-
 def roots():
     return [f"{UP}internal/shaders/{src}.hlsl" for _, src, _ in UP_PASSES] + \
            [f"{FG}internal/shaders/{src}.hlsl" for _, src in FG_PASSES]
@@ -208,7 +201,7 @@ def fetch_sdk(src, pinning):
         path = src / rel
         data = path.read_bytes() if path.is_file() else None
         if data is None or (not pinning and sha256(data) != FILES[rel]):
-            data = download(SDK_RAW + rel)
+            data = download(SDK_RAW + rel, "fsr3_sdk.py")
             if not pinning and sha256(data) != FILES[rel]:
                 sys.exit(f"{rel}: downloaded SHA-256 {sha256(data)}, expected {FILES[rel]}")
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -235,7 +228,7 @@ def probe(src, rel):
     if (src / rel).exists():
         return True
     try:
-        data = download(SDK_RAW + rel)
+        data = download(SDK_RAW + rel, "fsr3_sdk.py")
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return False
@@ -262,7 +255,7 @@ def fetch_dxc(work):
         return str(compiler)
     if root.exists():
         raise ValueError(f"incomplete DXC installation at {root}; use a different --work directory or pass --dxc")
-    data = download(url)
+    data = download(url, "fsr3_sdk.py")
     if sha256(data) != digest:
         raise ValueError(f"{url}: SHA-256 mismatch")
     work.mkdir(parents=True, exist_ok=True)
