@@ -1045,6 +1045,16 @@ struct Renderer::Impl {
         return hash_memory(address & 0x01FFFFFFu, w.bytes) != w.hash;
     }
 
+    // No graphics memory left: the spares given back (none is in use).
+    void give_back_spares() {
+        rt::log("render: the graphics memory is full: %zu spare images given back", spares.size());
+        std::erase_if(spares, [this](Spare& sp) {
+            if (sp.image.image == shown) return false;
+            sp.image.destroy(gpu);
+            return true;
+        });
+    }
+
     // An image of this size and use: a spare one if there is one.
     // `shared`: its memory may be part of a block shared with others (textures, EFB copies:
     // Image::create); a spare that is never goes to an image that may not (a picture shown).
@@ -1061,13 +1071,7 @@ struct Renderer::Impl {
         }
         gx::recorder_stats().images_made.fetch_add(1, std::memory_order_relaxed);
         if (const Image im = Image::try_create(gpu, w, h, kColor, usage, levels, VK_SAMPLE_COUNT_1_BIT, shared); im.image) return im;
-        // No memory left: the spares' given back (none is in use), then once more.
-        rt::log("render: the graphics memory is full: %zu spare images given back", spares.size());
-        std::erase_if(spares, [this](Spare& sp) {
-            if (sp.image.image == shown) return false;
-            sp.image.destroy(gpu);
-            return true;
-        });
+        give_back_spares();
         return Image::create(gpu, w, h, kColor, usage, levels, VK_SAMPLE_COUNT_1_BIT, shared);
     }
     // A frame's garbage, its fence passed: spare now. Old spares go.
@@ -1362,7 +1366,7 @@ struct Renderer::Impl {
         si.commandBufferInfoCount = 1;
         si.pCommandBufferInfos = &cbi;
         if (ticket) si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &signal;
-        check(vkQueueSubmit2(gpu.queue, 1, &si, fence), "vkQueueSubmit2");
+        host::queue_submit(gpu, si, fence, [this] { give_back_spares(); });
     }
 
     template<class V>
@@ -1974,11 +1978,28 @@ struct Renderer::Impl {
         if (const char* s = std::getenv("MKDD_SPECIALIZE_SYNC"); s && *s && *s != '0') specialize = Specialize::kSync;
         std::vector<char> data;
         if (specialize != Specialize::kOff) {
+            const auto read = [&] {
+                data.clear();
+                if (FILE* f = rt::open_file(cache_path, "rb")) {
+                    char buf[65536];
+                    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
+                    std::fclose(f);
+                }
+            };
             cache_path = host::user_folder() / "pipelines.bin";
-            if (FILE* f = rt::open_file(cache_path, "rb")) {
-                char buf[65536];
-                for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
-                std::fclose(f);
+            read();
+            // Another card's: it stays for that one, and this one has a file of its own (a laptop's two,
+            // a card chosen in the menu: each change threw the other's away, and the stutter of the first
+            // start came back). Another driver's of the same card is written over.
+            uint32_t header[4] = {};
+            const std::string_view there = host::cache_file::unsealed({data.data(), data.size()}).value_or(std::string_view{});
+            if (there.size() >= 32) std::memcpy(header, there.data(), sizeof header);
+            if (header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                (header[2] != gpu.properties.vendorID || header[3] != gpu.properties.deviceID)) {
+                char own[48];
+                std::snprintf(own, sizeof own, "pipelines-%04x-%04x.bin", gpu.properties.vendorID, gpu.properties.deviceID);
+                cache_path = host::user_folder() / own;
+                read();
             }
         }
         // (Its hash first: a driver looks at the header alone, and one given damaged data may crash, at every start.)

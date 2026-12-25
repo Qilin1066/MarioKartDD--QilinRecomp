@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@ void set_note_handler(void (*handler)(const char* message));
 // Waits for a frame's fence. A GPU that doesn't finish is said in the log after 5 s and ends the program
 // after 30, with what to do: it waited for ever, a frozen window with nothing said. (`step_ns`: a
 // second; shorter in a test.)
+// (A software renderer that is only slow isn't given up on: said, not ended.)
 void wait_fence(VkDevice device, VkFence fence, const char* what, uint64_t step_ns = 1'000'000'000);
 
 namespace detail {
@@ -92,6 +94,9 @@ struct Gpu {
     float max_anisotropy = 1.0f;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
+    // Why the one asked for (prefer) isn't the one in use, for the settings menu; empty when it is.
+    std::string not_preferred;
+    size_t others = 0;  // the devices left to try, had this one's driver not started
     // For the start-up log: the driver ("NVIDIA 566.36, Vulkan 1.3.289, loader 1.4.304") and every Vulkan layer the
     // loader offers, "<name> (<what it says it is>)". Another program's implicit layer (an overlay, a recorder, a
     // shader cache: Steam's, OBS's, RivaTuner's...) is loaded into the game without being asked for.
@@ -105,7 +110,7 @@ struct Gpu {
                       VkSurfaceKHR* surface_out = nullptr);
     void destroy();
 
-    // The device to use when it's there (by its name; empty: the best one).
+    // The device to use when it's there (by its name, or its label where two have the same; empty: the best one).
     // Set before create.
     static void prefer(const std::string& name);
     // Other programs' overlay and capture layers (Steam's overlay and Fossilize, OBS, RivaTuner, Overwolf, Bandicam,
@@ -123,6 +128,12 @@ struct Gpu {
     // header: Vulkan takes only such data, and some drivers fail badly on another's or a damaged one.
     bool pipeline_cache_fits(const void* data, size_t size) const;
 };
+
+// One submission. On Windows it is where a card another program has filled says that what it draws with
+// doesn't all fit: nothing of it has run then, and it may go through once the frames before are done, or in
+// a moment. Tried again for three seconds, after `give_back` (what the caller can do without), before the
+// program ends.
+void queue_submit(const Gpu& gpu, const VkSubmitInfo2& info, VkFence fence, const std::function<void()>& give_back = {});
 
 // Saving the pipeline cache and its keys: a save that fails is tried again later, but once
 // kTries in a row have failed (a read-only or full folder) not again this session.

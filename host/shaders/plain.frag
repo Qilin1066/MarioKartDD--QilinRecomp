@@ -16,7 +16,7 @@ void main() {
     // The frame's pixels per window pixel, across and down (uv runs 0..1 over the picture's place).
     const vec2 size = vec2(textureSize(frame, 0));
     const vec2 texels = abs(vec2(dFdx(uv.x), dFdy(uv.y))) * size;
-    if (texels.x <= 1.0 && texels.y <= 1.0) {
+    if (texels.x <= 1.001 && texels.y <= 1.001) {  // (at one for one the derivatives are only nearly 1)
         colour = vec4(textureLod(frame, uv, 0.0).rgb, 1.0);
         return;
     }

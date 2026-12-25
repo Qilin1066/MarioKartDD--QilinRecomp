@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <thread>
+
+#include "qilin/host/card_choice.hpp"
 
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
@@ -26,6 +31,7 @@ PFN_vkGetInstanceProcAddr moltenvk_loader();  // moltenvk.cpp
 
 namespace {
 std::atomic<void (*)(const char*)> g_fatal{nullptr}, g_note{nullptr};
+std::atomic<bool> g_software{false};  // the processor draws (wait_fence)
 }  // namespace
 
 void set_fatal_handler(void (*handler)(const char* message)) { g_fatal.store(handler, std::memory_order_release); }
@@ -110,13 +116,36 @@ void wait_fence(VkDevice device, VkFence fence, const char* what, uint64_t step_
         }
         if (r != VK_TIMEOUT) check(r, what);
         if (waited + 1 == kSaid) note("Vulkan: the GPU hasn't finished %s in %u s (still waiting)", what, kSaid);
-        if (waited + 1 == kGiveUp)
+        if (waited + 1 == kGiveUp && !g_software.load(std::memory_order_relaxed))
             die("Vulkan: the GPU hasn't finished %s in %u s: the graphics driver has hung, or a Vulkan layer of another "
                 "program's (an overlay or recorder: Steam's, OBS's, RivaTuner's...; the log lists them) holds the GPU. "
                 "Start the game again; if it happens again, close those programs or start the game with "
                 "QILIN_VULKAN_LAYERS=off, and update the graphics driver",
                 what, kGiveUp);
     }
+}
+
+void queue_submit(const Gpu& gpu, const VkSubmitInfo2& info, VkFence fence, const std::function<void()>& give_back) {
+    constexpr int kTries = 60;
+    const auto ran_out = [](VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; };
+    VkResult r = vkQueueSubmit2(gpu.queue, 1, &info, fence);
+    for (int k = 0; ran_out(r) && k < kTries; ++k) {
+        if (!k) {
+            // (It can be so at every frame for as long as another program holds the card's memory.)
+            static std::optional<std::chrono::steady_clock::time_point> said;
+            if (const auto now = std::chrono::steady_clock::now(); !said || now - *said >= std::chrono::minutes(1)) {
+                said = now;
+                note("Vulkan: %s has no memory for a frame's work just now (another program holds it?): trying again for %d seconds (said once a minute)",
+                     gpu.name.c_str(), kTries / 20);
+            }
+            check(vkDeviceWaitIdle(gpu.device), "vkDeviceWaitIdle before another try to submit");
+            if (give_back) give_back();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        r = vkQueueSubmit2(gpu.queue, 1, &info, fence);
+    }
+    check(r, "vkQueueSubmit2");
 }
 
 namespace {
@@ -222,17 +251,19 @@ void Gpu::leave_out_overlays() {
 bool Gpu::overlays_left_out() { return g_overlays_left_out; }
 
 int Gpu::score(VkPhysicalDeviceType type) {
-    return type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 3
-           : type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
+    return type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 4
+           : type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3
            // (A software renderer last: llvmpipe or SwiftShader listed before a virtual machine's GPU
            // was chosen, at a few frames a second.)
-           : type == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0
-                                                 : 1;
+           : type == VK_PHYSICAL_DEVICE_TYPE_CPU ? 1
+                                                 : 2;
 }
 
 namespace {
 // The best device not in `refused` chosen and opened into `g`: VK_SUCCESS, or what its driver answered.
-VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, bool surface_maintenance, std::span<const VkPhysicalDevice> refused);
+// `not_started`: a line for each of `refused`, and its driver's answer.
+VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, bool surface_maintenance, std::span<const VkPhysicalDevice> refused,
+                     const std::string& not_started);
 }  // namespace
 
 Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swapchain,
@@ -305,15 +336,18 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     // The best device whose driver starts: a laptop whose better GPU's driver is broken still plays
     // on the other (from The Simpsons: Road Rage), with a line in the log that says so.
     std::vector<VkPhysicalDevice> refused;
+    std::string not_started;
     const Gpu empty = g;
     for (;;) {
         g = empty;
-        const VkResult opened = open_device(g, want_swapchain, surface, surface_maintenance, refused);
+        const VkResult opened = open_device(g, want_swapchain, surface, surface_maintenance, refused, not_started);
         if (opened == VK_SUCCESS) break;
-        if (g.usable.size() < 2) check(opened, "vkCreateDevice");
+        if (g.others == 0) check(opened, "vkCreateDevice");
         note("the graphics driver of %s didn't start (%s): trying the next device", g.name.c_str(), result_name(opened));
         refused.push_back(g.physical);
+        not_started += "\n  " + g.name + ": its driver can't start it (" + result_name(opened) + ")";
     }
+    g_software.store(g.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU, std::memory_order_relaxed);
     if (g.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
         note("%s is a software renderer: the processor draws everything, slowly. The graphics card's own Vulkan 1.3 driver is missing", g.name.c_str());
     volkLoadDevice(g.device);
@@ -322,7 +356,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
 }
 
 namespace {
-VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, bool surface_maintenance, std::span<const VkPhysicalDevice> refused) {
+VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, bool surface_maintenance, std::span<const VkPhysicalDevice> refused,
+                     const std::string& not_started) {
     std::string rejected;  // a line for each device that can't be used, and why
     // The first device with Vulkan 1.3, the required features, and one queue
     // for graphics, compute and window presentation. Prefer a discrete GPU.
@@ -331,17 +366,20 @@ VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, bool sur
         return vkEnumeratePhysicalDevices(g.instance, count, entries);
     }), "vkEnumeratePhysicalDevices");
     std::vector<VkExtensionProperties> selected_extensions;
-    int best_score = -1;
+    struct Candidate {
+        VkPhysicalDevice device;
+        uint32_t family;
+        VkPhysicalDeviceProperties properties;
+        std::vector<VkExtensionProperties> extensions;
+    };
+    std::vector<Candidate> candidates;
+    std::vector<Card> cards;  // of each candidate
     for (VkPhysicalDevice pd : devices) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(pd, &p);
         auto reject = [&](const char* why) {
             rejected += std::string("\n  ") + p.deviceName + ": " + why;
         };
-        if (std::find(refused.begin(), refused.end(), pd) != refused.end()) {
-            reject("its driver didn't start");
-            continue;
-        }
         if (p.apiVersion < VK_API_VERSION_1_3) {
             reject(older_than_1_3(pd, p.apiVersion).c_str());
             continue;
@@ -378,20 +416,31 @@ VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, bool sur
             reject(surface ? "no queue for graphics, compute and presentation" : "no queue for graphics and compute");
             continue;
         }
-        g.usable.push_back(p.deviceName);
-        const int score = !g_preferred.empty() && g_preferred == p.deviceName ? 10 : Gpu::score(p.deviceType);
-        if (score > best_score) {
-            best_score = score;
-            g.physical = pd;
-            g.family = static_cast<uint32_t>(family);
-            g.properties = p;
-            selected_extensions.swap(candidate_extensions);
-        }
+        Card card;
+        card.name = p.deviceName;
+        VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 with_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+        vkGetPhysicalDeviceProperties2(pd, &with_id);
+        std::copy(std::begin(id.deviceUUID), std::end(id.deviceUUID), card.id.begin());
+        card.score = std::find(refused.begin(), refused.end(), pd) != refused.end() ? 0  // (its driver couldn't start it)
+                                                                                    : Gpu::score(p.deviceType);
+        cards.push_back(std::move(card));
+        candidates.push_back({pd, static_cast<uint32_t>(family), p, std::move(candidate_extensions)});
     }
-    if (!g.physical)
+    label_cards(cards);  // (two alike are told apart: "X" and "X (2)")
+    for (const Card& c : cards)
+        if (c.score > 0 && std::find(g.usable.begin(), g.usable.end(), c.label) == g.usable.end()) g.usable.push_back(c.label);
+    const int chosen = choose_card(cards, g_preferred);
+    g.others = size_t(std::count_if(cards.begin(), cards.end(), [](const Card& c) { return c.score > 0; })) - (chosen < 0 ? 0 : 1);
+    if (chosen < 0)
         die("no GPU here has what the renderer needs (Vulkan 1.3 with dynamic rendering and synchronization2)%s",
-            rejected.empty() ? ": no Vulkan devices at all" : rejected.c_str());
-    g.name = g.properties.deviceName;
+            (rejected + not_started).empty() ? ": no Vulkan devices at all" : (rejected + not_started).c_str());
+    {
+        Candidate& c = candidates[size_t(chosen)];
+        g.physical = c.device, g.family = c.family, g.properties = c.properties;
+        selected_extensions.swap(c.extensions);
+    }
+    g.name = cards[size_t(chosen)].label;
     {
         // The driver as its maker numbers it ("NVIDIA 566.36"), the Vulkan it gives, and the loader's.
         VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
@@ -410,14 +459,15 @@ VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, bool sur
     if (!want_swapchain) selected_extensions = device_extensions(g.physical);
     // (Said in the log, and why when it is here but can't be used.)
     if (!g_preferred.empty() && g.name != g_preferred) {
-        const std::string prefix = "\n  " + g_preferred + ": ";
-        if (const size_t at = rejected.find(prefix); at != std::string::npos) {
-            const size_t end = rejected.find('\n', at + 1);
-            const std::string why = rejected.substr(at + prefix.size(), end == std::string::npos ? std::string::npos : end - at - prefix.size());
-            note("the settings' graphics device \"%s\" is here but can't be used (%s): using %s", g_preferred.c_str(), why.c_str(), g.name.c_str());
+        const std::string why_not = rejected + not_started, prefix = "\n  " + g_preferred + ": ";
+        if (const size_t at = why_not.find(prefix); at != std::string::npos) {
+            const size_t end = why_not.find('\n', at + 1);
+            g.not_preferred = "it is here but can't be used: " +
+                              why_not.substr(at + prefix.size(), end == std::string::npos ? std::string::npos : end - at - prefix.size());
         } else {
-            note("the settings' graphics device \"%s\" isn't here: using %s", g_preferred.c_str(), g.name.c_str());
+            g.not_preferred = "it isn't here";
         }
+        note("the settings' graphics device \"%s\": %s. Using %s", g_preferred.c_str(), g.not_preferred.c_str(), g.name.c_str());
     }
     vkGetPhysicalDeviceMemoryProperties(g.physical, &g.memory);
 

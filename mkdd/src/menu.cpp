@@ -579,6 +579,7 @@ std::string Menu::report_details() const {
 
 void Menu::finish_capture(bool exiting) {
     frames_wanted_ = 0;
+    qilin::rt::flush_log();
     std::fflush(nullptr);  // the log, as far as it has got
     // What only this thread knows is gathered here; the archive (megabytes, synced) is written on the
     // file thread, as the game goes on: it stopped the picture for the write. Its banner comes back
@@ -1269,6 +1270,8 @@ void Menu::display_page() {
         ImGui::EndCombo();
     }
     ImGui::TextDisabled("In use: %s. A change takes effect the next time the game starts.", display_.device_name().c_str());
+    if (const std::string& why = display_.gpu().not_preferred; !why.empty())
+        ImGui::TextWrapped("The one chosen isn't in use: %s.", why.c_str());
 
     ImGui::SeparatorText("Texture packs");
     ImGui::Checkbox("Load texture packs", &s_.texture_load);
