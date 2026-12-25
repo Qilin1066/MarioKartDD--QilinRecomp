@@ -83,9 +83,8 @@ final class DeviceBuild {
     static boolean ready(Context context) {
         if (!installed(context)) return true;
         try {
-            File built = library(context);
-            return DeviceRecipe.identityFile(context).exists() && built.isFile() && built.length() > 0 &&
-                   readText(work(context).resolve("complete")).equals(inputId(context));
+            return DeviceRecipe.identityFile(context).exists() &&
+                   Durable.whole(library(context).toPath(), work(context).resolve("complete"), inputId(context));
         } catch (IOException e) {
             return false;
         }
@@ -141,7 +140,7 @@ final class DeviceBuild {
     }
 
     // A program Android ended (signal 9), most likely for lack of memory.
-    static final class KilledException extends IOException {
+    static final class KilledException extends Durable.Killed {
         KilledException(String text) { super(text); }
     }
 
@@ -196,6 +195,13 @@ final class DeviceBuild {
             Thread.currentThread().interrupt();
             throw e;
         }
+    }
+
+    // As run, for the long steps beside the compilers: one that Android ends for want of memory is started again (Durable).
+    // `into`: the folder it writes its files to, or null.
+    static void runAgain(Context context, Path directory, String stage, List<String> args, Path into)
+            throws IOException, InterruptedException {
+        Durable.again(stage, into, line -> Files.write(log(context).toPath(), line.getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE, StandardOpenOption.APPEND), () -> run(context, directory, stage, args));
     }
 
     static void checkDisc(Context context, File disc) throws IOException, InterruptedException {
@@ -274,9 +280,11 @@ final class DeviceBuild {
                 copy.copy(staged.toFile());
                 if (!Files.isDirectory(staged) && !presentFile(staged))
                     throw new IOException("The game copy is empty or missing.");
+                Durable.force(staged);  // (the copy it replaces goes right after)
                 Files.move(staged, next, StandardCopyOption.ATOMIC_MOVE);
                 copied = true;
                 writeText(receipt, nextSelection);
+                Durable.force(receipt);
                 Files.move(receipt, root.resolve("image-selection"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (IOException | InterruptedException | RuntimeException error) {
                 discardFailedImport(staged, error);
@@ -447,8 +455,10 @@ final class DeviceBuild {
         run(context, stage, "Native compilation", job.command);
         NativeBuildTools.requireOutput(job.output, "native compiler");
         // Only complete objects enter the cache.
-        if (job.cached != null)
+        if (job.cached != null) {
+            Durable.force(job.output);
             Files.move(job.output, job.cached, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        }
     }
 
     private static Path link(Context context, Path kit, Path stage, String clang, List<String> objects)
@@ -470,7 +480,7 @@ final class DeviceBuild {
             "-landroid", "-llog", "-lOpenSLES", "--start-group", "-l:libc++_static.a",
             "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
             "--end-group", "-ldl", "-lm", "-lc", apiLib.resolve("crtend_so.o").toString()));
-        run(context, stage, "Native linker", link);
+        runAgain(context, stage, "Native linker", link, null);
         NativeBuildTools.requireOutput(output, "native linker");
         return output;
     }
@@ -541,6 +551,7 @@ final class DeviceBuild {
                 Path generatedInStage = Files.createDirectory(stage.resolve("generated"));
                 progress.accept("Recompiling your game image…");
                 DeviceRecipe.generate(context, disc, kit, stage, generatedInStage);
+                Durable.force(generatedInStage);  // (kept for the next build, which takes it as it is)
                 Files.move(generatedInStage, generated, StandardCopyOption.ATOMIC_MOVE);
             }
             Path output = compileAndLink(context, kit, stage, generated, kept, progress);
@@ -548,7 +559,10 @@ final class DeviceBuild {
             if (!output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
             Path receipt = stage.resolve("complete");
-            writeText(receipt, input);
+            // On the storage before the receipt that vouches for it: a phone that went off just after the
+            // build could keep the receipt and a cut library, "Ready" and never starting.
+            Durable.force(output);
+            writeText(receipt, Durable.receipt(input, output));
             Files.deleteIfExists(done);
             Files.move(output, library(context).toPath(), StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE);

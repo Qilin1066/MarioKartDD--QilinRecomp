@@ -18,7 +18,8 @@ import android.os.PowerManager;
 // Everything here runs on the main thread (LauncherActivity's start, progress and finished).
 public final class WorkService extends Service {
     private static final String CHANNEL = "work";
-    private static final int NOTIFICATION = 1;
+    private static final String DONE_CHANNEL = "done";
+    private static final int NOTIFICATION = 1, DONE = 2;
     private static WorkService running;
     private static boolean wanted;
     private static String text = "";
@@ -54,17 +55,36 @@ public final class WorkService extends Service {
         // (Not started yet: onStartCommand ends it at once, after the startForeground Android requires.)
     }
 
+    // How the work ended, for a player in another app: the notification of its progress went without a word, after what may
+    // be an hour's build. (Android drops it where notifications aren't allowed.)
+    static void done(Context app, String title, String what) {
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        notifications.createNotificationChannel(new NotificationChannel(DONE_CHANNEL, "Finished", NotificationManager.IMPORTANCE_DEFAULT));
+        notifications.notify(DONE, new Notification.Builder(app, DONE_CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(title)
+            .setContentText(what)
+            .setStyle(new Notification.BigTextStyle().bigText(what))
+            .setContentIntent(open(app))
+            .setAutoCancel(true)
+            .build());
+    }
+    static void seen(Context app) { app.getSystemService(NotificationManager.class).cancel(DONE); }
+    private static PendingIntent open(Context app) {
+        Intent open = new Intent(app, LauncherActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(app, 0, open, PendingIntent.FLAG_IMMUTABLE);
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         running = this;
         manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Copying and building", NotificationManager.IMPORTANCE_LOW));
-        Intent open = new Intent(this, LauncherActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         builder = new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE));
+            .setContentIntent(open(this));
         startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         if (!wanted) { end(); return START_NOT_STICKY; }
         if (awake == null) {

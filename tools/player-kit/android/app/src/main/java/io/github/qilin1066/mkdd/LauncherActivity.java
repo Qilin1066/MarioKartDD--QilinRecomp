@@ -31,10 +31,13 @@ public final class LauncherActivity extends Activity {
     private static String busyStatus = "";
     private static final LauncherPresentation presentation = new LauncherPresentation();
     private static LauncherActivity current;
+    private static Context app;  // the application's (never one screen's)
     // The copy or build under way, for the Stop button: interrupted, which ends the compiler running
     // (DeviceBuild.run) or the copy; what is compiled already is kept.
     private static Thread work;
     private static volatile boolean stopped;
+    private static File noted;    // where that copy or build is noted (WorkNote)
+    private static String doing;  // and which of the two it is
     private boolean resumed;
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static void progress(String text) {
@@ -50,6 +53,14 @@ public final class LauncherActivity extends Activity {
             work = null;
             busyStatus = "";
             WorkService.stop();
+            if (noted != null) {
+                WorkNote.end(noted);
+                // How it ended, for a player who is in another app: the message waits until they come back.
+                if (app != null && !stopped && (current == null || !current.foreground()))
+                    WorkService.done(app, title != null ? title : "Double Dash", title != null ? text
+                        : doing.equals(WorkNote.BUILD) ? "The game is built: ready to play." : "The game image is copied. The game can be built now.");
+                noted = null;
+            }
             presentation.remember(title, text);
             if (current != null) current.refreshPresentation();
         });
@@ -58,13 +69,19 @@ public final class LauncherActivity extends Activity {
     // runs under a foreground service (WorkService, its notification), so Android doesn't end the
     // app while the player is in another one or the screen is off. Before it, a build left in the
     // background could be lost halfway.
-    private static void start(String text, boolean longWork) {
+    private static void start(String text, boolean longWork) { start(text, longWork, WorkNote.BUILD); }
+    private static void start(String text, boolean longWork, String what) {
         busy = true;
         busyStatus = text;
         if (current != null) {
             current.update();
             if (!longWork) return;  // (saving the log: a moment)
             WorkService.start(current, text);
+            if (work != null) {
+                noted = current.getFilesDir();
+                doing = what;
+                WorkNote.begin(noted, what);
+            }
             current.askForNotifications();
         }
     }
@@ -93,6 +110,10 @@ public final class LauncherActivity extends Activity {
         AppLog.catchErrors(this);
         super.onCreate(state);
         current = this;
+        app = getApplicationContext();
+        // A copy or a build that the app was ended in the middle of.
+        String[] left = busy ? null : WorkNote.left(getFilesDir());
+        if (left != null) presentation.remember(left[0], left[1]);
         LinearLayout view = new LinearLayout(this);
         view.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
@@ -353,6 +374,7 @@ public final class LauncherActivity extends Activity {
     static File restartMarker(Context c) { return new File(c.getFilesDir(), "restart-game"); }
     @Override protected void onResume() {
         super.onResume();
+        WorkService.seen(this);
         current = this;
         resumed = true;
         presentation.resume();
@@ -495,7 +517,7 @@ public final class LauncherActivity extends Activity {
             }
         }, "disc-copy");
         work = request == IMPORT ? copying : null;  // (the others take a moment: no Stop)
-        start(what, request == IMPORT);
+        start(what, request == IMPORT, WorkNote.COPY);
         copying.start();
     }
 }

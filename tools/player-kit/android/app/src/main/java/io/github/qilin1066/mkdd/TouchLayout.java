@@ -21,6 +21,9 @@ final class TouchLayout {
         float x, y;
         Pointer(Button button, float x, float y) { this.button = button; this.x = x; this.y = y; }
     }
+    // A window narrower than the controls' usual size asks for (split screen, a window upright): the same scale made
+    // them half a thumb wide. Android advises 48 dp for one, so there they keep that and stand closer together.
+    private static final float NARROW = .7f;
     final float scale;
     final Button stick, confirm;
     final Button[] buttons;
@@ -33,21 +36,39 @@ final class TouchLayout {
     // `size`: the player's own, as a part of the usual (GameActivity.LEAST_SIZE to MOST_SIZE percent).
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom, float size) {
         float w = width-left-right, h = height-top-bottom, edge = height-bottom;
-        float usableScale = Math.min(density*1.1f, Math.min(w/800, h/420)) * size;
+        float fit = Math.min(w/800, h/420);
+        boolean narrow = fit > 0 && fit < NARROW*density;
+        // (Narrow: a dp, times the player's size, as far as 340 by 226 of them fit.)
+        float u = Math.min(density*size, Math.min(w/340, h/226));
+        float usableScale = narrow ? .76f*u : Math.min(density*1.1f, fit) * size;
         scale = Float.isFinite(usableScale) && usableScale > 0 ? usableScale : 0;
-        stick = new Button("Steer", STICK, left+96*scale, edge-104*scale, 74*scale);
-        confirm = new Button("Confirm", 0x100, left+w/2+90*scale, edge-48*scale, 36*scale);
-        float spacing=100*scale, secondaryRadius=30*scale, driftRadius=40*scale, margin=20*scale;
-        float mainX=width-right-margin-driftRadius;
-        float mainY=edge-margin-secondaryRadius-spacing*.5f;
-        float sideX=mainX-spacing*(float)Math.sqrt(3)*.5f;
-        buttons = new Button[] {
-            new Button("Drift", 0x20, mainX, mainY, driftRadius),
-            new Button("Item", 0x400, sideX, mainY-spacing*.5f, secondaryRadius),
-            new Button("Swap", 0x10, sideX, mainY+spacing*.5f, secondaryRadius),
-            new Button("B", 0x200, mainX, mainY-spacing, secondaryRadius),
-            new Button("Start", 0x1000, left+w/2, edge-48*scale, 29*scale)
-        };
+        if (narrow) {
+            // Each in dp from its corner; Start and Confirm at the top, beside Settings.
+            float end = width-right;
+            stick = new Button("Steer", STICK, left+64*u, edge-64*u, 56*u);
+            confirm = new Button("Confirm", 0x100, left+92*u, top+36*u, 28*u);
+            buttons = new Button[] {
+                new Button("Drift", 0x20, end-44*u, edge-66*u, 34*u),
+                new Button("Item", 0x400, end-112*u, edge-94*u, 24*u),
+                new Button("Swap", 0x10, end-112*u, edge-34*u, 24*u),
+                new Button("B", 0x200, end-44*u, edge-140*u, 24*u),
+                new Button("Start", 0x1000, left+32*u, top+36*u, 24*u)
+            };
+        } else {
+            stick = new Button("Steer", STICK, left+96*scale, edge-104*scale, 74*scale);
+            confirm = new Button("Confirm", 0x100, left+w/2+90*scale, edge-48*scale, 36*scale);
+            float spacing=100*scale, secondaryRadius=30*scale, driftRadius=40*scale, margin=20*scale;
+            float mainX=width-right-margin-driftRadius;
+            float mainY=edge-margin-secondaryRadius-spacing*.5f;
+            float sideX=mainX-spacing*(float)Math.sqrt(3)*.5f;
+            buttons = new Button[] {
+                new Button("Drift", 0x20, mainX, mainY, driftRadius),
+                new Button("Item", 0x400, sideX, mainY-spacing*.5f, secondaryRadius),
+                new Button("Swap", 0x10, sideX, mainY+spacing*.5f, secondaryRadius),
+                new Button("B", 0x200, mainX, mainY-spacing, secondaryRadius),
+                new Button("Start", 0x1000, left+w/2, edge-48*scale, 29*scale)
+            };
+        }
     }
     boolean holding() { return !pointers.isEmpty(); }
     void mode(boolean enabled, boolean menu) {
