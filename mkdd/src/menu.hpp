@@ -33,6 +33,7 @@
 #include "qilin/host/capture.hpp"
 #include "qilin/host/display.hpp"
 #include "settings.hpp"
+#include "card.hpp"
 #include "save_history.hpp"
 
 namespace mkdd {
@@ -93,6 +94,8 @@ private:
     void restart_when_saved();
     void restart_now();
     void draw_menu();
+    void cards_section();
+    void cards_section_defaults();
     void quit_popup();
     void controls_page();
     void display_page();
@@ -136,6 +139,15 @@ private:
     std::string lan_note_;       // why the LAN peers typed in were not kept
     bool history_loaded_ = false;
     std::vector<SaveBackup> save_history_;
+    // The memory cards (cards_section).
+    bool cards_loaded_ = false;
+    std::vector<CardSave> card_saves_[2];
+    std::vector<std::string> card_problems_[2];
+    std::string card_note_;          // what the last export, import or delete did, or why it couldn't
+    bool card_restart_offered_ = false;  // this game's save changed: Restart is offered, as the game reads it at its start
+    char export_folder_[1024] = {};
+    char import_path_[1024] = {};
+    bool import_replace_ = false;
     std::vector<std::string> sound_devices_;
     std::vector<std::string> refused_pads_;                 // the controllers page: host::refused_pads(), and when read
     std::chrono::steady_clock::time_point refused_read_{};

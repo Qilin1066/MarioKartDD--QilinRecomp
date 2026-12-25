@@ -508,7 +508,10 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
                     label = formatted;
             }
             const std::string kind = *target.lexically_relative(folder).begin() == "card-a" ? "Card A: " : "Card B: ";
-            out.push_back({it->path(), kind + save_name(qilin::utf8_path(target.stem())) + " / " + label});
+            // (A save deleted since: its copies looked like any other's, and a player looking for it couldn't tell.)
+            std::error_code there_ec;
+            const bool gone = !fs::exists(target, there_ec) && !there_ec;
+            out.push_back({it->path(), kind + save_name(qilin::utf8_path(target.stem())) + " / " + label + (gone ? " (no longer on the card)" : "")});
         }
     }
     std::sort(out.begin(), out.end(), [](const SaveBackup& a, const SaveBackup& b) {
@@ -545,6 +548,13 @@ bool request_save_restore(const fs::path& folder, const fs::path& backup, std::s
     const std::u8string line = relative.generic_u8string();
     if (line.size() >= kRestoreRequestBytes || line.find_first_of(u8"\r\n") != line.npos)
         return fail(error, "the backup path cannot fit on one restore request line");
+    // A card B save with no card B in (taken out from the menu: card-b.removed) made a new card B at
+    // the restart, holding that one save, and the card taken out could then no longer go back in.
+    const fs::path card = folder / *target.lexically_relative(folder).begin();
+    fs::path removed = card;
+    removed += ".removed";
+    if (std::error_code ec; !fs::is_directory(card, ec) && fs::is_directory(removed, ec))
+        return fail(error, "that save's card isn't in: put it in (Memory cards) and restore again");
     const std::string text = std::string(line.begin(), line.end()) + '\n';
     // On the disk before it is renamed in and the game restarts (as the settings and the saves are):
     // a power cut or a crash between could otherwise leave an empty request, set aside at the next
