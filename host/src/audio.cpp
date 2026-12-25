@@ -180,6 +180,8 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, u
     device_period_ms_ = 0;
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
         device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
+    device_rate_ = device.freq > 0 ? static_cast<unsigned>(device.freq) : 0;
+    band_limit_.set(rate_, device_rate_);
     set_target();
     surround_.set_rate(rate_);
     transitions_.set_rate(rate_);
@@ -450,6 +452,10 @@ std::string AudioOut::follow_device_format() {
     }
 
     if (device.freq <= 0 || piece <= 0) return layout_note;
+    if (static_cast<unsigned>(device.freq) != device_rate_) {
+        const StreamLock stream_lock(stream_);
+        device_rate_ = static_cast<unsigned>(device.freq), band_limit_.set(rate_, device_rate_);
+    }
     const double period = double(piece) * 1000.0 / double(device.freq), was = device_period_ms_;
     if (std::fabs(period - was) < 0.5) return layout_note;
     set_device_period(period);
@@ -501,7 +507,7 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     const size_t frames = (static_cast<size_t>(bytes) + frame_bytes - 1) / frame_bytes;
     callbacks_.fetch_add(1, std::memory_order_relaxed);
     const auto put = [&](const int16_t* data) {
-        if (!SDL_PutAudioStreamData(stream, data, static_cast<int>(frames * frame_bytes)))
+        if (!SDL_PutAudioStreamData(stream, band_limit_.process(data, frames, channels_), static_cast<int>(frames * frame_bytes)))
             lose(lost_, "the sound callback can't queue data");
     };
     if (channels_ == 2 && !discontinuity_ && transitions_.can_pass_through() && gain_ramp_.unity() && pause_ramp_.unity() &&
@@ -558,6 +564,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             transitions_.retime(rate_);
             gain_ramp_.set_rate(rate_);
             pause_ramp_.set_rate(rate_);
+            band_limit_.set(rate_, device_rate_);
             queue_.set_crossfade(frames_of(kCrossfadeMs, rate_));
             // (Trimmed to the cap in frames of the new rate: crossfaded, else bridged.)
             if (queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_)) && !queue_.crossfaded()) discontinuity_ = true;

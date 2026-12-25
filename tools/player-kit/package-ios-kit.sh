@@ -131,7 +131,8 @@ bash "$here/try-again.sh" cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Releas
       "-DQILIN_IOS_KIT_SDK:INTERNAL=$sysroot" \
       -DCMAKE_OSX_ARCHITECTURES=arm64 "-DCMAKE_OSX_DEPLOYMENT_TARGET=$IOS_MINIMUM" "-DQILIN_MOLTENVK_STATIC=$moltenvk" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-} "$@"
-cmake --build "$build" --target mkdd_ios_kit --parallel
+# (A number for --parallel: without one, Unix Makefiles, CMake's own choice here, start every compiler at once.)
+cmake --build "$build" --target mkdd_ios_kit --parallel "$(sysctl -n hw.ncpu)"
 archive="$build/ios-kit/lib/lib${game}_ios_kit.a"
 flags="$build/ios-kit/build-flags.txt"
 [ -s "$archive" ] || { echo "package-ios-kit: no runtime archive at $archive" >&2; exit 1; }
