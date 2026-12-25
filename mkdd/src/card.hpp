@@ -23,6 +23,9 @@ unsigned card_finish_now();
 // than `quiet_ns` ago (a save is several calls). From any thread.
 bool card_saving(uint64_t quiet_ns);
 inline constexpr uint64_t kCardQuietNs = 500'000'000;
+// What the player should know of the saves on the cards that the game can't say (a file another program holds, two
+// copies of one save), once; empty when there is nothing new. From any thread (main.cpp shows it on screen).
+std::string take_card_problem();
 // The folder that is the card in a slot: <user folder>/card-a, card-b.
 std::filesystem::path card_folder(uint32_t slot);
 // The host disk's free bytes where a card's folder is, or none when it can't be told:
@@ -44,6 +47,8 @@ struct CardSave {
     uint32_t blocks = 0;
     uint32_t time = 0;           // when last written: seconds since 2000-01-01 on the console's calendar
     bool this_game = false;      // Double Dash's (any region's)
+    // Where the card's folder has several files of this one save: the one the game uses, or one left as it is.
+    enum class Copy { only, used, left_out } copy = Copy::only;
 };
 // The saves on the card in a slot, by name; `problems` (if given) gets a line for each file in
 // its folder the card doesn't read, and why.

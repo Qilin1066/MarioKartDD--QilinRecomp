@@ -21,6 +21,7 @@
 #include "card.hpp"
 #include "save_history.hpp"
 #include "device_harness.hpp"
+#include "held_card_cases.hpp"
 #include "later.hpp"
 
 namespace rt = qilin::rt;
@@ -645,6 +646,31 @@ int main() {
         check(mounted && opened, "a card folder that can't be listed keeps the saves it was last seen with");
     }
 #endif
+
+    // ---- a save another program holds, and the "~2" copy earlier versions made of one (held_card_cases.hpp)
+    {
+        set(name2, "Held.sav");
+        held_cases::Card card;
+        card.folder = folder / "card-a";
+        card.game = "GM4E01";
+        card.unmount = [&] { call("CARDUnmount", 0); };
+        card.mount = [&] { return static_cast<int>(call("CARDMount", 0, buffer, 0)); };
+        card.open = [&] { return static_cast<int>(call("CARDOpen", 0, name2, info2)); };
+        card.create = [&] { return static_cast<int>(call("CARDCreate", 0, name2, 0x2000, info2)); };
+        card.first_byte = [&] { return call("CARDRead", info2, buffer2, 0x200, 0) == 0 ? static_cast<int>(*rt::guest_ptr(buffer2)) : -1; };
+        card.said = mkdd::take_card_problem;
+        card.import = [&](const fs::path& file, std::string& error) {
+            std::string said;
+            return mkdd::card_import(0, file, false, said, error);
+        };
+        card.listed = [&](const std::string& file) -> std::string {
+            using Copy = mkdd::CardSave::Copy;
+            for (const auto& s : mkdd::card_saves(0))
+                if (s.file.filename() == file) return s.copy == Copy::only ? "only" : s.copy == Copy::used ? "used" : "left out";
+            return "";
+        };
+        held_cases::run(card, [](bool ok, const char* what) { check(ok, what); });
+    }
 
     fs::remove_all(folder);
     return failures ? 1 : 0;

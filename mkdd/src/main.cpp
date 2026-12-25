@@ -1399,6 +1399,9 @@ static int run(int argc, char** argv) {
             }
         }
 #endif
+        // A save the card couldn't be given, or two copies of one (card.cpp): on screen, as the game can't say it.
+        if (menu)
+            if (const std::string note = mkdd::take_card_problem(); !note.empty()) menu->notify(note);
         if (renderer) {
             if (menu)
                 if (const std::string note = renderer->take_notice(); !note.empty()) menu->notify(note);

@@ -47,6 +47,14 @@ name can't hold written `%XX`; it is only a label, and the entry inside says
 what the file is. A `.gci` whose size doesn't match its entry is left alone
 and logged; so is one that would not fit on the card.
 
+A save that another program holds as the card is looked at (a virus scanner,
+a cloud folder) is waited for, two seconds for the whole card. One still held
+is named on screen and in the log, and no new save is made while it could be
+the one asked for (`CARDCreate` gives IOERROR): earlier versions made a second
+file, `<name>~2.gci`, and used the first again at the next start. Where both
+are there, the one written last is used (by the files' times, then the times
+in their entries); the menu's Memory cards shows which, and neither is deleted.
+
 The game's files (USA disc, read from its card code and messages):
 
 - `MarioKart Double Dash!!`: 3 blocks (0x6000 bytes), created at the first
