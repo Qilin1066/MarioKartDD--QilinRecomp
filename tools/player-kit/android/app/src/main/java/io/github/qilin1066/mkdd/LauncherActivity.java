@@ -22,7 +22,7 @@ import java.io.OutputStream;
 
 public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFICATIONS = 3, EXPORT_SAVES = 4, IMPORT_SAVES = 5;
-    private Button play, choose, log, stop, saves, restore;
+    private Button play, choose, log, stop, saves, restore, remove;
     private TextView status;
     // A copy, build or self-test runs on its own thread and can outlast this screen (Android
     // re-creates it, or the player leaves and comes back): its state is the process's, and its
@@ -135,6 +135,8 @@ public final class LauncherActivity extends Activity {
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
         slider(view, preferences, "Touch controls' size", "touch-size", GameActivity.LEAST_SIZE, GameActivity.MOST_SIZE);
         slider(view, preferences, "Touch controls' strength", "touch-opacity", GameActivity.LEAST_OPACITY, 100);
+        remove = new Button(this); remove.setText("Remove the game from this device…"); remove.setAllCaps(false); view.addView(remove);
+        remove.setOnClickListener(v -> confirmRemove());
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Double Dash",
             (DeviceBuild.installed(this)
@@ -227,6 +229,7 @@ public final class LauncherActivity extends Activity {
         if (busy) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         choose.setEnabled(!busy); log.setEnabled(!busy); saves.setEnabled(!busy); restore.setEnabled(!busy);
+        remove.setEnabled(!busy && discFile(this).isFile());
         stop.setVisibility(busy && work != null ? android.view.View.VISIBLE : android.view.View.GONE);
         stop.setEnabled(!stopped);
         if (busy) { play.setEnabled(false); status.setText(busyStatus); return; }
@@ -238,6 +241,30 @@ public final class LauncherActivity extends Activity {
         choose.setText(imported ? "Change game image" : "Choose game image");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
         play.setEnabled(supported && imported && presentation.canLaunch());
+    }
+    // The image's copy and the build take gigabytes, and only removing the app, with its saves, freed them.
+    private void confirmRemove() {
+        if (busy) return;
+        long mb = (discFile(this).length() + DeviceBuild.library(this).length()) / (1024 * 1024);
+        new AlertDialog.Builder(this).setTitle("Remove the game?")
+            .setMessage("The app's copy of the game image and the build are taken off this device (about " + mb + " MB). Your saves and "
+                + "settings are kept: choose the game image again to play on.")
+            .setPositiveButton("Remove", (d, which) -> removeGame()).setNegativeButton("Cancel", null).show();
+    }
+    private void removeGame() {
+        if (busy) return;
+        Context app = getApplicationContext();
+        start("Removing the game…", false);
+        new Thread(() -> {
+            try {
+                DeviceBuild.removeGame(app, importDestination(app));
+                AppLog.event(app, "the game was removed by the player");
+                finished("Game removed", "Your saves and settings are kept.");
+            } catch (Exception e) {
+                AppLog.event(app, "removing the game failed: " + Troubleshooting.describe(e));
+                finished("Could not remove the game", Troubleshooting.errorText(e));
+            }
+        }, "game-remove").start();
     }
     private void buildGame() {
         if (busy) return;

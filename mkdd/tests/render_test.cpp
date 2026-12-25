@@ -51,6 +51,7 @@
 #include "recorder.hpp"
 #include "renderer.hpp"
 #include "shaders.inc"
+#include "pack_names.hpp"
 #include "texture.hpp"
 #include "video.hpp"
 #include "qilin/host/display.hpp"
@@ -4072,6 +4073,26 @@ int pack_test() {
     t = texture(gx::texture_for(bp, 0, frame, w, h));
     check(t && t->width == 16 && t->levels == 5 && std::equal(original.begin(), original.end(), t->rgba.begin()),
           "packs: a file that can't be read leaves the original");
+
+    // A pack with Dolphin's names (pack_names.hpp), its file added while the game runs: found by the Reload.
+    check(host::save_png(root / "load_names" / gx::pack_name(id_a_pack, 8, 8, 8), 8, 8, green.data(), error), "packs: another folder");
+    gx::set_texture_packs(root / "load_names", {});
+    end_frame();
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 16, "packs: no file for the texture yet");
+    char foreign[64];
+    std::snprintf(foreign, sizeof foreign, "tex1_16x16_m_%016llx_1.png",
+                  static_cast<unsigned long long>(gx::xxh64(rt::guest_ptr(0x80000000u | kI8), gx::texture_bytes(1, 16, 16))));
+    check(host::save_png(root / "load_names" / foreign, 32, 32, yellow.data(), error), "packs: a file with Dolphin's name added");
+    gx::set_texture_packs(root / "load_names", {});
+    end_frame();
+    map_i8();
+    gx::texture_for(bp, 0, frame, w, h);  // (asked for)
+    end_frame();
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 32 && t->rgba.size() >= 4 && t->rgba[0] == 250, "packs: a file with Dolphin's name drawn after a Reload");
 
     // Packs off: the original again.
     gx::set_texture_packs({}, {});

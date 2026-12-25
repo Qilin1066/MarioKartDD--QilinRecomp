@@ -307,6 +307,18 @@ final class DeviceBuild {
         });
     }
 
+    // The game's image, its build and the unpacked compiler taken off this device; the saves and settings stay.
+    static void removeGame(Context context, File original) throws IOException, InterruptedException {
+        Path root = work(context);
+        withBuildLock(root, () -> {
+            for (String name : List.of("complete", "libmain.so", "image-selection.pending", "job", "compiled", "compiled-for", "kit"))
+                clearTree(root.resolve(name));
+            clearTree(imagePath(original, "0:"));
+            clearTree(imagePath(original, "1:"));
+            clearTree(root.resolve("image-selection"));
+        });
+    }
+
     private static void clearTree(Path root) throws IOException {
         if (Files.notExists(root, LinkOption.NOFOLLOW_LINKS)) return;
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
