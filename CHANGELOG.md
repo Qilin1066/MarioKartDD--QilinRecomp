@@ -10,6 +10,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: a new copy of the game is on the storage before the old one is removed, so a phone that goes off right after copying keeps a whole game.
 - Android: when the app was ended in the middle of a copy or a build, it says so the next time it opens. A copy or a build that ends while you are in another app tells you in a notification.
 - Android: in split screen or an upright window the touch buttons are as wide as a thumb, where they had shrunk to half of that; the size you chose for them counts there too.
+- Memory cards: a file in the card's folder that can't be read at all (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.
 
 ## [0.9.1] - 2026-12-25
 
