@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Android: importing saves is all or nothing. If the phone runs full or a file can't be replaced half-way, the saves you had are put back, and a folder where a save belongs is left alone.
+- Starting the game again (a reset, a change of settings) also works from a long path on a network folder, and where the console window's output can't be handed on.
 - Saves: signing out, shutting down or a crash waits for a memory card write under way, on Windows, Linux and macOS. A save file marked read-only is written over instead of refused.
 - Memory cards in the menu: the saves on each card listed with their size and time, to export, import (.gci, .gcs, .sav) or delete, and a card can be taken out and put back. Saves that other card managers left in the card's folder are taken in.
 - Texture packs made for Dolphin load as they are, with their `tex1_...` file names.
