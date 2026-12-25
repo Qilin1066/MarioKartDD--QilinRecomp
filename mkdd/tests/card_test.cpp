@@ -659,9 +659,9 @@ int main() {
         card.create = [&] { return static_cast<int>(call("CARDCreate", 0, name2, 0x2000, info2)); };
         card.first_byte = [&] { return call("CARDRead", info2, buffer2, 0x200, 0) == 0 ? static_cast<int>(*rt::guest_ptr(buffer2)) : -1; };
         card.said = mkdd::take_card_problem;
-        card.import = [&](const fs::path& file, std::string& error) {
+        card.import = [&](const fs::path& file, std::string& why) {
             std::string said;
-            return mkdd::card_import(0, file, false, said, error);
+            return mkdd::card_import(0, file, false, said, why);
         };
         card.listed = [&](const std::string& file) -> std::string {
             using Copy = mkdd::CardSave::Copy;
