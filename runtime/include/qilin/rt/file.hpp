@@ -31,6 +31,9 @@ inline std::filesystem::path storage_path(const std::filesystem::path& path) {
     std::error_code ec;
     auto absolute = std::filesystem::absolute(path, ec);
     if (ec) return path;
+    // (Made whole in that form already, the program having been started in such a folder: as it is. libc++'s
+    // lexically_normal takes its beginning off, and "C:folder" is another place.)
+    if (absolute.native().starts_with(L"\\\\?\\")) return absolute.make_preferred();
     absolute = absolute.lexically_normal().make_preferred();
     const auto& name = absolute.native();
     if (name.size() < 248 && absolute.parent_path().native().size() < 196) return path;
