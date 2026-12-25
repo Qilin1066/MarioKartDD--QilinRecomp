@@ -8,7 +8,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Restoring an earlier save works when the save file is read-only, and a save is written before the game pauses in the background.
 - LAN play: two games on one computer find each other again when it is on a network as well.
 - F12 takes a screenshot (`screenshots/` in the data folder), and the menu opens that folder and the data folder, and copies the details a report needs.
-- New, all off unless you turn them on: pause while another window is in front, open the menu when the computer has slept, open the menu when a controller being played with goes away. None acts while LAN play is on.
+- New: the menu opens when the computer has slept (on). Off unless you turn them on: pause while another window is in front, open the menu when a controller being played with goes away. None acts while LAN play is on.
 - The window opens where and as large as you left it, and always fits the screen.
 - Back + Start opens the menu without either button reaching the game.
 - Controllers: the paddles, Share and the touchpad's click can be given to any control; the keypad's Enter works with Alt for full screen; on Linux, a controller your account may not read is named, with what to install.
