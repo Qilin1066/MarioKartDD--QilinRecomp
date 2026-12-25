@@ -4,6 +4,21 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Saves: signing out, shutting down or a crash waits for a memory card write under way, on Windows, Linux and macOS. A save file marked read-only is written over instead of refused.
+- Memory cards in the menu: the saves on each card listed with their size and time, to export, import (.gci, .gcs, .sav) or delete, and a card can be taken out and put back. Saves that other card managers left in the card's folder are taken in.
+- Texture packs made for Dolphin load as they are, with their `tex1_...` file names.
+- Display: presets for a low-end and a desktop computer, and the picture's settings back to their defaults with one button. A frame rate of your own (31 to 1000 pictures a second), and the menu's own size (75 to 200%).
+- Controls: the defaults are asked for first, as one press lost every control you had set; "Try it" beside the rumble strength.
+- At frame rates above the game's own, a camera that zooms in one step (a cut to a telephoto view) is no longer blended through the zooms between.
+- The window: a picture the graphics driver refuses is tried again instead of ending the game, also when graphics memory runs short for a moment; the menu says why a graphics card you chose isn't in use; each graphics card keeps its own file of prepared pipelines.
+- A screen that has gone dark no longer keeps the game drawing for nobody.
+- Things a console lets pass no longer end the game: odd thread calls, some writes to the command processor, and sound chip commands it ignores.
+- The log is written on threads of its own, so a slow disk no longer holds the game up; its last lines are in the file after a crash (`QILIN_LOG_DIRECT=1` writes it as before).
+- Android: a Stop button for a build or a copy (what is compiled is kept); the reason a game ended by itself, such as too little memory, is said back in the app; a file whose compiler Android ended for lack of memory is compiled again on its own; the app's screen keeps clear of the status and navigation bars.
+- Android: the touch controls step aside while a controller is used and come back at the next touch; their size and strength can be set; "Remove the game from this device" frees the image's and the build's gigabytes and keeps your saves.
+- macOS: Finder says that macOS 14.5 or later is needed, before a build that would fail.
+- The downloads' READMEs name every kind of disc image that is read, and what to do when Windows 11's Smart App Control stops the launcher.
+- Building: a refused download is asked for again in every packaging script and in CI, and with Visual Studio no more files are compiled at once than the computer's memory holds.
 - Saving and closing: closing the window, Quit in the menu and "Restore and restart" finish a memory card write under way first. A save made just before could be lost.
 - Restoring an earlier save works when the save file is read-only, and a save is written before the game pauses in the background.
 - LAN play: two games on one computer find each other again when it is on a network as well.
