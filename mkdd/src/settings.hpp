@@ -136,7 +136,7 @@ struct Settings {
     int window_x = kWindowCentered, window_y = kWindowCentered;
     bool window_maximized = false;
     bool pause_unfocused = false;     // the game paused while another window has the focus
-    bool pause_asleep = false;        // the settings menu opened over it when the computer has slept
+    bool pause_asleep = true;         // the settings menu opened over it when the computer has slept
     // [sound]
     unsigned volume = 100;            // 0-100
     bool mute_unfocused = false;

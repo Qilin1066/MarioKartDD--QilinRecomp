@@ -566,7 +566,7 @@ int main() {
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;
         s.window_width = 1600, s.window_height = 900, s.window_x = -1200, s.window_y = 40, s.window_maximized = true;
-        s.pause_unfocused = true, s.pause_asleep = true, s.pause_on_disconnect = true;
+        s.pause_unfocused = true, s.pause_asleep = false, s.pause_on_disconnect = true;
         s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2";
         s.sound_latency_ms = 15;
         s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;
