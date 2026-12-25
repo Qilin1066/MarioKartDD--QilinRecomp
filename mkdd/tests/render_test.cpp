@@ -3323,6 +3323,14 @@ void pixel_formats(Target& t, Stream& st) {
         c.patches = 1, c.copy(6), c.look("4, 35, 17, 22", 0x12, 0x34, 0x56, 255);
         c.finish("RGBA6 read as RGB8");
     }
+    {  // (by way of Z24, as for a copy of the depth: the picture is held as RGB8 until RGBA6 is set)
+        CopyCases c(t, st, 0);
+        c.patch(0x123456FFu), c.patch(0xFFFFFFFFu);
+        st.bp(0x43, 3), st.bp(0x43, c.pixels = 1);
+        c.copy(6), c.look("white", 255, 255, 255, 255);
+        c.patches = 1, c.copy(6), c.look("123456", 16, 142, 69, 89);
+        c.finish("RGB8 read as RGBA6 after Z24");
+    }
 }
 
 // The depth is far + range x clip z, whatever GXSetViewport's registers make of the range (libogc): inside 0..1 it is the host's

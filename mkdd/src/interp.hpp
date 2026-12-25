@@ -110,6 +110,12 @@ struct TextureTurn {
 bool texture_turn(const float a[2][4], const float b[2][4], TextureTurn& out);
 void texture_turned(const float a[2][4], const TextureTurn& turn, float t, float out[2][4]);
 
+// The maths, for the tests: motion_of and motion_at in one.
+void blend_matrix(const float a[12], const float b[12], float t, float out[12]);
+// A cut between two frames' views that their projections show (interp.cpp: the field of view or
+// the depth range jumping in a tick), for the tests.
+bool projection_jump(const gx::View& a, const gx::View& b);
+
 class Blender {
 public:
     // Pair `cur`'s matrix loads and views with `prev`'s (once a frame, as it

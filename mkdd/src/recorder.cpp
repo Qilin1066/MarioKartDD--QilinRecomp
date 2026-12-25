@@ -43,6 +43,9 @@ namespace {
 
 RecorderStats g_stats;
 std::unique_ptr<Frame> g_frame = std::make_unique<Frame>();
+// How the picture being recorded holds its bits across the EFB's format changes (record_pixel_format):
+// 0 RGB8's, 1 RGBA6's; 0xFF until the frame's first change says (each frame starts from what it has).
+uint32_t g_held_format = 0xFFu;
 
 // The switches read for every primitive, read once at start-up (a function's own static is a guard to
 // check each time it runs).
@@ -1778,17 +1781,21 @@ void tev_register_writes(const Registers& r, uint32_t out[16]) {
 // RGB8 (0) and RGBA6 (1) are two readings of one pixel's 24 bits, and the renderer turns
 // its picture from one into the other. RGB565 (2, with 16-bit depth, the antialiased
 // modes' format) lays a pixel out differently again, in a way with no source to check
-// against: the picture is left as it is there, and said once.
+// against: the picture is left as it is there, and said once. Z24 (3, set for a copy of the
+// depth) and the YUV formats (4-7) leave the picture held as it was: it is turned when the EFB
+// next takes RGB8 or RGBA6, if that reads it the other way (a game in RGB8 that copies depth and
+// then draws in RGBA6; one in RGBA6 that copies depth and goes back is left alone, as before).
 void record_pixel_format(uint32_t from, uint32_t to) {
-    if (from > 1 || to > 1) {
-        if ((from == 2 || to == 2) && from <= 2 && to <= 2) {
-            static bool said = false;
-            if (!said) rt::log("gx: the EFB's pixel format changes to or from RGB565 (%u to %u): what was drawn before is kept as it was (the console would reinterpret its bits)", from, to);
-            said = true;
-        }
-        return;
+    uint32_t& held = g_held_format;
+    if (held == 0xFFu) held = from == 1 ? 1u : 0u;
+    if ((from == 2 || to == 2) && from <= 2 && to <= 2) {
+        static bool said = false;
+        if (!said) rt::log("gx: the EFB's pixel format changes to or from RGB565 (%u to %u): what was drawn before is kept as it was (the console would reinterpret its bits)", from, to);
+        said = true;
     }
-    g_frame->packets.push_back({Packet::kConvert, from == 0 ? 0u : 1u});
+    if (to > 1) return;
+    if (from != 2 && held != to) g_frame->packets.push_back({Packet::kConvert, held == 0 ? 0u : 1u});
+    held = to;
 }
 
 void record_tlut_load(const Registers& r, uint32_t command) {
@@ -1901,6 +1908,7 @@ static void end_frame(Frame& f) {
     submit(std::move(g_frame));
     if (counted) latency::frame_handed(++passes);
     g_frame = spare_frame();
+    g_held_format = 0xFFu;
     g_dirty = true;
     g_join.valid = false;
     std::fill(std::begin(g_slot_load), std::end(g_slot_load), kNoLoad);  // loads don't outlive their frame

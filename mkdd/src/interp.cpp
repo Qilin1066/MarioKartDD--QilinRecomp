@@ -410,6 +410,27 @@ constexpr float kCutTurn = 0.9848078f;   // the quaternions' dot at a turn of 20
 constexpr float kCutStep = 1.0f / 256.0f;
 constexpr float kJump = 1.0f / 128.0f;
 
+namespace {
+// A cut the camera's place and turn don't show: its field of view (either way) more than a
+// quarter wider or narrower in a tick, or its depth range more than twice or half as deep (a cut
+// to another shot from the same place, a zoom cut; another area's far plane). A boost or a
+// camera's own zoom moves them a few percent a tick. Blended across such a cut, the pictures
+// between grew or shrank the whole scene through a tick.
+constexpr float kCutZoom = 1.25f, kCutDepth = 2.0f;
+}  // namespace
+
+bool projection_jump(const gx::View& a, const gx::View& b) {
+    if (!a.has_projection || !b.has_projection) return false;
+    const auto apart = [](float x, float y, float most) {
+        const float r = x != 0 && y != 0 ? std::fabs(y / x) : 1.0f;
+        return std::isfinite(r) && (r > most || r * most < 1.0f);
+    };
+    const auto depth = [](const float* p) { return p[4] != 0 ? std::fabs(p[5] / p[4]) : 0.0f; };
+    const float da = depth(a.projection), db = depth(b.projection);
+    return apart(a.projection[0], b.projection[0], kCutZoom) || apart(a.projection[2], b.projection[2], kCutZoom) ||
+           (da > 0 && db > 0 && apart(da, db, kCutDepth));
+}
+
 bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     counts_ = {};
     tex_.clear();
@@ -466,7 +487,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         const float dot = std::fabs(pa.q[0] * pb.q[0] + pa.q[1] * pb.q[1] + pa.q[2] * pb.q[2] + pa.q[3] * pb.q[3]);
         const bool rigid = rigid_view(pa) && rigid_view(pb);
         const bool cut = !rigid || dot < kCutTurn || (step > kCutStep * far_z && last_step_[v] >= 0 && step > 6.0f * last_step_[v]) ||
-                         (last_step_[v] < 0 && far_z > 0 && step > kCutStep * far_z);
+                         (last_step_[v] < 0 && far_z > 0 && step > kCutStep * far_z) || projection_jump(a, b);
         if (g_probe) {
             g_probe->far_sum += far_z, g_probe->far_max = std::max(g_probe->far_max, far_z), g_probe->step_max = std::max(g_probe->step_max, step);
             ++g_probe->view_step[far_z > 0 ? Probe::bucket(step / far_z) : 0];
