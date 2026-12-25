@@ -28,8 +28,12 @@ final class TouchLayout {
     boolean menu, enabled, driving;
     int held, stickX, stickY;
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
+        this(width, height, density, left, top, right, bottom, 1);
+    }
+    // `size`: the player's own, as a part of the usual (GameActivity.LEAST_SIZE to MOST_SIZE percent).
+    TouchLayout(float width, float height, float density, float left, float top, float right, float bottom, float size) {
         float w = width-left-right, h = height-top-bottom, edge = height-bottom;
-        float usableScale = Math.min(density*1.1f, Math.min(w/800, h/420));
+        float usableScale = Math.min(density*1.1f, Math.min(w/800, h/420)) * size;
         scale = Float.isFinite(usableScale) && usableScale > 0 ? usableScale : 0;
         stick = new Button("Steer", STICK, left+96*scale, edge-104*scale, 74*scale);
         confirm = new Button("Confirm", 0x100, left+w/2+90*scale, edge-48*scale, 36*scale);
@@ -45,6 +49,7 @@ final class TouchLayout {
             new Button("Start", 0x1000, left+w/2, edge-48*scale, 29*scale)
         };
     }
+    boolean holding() { return !pointers.isEmpty(); }
     void mode(boolean enabled, boolean menu) {
         if (this.enabled != enabled || this.menu != menu) clear();
         this.enabled = enabled; this.menu = menu;

@@ -10,6 +10,7 @@ import android.graphics.Color;
 import android.content.res.ColorStateList;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.Button;
@@ -20,6 +21,9 @@ import android.window.OnBackInvokedDispatcher;
 public final class GameActivity extends SDLActivity {
     // Whether the touch controls are shown, from the launcher's "Use touch controls".
     static final String TOUCH = "io.github.qilin1066.mkdd.touch";
+    // Their size and strength in percent, from its sliders. (TouchLayoutTest checks both ends of the size.)
+    static final String TOUCH_SIZE = "io.github.qilin1066.mkdd.touch-size", TOUCH_OPACITY = "io.github.qilin1066.mkdd.touch-opacity";
+    static final int LEAST_SIZE = 60, MOST_SIZE = 120, LEAST_OPACITY = 20;
     static native void nativeTouch(int buttons, int x, int y);
     static native void nativeCancelTouch();
     static native void nativeConfigure(boolean touch);
@@ -83,7 +87,7 @@ public final class GameActivity extends SDLActivity {
         }
         boolean enabled = getIntent().getBooleanExtra(TOUCH, true);  // (LauncherActivity.gameIntent)
         nativeConfigure(enabled);
-        controls = new TouchControls(this, enabled);
+        controls = new TouchControls(this, enabled, getIntent().getIntExtra(TOUCH_SIZE, 100), getIntent().getIntExtra(TOUCH_OPACITY, 100));
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         float density=getResources().getDisplayMetrics().density;
         settings=new Button(this); settings.setText("Settings"); settings.setAllCaps(false); settings.setTextSize(12);
@@ -140,12 +144,28 @@ public final class GameActivity extends SDLActivity {
     // handles gestures. Keep physical Back keys that SDL would otherwise
     // consume, while gamepad and mouse buttons still reach SDL.
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (controls != null && event.getAction() == KeyEvent.ACTION_DOWN && fromController(event.getSource())) controls.controllerUsed();
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && resumed && controls != null && !isFinishing() && navigationBack(event)) {
             if (event.getAction() == KeyEvent.ACTION_DOWN) backPress.press(event.getDeviceId(), event.getRepeatCount() != 0);
             else if (event.getAction() == KeyEvent.ACTION_UP && backPress.release(event.getDeviceId(), event.isCanceled())) openSettings();
             return true;
         }
         return super.dispatchKeyEvent(event);
+    }
+    // A controller's left stick or cross pad pushed well over (a resting stick's drift isn't play): the touch
+    // controls step aside until the next touch. (Not its triggers or right stick: on some controllers those
+    // rest at an end, not in the middle.)
+    private static final int[] CONTROLLER_AXES = { MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y };
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (controls != null && event.getActionMasked() == MotionEvent.ACTION_MOVE && fromController(event.getSource()))
+            for (int axis : CONTROLLER_AXES)
+                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { controls.controllerUsed(); break; }
+        return super.dispatchGenericMotionEvent(event);
+    }
+    // A gamepad or a joystick (not a keyboard: a phone's own volume keys are one).
+    private static boolean fromController(int source) {
+        return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
     }
     private static boolean navigationBack(KeyEvent event) {
         int source = event.getSource();

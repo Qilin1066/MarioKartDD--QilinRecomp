@@ -22,7 +22,7 @@ import java.io.OutputStream;
 
 public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFICATIONS = 3, EXPORT_SAVES = 4, IMPORT_SAVES = 5;
-    private Button play, choose, log, saves, restore;
+    private Button play, choose, log, stop, saves, restore;
     private TextView status;
     // A copy, build or self-test runs on its own thread and can outlast this screen (Android
     // re-creates it, or the player leaves and comes back): its state is the process's, and its
@@ -31,6 +31,10 @@ public final class LauncherActivity extends Activity {
     private static String busyStatus = "";
     private static final LauncherPresentation presentation = new LauncherPresentation();
     private static LauncherActivity current;
+    // The copy or build under way, for the Stop button: interrupted, which ends the compiler running
+    // (DeviceBuild.run) or the copy; what is compiled already is kept.
+    private static Thread work;
+    private static volatile boolean stopped;
     private boolean resumed;
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static void progress(String text) {
@@ -43,6 +47,7 @@ public final class LauncherActivity extends Activity {
     private static void finished(String title, String text) {
         main.post(() -> {
             busy = false;
+            work = null;
             busyStatus = "";
             WorkService.stop();
             presentation.remember(title, text);
@@ -117,10 +122,19 @@ public final class LauncherActivity extends Activity {
             if (DeviceBuild.ready(this)) launchGame();
             else buildGame();
         });
+        stop = new Button(this); stop.setText("Stop"); stop.setAllCaps(false); view.addView(stop);
+        stop.setOnClickListener(v -> {
+            if (work == null) return;
+            stopped = true;
+            work.interrupt();
+            stop.setEnabled(false);
+        });
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
         CheckBox touch = new CheckBox(this); touch.setText("Use touch controls");
         touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
+        slider(view, preferences, "Touch controls' size", "touch-size", GameActivity.LEAST_SIZE, GameActivity.MOST_SIZE);
+        slider(view, preferences, "Touch controls' strength", "touch-opacity", GameActivity.LEAST_OPACITY, 100);
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Double Dash",
             (DeviceBuild.installed(this)
@@ -128,7 +142,7 @@ public final class LauncherActivity extends Activity {
               : "Game image: choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; or the European GM4P01 revision 0, unchecked), the same one used to create this app.\n\n")
             + "Touch driving accelerates automatically. Hold B during the countdown to release the accelerator, then let go at your boost timing. B also brakes. Drift handles drifting; Item uses an item; Swap switches characters.\n\n"
             + "In game menus, steer to choose and tap Confirm; B goes back. Tap Settings in-game for the touch-operated settings menu.\n\n"
-            + "Switch off touch controls to use a controller. Settings stays available either way.\n\n"
+            + "With a controller in use the touch controls step aside until you touch the screen again; they can also be switched off altogether. Settings stays available either way.\n\n"
             + "Back opens the settings menu (Quit the game is there). The game's reset and restoring a save close the game for a moment and open it again. Device testing is still needed."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         // Everything in one file (AppLog.save): this phone, the app's events, the build's and the
@@ -157,12 +171,35 @@ public final class LauncherActivity extends Activity {
         });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
+        // Android 15 draws apps under the status bar, the navigation bar and a camera's cut-out.
+        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+            android.graphics.Insets bars = insets.getInsets(
+                android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return android.view.WindowInsets.CONSUMED;
+        });
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
         if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) {
             String run = getIntent().getStringExtra("qilin.selftest.run");
             selfTest(run != null && run.matches("[0-9-]{1,64}") ? " " + run : "");
         }
+    }
+    // A percentage kept in the controls' preferences, in steps of 5.
+    private void slider(LinearLayout view, android.content.SharedPreferences preferences, String name, String key, int least, int most) {
+        TextView words = new TextView(this); view.addView(words);
+        android.widget.SeekBar bar = new android.widget.SeekBar(this); bar.setContentDescription(name); view.addView(bar);
+        int now = Math.max(least, Math.min(most, preferences.getInt(key, 100)));
+        words.setText(name + ": " + now + "%");
+        bar.setMax((most - least) / 5); bar.setProgress((now - least) / 5);
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar b, int step, boolean byPlayer) {
+                words.setText(name + ": " + (least + step * 5) + "%");
+                if (byPlayer) preferences.edit().putInt(key, least + step * 5).apply();
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar b) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar b) {}
+        });
     }
     private void selfTest(String runMarker) {
         if (busy) return;
@@ -190,6 +227,8 @@ public final class LauncherActivity extends Activity {
         if (busy) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         choose.setEnabled(!busy); log.setEnabled(!busy); saves.setEnabled(!busy); restore.setEnabled(!busy);
+        stop.setVisibility(busy && work != null ? android.view.View.VISIBLE : android.view.View.GONE);
+        stop.setEnabled(!stopped);
         if (busy) { play.setEnabled(false); status.setText(busyStatus); return; }
         boolean supported = hasVulkan13();
         boolean imported = discFile(this).isFile();
@@ -202,26 +241,37 @@ public final class LauncherActivity extends Activity {
     }
     private void buildGame() {
         if (busy) return;
-        start("Starting the build…", true);
         Context app = getApplicationContext();
-        new Thread(() -> {
+        stopped = false;
+        work = new Thread(() -> {
             try {
                 DeviceBuild.build(app, LauncherActivity::progress);
                 AppLog.event(app, "the build finished");
                 finished(null, null);
             } catch (Exception e) {
+                if (stopped) {
+                    Thread.interrupted();  // (cleared, for the log)
+                    AppLog.event(app, "the build was stopped by the player");
+                    finished("Build stopped", "What is already compiled is kept: tap Build game to go on from there.");
+                    return;
+                }
                 AppLog.event(app, "the build failed: " + Troubleshooting.describe(e));
                 finished("Could not build the game", Troubleshooting.errorText(e));
             }
-        }, "device-build").start();
+        }, "device-build");
+        start("Starting the build…", true);
+        work.start();
     }
     // The game, told whether to show the touch controls: the game runs in a process of its own
     // (:game), which read "Use touch controls" from its own copy of the preferences file, and a
     // change made just before Play (written to the file in the background, apply()) could reach it
     // too late, the game starting with the old setting.
     private Intent gameIntent() {
+        android.content.SharedPreferences controls = getSharedPreferences("controls", MODE_PRIVATE);
         return new Intent(this, GameActivity.class)
-            .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", true));
+            .putExtra(GameActivity.TOUCH, controls.getBoolean("touch", true))
+            .putExtra(GameActivity.TOUCH_SIZE, controls.getInt("touch-size", 100))
+            .putExtra(GameActivity.TOUCH_OPACITY, controls.getInt("touch-opacity", 100));
     }
     // Android's own file screen. (A few devices have none: that closed the app.)
     private void pick(Intent intent, int request) {
@@ -280,6 +330,21 @@ public final class LauncherActivity extends Activity {
         resumed = true;
         presentation.resume();
         refreshPresentation();
+        main.postDelayed(this::tellGameExit, 1000);  // (Android notes a process's end a moment after it)
+    }
+    // A game that has just stopped by itself, said once.
+    private void tellGameExit() {
+        if (!foreground()) return;
+        java.util.List<android.app.ApplicationExitInfo> runs = GameExit.last(this);
+        if (runs.isEmpty()) return;
+        android.app.ApplicationExitInfo run = runs.get(0);
+        android.content.SharedPreferences seen = getSharedPreferences("launcher", MODE_PRIVATE);
+        if (run.getTimestamp() <= seen.getLong("exit", 0)) return;
+        seen.edit().putLong("exit", run.getTimestamp()).apply();
+        String text = GameExit.text(run.getReason(), run.getStatus(), run.getImportance());
+        if (text.isEmpty() || System.currentTimeMillis() - run.getTimestamp() >= 10 * 60 * 1000) return;
+        AppLog.event(this, "the game ended by itself (reason " + run.getReason() + ", status " + run.getStatus() + ")");
+        message("The game stopped", text);
     }
     private void refreshPresentation() {
         if (!foreground()) return;
@@ -319,10 +384,10 @@ public final class LauncherActivity extends Activity {
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (busy || (request != IMPORT && request != EXPORT_LOG && request != EXPORT_SAVES && request != IMPORT_SAVES)) return;
         Uri uri = data.getData();
-        start(request == IMPORT ? "Copying your game image…" : request == EXPORT_SAVES ? "Exporting your saves…" : request == IMPORT_SAVES ? "Importing your saves…" : "Saving the troubleshooting log…",
-            request == IMPORT);
+        stopped = false;
+        String what = request == IMPORT ? "Copying your game image…" : request == EXPORT_SAVES ? "Exporting your saves…" : request == IMPORT_SAVES ? "Importing your saves…" : "Saving the troubleshooting log…";
         Context app = getApplicationContext();
-        new Thread(() -> {
+        Thread copying = new Thread(() -> {
             try {
                 if (request == IMPORT) {
                     File destination = importDestination(app);
@@ -339,6 +404,7 @@ public final class LauncherActivity extends Activity {
                             int n;
                             long copied = 0, shown = -1, lastUpdate = 0;
                             while ((n = in.read(buffer)) != -1) {
+                                if (stopped) throw new InterruptedException("The copy was stopped.");
                                 out.write(buffer, 0, n);
                                 copied += n;
                                 long units = copied / (8 * 1024 * 1024);
@@ -389,11 +455,20 @@ public final class LauncherActivity extends Activity {
                 }
                 finished(null, null);
             } catch (Exception e) {
+                if (stopped && request == IMPORT) {
+                    Thread.interrupted();  // (cleared, for the log)
+                    AppLog.event(app, "the image copy was stopped by the player");
+                    finished("Copy stopped", "The game image that was here before, if any, is still in place.");
+                    return;
+                }
                 AppLog.event(app, (request == IMPORT ? "the image copy failed: " : request == EXPORT_SAVES ? "exporting saves failed: " : request == IMPORT_SAVES ? "importing saves failed: " : "saving the log failed: ")
                     + Troubleshooting.describe(e));
                 finished(request == IMPORT ? "Could not copy the game image" : request == EXPORT_SAVES ? "Could not export the saves" : request == IMPORT_SAVES ? "Could not import the saves" : "Could not save the troubleshooting log",
                     Troubleshooting.errorText(e));
             }
-        }, "disc-copy").start();
+        }, "disc-copy");
+        work = request == IMPORT ? copying : null;  // (the others take a moment: no Stop)
+        start(what, request == IMPORT);
+        copying.start();
     }
 }

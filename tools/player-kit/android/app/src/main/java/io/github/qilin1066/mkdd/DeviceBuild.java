@@ -140,6 +140,11 @@ final class DeviceBuild {
         writeText(marker, version);
     }
 
+    // A program Android ended (signal 9), most likely for lack of memory.
+    static final class KilledException extends IOException {
+        KilledException(String text) { super(text); }
+    }
+
     static void run(Context context, Path directory, String stage, List<String> args)
             throws IOException, InterruptedException {
         // The self-test APK runs each program under its tracer (selftest-trace.c): a call the system
@@ -169,7 +174,11 @@ final class DeviceBuild {
             }
             try {
                 int code = child.waitFor();
-                if (code != 0) throw new IOException(Troubleshooting.stageFailure(stage, code, output.detail()));
+                if (code != 0) {
+                    String text = Troubleshooting.stageFailure(stage, code, output.detail());
+                    if (Troubleshooting.killedForMemory(code)) throw new KilledException(text);
+                    throw new IOException(text);
+                }
             } catch (InterruptedException e) {
                 child.destroyForcibly();
                 // Keep the job directory and lock until the native process has actually stopped.
@@ -398,18 +407,36 @@ final class DeviceBuild {
         if (workers > 1) compiles.sort(Comparator.comparingLong((PendingCompile job) -> job.sourceBytes).reversed());
         progress.accept(Troubleshooting.compileProgress(reused, total, reused, workers));
         List<Callable<Void>> tasks = new ArrayList<>(compiles.size());
+        List<PendingCompile> killed = java.util.Collections.synchronizedList(new ArrayList<>());
         for (PendingCompile job : compiles) {
             tasks.add(() -> {
-                run(context, stage, "Native compilation", job.command);
-                NativeBuildTools.requireOutput(job.output, "native compiler");
-                // Only complete objects enter the cache.
-                if (job.cached != null)
-                    Files.move(job.output, job.cached, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                try {
+                    compile(context, stage, job);
+                } catch (KilledException e) {
+                    // Too many at once for this phone's memory: again below, with nothing beside it.
+                    if (workers == 1) throw e;
+                    killed.add(job);
+                }
                 return null;
             });
         }
         NativeBuildTools.runCompiles(workers, tasks,
-            done -> progress.accept(Troubleshooting.compileProgress(reused + done, total, reused, workers)));
+            done -> progress.accept(Troubleshooting.compileProgress(reused + done - killed.size(), total, reused, workers)));
+        if (killed.isEmpty()) return;
+        tasks.clear();
+        for (PendingCompile job : killed) tasks.add(() -> { compile(context, stage, job); return null; });
+        int before = total - killed.size();
+        progress.accept(Troubleshooting.compileProgress(before, total, reused, 1));
+        NativeBuildTools.runCompiles(1, tasks,
+            done -> progress.accept(Troubleshooting.compileProgress(before + done, total, reused, 1)));
+    }
+
+    private static void compile(Context context, Path stage, PendingCompile job) throws IOException, InterruptedException {
+        run(context, stage, "Native compilation", job.command);
+        NativeBuildTools.requireOutput(job.output, "native compiler");
+        // Only complete objects enter the cache.
+        if (job.cached != null)
+            Files.move(job.output, job.cached, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 
     private static Path link(Context context, Path kit, Path stage, String clang, List<String> objects)

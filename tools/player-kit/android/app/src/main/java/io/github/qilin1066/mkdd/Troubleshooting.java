@@ -242,9 +242,12 @@ final class Troubleshooting {
     // A build step that ended with `code` (Process.exitValue), with what it said. A tool ended by
     // a signal (128 + its number: Android's low-memory killer sends SIGKILL, 9) says why it most
     // likely stopped, rather than a bare number.
+    // Ended by signal 9: Android's low-memory killer, most likely.
+    static boolean killedForMemory(int code) { return code == 137 || code == 9 || code == -9; }
+
     static String stageFailure(String stage, int code, String detail) {
         String text;
-        if (code == 137 || code == 9 || code == -9)
+        if (killedForMemory(code))
             text = stage + " was stopped by Android, most likely for lack of memory. Close other apps, then try again.";
         else if (code > 128 && code < 160)
             text = stage + " stopped on signal " + (code - 128) + ".";

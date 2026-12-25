@@ -28,8 +28,14 @@ final class TouchControls extends View {
             this.shift = shift;
         }
     }
-    TouchControls(Context context, boolean enabled) {
+    // The player's own size of the controls (the launcher's slider), as a part of the usual.
+    private final float size;
+    // A controller is being played with: not drawn until the next touch.
+    private boolean idle;
+    TouchControls(Context context, boolean enabled, int sizePercent, int opacityPercent) {
         super(context); this.enabled=enabled;
+        size = Math.max(GameActivity.LEAST_SIZE, Math.min(GameActivity.MOST_SIZE, sizePercent)) / 100f;
+        setAlpha(Math.max(GameActivity.LEAST_OPACITY, Math.min(100, opacityPercent)) / 100f);
         setContentDescription("Game controls and settings");
         setFocusable(false);
         setVisibility(enabled ? VISIBLE : INVISIBLE);
@@ -41,7 +47,7 @@ final class TouchControls extends View {
             layout = null;
             return;
         }
-        layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom);
+        layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom,size);
         layout.mode(enabled,menu);
         layout.driving(driving);
         buttonLabels = new Label[layout.buttons.length];
@@ -64,6 +70,12 @@ final class TouchControls extends View {
         return super.onApplyWindowInsets(insets);
     }
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { super.onSizeChanged(w,h,oldw,oldh); rebuild(); }
+    // The controls step aside, unless a finger is on one now.
+    void controllerUsed() {
+        if (idle || !enabled || (layout != null && layout.holding())) return;
+        idle = true;
+        invalidate();
+    }
     void release() {
         if (layout != null) layout.clear();
         GameActivity.nativeCancelTouch();
@@ -96,6 +108,7 @@ final class TouchControls extends View {
         if (layout == null || layout.scale == 0) return false;
         int held = layout.held, stickX = layout.stickX, stickY = layout.stickY;
         int action=event.getActionMasked(), at=event.getActionIndex();
+        if (idle && action == MotionEvent.ACTION_DOWN) { idle = false; invalidate(); }  // (and the touch is taken as ever)
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             // The gesture's first finger is taken even off the buttons (a thumb resting on the
             // screen): Android sends a gesture's later fingers only to the view that took its
@@ -133,7 +146,7 @@ final class TouchControls extends View {
     }
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (layout == null || layout.scale == 0) return;
+        if (layout == null || layout.scale == 0 || idle) return;
         if (enabled && !layout.menu) {
             button(canvas, layout.stick, null, false);
             paint.setColor(Color.argb(200,220,225,235));

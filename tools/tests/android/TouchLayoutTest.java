@@ -60,8 +60,9 @@ public final class TouchLayoutTest {
         check(l.held == 0 && l.stickX == 100, "one sample sees braking released and steering moved");
         check(!l.position(75,l.stick.x+l.stick.radius,l.stick.y) && !l.position(999,0,0),
             "identical motion and untracked fingers need no sample");
-        for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1}}) {
-            l=new TouchLayout(size[0],size[1],size[2],32,16,24,16);
+        // At the usual size and at both ends of the launcher's slider (GameActivity.LEAST_SIZE, MOST_SIZE).
+        for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1}}) for (float part : new float[] {1, .6f, 1.2f}) {
+            l=new TouchLayout(size[0],size[1],size[2],32,16,24,16,part);
             for (TouchLayout.Button x : l.buttons) {
                 check(x.x-x.radius >= 32 && x.x+x.radius <= size[0]-24 && x.y-x.radius >= 16 && x.y+x.radius <= size[1]-16,
                       "buttons stay in the safe area");
