@@ -17,6 +17,7 @@ void map_mmio(const MmioRange& range) { ranges.push_back(range); }
 uint32_t interrupt_mask() { return os_mask; }
 void wake_idle() {}
 bool set_this_thread_priority(Priority) { return true; }
+void join_performance_session() {}
 bool call_interrupt_handler(qilin::rt::Cpu& c, uint32_t n) {
     if (n == 6) {
         ++aram_interrupts;

@@ -89,6 +89,7 @@ void map_mmio(const MmioRange& range) { ranges.push_back(range); }
 uint32_t interrupt_mask() { return 0; }
 void wake_idle() {}
 bool set_this_thread_priority(Priority) { return true; }
+void join_performance_session() {}
 bool call_interrupt_handler(qilin::rt::Cpu&, uint32_t) { return false; }
 }  // namespace mkdd
 
