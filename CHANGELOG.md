@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [0.9.1] - 2026-12-25
 
+- The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.9.0 still does that when it updates to this version: end it (on Windows with Task Manager; restarting the computer does it too), then start the launcher again, and the new version is there.
 - Saves: a save that a virus scanner, a cloud program or a backup has open just as the game starts is waited for, and is no longer taken for one that isn't there. That made a second save file beside it (its name ending in `~2`), and from the next start on the game went back to the old one. If the file stays held, the game says which one it is on screen, makes no new save in its place, and has it again at the next start.
 - Saves: if you have such a pair, the game now uses the one that was saved last. It says so on screen, the menu's Memory cards shows which file is in use, and neither file is ever deleted by itself. To go back to the other one, delete the one in use there (a copy of it is kept).
 - Phones with a 90 Hz screen (#8, a Redmi 14C): at the game's own frame rate, Android is asked to run the screen at 60 Hz, so every frame is shown for the same time. At 90 Hz the frames came after one refresh and then two (11 and 22 ms), which feels slower than an even 60. The game then paces itself by the refresh Android reports, which it didn't see change before.
