@@ -871,6 +871,8 @@ qilin_tool(qilin_fp_eval)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
     # The headers a kit gives the player's compiler: every one the lifted code reads, and no other.
+    # The Android app's texts: every one has a phrase in each language (tools/player-kit/android, Say.java).
+    add_test(NAME qilin_android_text_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_text_test.py)
     add_test(NAME qilin_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/player-kit/check-kit-includes.py)
     add_test(NAME qilin_fp_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/recomp/tests/fp/fp_check.py
              $<TARGET_FILE:qilin_fp_eval> --cases 40000)

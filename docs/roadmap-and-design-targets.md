@@ -78,7 +78,7 @@ Wanted, and not done yet; what each one takes:
 - **Going on after a lost graphics device** (a driver reset or update): every Vulkan object made again and the textures and frame buffer rebuilt from memory; today the game says what happened and ends.
 - **Textures' images made ahead** of the draw that needs them: the recorder has to hand new textures over early. To be measured first; shared memory blocks already took most of the cost.
 - **Touch controls on an iPad**: the Android layout drawn with ImGui and its state given to what `mkdd/src/touch.hpp` takes. **Arranging the touch controls by finger** on Android: an editor screen and places kept per control.
-- **The menu, and the Android app's screen, in the player's language**: phrase tables for the menu; the app's words moved to string resources first.
+- **The menu in the player's language**: a phrase table, as the Android app has.
 - **More waits recognised as idle loops** by the lifter, to save battery: only with the differential tests over the whole game before and after.
 - **Lifted files that include less** (quicker builds): one file's compile measured first.
 - **Changing vsync without a new swapchain**, where the driver has the switchable present modes.
