@@ -863,6 +863,8 @@ target_link_libraries(qilin_fp_eval PRIVATE qilin_rt qilin_warnings)
 qilin_tool(qilin_fp_eval)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
+    # The headers a kit gives the player's compiler: every one the lifted code reads, and no other.
+    add_test(NAME qilin_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/player-kit/check-kit-includes.py)
     add_test(NAME qilin_fp_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/recomp/tests/fp/fp_check.py
              $<TARGET_FILE:qilin_fp_eval> --cases 40000)
 endif()
@@ -1106,9 +1108,8 @@ if(QILIN_PLAYER_KIT)
     install(FILES data/GM4E01/plan.tsv DESTINATION kit/plans/GM4E01 COMPONENT mkdd)
     install(FILES data/GM4P01/plan.tsv DESTINATION kit/plans/GM4P01 COMPONENT mkdd)
     # What qilin-dsp's output includes (the lifted game code includes only the runtime's headers).
-    install(FILES mkdd/src/dsp_core.hpp DESTINATION kit/include COMPONENT mkdd)
-    file(GLOB kit_headers runtime/include/qilin/rt/*.hpp)
-    install(FILES ${kit_headers} DESTINATION kit/include/qilin/rt COMPONENT mkdd)
+    include(${CMAKE_SOURCE_DIR}/tools/player-kit/kit-headers.cmake)
+    qilin_install_kit_headers(mkdd)
 endif()
 
 # Compile/link the complete runtime without distributing or requiring game data.

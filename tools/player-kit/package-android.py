@@ -4,6 +4,8 @@ import argparse
 import hashlib
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -146,8 +148,8 @@ def main():
             "local.properties", "*.apk", "*.aab", "*.keystore", "*.jks"))
         (kit / "lib").mkdir()
         shutil.copy2(runtime_archive, kit / "lib")
-        shutil.copytree(root / "runtime/include", kit / "include")
-        shutil.copy2(root / "mkdd/src/dsp_core.hpp", kit / "include")
+        # (The headers the lifted code reads, and no others: each is part of the phone's kept files' keys.)
+        subprocess.run([sys.executable, str(root / "tools/player-kit/check-kit-includes.py"), "--copy", str(kit / "include")], check=True)
         shutil.copy2(root / "data/GM4E01/plan.tsv", kit)
         # Each build's plan, for qilin lift --plans (GM4E01's; GM4P01's, the European release's, unchecked).
         for plan in sorted(root.glob("data/*/plan.tsv")):
