@@ -137,8 +137,11 @@ void put16(Entry& f, size_t at, uint16_t v) { f.e[at] = static_cast<uint8_t>(v >
 void put32(Entry& f, size_t at, uint32_t v) { put16(f, at, static_cast<uint16_t>(v >> 16)), put16(f, at + 2, static_cast<uint16_t>(v)); }
 uint32_t blocks_of(const Entry& f) { return get16(f, kBlocks); }
 
+// The data folder: in Windows' form without the length limit where a card's file may pass it. (Written by that
+// form and looked at by the usual one, a save so deep in folders wasn't found at the next start, and a new "~2" was
+// made beside it, one more at each start.)
 const fs::path& user() {
-    if (g_user.empty()) g_user = qilin::host::user_folder();
+    if (g_user.empty()) g_user = rt::storage_path(qilin::host::user_folder() / "card-a" / "x").parent_path().parent_path();
     return g_user;
 }
 

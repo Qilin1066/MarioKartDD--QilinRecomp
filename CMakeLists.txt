@@ -1176,6 +1176,9 @@ target_include_directories(mkdd_card_test PRIVATE mkdd/src host/include)
 target_link_libraries(mkdd_card_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_card_test)
 add_test(NAME mkdd_card_test COMMAND mkdd_card_test)
+if(WIN32)
+    add_test(NAME mkdd_card_deep_test COMMAND mkdd_card_test --deep)  # a data folder past Windows' usual length limit
+endif()
 
 add_executable(mkdd_pad_test mkdd/tests/pad_test.cpp mkdd/src/pad.cpp mkdd/src/later.cpp mkdd/src/latency.cpp)
 target_include_directories(mkdd_pad_test PRIVATE mkdd/src)

@@ -23,6 +23,7 @@
 #include "device_harness.hpp"
 #include "held_card_cases.hpp"
 #include "later.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace rt = qilin::rt;
 namespace fs = std::filesystem;
@@ -42,14 +43,18 @@ namespace qilin::host {
 fs::path user_folder() { return folder; }
 }
 
-int main() {
+int main(int argc, char** argv) {
     qilin::set_running_build(*qilin::build_named("GM4E01"));  // the natives' places: the supported build's (builds.hpp)
     // A data folder named outside the system's code page (Japanese, accents), as
     // a player's own %LOCALAPPDATA% can be, and with no UTF-8 manifest in this
     // test: every card file and message goes through it.
     folder = fs::temp_directory_path() / u8"mkdd-card-メモリーカード-Ærø-";
     folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
-    fs::create_directories(folder);
+    // --deep: only the cases of a data folder so deep in others that a card file's whole name is past Windows' usual limit.
+    const bool deep = argc > 1 && std::string_view(argv[1]) == "--deep";
+    const fs::path top = folder;
+    if (deep) folder = folder / std::string(240 - std::min<size_t>(200, folder.native().size()), 'd');
+    fs::create_directories(rt::storage_path(folder));
     rt::init({kFunctions, {}});
     auto cpu = rt::new_cpu();
     std::memcpy(rt::guest_ptr(0x80000000u), "GM4E01", 6);
@@ -70,6 +75,47 @@ int main() {
     const auto free_bytes = [&] { return call("CARDFreeBlocks", 0, out, out + 4) == 0 ? static_cast<int32_t>(rt::peek32(out)) : -1; };
     const auto free_files = [&] { return rt::peek32(out + 4); };
     const fs::path save = folder / "card-a" / "GM4E01-MarioKart Double Dash!!.gci";
+
+    // ---- a save another program holds, and the "~2" copy earlier versions made of one (held_card_cases.hpp)
+    const auto held_saves = [&](const fs::path& card_folder) {
+        set(name2, "Held.sav");
+        held_cases::Card card;
+        card.folder = card_folder;
+        card.game = "GM4E01";
+        card.unmount = [&] { call("CARDUnmount", 0); };
+        card.mount = [&] { return static_cast<int>(call("CARDMount", 0, buffer, 0)); };
+        card.open = [&] { return static_cast<int>(call("CARDOpen", 0, name2, info2)); };
+        card.create = [&] { return static_cast<int>(call("CARDCreate", 0, name2, 0x2000, info2)); };
+        card.first_byte = [&] { return call("CARDRead", info2, buffer2, 0x200, 0) == 0 ? static_cast<int>(*rt::guest_ptr(buffer2)) : -1; };
+        card.said = mkdd::take_card_problem;
+        card.import = [&](const fs::path& file, std::string& why) {
+            std::string said;
+            return mkdd::card_import(0, file, false, said, why);
+        };
+        card.listed = [&](const std::string& file) -> std::string {
+            using Copy = mkdd::CardSave::Copy;
+            for (const auto& s : mkdd::card_saves(0))
+                if (s.file.filename() == file) return s.copy == Copy::only ? "only" : s.copy == Copy::used ? "used" : "left out";
+            return "";
+        };
+        held_cases::run(card, [](bool ok, const char* what) { check(ok, what); });
+    };
+#if defined(_WIN32)
+    if (deep) {
+        // (The test's own look at the files is by the long form, which has no limit; the card's folder is given as it is.)
+        const fs::path card_folder = fs::path(L"\\\\?\\" + fs::path(folder).make_preferred().native()) / "card-a";
+        check(folder.native().size() < 248 && (card_folder / "GM4E01-Held.sav.gci").native().size() > 264, "the folder is within the limit, its files aren't");
+        call("CARDInit");
+        held_saves(card_folder);
+        std::ofstream(card_folder / "GM4E01-Held.sav.gci", std::ios::binary) << std::string(100, 'x');
+        check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDCreate", 0, name2, 0x2000, info2) == 0, "a save is made there");
+        call("CARDUnmount", 0);
+        check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info2) == 0, "and found at the next start");
+        fs::remove_all(fs::path(L"\\\\?\\" + fs::path(top).make_preferred().native()));
+        return failures ? 1 : 0;
+    }
+#endif
+
 
     // ---- cards and slots
     call("CARDInit");
@@ -647,30 +693,7 @@ int main() {
     }
 #endif
 
-    // ---- a save another program holds, and the "~2" copy earlier versions made of one (held_card_cases.hpp)
-    {
-        set(name2, "Held.sav");
-        held_cases::Card card;
-        card.folder = folder / "card-a";
-        card.game = "GM4E01";
-        card.unmount = [&] { call("CARDUnmount", 0); };
-        card.mount = [&] { return static_cast<int>(call("CARDMount", 0, buffer, 0)); };
-        card.open = [&] { return static_cast<int>(call("CARDOpen", 0, name2, info2)); };
-        card.create = [&] { return static_cast<int>(call("CARDCreate", 0, name2, 0x2000, info2)); };
-        card.first_byte = [&] { return call("CARDRead", info2, buffer2, 0x200, 0) == 0 ? static_cast<int>(*rt::guest_ptr(buffer2)) : -1; };
-        card.said = mkdd::take_card_problem;
-        card.import = [&](const fs::path& file, std::string& why) {
-            std::string said;
-            return mkdd::card_import(0, file, false, said, why);
-        };
-        card.listed = [&](const std::string& file) -> std::string {
-            using Copy = mkdd::CardSave::Copy;
-            for (const auto& s : mkdd::card_saves(0))
-                if (s.file.filename() == file) return s.copy == Copy::only ? "only" : s.copy == Copy::used ? "used" : "left out";
-            return "";
-        };
-        held_cases::run(card, [](bool ok, const char* what) { check(ok, what); });
-    }
+    held_saves(folder / "card-a");
 
     fs::remove_all(folder);
     return failures ? 1 : 0;
