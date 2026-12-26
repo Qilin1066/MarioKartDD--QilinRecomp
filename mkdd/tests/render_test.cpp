@@ -4740,7 +4740,7 @@ int pack_test() {
     map_i8();
     const int32_t id_i8 = gx::texture_for(bp, 0, frame, w, h);
     const gx::Texture* t = texture(id_i8);
-    const std::vector<uint8_t> original = t ? std::vector<uint8_t>(t->rgba.begin(), t->rgba.begin() + 16 * 16 * 4) : std::vector<uint8_t>{};
+    const std::vector<uint8_t> original = t ? std::vector<uint8_t>(t->pixels().begin(), t->pixels().begin() + 16 * 16 * 4) : std::vector<uint8_t>{};
     check(t && t->levels == 5 && t->lod_shift == 0, "packs: the I8 texture decoded, five levels");
     map_c4(0x40000);
     const int32_t id_a = gx::texture_for(bp, 0, frame, w, h);
@@ -4774,7 +4774,7 @@ int pack_test() {
     map_i8();
     const int32_t first = gx::texture_for(bp, 0, frame, w, h);
     t = texture(first);
-    check(t && t->width == 16 && t->rgba.size() >= original.size() && std::equal(original.begin(), original.end(), t->rgba.begin()),
+    check(t && t->width == 16 && t->pixels().size() >= original.size() && std::equal(original.begin(), original.end(), t->pixels().begin()),
           "packs: the original drawn while its replacement is read");
     end_frame();  // (the replacement arrived: the texture released)
     map_i8();
@@ -4782,8 +4782,8 @@ int pack_test() {
     t = texture(replaced);
     size_t levels_bytes = 0;
     for (uint32_t s = 32; s >= 1; s /= 2) levels_bytes += size_t(s) * s * 4;
-    check(replaced != first && t && t->width == 32 && t->height == 32 && t->levels == 6 && t->lod_shift == 1 && t->rgba.size() == levels_bytes &&
-              t->rgba[0] == 250 && t->rgba[levels_bytes - 4] == 250 && t->rgba[levels_bytes - 2] == 20,
+    check(replaced != first && t && t->width == 32 && t->height == 32 && t->levels == 6 && t->lod_shift == 1 && t->pixels().size() == levels_bytes &&
+              t->pixels()[0] == 250 && t->pixels()[levels_bytes - 4] == 250 && t->pixels()[levels_bytes - 2] == 20,
           "packs: the replacement drawn in its place, six levels, the LOD range one up");
     check(w == 16 && h == 16, "packs: the texture's size as the game has it is the original's");
     map_c4(0x40000);
@@ -4809,7 +4809,7 @@ int pack_test() {
     map_c4(0x40000);
     const int32_t green_id = gx::texture_for(bp, 0, frame, w, h);
     t = texture(green_id);
-    check(t && t->width == 8 && t->rgba.size() >= 4 && t->rgba[1] == 200, "packs: read again, a file added drawn");
+    check(t && t->width == 8 && t->pixels().size() >= 4 && t->pixels()[1] == 200, "packs: read again, a file added drawn");
     const fs::path i8_load = root / "load" / "folder" / gx::pack_name(id_i8_pack, 1, 16, 16);
     check(host::save_png(i8_load, 64, 64, blue.data(), error), "packs: a replacement edited");
     fs::remove(c4_file, ec);
@@ -4818,14 +4818,14 @@ int pack_test() {
     map_c4(0x40000);
     const int32_t c4_back = gx::texture_for(bp, 0, frame, w, h);
     t = texture(c4_back);
-    check(c4_back != green_id && t && t->width == 8 && t->rgba.size() >= 4 && t->rgba[1] != 200 && gx::texture_pack_stats().files == 1,
+    check(c4_back != green_id && t && t->width == 8 && t->pixels().size() >= 4 && t->pixels()[1] != 200 && gx::texture_pack_stats().files == 1,
           "packs: read again, a file removed gives the original back");
     map_i8();
     gx::texture_for(bp, 0, frame, w, h);  // (the edited file asked for)
     end_frame();
     map_i8();
     t = texture(gx::texture_for(bp, 0, frame, w, h));
-    check(t && t->width == 64 && t->levels == 7 && t->lod_shift == 2 && t->rgba[2] == 240, "packs: read again, a file edited drawn as it now is");
+    check(t && t->width == 64 && t->levels == 7 && t->lod_shift == 2 && t->pixels()[2] == 240, "packs: read again, a file edited drawn as it now is");
     // A replacement larger than the GPU's textures may be (here 32 each way): halved until it fits.
     gx::set_largest_texture(32);
     std::vector<uint8_t> wide(128 * 64 * 4);
@@ -4838,7 +4838,7 @@ int pack_test() {
     end_frame();
     map_i8();
     t = texture(gx::texture_for(bp, 0, frame, w, h));
-    check(t && t->width == 32 && t->height == 16 && t->rgba.size() >= 4 && t->rgba[1] == 180,
+    check(t && t->width == 32 && t->height == 16 && t->pixels().size() >= 4 && t->pixels()[1] == 180,
           "packs: a replacement too large for the GPU halved to fit (" + std::to_string(t ? t->width : 0) + "x" + std::to_string(t ? t->height : 0) + ")");
     gx::set_largest_texture(0);
 
@@ -4871,7 +4871,7 @@ int pack_test() {
     end_frame();  // (its file tried and failed)
     map_i8();
     t = texture(gx::texture_for(bp, 0, frame, w, h));
-    check(t && t->width == 16 && t->levels == 5 && std::equal(original.begin(), original.end(), t->rgba.begin()),
+    check(t && t->width == 16 && t->levels == 5 && std::equal(original.begin(), original.end(), t->pixels().begin()),
           "packs: a file that can't be read leaves the original");
 
     // A pack with Dolphin's names (pack_names.hpp), its file added while the game runs: found by the Reload.
@@ -4893,14 +4893,14 @@ int pack_test() {
     end_frame();
     map_i8();
     t = texture(gx::texture_for(bp, 0, frame, w, h));
-    check(t && t->width == 32 && t->rgba.size() >= 4 && t->rgba[0] == 250, "packs: a file with Dolphin's name drawn after a Reload");
+    check(t && t->width == 32 && t->pixels().size() >= 4 && t->pixels()[0] == 250, "packs: a file with Dolphin's name drawn after a Reload");
 
     // Packs off: the original again.
     gx::set_texture_packs({}, {});
     end_frame();
     map_i8();
     t = texture(gx::texture_for(bp, 0, frame, w, h));
-    check(t && t->width == 16 && t->levels == 5 && std::equal(original.begin(), original.end(), t->rgba.begin()), "packs: off, the original again");
+    check(t && t->width == 16 && t->levels == 5 && std::equal(original.begin(), original.end(), t->pixels().begin()), "packs: off, the original again");
 
     // The cache's bound (texture.hpp): a palette changed every frame (a fade) makes a texture each
     // time. Small ones, six a frame: no more than kCacheEntries kept; large ones, one a frame: no
