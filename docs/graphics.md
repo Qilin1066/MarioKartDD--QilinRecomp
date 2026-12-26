@@ -159,14 +159,14 @@ A phone's GPU reads a pass's area from memory as the pass begins and writes it b
 
 A wide picture has twice the columns and twice these numbers. The pictures are the same byte for byte. With FSR 3 or `MKDD_PROBE` the passes stay whole.
 
-With multisampling the passes are planned too. A pass resolves only the area it covers, and `stale` is the exact list of the rectangles whose samples were drawn since they were last resolved: what the next copy reads of it is joined to the pass before, or `settle()` resolves it. Samples a copy reads resolved and then clears aren't written back; they are undefined until the clear and must not be resolved again, so anything that writes `efb_ms` outside `begin_pass` adds its rectangle to `stale`, and anything that reads the EFB between passes calls `settle()` with what it reads. The same frames at 1x (the resolves count as written; the pictures are the same byte for byte, with and without dual-source blending):
+With multisampling the passes are planned too. A pass resolves only the area it covers, and `stale` is the exact list of the rectangles whose samples were drawn since they were last resolved: what the next copy reads of it is joined to the pass before, or `settle()` resolves it. Copies with nothing drawn or cleared between them have all they read resolved by the one pass before them. Samples a copy reads resolved and then clears aren't written back; they are undefined until the clear and must not be resolved again, so anything that writes `efb_ms` outside `begin_pass` adds its rectangle to `stale`, and anything that reads the EFB between passes calls `settle()` with what it reads. The same frames at 1x (the resolves count as written; the pictures are the same byte for byte, with and without dual-source blending):
 
 | | passes | read, MB a frame | written, MB a frame |
 |---|---|---|---|
-| 1 view, 2x MSAA, whole passes | 17 | 87.7 | 108.3 |
-| 1 view, 2x MSAA, planned | 5 | 16.6 | 21.8 |
-| 1 view, 4x MSAA, whole passes | 17 | 175.3 | 196.0 |
-| 1 view, 4x MSAA, planned | 5 | 33.2 | 38.5 |
+| 1 view, 2x MSAA, whole passes | 17 | 87.7 | 109.6 |
+| 1 view, 2x MSAA, planned | 4 | 12.5 | 17.7 |
+| 1 view, 4x MSAA, whole passes | 17 | 175.3 | 197.2 |
+| 1 view, 4x MSAA, planned | 4 | 24.9 | 30.1 |
 | 4 views, 2x MSAA, whole passes | 50 | 257.8 | 321.0 |
 | 4 views, 2x MSAA, planned | 5 | 12.5 | 16.6 |
 | 4 views, 4x MSAA, whole passes | 50 | 515.6 | 578.8 |
