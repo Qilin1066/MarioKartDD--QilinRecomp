@@ -19,7 +19,8 @@
 // writes it back as it ends, so what a frame costs one has as much to do with its passes as with its
 // draws. The EFB's passes are therefore planned (begin_planned): one begins only when something
 // is drawn, covers no more than that, starts from the clear before it instead of from memory, and
-// doesn't write back a depth that is cleared before anything reads it.
+// doesn't write back what is cleared before anything reads it. With multisampling it resolves only
+// what it covers, joined with what the next copy reads that isn't resolved yet (`stale`).
 //
 // Two frames are in flight at most: each has its own command buffer, fence,
 // buffers and descriptor pool, and frees what the guest released once its
@@ -364,12 +365,54 @@ struct Renderer::Impl {
     VkImageView efb_depth_ms_rt = VK_NULL_HANDLE, efb_depth_ms_between_rt = VK_NULL_HANDLE;
     unsigned efb_resolve = 0;
     std::vector<uint8_t> resolve_need;  // render(): what each pass resolves (its own comment there)
-    // The EFB's passes (begin_planned). `lazy`: this frame's are planned; if not (multisampling, FSR 3's
-    // scenes, MKDD_PROBE, MKDD_EFB_PASSES=whole) each takes in the whole EFB, begun as soon as the
+    // The EFB's passes (begin_planned). `lazy`: this frame's are planned; if not (FSR 3's scenes,
+    // MKDD_PROBE, MKDD_EFB_PASSES=whole) each takes in the whole EFB, begun as soon as the
     // last one ends. `owed`: what a copy clears, not done yet: the next pass begins with it, in the
     // next frame if this one has none left. settle() does it without waiting for one.
     bool lazy = false, in_pass = false, efb_done = false;
     std::optional<gx::Copy> owed;
+    // With multisampling, where the samples may have been drawn since they were last resolved: a pass over
+    // part of the EFB resolves only that part, so what is read has to be looked up here (need_resolved).
+    // Exact, as rectangles that may overlap: a pass may leave the samples it has resolved unwritten, and
+    // those must never be resolved again.
+    struct Region {
+        std::vector<VkRect2D> parts;
+        void add(const VkRect2D& r) {
+            if (!r.extent.width || !r.extent.height) return;
+            std::erase_if(parts, [&](const VkRect2D& p) { return covers(r, p); });
+            for (const VkRect2D& p : parts)
+                if (covers(p, r)) return;
+            parts.push_back(r);
+            if (parts.size() > 32) parts = {within({{0, 0}, {INT32_MAX, INT32_MAX}})};  // (all of these have their samples)
+        }
+        void remove(const VkRect2D& r) {
+            std::vector<VkRect2D> left;
+            for (const VkRect2D& p : parts) {
+                const VkRect2D both = shared_part(p, r);
+                if (!both.extent.width) {
+                    left.push_back(p);
+                    continue;
+                }
+                const uint32_t above = uint32_t(both.offset.y - p.offset.y), before = uint32_t(both.offset.x - p.offset.x);
+                const uint32_t below = p.extent.height - above - both.extent.height, after = p.extent.width - before - both.extent.width;
+                if (above) left.push_back({p.offset, {p.extent.width, above}});
+                if (below) left.push_back({{p.offset.x, both.offset.y + int32_t(both.extent.height)}, {p.extent.width, below}});
+                if (before) left.push_back({{p.offset.x, both.offset.y}, {before, both.extent.height}});
+                if (after) left.push_back({{both.offset.x + int32_t(both.extent.width), both.offset.y}, {after, both.extent.height}});
+            }
+            parts = std::move(left);
+        }
+        // The least rectangle around what of it is in `r`.
+        VkRect2D within(const VkRect2D& r) const {
+            VkRect2D all{};
+            for (const VkRect2D& p : parts) all = joined(all, shared_part(p, r));
+            return all;
+        }
+    };
+    struct Stale {
+        Region color, depth;
+    };
+    Stale stale, stale_between;  // (the second: the EFB's for pictures between frames)
     VkRect2D pass_area{};
     uint64_t pass_count = 0, pass_read = 0, pass_written = 0, pass_frames = 0;  // since the last log line: passes, and bytes in and out of memory
     // The most samples at or below `n` the device has for the EFB's colour, depth and stencil.
@@ -2143,6 +2186,27 @@ struct Renderer::Impl {
         return both.offset.x == outer.offset.x && both.offset.y == outer.offset.y && both.extent.width == outer.extent.width &&
                both.extent.height == outer.extent.height;
     }
+    static constexpr VkRect2D shared_part(const VkRect2D& a, const VkRect2D& b) {
+        const int32_t x0 = std::max(a.offset.x, b.offset.x), y0 = std::max(a.offset.y, b.offset.y);
+        const int32_t x1 = std::min(a.offset.x + int32_t(a.extent.width), b.offset.x + int32_t(b.extent.width));
+        const int32_t y1 = std::min(a.offset.y + int32_t(a.extent.height), b.offset.y + int32_t(b.extent.height));
+        if (x1 <= x0 || y1 <= y0) return {};
+        return {{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
+    }
+    // What a copy may read of the EFB: its rectangle, and without the clamp bits lines above and below it.
+    VkRect2D read_by(const gx::Copy& c) const {
+        VkRect2D r = efb_rect(c.src);
+        const int32_t above = c.clamp_top ? 0 : 4 * int32_t(scale), below = c.clamp_bottom ? 0 : 4 * int32_t(scale);
+        r.offset.y -= above, r.extent.height += uint32_t(above + below);
+        return shared_part(r, {{0, 0}, {efb.width, efb.height}});
+    }
+    // The part of the EFB a pass has to cover, besides what it draws, for `reads` (kResolve...) of `where` to
+    // be resolved at its end.
+    VkRect2D need_resolved(unsigned reads, const VkRect2D& where) const {
+        if (samples == 1) return {};
+        return joined(reads & kResolveColor ? stale.color.within(where) : VkRect2D{}, reads & kResolveDepth ? stale.depth.within(where) : VkRect2D{});
+    }
+
     // A pass into the EFB over `area`. The clears: that attachment starts as the value, not from memory;
     // the keeps: it is written back. With multisampling, into the samples, and what efb_resolve
     // says is resolved at the end.
@@ -2197,6 +2261,13 @@ struct Renderer::Impl {
         ++pass_count;
         pass_read += bytes * ((clear_color ? 0u : 1u) + (clear_depth ? 0u : 1u));
         pass_written += bytes * ((keep_color ? 1u : 0u) + (keep_depth ? 1u : 0u));
+        if (!ms) return;
+        // (A pixel is resolved whole: a quarter of 4x's bytes, half of 2x's.)
+        const auto resolved = [&](unsigned which, Region& old) {
+            if (efb_resolve & which) old.remove(area), pass_written += bytes / samples;
+            else old.add(area);
+        };
+        resolved(kResolveColor, stale.color), resolved(kResolveDepth, stale.depth);
     }
     void begin_efb(VkCommandBuffer cmd) { begin_pass(cmd, {{0, 0}, {efb.width, efb.height}}, nullptr, nullptr, true, true); }
     void end_efb(VkCommandBuffer cmd) {
@@ -2204,11 +2275,13 @@ struct Renderer::Impl {
         in_pass = false;
     }
     // The pass for the draws from packet `at` of `f` to the next copy or conversion (none: only
-    // for what is owed), over their scissors and what is owed. (Its state is all still to be set.)
-    void begin_planned(VkCommandBuffer cmd, const gx::Frame* f, size_t at) {
+    // for what is owed, and for `also`), over their scissors and what is owed. (Its state is all still to
+    // be set.)
+    void begin_planned(VkCommandBuffer cmd, const gx::Frame* f, size_t at, const VkRect2D& also = {}) {
         const VkRect2D cleared = owed ? efb_rect(owed->src) : VkRect2D{};
-        VkRect2D area = cleared;
+        VkRect2D area = joined(cleared, also);
         const gx::Copy* next = nullptr;  // the copy that ends it
+        VkRect2D read{{0, 0}, {efb.width, efb.height}};  // (what ends it reads)
         for (size_t i = at; f && i < f->packets.size(); ++i) {
             const gx::Packet& pk = f->packets[i];
             if (pk.kind == gx::Packet::kDraw) {
@@ -2216,18 +2289,19 @@ struct Renderer::Impl {
                 if (d.scissor[2] > 0 && d.scissor[3] > 0) area = joined(area, efb_rect(d.scissor));
                 continue;
             }
-            if (pk.kind == gx::Packet::kCopy) next = &f->copies[pk.index];
+            if (pk.kind == gx::Packet::kCopy) next = &f->copies[pk.index], read = read_by(*next);
             break;
         }
+        if (f) area = joined(area, need_resolved(efb_resolve, read));
         if (!area.extent.width || !area.extent.height) area = {{0, 0}, {1, 1}};  // (draws of no pixels: a pass takes one at least)
         const bool whole = owed && covers(cleared, area);
         const gx::Copy* const color = whole && owed->clear_color && owed->clear_alpha ? &*owed : nullptr;
         const gx::Copy* const depth = whole && owed->clear_depth ? &*owed : nullptr;
         // What the next copy clears before anything else reads it needn't be written back, but
-        // for what the copy itself reads.
+        // for what the copy itself reads (with multisampling, resolved in the pass: never the samples).
         const bool ends = next && next->clear && covers(efb_rect(next->src), area), reads_depth = next && next->from_depth && !next->to_xfb;
-        begin_pass(cmd, area, color, depth, !(ends && next->clear_color && next->clear_alpha && reads_depth),
-                   !(ends && next->clear_depth && !reads_depth));
+        begin_pass(cmd, area, color, depth, !(ends && next->clear_color && next->clear_alpha && (reads_depth || (efb_resolve & kResolveColor))),
+                   !(ends && next->clear_depth && (!reads_depth || (efb_resolve & kResolveDepth))));
         if (!owed) return;
         gx::Copy rest = *owed;  // what the pass couldn't begin with
         if (color) rest.clear_color = rest.clear_alpha = false;
@@ -2235,11 +2309,15 @@ struct Renderer::Impl {
         owed.reset();
         clear_now(cmd, rest);
     }
-    // The clear owed, done: before something other than a planned pass reads the EFB.
-    void settle(VkCommandBuffer cmd) {
-        if (!owed) return;
+    // The clear owed, done: before something other than a planned pass reads the EFB. With multisampling,
+    // `reads` (kResolve...) of `where` is resolved too, if it isn't yet.
+    void settle(VkCommandBuffer cmd, unsigned reads = 0, const VkRect2D& where = {}) {
+        const VkRect2D old = need_resolved(reads, where);
+        if (!owed && !old.extent.width) return;
         end_efb(cmd);
-        begin_planned(cmd, nullptr, 0);
+        const unsigned next_resolve = std::exchange(efb_resolve, samples > 1 ? reads : 0u);
+        begin_planned(cmd, nullptr, 0, old);
+        efb_resolve = next_resolve;
         end_efb(cmd);
         pixel_barrier(cmd);
     }
@@ -2462,7 +2540,7 @@ struct Renderer::Impl {
     // then on. (In the middle of the EFB's rendering, like a copy.) With multisampling, from
     // the resolved EFB into every sample of efb_ms (each pixel's converted average).
     void convert(VkCommandBuffer cmd, Slot& s, uint32_t kind) {
-        settle(cmd);
+        settle(cmd, kResolveColor, {{0, 0}, {efb.width, efb.height}});
         end_efb(cmd);
         pixel_barrier(cmd);
         const bool ms = samples > 1;
@@ -2497,6 +2575,7 @@ struct Renderer::Impl {
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         if (!ms) std::swap(efb, efb_other);  // (with: the next pass that resolves makes efb anew)
+        else stale.color.add({{0, 0}, {efb.width, efb.height}});
         pixel_barrier(cmd);
         if (!lazy) begin_efb(cmd);
     }
@@ -2538,7 +2617,7 @@ struct Renderer::Impl {
     // `from`: FSR 3's frame generation: the frame made, in the EFB's place (nothing cleared after).
     void copy(VkCommandBuffer cmd, Slot& s, const gx::Copy& c, Image* picture = nullptr, VkImageView from = VK_NULL_HANDLE) {
         if (picture && !c.to_xfb) return clear_after(cmd, c);
-        settle(cmd);
+        settle(cmd, c.from_depth && !c.to_xfb ? kResolveDepth : kResolveColor, read_by(c));
         end_efb(cmd);
         const uint32_t w = std::max(1u, c.dest_width * xscale), h = std::max(1u, c.dest_height * scale);
         Image* target;
@@ -2961,6 +3040,7 @@ struct Renderer::Impl {
             clear_samples(cmd, efb_ms, efb_depth_ms, nullptr);
             fill_samples(cmd, slots[0]);
         });
+        stale = {};  // (the same in both)
         vkDeviceWaitIdle(gpu.device);  // the old images were read by that
         old.destroy(gpu);
         destroy_depth(old_depth, old_depth_rt);
@@ -3110,7 +3190,7 @@ struct Renderer::Impl {
             efb_resolve = probing || resolve_all ? kResolveAll : resolve_need[std::min(i, n_packets)];
         };
         static const bool whole_passes = [] { const char* e = std::getenv("MKDD_EFB_PASSES"); return e && std::strcmp(e, "whole") == 0; }();
-        lazy = samples == 1 && !scene.drawing && !probing && !whole_passes;
+        lazy = !scene.drawing && !probing && !whole_passes;
         resolve_from(0);
         if (!lazy) {
             const bool drawing = std::exchange(scene.drawing, false);  // (what is owed is the last frame's, at the EFB's own size)
@@ -3512,6 +3592,7 @@ struct Renderer::Impl {
     void swap_between() {  // the EFB's images and those for pictures between frames
         std::swap(efb, efb_between), std::swap(efb_depth, efb_depth_between), std::swap(efb_depth_rt, efb_depth_between_rt);
         std::swap(efb_ms, efb_ms_between), std::swap(efb_depth_ms, efb_depth_ms_between), std::swap(efb_depth_ms_rt, efb_depth_ms_between_rt);
+        std::swap(stale, stale_between);
     }
     const Image* draw_picture(float phase, Image& picture) {
         const uint64_t cost0 = gx::now_ns();

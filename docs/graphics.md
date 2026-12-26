@@ -157,7 +157,22 @@ A phone's GPU reads a pass's area from memory as the pass begins and writes it b
 | 4 views, whole passes | 50 | 128.9 | 128.9 |
 | 4 views, planned | 5 | 6.2 | 7.3 |
 
-A wide picture has twice the columns and twice these numbers. The pictures are the same byte for byte. With multisampling, FSR 3 or `MKDD_PROBE` the passes stay whole. Barriers between passes hold back only pixels, not the next pass's vertices. At the game's own frame rate the real copy after a foretold one is not made again when they agree (`Renderer::Impl::confirmed`); a foretold copy doesn't clear, so there the frame's last depth is still written (2.6 MB of a wide picture at 1x). What this gains on a phone in milliseconds hasn't been measured.
+A wide picture has twice the columns and twice these numbers. The pictures are the same byte for byte. With FSR 3 or `MKDD_PROBE` the passes stay whole.
+
+With multisampling the passes are planned too. A pass resolves only the area it covers, and `stale` is the exact list of the rectangles whose samples were drawn since they were last resolved: what the next copy reads of it is joined to the pass before, or `settle()` resolves it. Samples a copy reads resolved and then clears aren't written back; they are undefined until the clear and must not be resolved again, so anything that writes `efb_ms` outside `begin_pass` adds its rectangle to `stale`, and anything that reads the EFB between passes calls `settle()` with what it reads. The same frames at 1x (the resolves count as written; the pictures are the same byte for byte, with and without dual-source blending):
+
+| | passes | read, MB a frame | written, MB a frame |
+|---|---|---|---|
+| 1 view, 2x MSAA, whole passes | 17 | 87.7 | 108.3 |
+| 1 view, 2x MSAA, planned | 5 | 16.6 | 21.8 |
+| 1 view, 4x MSAA, whole passes | 17 | 175.3 | 196.0 |
+| 1 view, 4x MSAA, planned | 5 | 33.2 | 38.5 |
+| 4 views, 2x MSAA, whole passes | 50 | 257.8 | 321.0 |
+| 4 views, 2x MSAA, planned | 5 | 12.5 | 16.6 |
+| 4 views, 4x MSAA, whole passes | 50 | 515.6 | 578.8 |
+| 4 views, 4x MSAA, planned | 5 | 24.9 | 29.1 |
+
+Barriers between passes hold back only pixels, not the next pass's vertices. At the game's own frame rate the real copy after a foretold one is not made again when they agree (`Renderer::Impl::confirmed`); a foretold copy doesn't clear, so there the frame's last depth is still written (2.6 MB of a wide picture at 1x). What this gains on a phone in milliseconds hasn't been measured.
 
 `gpu_load.hpp`: what a phone whose GPU can't keep up gives up, and when it comes back. `MKDD_GPU_LOAD=1` turns it on elsewhere than Android, `=0` off there.
 

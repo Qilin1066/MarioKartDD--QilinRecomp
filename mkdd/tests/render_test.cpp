@@ -1792,6 +1792,53 @@ void planned_passes(Target& t, Gx& g) {
     check(near(at(px, 160, 264), 0, 0, 0) && near(at(px, 480, 264), 0, 255, 0),
           "a clear of the colour alone keeps the depth for the next pass: behind " + rgb(at(px, 160, 264)) + ", in front " + rgb(at(px, 480, 264)));
     g.clear();
+    // With multisampling, a copy reads what the passes before the last one drew too, though a pass resolves
+    // only what it covers: a red band, a copy of the depth (which resolves no colour), then a small green
+    // quad far from it, and the copy of the colour.
+    const unsigned samples_before = t.renderer.msaa();
+    for (const unsigned n : {2u, 4u}) {
+        t.renderer.set_msaa(n);
+        quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 255);
+        copy(kXfb, 528, kToXfb | kClears);
+        t.shown();
+        const uint32_t pixels = g.bp[0x43];
+        quad(g, 0, 100, 640, 200, -0.5f, 255, 0, 0);
+        g.BP(0x43, 3);
+        copy(g.scratch, 528, kTexture);
+        g.BP(0x43, pixels);
+        scissor(100, 400, 200, 500);
+        quad(g, 100, 400, 200, 500, -0.5f, 0, 255, 0);
+        copy(kXfb, 528, kToXfb);
+        px = t.shown();
+        check(near(at(px, 320, 150), 255, 0, 0) && near(at(px, 150, 450), 0, 255, 0) && near(at(px, 320, 450), 0, 0, 0),
+              "multisampling, a copy reads what two passes drew: " + rgb(at(px, 320, 150)) + " | " + rgb(at(px, 150, 450)) + " | " + rgb(at(px, 320, 450)));
+        // (Nothing is cleared, and the frame drew nothing into the band: its next one goes on from it.)
+        scissor(300, 300, 340, 340);
+        quad(g, 300, 300, 340, 340, -0.5f, 255, 255, 0);
+        copy(kXfb, 528, kToXfb | kClears);
+        px = t.shown();
+        check(near(at(px, 320, 150), 255, 0, 0) && near(at(px, 150, 450), 0, 255, 0) && near(at(px, 320, 320), 255, 255, 0),
+              "multisampling, a frame that draws a part over the last one's picture: " + rgb(at(px, 320, 150)) + " | " + rgb(at(px, 320, 320)));
+        // A copy narrower than the picture, which it clears: its pass resolves that part and lets its samples
+        // go, so the copy mustn't resolve them again. (Blue everywhere, red in the part;
+        // the last copy reads the part cleared and the blue around it.)
+        scissor(0, 0, 640, 528);
+        quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 255);
+        g.BP(0x43, 3);
+        copy(g.scratch, 528, kTexture);
+        g.BP(0x43, pixels);
+        scissor(0, 0, 608, 448);
+        quad(g, 0, 0, 608, 448, -0.5f, 255, 0, 0);
+        g.BP(0x49, 0), g.BP(0x4A, 607u | (447u << 10)), g.BP(0x4B, g.scratch >> 5), g.BP(0x4D, 608 / 16), g.BP(0x52, kTexture | kClears);
+        gx::record_copy(g.regs(), kTexture | kClears);
+        copy(kXfb, 528, kToXfb | kClears);
+        px = t.shown();
+        check(near(at(px, 300, 200), 0, 0, 0) && near(at(px, 624, 200), 0, 0, 255) && near(at(px, 300, 500), 0, 0, 255),
+              "multisampling, a copy of a part that it clears: " + rgb(at(px, 300, 200)) + " | " + rgb(at(px, 624, 200)) + " | " + rgb(at(px, 300, 500)));
+        scissor(0, 0, 640, 528);
+    }
+    t.renderer.set_msaa(samples_before);
+    g.clear();
 }
 
 // The real copy after a foretold one, at the game's own frame rate (recorder.hpp): as foretold, its
