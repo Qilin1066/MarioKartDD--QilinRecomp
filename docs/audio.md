@@ -113,7 +113,7 @@ Loops reload the address and the ADPCM history from the block; at the end withou
 ### Resampling, filters, mixing
 
 - **Resampler** (`0D86`): position accumulates `mPitch` (4.12) per output sample. Below a ratio of 4 each output is a 4-tap FIR over the last four source samples with taps from the table at `0000` chosen by the top six bits of the fraction (`DSPRES_FILTER`, CPU-supplied); from 4 up it picks samples without filtering. The filter is not an identity at ratio 1 (it low-passes slightly).
-- **Filters**, in this order: the one-pole filter (`04A8` non-zero), a FIR of up to 24 taps (`0484` bits 0-4), a biquad (bit 5).
+- **Filters**, in this order: the one-pole filter (`04A8` non-zero), a FIR (`0484` bits 0-4 its taps; more than 8 would overwrite the surround delay's state at `03F0`), a biquad (bit 5).
 - **Mixers**: each of six adds the channel, times a volume ramped linearly across the sub-frame, to a bus of 80 samples in data RAM. Buses: `0D00` left, `0D60` right (the main pair), `0DC0`, `0E20`, `0E80`, `0EE0` (the effect lines'), `0CA0`, `0F40`, `0FA0`, `0B00`, `09A0` (auxiliary: a surround pair that is delayed through a 160-sample ring at `0A60`, phase-inverted into the right channel and mixed down at `0E46` and `03D8`-`03FB`, as Dolby Surround encoding does).
 - **Output**: left and right times the master level (unsigned 4.12) with saturation, 16-bit big-endian, 80 samples each a sub-frame, to **two separate buffers** in main memory. JAudio (`JASAiCtrl`) interleaves them into the audio DMA's buffer and adds its own streams.
 
@@ -171,7 +171,25 @@ Two things in the lifter bought this (the first version, with the registers in t
 - **Registers in locals.** The generated function copies the registers into a local structure and writes them back where it leaves; with them in the core, every store to data memory forced the compiler to reload them.
 - **Flags only where wanted.** A backward data-flow pass over the lifted code finds the status flags wanted after each instruction; of 571 instructions that set flags, 97 have theirs computed.
 
-What would buy more, if the Pi needs it: hand-written replacements for the ADPCM frame decoder (`07EB`) and the mixing loop (`0CA9`), checked against the lifted code with `mkdd_dsp_check`'s outputs.
+### The native routines (`dsp_fast.cpp`)
+
+The table above is the lifted code alone. On top of it the lifter puts calls to native forms at the first instruction of the microcode's hot routines (`jaudio_natives` in `dsplift.cpp`): a sub-frame up to its voices (`025C`), the loop over the channels (`0270`), the sub-frame from the voices on (`03CD`), and singly the ADPCM decoder, the PCM readers, the resampler, the ramped and plain mixing loops, the master level, the effect lines' filter, the surround delay, copies and DMAs, for where the lifted code still gets to them. They work on the same data memory, eight samples at a time where that helps (`dsp_simd.hpp`: SSE2, NEON, or plain C++), and do what the lifted routine does bit for bit. What they do not cover, they leave before changing anything, and the lifted code runs: oscillator voices, streams from main memory, voices with filters (the game uses none of them).
+
+Cycles of the thread for one sub-frame, automixer and effect lines on, 4-bit ADPCM voices, Clang -O2, same output both ways (`mkdd_dsp_check`, with and without `--lifted`; the least of three runs on a busy PC):
+
+| voices | lifted | with the natives |
+|---|---|---|
+| 0 | 122,504 | 14,996 |
+| 24 | 839,441 | 82,805 |
+| 64 | 1,994,604 | 206,695 |
+
+`mkdd_dsp_check --compare --seed <n>` runs two machines side by side on random voices, loops, pitches and effect lines, one with the natives and one as lifted, and compares main memory, data memory (but for the microcode's scratch words) and ARAM reads after every sub-frame. That build fills registers and scratch words the natives leave alone with rubbish (`MKDD_DSP_SPOIL_DEAD`), so something still read shows. `mkdd_dsp_test` holds the single routines against plain ones, without the game.
+
+The same in the game itself (`dsp_compare.cpp`, off by default): `MKDD_DSP_COMPARE=1` runs every run of the DSP twice, first as lifted on a second core (its writes to main memory kept aside) and then with the natives, and stops the game with the place at the first difference; the log says after 1,000 runs and every 100,000 that they agree. `MKDD_DSP_RECORD=<file>` does that and writes down what the game gives the DSP (mails, the interrupt, ARAM, and main memory where it changed since the DSP last read it; at most 512 MB), and `mkdd_dsp_check <main.dol> --replay <file>` compares the recording again and times both ways. Neither works with `MKDD_DSP_THREAD=1`. A recording is game data: it stays out of the repository. `mkdd_dsp_check --record <file>` makes one without the game.
+
+`mkdd_dsp_test` holds this processor's vector code (SSE2, or NEON on ARM64) against `dsp_fast.cpp` built a second time in plain C++ (`dsp_fast_plain.cpp`): each operation at the ends of its range, then whole random sub-frames.
+
+JAudio's own code on the game's sound thread is small beside this (about 1 % of all samples in a race). Its largest piece, `updateEffectorParam` with `updateAutoMixer` and the LFO in it, is native (`native_jaudio.hpp`): 850 cycles a call became 345. `qilin_native_audio_check <main.dol>` compares it with the game's own instructions.
 
 ## In the game
 

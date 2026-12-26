@@ -12,6 +12,7 @@ on:
   push:
     branches: ['**']
     tags: ['v*']
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**']   # (text; a tag runs whatever changed)
   workflow_dispatch:
 
 permissions:
@@ -57,7 +58,9 @@ jobs:
           # What SDL3 builds against (it loads them at run time): without X11 or Wayland it refuses to configure.
           sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+            libusb-1.0-0-dev
+          # (The last one: Nintendo's GameCube controller adapter and the Switch 2 controllers, which SDL3 only reads through it.)
           # CMake 3.25 or later (22.04's own is 3.22), the same on both processors.
           python3 -m pip install --retries 8 --user --quiet cmake==3.31.6
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -74,6 +77,10 @@ jobs:
           echo "ZIG_DIR=$PWD/$name" >> "$GITHUB_ENV"
           "$PWD/$name/zig" version
           ldd --version | head -1
+      - uses: ./.github/actions/ccache
+        with:
+          name: linux-kit-${{ matrix.target.arch }}
+          type: clang
       - name: Package
         env:
           ARCH: ${{ matrix.target.arch }}
@@ -104,6 +111,7 @@ jobs:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-linux-${{ matrix.target.arch }}
           path: ${{ env.TARBALL }}
           retention-days: 14
+          compression-level: 0   # (compressed already)
       # The release may already be there (the Windows or macOS download's
       # workflow made it), or be made by one of them at the same moment:
       # upload if it exists, else create it, and once more after a pause if

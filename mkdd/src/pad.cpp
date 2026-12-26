@@ -31,17 +31,16 @@
 #include <cstring>
 #include <utility>
 
+#include "android_touch.hpp"
 #include "boot.hpp"
 #include "build.hpp"
 #include "input.hpp"
 #include "later.hpp"
 #include "latency.hpp"
 #include "os.hpp"
+#include "phone.hpp"
 #include "pilot.hpp"
 #include "video.hpp"
-#if defined(QILIN_ANDROID)
-#include "android_touch.hpp"
-#endif
 
 namespace mkdd {
 namespace rt = qilin::rt;
@@ -157,6 +156,7 @@ void PADRecalibrate(Cpu& c) {  // (mask) -> TRUE: a reset that also takes the st
     c.r[3] = 1;
 }
 void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rumble
+    phone::frame_work();
     watch_guest_values();
     pilot_frame();
     const uint32_t cached = rt::plain_memory(c.r[3], kPorts * kStatusSize);
@@ -173,9 +173,7 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
             disable(port);
             write_error(s, kErrNoController);
         } else {
-#if defined(QILIN_ANDROID)
             if (port == 0) android_touch::apply(p);
-#endif
             if (port == 0 && pilot_pad(p)) latency::probe_apply(p);  // (MKDD_LATENCY's press, through the pilot's)
             if (port == 0) latency::pad_read(p);
             write_status(s, p);
@@ -238,7 +236,7 @@ void SIRefreshSamplingRate(Cpu&) { update_sampling_period(false); }
 void poll_sampling() {
     if (!g_steering_sampling || !any_polled()) return;
     update_sampling_period(false);
-    const uint64_t now = time_base();
+    const uint64_t now = poll_now();
     if (now < g_next_sampling) return;
     g_next_sampling += g_sampling_period;
     if (g_next_sampling <= now) g_next_sampling = now + g_sampling_period;  // skip polls missed while the host was stalled

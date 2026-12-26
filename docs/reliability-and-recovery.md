@@ -4,6 +4,10 @@
 
 The memory cards, the history of previous saves and restoring one are in `saves.md`. From the player's side: **F1 → Game → Previous saves** lists them, and **Restore and restart** queues one, saves the settings and starts the game again.
 
+## Settings
+
+`mkdd.ini` is written beside itself and renamed, on a thread of its own. A line that doesn't read goes back to its default and the file as it was is kept as `mkdd.ini.bad`; a file changed by someone else while the game ran is kept as `mkdd.ini.edited`. The last file that read whole is kept as `mkdd.ini.good`: when `mkdd.ini` is found empty or all zeros (a power cut, a full disk) that one is read and put back, and the menu says so. Deleting `mkdd.ini` still gives the defaults.
+
 ## Controllers
 
 The game has four controller ports. Each is filled from one player's bindings (`mkdd/src/input_map.hpp`), applied to that player's controller and, where the player has keys bound, the keyboard and mouse. The game's side of it (the SDK's PAD library) is in `input.md`.
@@ -36,13 +40,9 @@ Nothing about the sound device stops the game. With no device at all, or no soun
 
 ## The graphics device lost
 
-The driver can stop or reset the GPU while the game runs (its fault or update, a card overheating, the PC woken from sleep): every Vulkan call then answers `VK_ERROR_DEVICE_LOST`. `host::check` throws `host::DeviceLost` on a thread that asked for it (`throw_lost`), and the main loop takes it (`draw_again`, `mkdd/src/main.cpp`): a save under way finishes, the game is parked at its next retrace, the window, the device, the renderer and the menu are made again, and the game goes on where it was. Lost three times within two minutes, it ends with the reason, its saves kept.
+The driver can stop or reset the GPU while the game runs (its fault or update, a card overheating, the PC woken from sleep). `host::check` throws `host::DeviceLost` on the thread that draws, and `main.cpp`'s `draw_again` makes everything anew on a new device under the same window; `mkdd/src/device_loss.hpp` has the order. A third loss within two minutes ends the game with the reason.
 
-Textures are decoded again from the game's memory (`textures_lost`; a frame recorded before carries the old `textures_age` and goes back undrawn, `frame_dropped`). A picture the game copied from the EFB is only on the graphics card: one copied every frame is back with the next frame, one made once stays blank until the game makes it again, usually with the next scene.
-
-Until a card can be drawn with again the window waits, answers and can be closed (`Display::wait_for_card`). The controllers stay open meanwhile (`Display::leave_pads`), and the next display takes them over in the order the players joined. The last Vulkan instance is kept until there is another (`let_go_of_instance`, `host/src/vulkan.cpp`): NVIDIA's driver is unloaded with the last one while a thread of its own may still be busy, and the game crashed there now and then.
-
-`MKDD_TEST_DEVICE_LOST=<seconds of game time>` takes the driver's answer to a frame then for a lost device; `QILIN_TEST_NO_CARD=<n>` answers the first `n` looks for a card with no. `mkdd_render_test --lost-device` compares a picture drawn before a loss with one from the renderer made after it.
+Until a card can be drawn with again the window waits, answers and can be closed (`Display::wait_for_card`); the game stands still, as nobody takes its frames. Closed meanwhile, its frames are taken undrawn (`frame_dropped`), so that a save under way finishes. `MKDD_TEST_DEVICE_LOST=<seconds>` makes the device out to be lost that long after the start; `QILIN_TEST_NO_CARD=<n>` answers the first `n` looks for a card with no.
 
 ## Updates and checks
 

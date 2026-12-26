@@ -2,9 +2,13 @@
 #include "idle.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cctype>
 #include <format>
 #include <map>
+#include <optional>
+#include <span>
 #include <string_view>
 
 namespace qilin {
@@ -13,6 +17,13 @@ using ppc::Insn;
 using ppc::Op;
 
 std::string fn_name(uint32_t address) { return std::format("fn_{:08X}", address); }
+
+struct Kept {
+    Regs keeps;                      // CallSummary::keeps
+    std::vector<Regs> loads;         // per instruction: the caller's registers it loads again
+    std::vector<size_t> frame_calls;  // Flow::frame
+};
+Kept kept_registers(const LiftInput& f, std::span<const Flow> flow, bool keeps_stack);
 
 namespace {
 
@@ -91,7 +102,7 @@ namespace {
 // the small data areas, in MEM1): the game's constants and globals, a tenth of its accesses.
 // Were either ever in the slow range, the access would fault on the unbacked mirror, as loudly.
 std::string stack_accesses(std::string s) {
-    static constexpr std::string_view kNames[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64"};
+    static constexpr std::string_view kNames[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64", "readf32", "writef32", "readf64", "writef64"};
     for (const std::string_view base : {std::string_view("(m, r1"), std::string_view("(m, r2"), std::string_view("(m, r13")})
     for (size_t at = s.find(base); at != std::string::npos; at = s.find(base, at + 1)) {
         const size_t after = at + base.size();
@@ -114,7 +125,7 @@ std::string stack_accesses(std::string s) {
     // The same where the address is named first: "{ const uint32_t ea = r1 + 272u; write64(m, ea, ...); }"
     // (a prologue's stfd and psq_st of the registers it saves, stwu, lmw and stmw, and their
     // loads in the epilogue). Inside that block, each access through ea is the stack's.
-    static constexpr std::string_view kEaNames[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64",
+    static constexpr std::string_view kEaNames[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64", "readf32", "writef32", "readf64", "writef64",
                                                     "psq_load", "psq_store", "psq_load_s", "psq_store_s", "psq_load_v", "psq_store_v"};
     static constexpr std::string_view kHead = "{ const uint32_t ea = r1";
     for (size_t at = s.find(kHead); at != std::string::npos; at = s.find(kHead, at + 1)) {
@@ -208,7 +219,11 @@ bool single_effect(const Insn& in, uint64_t& use, uint64_t& def) {
     case Op::ps_merge01: use = F0(a) | P1(b), def = FP(d); return true;
     case Op::ps_merge10: use = P1(a) | F0(b), def = FP(d); return true;
     case Op::ps_merge11: use = P1(a) | P1(b), def = FP(d); return true;
-    case Op::ps_mr: case Op::ps_neg: case Op::ps_abs: case Op::ps_nabs: case Op::ps_res: case Op::ps_rsqrte:
+    case Op::ps_mr:
+        if (d == b) return true;  // (as fmr)
+        use = FP(b), def = FP(d);
+        return true;
+    case Op::ps_neg: case Op::ps_abs: case Op::ps_nabs: case Op::ps_res: case Op::ps_rsqrte:
         use = FP(b), def = FP(d);
         return true;
     default: return false;
@@ -267,13 +282,51 @@ struct SingleInfo {
     std::vector<uint64_t> cpu;
     std::vector<bool> mixed;
     std::vector<uint64_t> store_cpu;  // per store: the halves it takes as the register stands (not all ours)
+    std::vector<bool> by_float;       // per call or tail call: through the callee's _f (DirectEntry::floats)
+    uint64_t args = 0;                // the function's own floats: in the locals from the start, not in the Cpu
+    std::vector<uint64_t> flushed;    // per instruction: the halves that can't be subnormal (made_flushed)
+    std::vector<uint64_t> stored;     // per instruction: the halves that, if they are ours, the Cpu has as well: stored for a call that kept them
 };
 
 bool double_store(Op op) { return op == Op::stfd || op == Op::stfdx || op == Op::stfdu || op == Op::stfdux; }
 bool double_load(Op op) { return op == Op::lfd || op == Op::lfdx || op == Op::lfdu || op == Op::lfdux; }
 
-SingleInfo analyse_single(const LiftInput& f) {
+// The halves of `in`'s result that are no subnormal single, given those of its operands: psq_st
+// makes a zero of one, which such a half needs no test for. Nor are they a signalling NaN (as_double).
+// Arithmetic never leaves either (NI mode, cpu.hpp's fp::single); a move or a merge leaves what its operands hold; a load may leave any bits.
+uint64_t made_flushed(const Insn& in, uint64_t flushed) {
+    const unsigned d = in.rd(), a = in.ra(), b = in.rb(), c = in.rc_reg();
+    const auto from = [&](uint64_t half, uint64_t to) { return (flushed & half) == half ? to : uint64_t{0}; };
+    switch (in.op) {
+    case Op::fadds: case Op::fsubs: case Op::fmuls: case Op::fdivs: case Op::fmadds: case Op::fmsubs: case Op::fnmadds: case Op::fnmsubs:
+    case Op::frsp: case Op::ps_add: case Op::ps_sub: case Op::ps_mul: case Op::ps_div: case Op::ps_muls0: case Op::ps_muls1:
+    case Op::ps_madd: case Op::ps_msub: case Op::ps_nmadd: case Op::ps_nmsub: case Op::ps_madds0: case Op::ps_madds1:
+    case Op::ps_sum0: case Op::ps_sum1:
+        return FP(d);
+    case Op::fmr: case Op::fneg: case Op::fabs: case Op::fnabs: return from(F0(b), F0(d));
+    case Op::fsel: return from(F0(b) | F0(c), F0(d));
+    case Op::ps_mr: case Op::ps_neg: case Op::ps_abs: case Op::ps_nabs: return from(F0(b), F0(d)) | from(P1(b), P1(d));
+    case Op::ps_sel: return from(F0(b) | F0(c), F0(d)) | from(P1(b) | P1(c), P1(d));
+    case Op::ps_merge00: return from(F0(a), F0(d)) | from(F0(b), P1(d));
+    case Op::ps_merge01: return from(F0(a), F0(d)) | from(P1(b), P1(d));
+    case Op::ps_merge10: return from(P1(a), F0(d)) | from(F0(b), P1(d));
+    case Op::ps_merge11: return from(P1(a), F0(d)) | from(P1(b), P1(d));
+    default: return 0;
+    }
+}
+
+// The bits an lfs, lfd or lwz loads from r2's small data area, where they are the program's constant (LiftInput::constant).
+std::optional<uint64_t> loaded_constant(const LiftInput& f, const Insn& in, unsigned size) {
+    if (!f.small_data_fixed || !f.constant || in.ra() != 2 || (in.op != Op::lfs && in.op != Op::lfd && in.op != Op::lwz)) return {};
+    const uint32_t at = f.r2_value + static_cast<uint32_t>(in.simm());
+    const auto high = f.constant(at), low = size == 8 ? f.constant(at + 4) : high;
+    if (!high || !low) return {};
+    return size == 8 ? uint64_t{*high} << 32 | *low : *high;
+}
+
+SingleInfo analyse_single(const LiftInput& f, uint64_t own_floats = 0, std::vector<bool> no_floats = {}) {
     SingleInfo info;
+    info.args = own_floats;
     const size_t n = f.insns.size();
     if (n == 0 || f.insns[0].first != f.start) return info;
     std::map<uint32_t, size_t> index;
@@ -283,6 +336,8 @@ SingleInfo analyse_single(const LiftInput& f) {
     std::vector<uint64_t> use(n), def(n), kill(n, 0);
     std::vector<bool> is_fp(n, false), doubled(n, false);  // a floating-point instruction; one that makes a double
     info.call.assign(n, false);
+    info.by_float.assign(n, false);
+    no_floats.resize(n, false);
     std::vector<std::vector<size_t>> succ(n), pred(n);
     for (size_t k = 0; k < n; ++k) {
         const auto& [a, in] = f.insns[k];
@@ -310,8 +365,19 @@ SingleInfo analyse_single(const LiftInput& f) {
             kill[k] = ~uint64_t{0};  // ... or only the halves the callee, with all it calls, may touch
             if (in.op == Op::b && f.callee_regs)
                 if (const RegSet* t = f.callee_regs(in.branch_target(a)); t && !t->all) kill[k] = uint64_t{t->fpr1} << 32 | t->fpr0;
+            if (f.exit_live) {  // ... or may write, and of those only what something reads after the call
+                const CalleeFacts* t = in.op == Op::b && f.callee_facts ? f.callee_facts(in.branch_target(a)) : nullptr;
+                kill[k] = f.live_after[k].f & (t ? t->may.f : in.op == Op::b ? ~uint64_t{0} : ~f.pointers_keep.f);
+            }
             info.call[k] = true;
         }
+        // A function called through its _f: it reads its floats here, and may leave a single in f1.
+        if ((in.op == Op::b || in.op == Op::bc) && f.exit_live && f.direct && !no_floats[k] && !f.not_calls.contains(a) && !index.contains(in.branch_target(a)))
+            if (const DirectEntry e = f.direct(in.branch_target(a)); e.has_floats()) {
+                info.by_float[k] = true;
+                use[k] = e.floats;
+                if (e.float_result && in.lk()) kill[k] &= ~F0(1), def[k] = F0(1) & f.live_after[k].f;
+            }
         bool next = !Cfg::is_terminator(in);
         if ((in.op == Op::b || in.op == Op::bc) && !in.lk()) {
             if (const auto it = index.find(in.branch_target(a)); it != index.end()) succ[k].push_back(it->second);
@@ -349,6 +415,11 @@ SingleInfo analyse_single(const LiftInput& f) {
             if (must != cpu[k] || may != maybe[k]) cpu[k] = must, maybe[k] = may, changed = true;
         }
     }
+    // A call can't give a double in the Cpu as a float: that one goes through the Cpu after all.
+    bool refused = false;
+    for (size_t k = 0; k < n; ++k)
+        if (info.by_float[k] && (use[k] & maybe[k])) no_floats[k] = refused = true;
+    if (refused) return analyse_single(f, own_floats, std::move(no_floats));
     // Each instruction reads a half as a float, or (always the same way) a double in the Cpu.
     info.mixed.assign(n, false);
     bool any = false;
@@ -381,8 +452,8 @@ SingleInfo analyse_single(const LiftInput& f) {
     for (bool changed = true; changed;) {
         changed = false;
         for (size_t k = 0; k < n; ++k) {
-            uint64_t must = k == 0 || pred[k].empty() ? 0 : ~uint64_t{0};
-            uint64_t may = k != 0 && pred[k].empty() ? all_defs : 0;
+            uint64_t must = k == 0 ? own_floats : pred[k].empty() ? 0 : ~uint64_t{0};
+            uint64_t may = k == 0 ? own_floats : pred[k].empty() ? all_defs : 0;
             for (size_t p : pred[k]) must &= (info.must[p] | def[p]) & ~kill[p], may |= (info.may[p] | def[p]) & ~kill[p];
             if (must != info.must[k] || may != info.may[k]) info.must[k] = must, info.may[k] = may, changed = true;
         }
@@ -409,7 +480,7 @@ SingleInfo analyse_single(const LiftInput& f) {
             if (in != live[k]) live[k] = in, changed = true;
         }
     }
-    info.live_in = live[0];
+    info.live_in = live[0] & ~own_floats;
     info.need.assign(n, 0);
     info.resume.assign(n, 0);
     for (size_t k = 0; k < n; ++k) {
@@ -428,6 +499,42 @@ SingleInfo analyse_single(const LiftInput& f) {
     // value is a double (an argument, or what a call returned).
     for (size_t k = 0; k < n; ++k)
         if (const Insn& in = f.insns[k].second; in.op == Op::frsp && !info.mixed[k] && !(info.must[k] & F0(in.rb()))) return info;
+    // The halves with no subnormal in them, on every path: forwards, narrowing.
+    std::vector<uint64_t> constant(n, 0);  // (one loaded: zero or a normal number)
+    for (size_t k = 0; k < n; ++k)
+        if (const Insn& in = f.insns[k].second; in.op == Op::lfs)
+            if (const auto v = loaded_constant(f, in, 4); v && ((*v << 1 & 0xFFFFFFFFu) == 0 || ((*v >> 23 & 0xFF) - 1 < 254))) constant[k] = FP(in.rd());
+    info.flushed.assign(n, ~uint64_t{0});
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t k = 0; k < n; ++k) {
+            uint64_t in = k == 0 || pred[k].empty() ? 0 : info.flushed[k];
+            for (size_t p : pred[k]) in &= (info.flushed[p] & ~def[p] & ~kill[p]) | ((made_flushed(f.insns[p].second, info.flushed[p]) | constant[p]) & def[p]);
+            if (in != info.flushed[k]) info.flushed[k] = in, changed = true;
+        }
+    }
+    // What the Cpu has too: forwards, narrowing.
+    info.stored.assign(n, 0);
+    if (f.exit_live) {
+        const auto given = [&](size_t k) -> uint64_t {  // what goes to the Cpu before the call k (Emitter::needed_at)
+            if (!info.call[k]) return 0;
+            const auto& [a, in] = f.insns[k];
+            const CalleeFacts* t = in.op == Op::b && f.callee_facts ? f.callee_facts(in.branch_target(a)) : nullptr;
+            const uint64_t read_after = f.live_after[k].f;
+            if (!t) return in.op == Op::b ? 0 : f.indirect_uses.f | read_after;
+            return (t->uses.f | ((read_after & t->may.f) & ~t->must.f)) & ~(info.by_float[k] ? use[k] : 0);
+        };
+        info.stored.assign(n, ~uint64_t{0});
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t k = 0; k < n; ++k) {
+                uint64_t in = k == 0 ? ~own_floats : pred[k].empty() ? 0 : info.stored[k];
+                for (size_t p : pred[k]) in &= (info.stored[p] | given(p) | kill[p]) & ~def[p];
+                in &= info.stored[k];
+                if (in != info.stored[k]) info.stored[k] = in, changed = true;
+            }
+        }
+    }
     info.def = std::move(def);
     info.kill = std::move(kill);
     info.cpu = std::move(cpu);
@@ -435,16 +542,33 @@ SingleInfo analyse_single(const LiftInput& f) {
     return info;
 }
 
-// The registers whose local may differ from the Cpu's copy ("dirty"): only those need writing
-// back. A local is clean where it was loaded from the Cpu (on entry, after a call reads the
-// callee's part back) or written back, until the function writes it: then nothing need store
-// it again before a call or a way out. Bits: g, GPR n is bit n, CR field n bit 32 + n; f, ps0
-// of FPR n bit n, ps1 bit 32 + n (double mode's locals); LR, CTR, XER's SO, OV and CA bits 40-44 of g.
-struct Regs {
-    uint64_t g = 0, f = 0;
-    Regs& operator|=(const Regs& o) { return g |= o.g, f |= o.f, *this; }
-    bool operator==(const Regs&) const = default;
-};
+// (Regs, lift.hpp: also the registers whose local may differ from the Cpu's copy ("dirty"): only
+// those need writing back. A local is clean where it was loaded from the Cpu (on entry, after a
+// call reads the callee's part back) or written back, until the function writes it: then nothing
+// need store it again before a call or a way out.)
+
+// The register a local's name stands for ("r3", "cr0", "f1", "p1", "lr" ...); none for any other name.
+Regs register_named(std::string_view id) {
+    constexpr std::string_view kSpecials[] = {"lr", "ctr", "so", "ov", "ca"};
+    for (unsigned k = 0; k < 5; ++k)
+        if (id == kSpecials[k]) return {uint64_t{1} << (40 + k), 0};
+    const bool cr = id.starts_with("cr");
+    const std::string_view digits = id.substr(cr ? 2 : 1);
+    if (digits.empty() || digits.size() > 2) return {};
+    unsigned n = 0;
+    for (char ch : digits) {
+        if (ch < '0' || ch > '9') return {};
+        n = n * 10 + static_cast<unsigned>(ch - '0');
+    }
+    if (cr) return n < 8 ? Regs{uint64_t{1} << (32 + n), 0} : Regs{};
+    if (n > 31) return {};
+    switch (id[0]) {
+    case 'r': return {uint64_t{1} << n, 0};
+    case 'f': return {0, uint64_t{1} << n};
+    case 'p': return {0, uint64_t{1} << (32 + n)};
+    default: return {};
+    }
+}
 
 // The locals an emitted line assigns (`r3 = ...`, `cr0 = ...`, `f1 = t;`, `ctr -= 1u` is a special's):
 // what the text says, so it can't disagree with the code it describes. Out-parameters are noted
@@ -463,27 +587,63 @@ Regs assigned(const std::string& line) {
         size_t b = --e;  // the identifier: [b, e)
         while (b > 0 && ident(line[b - 1])) --b;
         if (b == e || (b > 0 && (line[b - 1] == '.' || line[b - 1] == ':' || line[b - 1] == '>' || line[b - 1] == ']'))) continue;
-        const std::string_view id = std::string_view(line).substr(b, e - b);
-        auto number = [&](size_t from, unsigned& n) {
-            if (from >= id.size()) return false;
-            n = 0;
-            for (size_t k = from; k < id.size(); ++k) {
-                if (id[k] < '0' || id[k] > '9') return false;
-                n = n * 10 + static_cast<unsigned>(id[k] - '0');
-            }
-            return true;
-        };
-        unsigned n;
-        constexpr std::string_view kSpecials[] = {"lr", "ctr", "so", "ov", "ca"};
-        for (unsigned k = 0; k < 5; ++k)
-            if (id == kSpecials[k]) d.g |= uint64_t{1} << (40 + k);
-        if (id.starts_with("cr") && number(2, n) && n < 8) d.g |= uint64_t{1} << (32 + n);
-        else if (id[0] == 'r' && number(1, n) && n < 32) d.g |= uint64_t{1} << n;
-        else if (id[0] == 'f' && number(1, n) && n < 32) d.f |= uint64_t{1} << n;
-        else if (id[0] == 'p' && number(1, n) && n < 32) d.f |= uint64_t{1} << (32 + n);
+        d |= register_named(std::string_view(line).substr(b, e - b));
     }
     if (line.contains("add_carry(") || line.contains("sraw(")) d.g |= uint64_t{1} << 44;  // (CA, an out-parameter)
     return d;
+}
+
+// The registers a line of double mode's code reads before it writes them, from the text as well,
+// statement by statement: every name that isn't an assignment's target or an out-parameter.
+Regs read_first(std::string_view line) {
+    Regs read, written;
+    const auto ident = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'; };
+    for (size_t at = 0; at < line.size();) {
+        const size_t end = std::min(line.find(';', at), line.size());
+        const std::string_view s = line.substr(at, end - at);
+        at = end + 1;
+        Regs sets;
+        for (size_t k = 0; k < s.size();) {
+            if (!ident(s[k])) {
+                ++k;
+                continue;
+            }
+            const size_t from = k;
+            while (k < s.size() && ident(s[k])) ++k;
+            if (from > 0 && (s[from - 1] == '.' || s[from - 1] == '>')) continue;  // (a field: c.r[3])
+            const std::string_view id = s.substr(from, k - from);
+            // Out-parameters: the carry of add_carry and sraw, the halves of psq_load; and the half a one-element psq_store leaves alone.
+            const bool carry = id == "add_carry" || id == "sraw", load = id == "psq_load" || id == "psq_load_stack";
+            const bool store = id == "psq_store" || id == "psq_store_stack";
+            if (carry || load || store) {
+                size_t close = k;
+                int depth = 0;
+                do {
+                    depth += s[close] == '(' ? 1 : s[close] == ')' ? -1 : 0;
+                    ++close;
+                } while (depth && close < s.size());
+                size_t last = s.rfind(',', close - 1);  // the last argument, or the last two
+                if (load) last = s.rfind(',', last - 1);
+                if (store && !s.substr(k, last - k).contains(", true,")) last = close;
+                const Regs in = read_first(s.substr(k, last - k));
+                read |= in - written;
+                for (size_t p = last; !store && p < close; ++p)
+                    if (ident(s[p]) && !ident(s[p - 1])) {
+                        size_t q = p;
+                        while (ident(s[q])) ++q;
+                        sets |= register_named(s.substr(p, q - p));
+                    }
+                k = close;
+                continue;
+            }
+            const Regs r = register_named(id);
+            if (r == Regs{}) continue;
+            if (s.substr(k).starts_with(" = ")) sets |= r;  // (an op= reads its target too)
+            else read |= r - written;
+        }
+        written |= sets;
+    }
+    return read;
 }
 
 // Each instruction's successors in the function (calls go on to the next instruction).
@@ -520,7 +680,7 @@ bool stack_store(const Insn& in, int32_t& offset, unsigned& width) {
     case Op::sth: width = 2; return true;
     case Op::stw: case Op::stfs: width = 4; return true;
     case Op::stfd: width = 8; return true;
-    case Op::psq_st: offset = in.psq_d(), width = 8; return true;
+    case Op::psq_st: offset = in.psq_d(), width = in.psq_w() ? 4 : 8; return true;
     default: return false;
     }
 }
@@ -552,6 +712,11 @@ public:
           name_((f.name.empty() ? fn_name(f.start) : f.name) + (twin ? "_d" : "")) {
         for (const auto& [a, in] : f.insns) present_.insert(a);
         for (const JumpTable& t : f.jtabs) tables_[t.at] = &t;
+        if (twin || !f.name.empty() || !f.native_entry.empty()) return;
+        if (f.exit_live && f.direct) direct_ = f.direct(f.start);
+        if (!(single && direct_.has_floats())) direct_ = direct_.without_floats();
+        else direct_ = direct_.with_floats();
+        if (direct_.args || direct_.floats) callers_own_ = Regs{direct_.args, direct_.floats} - facts_of(f.start)->may;
     }
 
     Lifted run() {
@@ -574,14 +739,18 @@ public:
                 for (uint32_t t : it->second->targets) labels_.insert(t);
         }
         find_forwards();
+        find_conversions();
+        name_all(direct_);
         std::string body;
         defs_.assign(f_.insns.size(), Regs{});
+        flow_.assign(f_.insns.size(), Flow{});
         kind_.assign(f_.insns.size(), kPlain);
         callee_.assign(f_.insns.size(), 0);
         for (size_t k = 0; k < f_.insns.size(); ++k) {
             const auto& [a, in] = f_.insns[k];
             cur_ = k;
-            if (labels_.contains(a)) body += std::format("L_{:08X}:\n", a);
+            Piece piece;
+            if (labels_.contains(a)) piece.label = std::format("L_{:08X}:\n", a);
             std::string line;
             if (!insn(a, in, line)) {
                 out.why = error_;
@@ -590,18 +759,20 @@ public:
             }
             if (const auto s = kept_.find(k); s != kept_.end())  // (a stw whose word an lfd takes: the value kept)
                 line.insert(line.size() - 1, std::format(" stk{} = {};", s->second, R(in.rd())));
-            line = stack_accesses(std::move(line));
+            line = fold_constants(stack_accesses(std::move(line)));
             uses_memory_ = uses_memory_ || line.contains("(m, ");
             defs_[k] |= assigned(line);
-            body += line;
-            if (single_ && single_->call[k]) body += after_call();
-            if (resume_ && resume_->resume[k]) body += std::format("R_{}:\n", resume_->resume[k]);
+            if (!single_) flow_[k].use = read_first(line), flow_[k].def = defs_[k];
+            piece.text = line;
+            if (single_ && single_->call[k]) piece.after += after_call();
+            if (resume_ && resume_->resume[k]) piece.after += std::format("R_{}:\n", resume_->resume[k]);
             const bool last = k + 1 == f_.insns.size();
             const uint32_t next = last ? 0 : f_.insns[k + 1].first;
             if (!Cfg::is_terminator(in) && !(tables_.contains(a)) && (last || next != a + 4)) {
                 // Execution continues past this instruction into code that isn't the next one we have.
                 if (f_.falls_into == a + 4) {
-                    body += std::format("    {} {}(c); return;\n", sync_out(), fn_name(a + 4));
+                    falls_from_.push_back(k);
+                    piece.after += std::format("    {} {}\n", sync_out(kOnward, 0, a + 4), onward(a + 4));
                     callees_.insert(a + 4);
                 } else {
                     out.why = std::format("execution runs on to {:08X}", a + 4);
@@ -609,23 +780,404 @@ public:
                     return out;
                 }
             }
+            pieces_.push_back(std::move(piece));
         }
+        const std::string cold = f_.shared_checks ? regions() : std::string();
+        if (f_.cold_load && !twin_) tell_trail();
+        for (const Piece& p : pieces_) body += p.label + p.text + p.after;
         std::string enter;
         if (resume_) {
             enter = "    switch (resume) {";
             for (unsigned r = 1; r <= resume_->resumes; ++r) enter += std::format(" case {0}: goto R_{0};", r);
             enter += " default: break; }\n";
         }
-        body += polls_;  // (the body ends in a return or a jump: nothing falls into the safe points' blocks)
+        body += cold + polls_;  // (the body ends in a return or a jump: nothing falls into the safe points' blocks)
         find_dirty();
-        out.code = std::format("{}void {}(Cpu& c{}) {{\n{}{}{}{}}}\n", twin_ ? "QILIN_TWIN static " : "", name_,
-                               resume_ ? ", unsigned resume" : "", twin_ ? "" : f_.native_entry,
-                               prologue(), enter, body);
+        if (direct_.any() || direct_.floats_beside) {
+            std::string args;
+            for (const auto& [local, field] : direct_.names()) args += ", " + (local == "r1" ? local : field);
+            // (The Cpu's r1 comes back as it was, for the callers that have it only there.)
+            const bool sp = direct_.args & kSp.g;
+            out.code = std::format("{} {{\n{}{}}}\n", direct_entry(name_, direct_), prologue(), body);
+            DirectEntry ints = direct_;
+            if (direct_.has_floats()) ints = f_.direct(f_.start).without_floats(), out.code += checked_entry(ints);
+            out.code += std::format("void {}(Cpu& c) {{ {}{}{}_r(c{}); {}}}\n", name_, sp ? "const uint32_t r1 = c.r[1]; " : "",
+                                    ints.result ? "c.r[3] = " : "", name_, args, sp ? "c.r[1] = r1; " : "");
+        } else {
+            out.code = std::format("{}void {}(Cpu& c{}) {{\n{}{}{}{}}}\n", twin_ ? "QILIN_TWIN static " : "", name_,
+                                   resume_ ? ", unsigned resume" : "", twin_ ? "" : f_.native_entry,
+                                   prologue(), enter, body);
+        }
         out.ok = true;
         return out;
     }
 
 private:
+    // The loads and stores that find their memory cold tell the trail their address (LiftInput::cold_load).
+    void tell_trail() {
+        for (size_t k = 0; k < f_.insns.size(); ++k) {
+            const auto& [a, in] = f_.insns[k];
+            const ppc::Spec& s = ppc::spec(in.op);
+            if (!(s.flags & (ppc::kLoad | ppc::kStore)) || !f_.cold_load(a)) continue;
+            const bool indexed = s.operands[1] == ppc::Opnd::rB || s.operands[2] == ppc::Opnd::rB;
+            if (in.ra() == 0 || in.ra() == 1) continue;
+            pieces_[k].text.insert(0, std::format("    g_trail.visit(m, r{}{});\n", in.ra(), indexed ? std::format(" + r{}", in.rb()) : plus((s.flags & ppc::kPaired) ? in.psq_d() : in.simm()))), uses_memory_ = true;
+        }
+    }
+    // One instruction's text, with what stands before and after it.
+    struct Piece {
+        std::string label, text, after;
+    };
+    // An access through a register plus a displacement in an instruction's text: the register, where
+    // the address stands in the text, and the displacement.
+    struct Access {
+        unsigned base = 0;
+        size_t from = 0, to = 0;
+        int32_t disp = 0;
+        bool named = false;  // "{ const uint32_t ea = r4 + 8u; ... (m, ea ...": the declaration (from..to), else the argument
+    };
+    static bool word_char(char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'; }
+    static std::optional<Access> access_of(const std::string& s) {
+        Access x;
+        static constexpr std::string_view kHead = "{ const uint32_t ea = r";
+        size_t at = s.find(kHead);
+        if (at != std::string::npos) {
+            x.named = true, x.from = at + 2, at += kHead.size() - 1;
+        } else {
+            at = s.find("(m, r");
+            if (at == std::string::npos) return std::nullopt;
+            at += 4, x.from = at;
+        }
+        size_t k = at + 1;
+        const size_t digits = k;
+        while (k < s.size() && s[k] >= '0' && s[k] <= '9') x.base = x.base * 10 + static_cast<unsigned>(s[k++] - '0');
+        if (k == digits || x.base > 31) return std::nullopt;
+        if (s.compare(k, 3, " + ") == 0 || s.compare(k, 3, " - ") == 0) {
+            const bool minus = s[k + 1] == '-';
+            uint32_t v = 0;
+            size_t q = k + 3;
+            const size_t first = q;
+            while (q < s.size() && s[q] >= '0' && s[q] <= '9') v = v * 10 + static_cast<uint32_t>(s[q++] - '0');
+            if (q == first || q >= s.size() || s[q] != 'u') return std::nullopt;
+            k = q + 1;
+            x.disp = static_cast<int32_t>(minus ? 0u - v : v);
+        }
+        if (k >= s.size() || (x.named ? s[k] != ';' : s[k] != ')' && s[k] != ',')) return std::nullopt;
+        x.to = k;
+        return x;
+    }
+    static constexpr std::string_view kPlainNames[] = {"read8", "read16", "read32", "read64", "write8", "write16", "write32", "write64", "readf32", "writef32", "readf64", "writef64"};
+    static constexpr std::string_view kPairNames[] = {"psq_load", "psq_store", "psq_load_s", "psq_store_s", "psq_load_v", "psq_store_v"};
+    // Calls `edit(position after the name, the name)` at each access function the text calls through the address.
+    template <typename Edit>
+    static void each_access(std::string& s, const Access& x, Edit edit) {
+        const std::string_view arg = x.named ? std::string_view("(m, ea") : std::string_view("(m, r");
+        for (size_t p = s.find(arg); p != std::string::npos; p = s.find(arg, p + 1)) {
+            size_t b = p;
+            while (b > 0 && word_char(s[b - 1])) --b;
+            const std::string name = s.substr(b, p - b);
+            if (x.named && word_char(s[p + arg.size()])) continue;
+            if (std::ranges::find(kPlainNames, name) != std::end(kPlainNames) || std::ranges::find(kPairNames, name) != std::end(kPairNames)) edit(s, p, name);
+        }
+    }
+    // The address as a register and a displacement (cpu.hpp, At), and with `known` the accesses
+    // without a test. False if the text has no access function that takes it.
+    static bool rewrite(std::string& s, const Access& x, bool known) {
+        bool any = false;
+        each_access(s, x, [&](std::string&, size_t, const std::string&) { any = true; });
+        const bool stack = s.contains("_stack(");
+        if (!any && !stack) return false;
+        s.replace(x.from, x.to - x.from, x.named ? std::format("const At ea{{r{}, {}}}", x.base, x.disp) : std::format("at(r{}, {})", x.base, x.disp));
+        if (known) {
+            const std::string arg = x.named ? "(m, ea" : "(m, at(";
+            for (size_t p = s.find(arg); p != std::string::npos; p = s.find(arg, p + 1)) {
+                size_t b = p;
+                while (b > 0 && word_char(s[b - 1])) --b;
+                const std::string name = s.substr(b, p - b);
+                if (std::ranges::find(kPlainNames, name) != std::end(kPlainNames) || std::ranges::find(kPairNames, name) != std::end(kPairNames))
+                    s.insert(p, "_stack"), p += 6;
+            }
+        }
+        return true;
+    }
+    // What a register is known to hold before an instruction, whatever path led there.
+    struct Known {
+        enum Kind : uint8_t { kAny, kConst, kStack } kind = kAny;  // kStack: r1 plus something small
+        uint32_t value = 0;
+        bool operator==(const Known&) const = default;
+    };
+    using Knowns = std::array<Known, 32>;
+    static bool plain_address(uint32_t a) { return a - 0x80000000u < 0x01800000u || a - 0xE0000000u < 0x4000u; }
+    Known known_of(const Knowns& v, unsigned n) const {
+        if (n == 1) return {Known::kStack, 0};
+        if (f_.small_data_fixed && (n == 2 || n == 13)) return {Known::kConst, n == 2 ? f_.r2_value : f_.r13_value};
+        if (n == 2 || n == 13) return {Known::kStack, 0};  // (the small data bases: stack_accesses' terms)
+        return v[n];
+    }
+    void step(Knowns& v, size_t k) const {
+        const Insn& in = f_.insns[k].second;
+        Known made;
+        unsigned to = 32;
+        if (in.op == Op::addi || in.op == Op::addis) {
+            const uint32_t n = in.op == Op::addi ? static_cast<uint32_t>(in.simm()) : static_cast<uint32_t>(in.simm()) << 16;
+            to = in.rd();
+            if (in.ra() == 0) made = {Known::kConst, n};
+            else if (made = known_of(v, in.ra()); made.kind == Known::kConst) made.value += n;
+            else if (in.op == Op::addis) made = {};
+        } else if (in.op == Op::ori) {
+            to = in.ra();
+            if (made = known_of(v, in.rd()); made.kind == Known::kConst) made.value |= in.uimm();
+            else if (in.uimm() != 0) made = {};
+        } else if (in.op == Op::or_ && in.rd() == in.rb()) {
+            to = in.ra(), made = known_of(v, in.rd());
+        } else if (in.op == Op::stwu || in.op == Op::stbu || in.op == Op::sthu || in.op == Op::stfsu || in.op == Op::stfdu) {
+            to = in.ra();
+            if (made = known_of(v, in.ra()); made.kind == Known::kConst) made.value += static_cast<uint32_t>(in.simm());
+        }
+        uint32_t gone = static_cast<uint32_t>(defs_[k].g);
+        if (kind_[k] == kReadAll || kind_[k] == kSteady || (kind_[k] == kPlain && pieces_[k].text.contains('@'))) gone = ~0u;
+        if (kind_[k] == kCall) {
+            const RegSet* t = regs_of(callee_[k]);
+            gone |= t ? t->gpr : ~0u;
+        }
+        for (unsigned n = 0; n < 32; ++n)
+            if (gone >> n & 1) v[n] = {};
+        if (to < 32) v[to] = made;
+    }
+    std::vector<Knowns> find_known() const {
+        const size_t n = f_.insns.size();
+        const auto succ = successors(f_);
+        std::vector<Knowns> in(n);
+        std::vector<bool> reached(n, false);
+        std::vector<size_t> work{0};
+        if (n == 0) return in;
+        reached[0] = true;
+        if (resume_)  // (the double version is entered in the middle too)
+            for (size_t k = 0; k + 1 < n; ++k)
+                if (resume_->resume[k] && !reached[k + 1]) reached[k + 1] = true, work.push_back(k + 1);
+        while (!work.empty()) {
+            const size_t k = work.back();
+            work.pop_back();
+            Knowns v = in[k];
+            step(v, k);
+            for (size_t t : succ[k]) {
+                if (!reached[t]) {
+                    reached[t] = true, in[t] = v, work.push_back(t);
+                    continue;
+                }
+                bool changed = false;
+                for (unsigned r = 0; r < 32; ++r)
+                    if (in[t][r].kind != Known::kAny && !(in[t][r] == v[r])) in[t][r] = {}, changed = true;
+                if (changed) work.push_back(t);
+            }
+        }
+        for (size_t k = 0; k < n; ++k)
+            if (!reached[k]) in[k] = {};
+        return in;
+    }
+    // Loads and stores test whether their address is in the slow range (cpu.hpp, is_slow). Here:
+    // none where the address is the stack's or a known one; and in a block with several accesses
+    // through one register, one test for all of them. Where that says slow, the block goes on in a
+    // copy after the function's end, whose accesses each look at their own address, and comes back
+    // after the last. Two such runs that overlap are one region with one copy, entered at any of
+    // its tests. Returns the copies.
+    std::string regions() {
+        const size_t n = pieces_.size();
+        const std::vector<Knowns> known = find_known();
+        const auto breaks = [&](size_t k) {  // nothing is shared across it
+            const std::string& t = pieces_[k].text;
+            return kind_[k] != kPlain || !pieces_[k].after.empty() || t.contains('@') || t.contains("goto ") || t.contains("return") ||
+                   t.contains("hooks") || t.contains("stwcx");
+        };
+        std::vector<std::string> copy(n);           // each instruction for the slow copy
+        std::vector<std::optional<Access>> at(n);
+        std::vector<std::vector<size_t>> runs;       // the accesses that share one test, by instruction
+        // The arithmetic a run spans is in its copy too, and floating point is long: a run takes in a little.
+        std::vector<unsigned> work(n + 1, 0);
+        for (size_t k = 0; k < n; ++k) {
+            const auto& spec = ppc::spec(f_.insns[k].second.op);
+            work[k + 1] = work[k] + ((spec.flags & (ppc::kFloat | ppc::kPaired)) && !(spec.flags & (ppc::kLoad | ppc::kStore)) ? 1 : 0);
+        }
+        constexpr unsigned kWork = 4;
+        std::array<size_t, 32> run_of;               // register: its run (none: npos), whose test holds for it
+        constexpr size_t npos = static_cast<size_t>(-1);
+        run_of.fill(npos);
+        for (size_t k = 0; k < n; ++k) {
+            Piece& p = pieces_[k];
+            if (!p.label.empty()) run_of.fill(npos);
+            if (breaks(k)) {
+                if (const auto x = access_of(p.text); x && x->base == 1) rewrite(p.text, *x, true);
+                run_of.fill(npos);
+                continue;
+            }
+            copy[k] = p.text;
+            const Insn& in = f_.insns[k].second;
+            if (const auto x = access_of(p.text)) {
+                const Known v = known_of(known[k], x->base);
+                const uint32_t a = v.value + static_cast<uint32_t>(x->disp);
+                if (v.kind == Known::kStack || (v.kind == Known::kConst && plain_address(a) && plain_address(a + 7))) {
+                    rewrite(p.text, *x, true);
+                    copy[k] = p.text;
+                } else if (v.kind == Known::kConst && (a & ~31u) == 0xCC008000u && (x->named ? pipe_pair(p.text, a) : pipe_store(p.text, *x))) {
+                    copy[k] = p.text;
+                } else if (v.kind != Known::kConst && !p.text.contains("is_slow_n")) {
+                    at[k] = x;
+                    size_t& run = run_of[x->base];
+                    if (run != npos && k - runs[run].back() <= 16 && work[k] - work[runs[run].front()] <= kWork) runs[run].push_back(k);
+                    else run = runs.size(), runs.push_back({k});
+                }
+            }
+            // The registers written: a register plus a small number is as good as the register.
+            const uint32_t gone = static_cast<uint32_t>(defs_[k].g);
+            size_t carried = npos;
+            unsigned to = 32;
+            if (in.op == Op::addi && in.ra() != 0) to = in.rd(), carried = run_of[in.ra()];
+            else if (in.op == Op::or_ && in.rd() == in.rb()) to = in.ra(), carried = run_of[in.rd()];
+            else if (at[k] && at[k]->named && (gone >> at[k]->base & 1) && p.text.contains(std::format(" r{} = ea;", at[k]->base)))
+                to = at[k]->base, carried = run_of[to];
+            for (unsigned g = 0; g < 32; ++g)
+                if (gone >> g & 1) run_of[g] = npos;
+            if (to < 32) run_of[to] = carried;
+        }
+        // Alone, an access keeps its own test; together, the first makes it for all.
+        std::vector<size_t> last(n, npos);  // where a region starting (or under way) at k must reach
+        std::vector<unsigned> tested(n, 32);
+        for (const std::vector<size_t>& run : runs) {
+            if (run.size() < 2) {
+                rewrite(pieces_[run[0]].text, *at[run[0]], false);
+                continue;
+            }
+            tested[run[0]] = at[run[0]]->base;
+            last[run[0]] = run.back();
+            for (size_t k : run) rewrite(pieces_[k].text, *at[k], true);
+        }
+        std::string cold;
+        for (size_t k = 0; k < n; ++k) {
+            if (last[k] == npos) continue;
+            size_t end = last[k];
+            const size_t first = k;
+            for (size_t j = first; j <= end; ++j)
+                if (last[j] != npos) end = std::max(end, last[j]);
+            for (size_t j = first; j <= end; ++j) {
+                const uint32_t a = f_.insns[j].first;
+                if (tested[j] < 32) {
+                    cold += std::format("S_{:08X}:\n", a);
+                    pieces_[j].text.insert(0, std::format("    if (is_slow(r{})) [[unlikely]] goto S_{:08X};\n", tested[j], a));
+                }
+                if (at[j]) each_access(copy[j], *at[j], [](std::string& s, size_t q, const std::string& name) {
+                    if (!name.starts_with("psq")) s.replace(q, 2, "_any(c");
+                });
+                cold += copy[j];
+            }
+            cold += std::format("    goto N_{:08X};\n", f_.insns[end].first);
+            pieces_[end].after = std::format("N_{:08X}:\n", f_.insns[end].first);
+            k = end;
+        }
+        if (pipe_runs()) {  // (a copy's own accesses may have moved the pipe on)
+            constexpr std::string_view kBack = "    goto N_", kNow = "    pipe = nullptr; goto N_";
+            for (size_t p = 0; (p = cold.find(kBack, p)) != std::string::npos; p += kNow.size()) cold.replace(p, kBack.size(), kNow);
+        }
+        return cold;
+    }
+    // Stores to the pipe that follow each other in a block, with nothing between them that could look at it or
+    // move it on: only arithmetic, and accesses known to be plain memory. The room is asked for once (cpu.hpp's
+    // pipe_room). True if there are any.
+    bool pipe_runs() {
+        constexpr unsigned kMost = 128;
+        static constexpr std::pair<std::string_view, unsigned> kStores[] = {
+            {"write8_pipe(c, ", 1}, {"write16_pipe(c, ", 2}, {"write32_pipe(c, ", 4}, {"writef32_pipe(c, ", 4}, {"write_pair_pipe(c, ", 8}};
+        const auto apart = [](std::string_view t) {  // a piece that ends a run
+            if (t.starts_with("    if (is_slow(r"))  // (into the slow copy, which comes back without the room)
+                if (const size_t line = t.find('\n'); t.substr(0, line).contains(" goto S_")) t.remove_prefix(line + 1);
+            for (const std::string_view w : {"@", "goto ", "return", "hooks", "stwcx", "_slow", "(c,", "(c)", " c.", "(c."})
+                if (t.contains(w)) return true;
+            for (size_t p = 0; (p = t.find("(m, ", p)) != std::string_view::npos; p += 4)
+                if (!t.substr(0, p).ends_with("_stack") && !t.substr(p + 4).starts_with("0x")) return true;
+            return false;
+        };
+        std::vector<size_t> run;
+        unsigned bytes = 0, stores = 0;
+        bool any = false;
+        const auto end_run = [&] {
+            if (stores > 1) {
+                any = uses_pipe_ = true;
+                for (size_t k : run) {
+                    std::string& t = pieces_[k].text;
+                    for (const auto& [name, size] : kStores)
+                        for (size_t p = 0; (p = t.find(name, p)) != std::string::npos; p += name.size())
+                            t.insert(p + name.size(), "pipe, ").replace(p, 5, "next");
+                }
+                std::string& first = pieces_[run[0]].text;
+                const size_t p = first.find("next");
+                first.insert(first.find_last_of(" ", p) + 1, std::format("pipe = pipe_room({}); ", bytes));
+            }
+            run.clear(), bytes = stores = 0;
+        };
+        for (size_t k = 0; k < pieces_.size(); ++k) {
+            const Piece& piece = pieces_[k];
+            if (!piece.label.empty()) end_run();
+            unsigned count = 0, size = 0;
+            for (const auto& [name, each] : kStores)
+                for (size_t p = piece.text.find(name); p != std::string::npos; p = piece.text.find(name, p + 1)) ++count, size += each;
+            if (count) {
+                if (bytes + size > kMost) end_run();
+                run.push_back(k), stores += count, bytes += size;
+            } else if (kind_[k] != kPlain || apart(piece.text)) {
+                end_run();
+            }
+            if (!piece.after.empty() && !piece.after.starts_with("N_")) end_run();
+        }
+        end_run();
+        return any;
+    }
+    // "{ const uint32_t ea = r4 + 0u; psq_store_v(m, ea, 0, 0u, false, q5); }", floats (GQR0 is zero) to the pipe, or
+    // "{ const uint32_t ea = r4 - 32768u; write32(m, ea, r0); r4 = ea; }".
+    static bool pipe_pair(std::string& s, uint32_t a) {
+        const size_t from = s.find("{ const uint32_t ea = "), end = s.rfind(" }");
+        for (const std::string_view name : {std::string_view("write8"), std::string_view("write16"), std::string_view("write32"), std::string_view("writef32")}) {
+            const std::string call = std::format("; {}(m, ea, ", name);
+            const size_t p = s.find(call);
+            if (p == std::string::npos) continue;
+            s.replace(p, call.size(), std::format("; {}_pipe(c, ", name));
+            return true;
+        }
+        if (from == std::string::npos || end == std::string::npos || s.contains(" = ea;") || (a & 31u) > 24) return false;
+        const auto arguments = [&](std::string_view head) -> std::vector<std::string> {
+            const size_t p = s.find(head);
+            std::vector<std::string> all;
+            if (p == std::string::npos) return all;
+            const size_t close = s.find(");", p);
+            for (size_t q = p + head.size(); q < close;) {
+                const size_t comma = std::min(s.find(", ", q), close);
+                all.push_back(s.substr(q, comma - q)), q = comma + 2;
+            }
+            return all;
+        };
+        std::string made;
+        if (const auto v = arguments("; psq_store_v(m, ea, 0, 0u, "); v.size() == 2 || v.size() == 3) {  // one element or two, the vector, flushed
+            const bool flushed = v.size() == 3;
+            if (v[0] == "false") made = flushed ? std::format("write_pair_pipe(c, {});", v[1]) : std::format("write_pair_pipe(c, ps::flush_subnormal({}));", v[1]);
+            else made = flushed ? std::format("writef32_pipe(c, ps::lo({}));", v[1]) : std::format("write32_pipe(c, psq_bits_s(ps::lo({})));", v[1]);
+        } else if (const auto f = arguments("; psq_store_s(m, ea, 0, 0u, "); f.size() == 3 || f.size() == 4) {
+            const auto one = [flushed = f.size() == 4](const std::string& x) { return flushed ? std::format("writef32_pipe(c, {});", x) : std::format("write32_pipe(c, psq_bits_s({}));", x); };
+            made = f[0] == "false" ? one(f[1]) + " " + one(f[2]) : one(f[1]);
+        } else {
+            return false;
+        }
+        s.replace(from, end + 2 - from, made);
+        return true;
+    }
+    // "write32(m, r5 - 32768u, r0);" where the address is the write-gather pipe's.
+    static bool pipe_store(std::string& s, const Access& x) {
+        for (const std::string_view name : {std::string_view("write8"), std::string_view("write16"), std::string_view("write32"), std::string_view("writef32")}) {
+            const std::string call = std::string(name) + "(m, ";
+            const size_t p = s.find(call);
+            if (p == std::string::npos || p + call.size() != x.from || (p > 0 && word_char(s[p - 1]))) continue;
+            s.replace(p, x.to + 2 - p, std::string(name) + "_pipe(c, ");  // (to the comma and the space)
+            return true;
+        }
+        return false;
+    }
     // Register uses, recorded as the body is emitted.
     std::string R(unsigned n) {
         if (f_.small_data_fixed && (n == 2 || n == 13)) return hex(n == 2 ? f_.r2_value : f_.r13_value);  // (LiftInput::small_data_fixed)
@@ -658,6 +1210,7 @@ private:
     // write it (RegSet::kWritesGqr), written through to the Cpu and the local by mtspr. A GQR
     // only written (the SDK's setters) has no local.
     std::string GQR(unsigned n) {
+        if (n == 0 && f_.gqr0_zero) return "0u";  // (LiftInput::gqr0_zero)
         gqrs_.insert(n);
         return std::format("gqr{}", n);
     }
@@ -668,7 +1221,13 @@ private:
 
     std::string prologue() {
         std::string p;
-        for (unsigned n : gprs_) p += std::format("    uint32_t r{0} = c.r[{0}];\n", n);
+        for (unsigned n : gprs_)
+            if (!(direct_.args >> n & 1)) p += std::format("    uint32_t r{0} = c.r[{0}];\n", n);
+        if (f_.check_stack) p += "    const uint32_t entry_r1 = r1;\n";
+        for (unsigned n = 14; n < 32; ++n) {
+            if (tested_.g >> n & 1) p += std::format("    const uint32_t entry_r{0} = r{0};\n", n);
+            if (tested_.f >> n & 1) p += std::format("    const double entry_f{0} = c.ps0[{0}];\n", n);
+        }
         for (unsigned n : crs_) p += std::format("    uint32_t cr{0} = (c.cr >> {1}) & 15u;\n", n, 28 - 4 * n);
         if (single_) {
             // Floats, written back only where written (the ways out say which); the halves read
@@ -677,29 +1236,31 @@ private:
             if (vec_) {
                 std::set<unsigned> all = fprs_;
                 all.insert(ps1s_.begin(), ps1s_.end());
-                for (unsigned n : all) p += std::format("    ps::V q{0} = ps::zero();\n", n);
+                for (unsigned n : all)
+                    p += direct_.floats >> n & 1 ? std::format("    ps::V q{0} = ps::make(f{0}, 0.0f);\n", n) : std::format("    ps::V q{0} = ps::zero();\n", n);
             } else {
-                for (unsigned n : fprs_) p += std::format("    float f{0} = 0.0f;\n", n);
+                for (unsigned n : fprs_)
+                    if (!(direct_.floats >> n & 1)) p += std::format("    float f{0} = 0.0f;\n", n);
                 for (unsigned n : ps1s_) p += std::format("    float p{0} = 0.0f;\n", n);
             }
             // The halves written on some paths only: which of them this run has written, one bit
-            // each (ps0 of FPR n is bit n, ps1 bit 32 + n).
-            if (single_->flags) p += "    uint64_t written = 0;\n";
+            // each (ps0 of FPR n is bit n, ps1 bit 32 + n). The floats it was given count as written: the
+            // Cpu hasn't got them.
+            if (single_->flags) p += (single_->args & single_->flags) ? std::format("    uint64_t written = 0x{:X}ull;\n", single_->args & single_->flags) : "    uint64_t written = 0;\n";
             if (single_->live_in) {
-                std::string all;
-                for (unsigned h = 0; h < 64; ++h)
-                    if (single_->live_in & (uint64_t{1} << h))
-                        all += std::format("{}int({})", all.empty() ? "" : " & ", fetch_half(h));
-                p += std::format("    if (!({})) [[unlikely]] {{ {}; return; }}\n", all, twin(0));
+                std::string args;  // (the double version takes them from the Cpu)
+                for (const auto& [local, field] : direct_.names()) args += std::format("{} = {}; ", field, local);
+                p += "    " + fetch_or(single_->live_in, args + twin(0) + "; @RC@", true) + "\n";
             }
         } else {
             for (unsigned n : fprs_) p += std::format("    double f{0} = c.ps0[{0}];\n", n);
             for (unsigned n : ps1s_) p += std::format("    double p{0} = c.ps1[{0}];\n", n);
         }
-        if (uses_memory_) p += "    const Mem m{c.mem, c};\n";  // (cpu.hpp, Mem)
+        if (uses_pipe_) p += "    uint8_t* pipe = nullptr;\n";  // (cpu.hpp, pipe_room)
+        if (uses_memory_) p += "    const Mem m{c.mem, c}; QILIN_SEPARATE(c, m.base);\n";  // (cpu.hpp, Mem)
         for (unsigned n = 0; n < kept_count_; ++n) p += std::format("    uint32_t stk{} = 0;\n", n);
         for (unsigned n : gqrs_) p += std::format("    uint32_t gqr{0} = c.gqr[{0}];\n", n);
-        if (specials_.contains("lr")) p += "    uint32_t lr = c.lr;\n";
+        if (specials_.contains("lr") && !(direct_.args & DirectEntry::kLr)) p += "    uint32_t lr = c.lr;\n";
         if (specials_.contains("ctr")) p += "    uint32_t ctr = c.ctr;\n";
         if (specials_.contains("so")) p += "    uint32_t so = c.xer_so;\n";
         if (specials_.contains("ov")) p += "    uint32_t ov = c.xer_ov;\n";
@@ -707,8 +1268,9 @@ private:
         return p;
     }
     // What an instruction does to the Cpu's copy of the registers (find_dirty): nothing; a call
-    // that reads back the callee's part (callee_); one that reads back everything.
-    enum Kind : uint8_t { kPlain, kCall, kReadAll };
+    // that reads back the callee's part (callee_); one that reads back everything; one that either does
+    // that or changes r3's local and nothing else (indirect_call).
+    enum Kind : uint8_t { kPlain, kCall, kReadAll, kSteady };
     // The dirty registers before each instruction, forwards to a fixed point over the function's
     // paths (a union: dirty on some path is dirty). Nothing is dirty on entry; an instruction
     // nothing leads to (there should be none) assumes everything is.
@@ -722,10 +1284,42 @@ private:
         din_.assign(n, Regs{});
         for (size_t k = 0; k < n; ++k)
             if (!reached[k]) din_[k] = Regs{~uint64_t{0}, ~uint64_t{0}};
+        if (n) din_[0].g |= direct_.args;  // (the Cpu hasn't got them)
+        // The caller's registers loaded again before a return: the Cpu has them still, unless this
+        // function has stored its own there on the way, or something it called may have (`over`).
+        std::vector<Regs> restored;
+        if (const CalleeFacts* own = facts_of(f_.start); own && (own->may & kSp) == Regs{}) {
+            std::vector<Flow> flow = flow_;
+            Regs written;
+            for (size_t k = 0; k < n; ++k) flow[k].def = defs_[k], written |= defs_[k];
+            Kept k = kept_registers(f_, flow, true);
+            const Regs kept = k.keeps;
+            restored = std::move(k.loads);
+            tested_ = f_.keep_checked;
+            if (f_.check_kept) tested_ = Regs{kept.g & written.g, single_ ? 0 : kept.f & written.f};
+        }
+        std::vector<Regs> over(n);
+        for (size_t k = 0; k < n; ++k)
+            if (!reached[k]) over[k] = Regs{~uint64_t{0}, ~uint64_t{0}};
+        const auto over_after = [&](size_t k) {
+            if (kind_[k] == kPlain && !pieces_[k].text.contains("@ALL@")) return over[k];
+            const CalleeFacts* const callee = kind_[k] == kCall ? facts_of(callee_[k]) : nullptr;
+            const Regs theirs = callee ? callee->may : Regs::all() - (callee_[k] ? Regs{} : f_.pointers_keep);  // (through a register: anything it can reach)
+            if (callee && !f_.poison) return over[k] | theirs | (din_[k] & out_mask(kCallee, callee_[k], k));
+            return over[k] | theirs | din_[k];
+        };
         auto after = [&](size_t k) {
             Regs d = din_[k];
             d |= defs_[k];
+            if (!restored.empty()) d = d - (restored[k] - over[k]);
             if (kind_[k] == kReadAll) return Regs{};
+            if (kind_[k] == kSteady) return d | kR3;
+            if (kind_[k] == kCall && facts_of(callee_[k])) {
+                // Clean: what went back, and what is read again. What nothing reads after the call is
+                // neither, and matters no more.
+                return ((d - out_mask(kCallee, callee_[k], k) - in_mask(callee_[k], k)) & f_.live_after[k]) | result_of(callee_[k], k) | stale_after(callee_[k], k);
+            }
+            if (flow_[k].way == Flow::kCall) d |= result_of(flow_[k].callee, k) | stale_after(flow_[k].callee, k);  // (a call on a condition)
             if (kind_[k] == kCall) {
                 if (const RegSet* t = regs_of(callee_[k])) {
                     d.g &= ~(uint64_t{t->gpr} | uint64_t{t->other & 0x1FFFu} << 32);  // (CR fields, then LR, CTR, SO, OV, CA)
@@ -739,8 +1333,9 @@ private:
         for (bool changed = true; changed;) {
             changed = false;
             for (size_t k = 0; k < n; ++k) {
-                const Regs d = after(k);
+                const Regs d = after(k), o = over_after(k);
                 for (size_t t : succ[k]) {
+                    if (const Regs w = over[t] | o; !(w == over[t])) over[t] = w, changed = true;
                     Regs u = din_[t];
                     u |= d;
                     if (!(u == din_[t])) din_[t] = u, changed = true;
@@ -757,31 +1352,107 @@ private:
         const RegSet* t = callee && f_.callee_regs ? f_.callee_regs(callee) : nullptr;
         return t && !t->all ? t : nullptr;
     }
-    std::string sync_out(uint64_t except = 0, uint32_t callee = 0) {
-        const std::string head = callee ? std::format("@OUT:{:08X}#{}@", callee, cur_) : std::format("@OUT#{}@", cur_);
+    // Where the registers go back for, which decides which of them need to (out_mask).
+    enum Reason : char {
+        kEverything = 'E',  // a trap, a poll loop's hook, the double version taking over: all that are dirty
+        kCaller = 'R',      // a return
+        kOnward = 'T',      // a branch out of the function: a tail call to `callee` (0: through a register)
+        kCallee = 'C',      // a call to `callee` (0: through a register)
+    };
+    const CalleeFacts* facts_of(uint32_t callee) const { return f_.exit_live && callee && f_.callee_facts ? f_.callee_facts(callee) : nullptr; }
+    // The registers something can read before they are written again, where instruction k goes out.
+    Regs out_mask(Reason why, uint32_t callee, size_t k) const {
+        // (The stack pointer always: an interrupt's handler puts its frame below the Cpu's.)
+        Regs args;
+        const DirectEntry to = why == kCallee || why == kOnward ? direct_of(callee, k) : DirectEntry{};
+        args = {to.args, to.floats};
+        // (An argument the callee can't write is still this function's to leave where it ends.)
+        if (why == kOnward && !(args == Regs{}))
+            args = args - ((left_at_exit() - results(direct_)) - facts_of(callee)->may);
+        // (r1 always, but where the callee gets it otherwise or has no use for it, and where it is the caller's.)
+        const bool own = !(callers_own_.g & kSp.g), given = (args.g & kSp.g) || to.quiet;
+        const bool sp = why == kCallee ? !given : why == kOnward ? own || !given : why == kCaller ? own : true;
+        return (needed_at(why, callee, k) - args) | (sp ? kSp : Regs{});
+    }
+    static constexpr Regs kSp{uint64_t{1} << 1, 0}, kR3{uint64_t{1} << 3, 0};
+    // What a direct call leaves stale in the Cpu that was good before: r1, the callee's own.
+    Regs stale_after(uint32_t callee, size_t k) const { return Regs{direct_of(callee, k).args, 0} & kSp; }
+    // How instruction k calls a function directly, and what the call leaves in a local (r3, or f1).
+    DirectEntry direct_of(uint32_t callee, size_t k) const {
+        if (!f_.exit_live || !callee || !f_.direct) return {};
+        const DirectEntry e = f_.direct(callee);
+        if (!e.has_floats()) return e;
+        return single_ && single_->by_float[k] ? e.with_floats() : e.without_floats();
+    }
+    static Regs results(const DirectEntry& e) { return {e.result ? uint64_t{1} << 3 : 0, e.float_result ? uint64_t{1} << 1 : 0}; }
+    Regs result_of(uint32_t callee, size_t k) const { return results(direct_of(callee, k)) & (f_.exit_live ? f_.live_after[k] : Regs{}); }
+    // What is live at this function's return, less what its caller sees to: the arguments it can't write.
+    Regs left_at_exit() const { return *f_.exit_live - callers_own_; }
+    Regs needed_at(Reason why, uint32_t callee, size_t k) const {
+        if (!f_.exit_live || why == kEverything) return Regs::all();
+        if (why == kCaller) return left_at_exit() - results(direct_);
+        const CalleeFacts* t = facts_of(callee);
+        const Regs after = why == kOnward ? left_at_exit() : f_.live_after[k];
+        if (!t) return f_.indirect_uses | after;
+        // (After a call, what the callee can't write stays in its local; what it surely writes is new.)
+        return t->uses | ((why == kOnward ? after : after & t->may) - t->must);
+    }
+    // The registers to read again after a call: what the callee may have written and something still reads.
+    Regs in_mask(uint32_t callee, size_t k) const {
+        if (!f_.exit_live) return Regs::all();
+        const CalleeFacts* t = facts_of(callee);
+        if (!t && !callee) return f_.live_after[k] - f_.pointers_keep;
+        return t ? (t->may & f_.live_after[k]) - result_of(callee, k) : f_.live_after[k];
+    }
+    std::string sync_out(Reason why = kEverything, uint64_t except = 0, uint32_t callee = 0) {
+        const std::string head = std::format("@OUT{}{:08X}#{}@", static_cast<char>(why), callee, cur_);
         if (!single_) return head;
+        const uint64_t needed = out_mask(why, callee, cur_).f;
         // Single mode: the halves written on every path here go back as doubles, those written on
         // some paths if this run wrote them, the rest are the registers' own still.
         std::string s = head + " ";
-        if (const RegSet* t = regs_of(callee)) except |= ~(uint64_t{t->fpr1} << 32 | t->fpr0);
+        if (const RegSet* t = why == kCallee ? regs_of(callee) : nullptr) except |= ~(uint64_t{t->fpr1} << 32 | t->fpr0);
         for (unsigned h = 0; h < 64; ++h) {
             const uint64_t bit = uint64_t{1} << h;
-            if (!(single_->may[cur_] & bit) || (except & bit)) continue;
+            if (!(single_->may[cur_] & bit) || (except & bit) || (single_->stored[cur_] & bit)) continue;
+            if (!(needed & bit)) {
+                if (f_.poison && !(callers_own_.f & bit)) {
+                    // (Where this run hasn't written it, the Cpu's is the value itself, not a stale one.)
+                    if (!(single_->must[cur_] & bit)) flags_read_ |= bit, s += std::format("if (written & 0x{:X}ull) ", bit);
+                    s += std::format("c.ps{}[{}] = fp::from_bits(0x7FF4BAD0BAD0BAD0ull); ", h < 32 ? 0 : 1, h & 31);
+                }
+                continue;
+            }
             (h < 32 ? fprs_ : ps1s_).insert(h & 31);
-            const std::string store = std::format("c.ps{}[{}] = fp::to_d({}); ", h < 32 ? 0 : 1, h & 31, half(h));
+            // Both halves of a vector at once: one conversion, one look for a NaN.
+            const uint64_t both = bit | bit << 32;
+            if (vec_ && h < 32 && (single_->must[cur_] & both) == both && (needed & both) == both && !(except & both)) {
+                ps1s_.insert(h);
+                s += std::format("ps::put{1}(q{0}, c.ps0[{0}], c.ps1[{0}]); ", h, (single_->flushed[cur_] & both) == both ? "_made" : "");
+                except |= both;
+                continue;
+            }
+            const std::string store = std::format("c.ps{}[{}] = {}; ", h < 32 ? 0 : 1, h & 31, as_double(h));
             if (!(single_->must[cur_] & bit)) flags_read_ |= bit;
             s += (single_->must[cur_] & bit) ? store : std::format("if (written & 0x{:X}ull) {}", bit, store);
         }
         return s;
+    }
+    // A half of ours as the Cpu's double. What arithmetic made is no signalling NaN, the one kind of
+    // float whose conversion has to be the manual's (`flushed`: neither that nor subnormal).
+    std::string as_double(unsigned h) {
+        (h < 32 ? fprs_ : ps1s_).insert(h & 31);
+        return std::format("fp::to_d{}({})", (single_->flushed[cur_] >> h & 1) ? "_made" : "", half(h));
     }
     std::string half(unsigned h) const {
         if (vec_) return std::format("ps::{}(q{})", h < 32 ? "lo" : "hi", h & 31);
         return std::format("{}{}", h < 32 ? 'f' : 'p', h & 31);
     }
     // A half fetched from the Cpu's register, true if it holds a single-precision value.
-    std::string fetch_half(unsigned h) const {
-        if (vec_) return std::format("ps::fetch_{}(c.ps{}[{}], q{})", h < 32 ? "lo" : "hi", h < 32 ? 0 : 1, h & 31, h & 31);
-        return std::format("fp::to_f_exact(c.ps{}[{}], {})", h < 32 ? 0 : 1, h & 31, half(h));
+    // By the host's conversion ("same", which says no to a NaN) or by its bits.
+    std::string fetch_half(unsigned h, const char* by) const {
+        if (vec_) return std::format("ps::{}_{}(c.ps{}[{}], q{})", by, h < 32 ? "lo" : "hi", h < 32 ? 0 : 1, h & 31, h & 31);
+        return std::format("fp::to_f_{}(c.ps{}[{}], {})", by, h < 32 ? 0 : 1, h & 31, half(h));
     }
     // Single mode: after writing these halves, their "written" flags (those that have one).
     std::string wrote(uint64_t halves, bool written = true) const {
@@ -794,27 +1465,36 @@ private:
     std::string twin(unsigned resume) const {
         return single_->resumes ? std::format("{}_d(c, {})", name_, resume) : std::format("{}_d(c)", name_);
     }
+    // These halves fetched, or `otherwise`. One test for all of them; only where it fails is each
+    // looked at by its bits (a NaN may be a single as well).
+    std::string fetch_or(uint64_t halves, const std::string& otherwise, bool start = false) const {
+        std::string same, bits;
+        for (unsigned h = 0; h < 64; ++h)
+            if (halves & (uint64_t{1} << h)) {
+                same += std::format("{}int({})", same.empty() ? "" : " & ", fetch_half(h, start && vec_ && h < 32 ? "first" : "same"));
+                bits += std::format("{}int({})", bits.empty() ? "" : " & ", fetch_half(h, "bits"));
+            }
+        return std::format("if (!({})) [[unlikely]] {{ if (!({})) {{ {} }} }}", same, bits, otherwise);
+    }
     // Single mode: these halves, now the Cpu's, as floats again; the double version takes over
     // from here if one isn't a single-precision value. `out`: what to write back first.
     std::string fetch(uint64_t halves, const std::string& out) {
         if (!halves) return {};
-        std::string all;
         for (unsigned h = 0; h < 64; ++h)
-            if (halves & (uint64_t{1} << h)) {
-                (h < 32 ? fprs_ : ps1s_).insert(h & 31);
-                all += std::format("{}int({})", all.empty() ? "" : " & ", fetch_half(h));
-            }
-        return std::format(" if (!({})) [[unlikely]] {{ {}{}; return; }}", all, out, twin(single_->resume[cur_]));
+            if (halves & (uint64_t{1} << h)) (h < 32 ? fprs_ : ps1s_).insert(h & 31);
+        return " " + fetch_or(halves, out + twin(single_->resume[cur_]) + "; @RC@");
     }
     // Single mode, after a call's line: the halves the callee may have touched are the Cpu's (the
     // call wrote ours back). If the double version must take over, everything else goes back first:
     // the call only wrote the callee's part.
     std::string after_call() {
         const uint64_t kill = single_->kill[cur_], need = single_->need[cur_];
-        const std::string s = wrote(kill, false) + (need ? fetch(need, sync_out(kill)) : std::string());
+        const std::string result = result_of(flow_[cur_].callee, cur_).g == 0 ? "" : "c.r[3] = r3; ", stack = stale_after(flow_[cur_].callee, cur_) == Regs{} ? "" : "c.r[1] = r1; ";
+        const std::string s = wrote(kill, false) + (need ? fetch(need, sync_out(kEverything, kill) + result + stack) : std::string());
         return s.empty() ? s : "   " + s + "\n";
     }
-    std::string sync_in() { return "@IN@"; }
+    std::string sync_in(uint32_t callee = 0) const { return std::format("@IN{:08X}#{}@", callee, cur_); }
+    std::string sync_all_in() const { return "@ALL@"; }  // (after a poll loop's hook)
 
     // The int-to-float idiom: a compiler converts an integer by storing it and 0x43300000 as the
     // two words of a stack slot, loading the slot with lfd and subtracting the magic constant.
@@ -860,11 +1540,160 @@ private:
             forwards_[k] = {kept[0], kept[1]};
         }
     }
+    // The value an instruction loads from r2's small data area, where it is the program's constant (LiftInput::constant).
+    std::optional<uint64_t> small_constant(const Insn& in, unsigned size) const { return loaded_constant(f_, in, size); }
+    // Loads of such constants in an instruction's text as the values themselves: the compiler can then keep
+    // one in a register over stores and calls, and compute with it.
+    std::string fold_constants(std::string s) const {
+        if (!f_.small_data_fixed || !f_.constant) return s;
+        const std::string base = "(m, " + hex(f_.r2_value);
+        for (size_t p = 0; (p = s.find(base, p)) != std::string::npos; p += base.size()) {
+            size_t q = p + base.size();
+            uint32_t at = f_.r2_value;
+            if (s.compare(q, 3, " + ") == 0 || s.compare(q, 3, " - ") == 0) {
+                uint32_t n = 0;
+                const bool minus = s[q + 1] == '-';
+                for (q += 3; s[q] >= '0' && s[q] <= '9'; ++q) n = n * 10 + static_cast<uint32_t>(s[q] - '0');
+                at += minus ? 0u - n : n;
+                if (s[q++] != 'u') continue;
+            }
+            if (s[q] != ')') continue;
+            for (const std::string_view name : {std::string_view("readf32"), std::string_view("readf64"), std::string_view("read32")}) {
+                if (p < name.size() || s.compare(p - name.size(), name.size(), name) != 0 || (p > name.size() && word_char(s[p - name.size() - 1]))) continue;
+                const auto high = f_.constant(at), low = name == "readf64" ? f_.constant(at + 4) : high;
+                if (!high || !low) break;
+                const size_t from = p - name.size();
+                s.replace(from, q + 1 - from, name == "read32" ? hex(*high) : name == "readf32" ? std::format("fp::ffrom({})", hex(*high))
+                                            : std::format("fp::from_bits(0x{:X}ull)", uint64_t{*high} << 32 | *low));
+                p = from;
+                break;
+            }
+        }
+        return s;
+    }
+
+    // An integer converted to floating point, as compilers do it: the subtraction of 2^52 (+ 2^31 for a signed one,
+    // whose sign bit was turned first) from the double made of 0x43300000 and the integer (find_forwards) is
+    // the integer's value, exact, then rounded if the result is a single: one instruction of the host's. The
+    // high word is tested where the program runs; the constant subtracted has to be known here, on every path.
+    // The double itself is made only if something else reads it.
+    void find_conversions() {
+        if (!f_.constant || forwards_.empty()) return;
+        std::vector<std::vector<size_t>> pred, succ;
+        const size_t n = f_.insns.size();
+        const auto writes = [&](size_t k, unsigned fpr) {
+            const Insn& in = f_.insns[k].second;
+            const ppc::Spec& s = ppc::spec(in.op);
+            return !(s.flags & ppc::kStore) && s.operands[0] == ppc::Opnd::fD && in.rd() == fpr;
+        };
+        const auto reads = [&](size_t k, unsigned fpr) {
+            const Insn& in = f_.insns[k].second;
+            const ppc::Spec& s = ppc::spec(in.op);
+            for (const ppc::Opnd o : s.operands)
+                if ((o == ppc::Opnd::fA && in.ra() == fpr) || (o == ppc::Opnd::fB && in.rb() == fpr) || (o == ppc::Opnd::fC && in.rc_reg() == fpr) ||
+                    (o == ppc::Opnd::fD && (s.flags & ppc::kStore) && in.rd() == fpr)) return true;
+            return false;
+        };
+        const auto is_branch = [&](size_t k) { return (ppc::spec(f_.insns[k].second.op).flags & ppc::kBranch) != 0; };
+        for (size_t k = 0; k < n; ++k) {
+            const Insn& in = f_.insns[k].second;
+            if ((in.op != Op::fsub && in.op != Op::fsubs) || in.rc() || in.ra() == in.rb()) continue;
+            size_t load = n;  // the lfd of frA, in the straight run before
+            bool others = false;
+            for (size_t j = k; j-- > 0 && k - j <= kForwardWindow;) {
+                if (f_.insns[j + 1].first != f_.insns[j].first + 4 || labels_.contains(f_.insns[j + 1].first) || is_branch(j) || (resume_ && resume_->resume[j]) || (single_ && single_->resume[j])) break;
+                if (writes(j, in.ra())) {
+                    if (forwards_.contains(j)) load = j;
+                    break;
+                }
+                others = others || reads(j, in.ra());
+            }
+            if (load == n) continue;
+            // What frB holds: one constant, whichever way control came.
+            if (pred.empty()) {
+                pred.resize(n);
+                succ = successors(f_);
+                for (size_t j = 0; j < n; ++j)
+                    for (size_t t : succ[j]) pred[t].push_back(j);
+            }
+            std::optional<uint64_t> value;
+            bool known = k != 0;
+            std::vector<bool> seen(n, false);
+            std::vector<size_t> work(pred[k]);
+            while (known && !work.empty()) {
+                const size_t j = work.back();
+                work.pop_back();
+                if (seen[j]) continue;
+                seen[j] = true;
+                const Insn& d = f_.insns[j].second;
+                if (writes(j, in.rb())) {
+                    const auto c = d.op == Op::lfd ? small_constant(d, 8) : std::nullopt;
+                    known = c && (!value || *value == *c), value = c;
+                    continue;
+                }
+                if (is_branch(j) && d.lk() && !f_.not_calls.contains(f_.insns[j].first)) {
+                    const CalleeFacts* t = d.op == Op::b ? facts_of(d.branch_target(f_.insns[j].first)) : nullptr;
+                    const uint64_t may = t ? t->may.f : f_.exit_live && d.op != Op::b && d.op != Op::bc ? ~f_.pointers_keep.f : ~uint64_t{0};
+                    if (may >> in.rb() & 1) known = false;
+                }
+                if (j == 0) known = false;  // (whatever the caller had there)
+                work.insert(work.end(), pred[j].begin(), pred[j].end());
+            }
+            if (!known || !value || (*value != 0x4330000080000000ull && *value != 0x4330000000000000ull)) continue;
+            // The words, as they are at the lfd: a slot's word read there needs a local of its own.
+            auto [high, low] = forwards_.at(load);
+            std::string text;
+            const int32_t slot = f_.insns[load].second.simm();
+            for (const auto& [word, at] : {std::pair<int*, int32_t>{&high, slot}, {&low, slot + 4}})
+                if (*word < 0) {
+                    *word = static_cast<int>(kept_count_++);
+                    text += std::format("{}stk{} = read32(m, {}{});", text.empty() ? "" : " ", *word, R(1), plus(at));
+                }
+            const bool dead = f_.exit_live && (in.rd() == in.ra() || !(f_.live_after[k].f >> in.ra() & 1));
+            if (others || !dead) {  // (still a double for someone else)
+                forwards_[load] = {high, low};
+                if (!text.empty()) before_[load] = text;
+            } else if (!converted_.contains(load)) {
+                converted_[load] = text;
+            }
+            conversions_[k] = std::format("(stk{}, stk{}, 0x{:X}ull)", high, low, *value);
+        }
+        // The lfd of such a constant, where every way on from it comes to conversions only until the register is written.
+        for (size_t k = 0; k < n && !conversions_.empty(); ++k) {
+            const Insn& load = f_.insns[k].second;
+            if (load.op != Op::lfd || load.ra() != 2 || !small_constant(load, 8) || !f_.exit_live) continue;
+            const unsigned r = load.rd();
+            std::vector<bool> seen(n, false);
+            std::vector<size_t> work(succ[k]);
+            bool wanted = succ[k].empty();
+            while (!wanted && !work.empty()) {
+                const size_t j = work.back();
+                work.pop_back();
+                if (seen[j]) continue;
+                seen[j] = true;
+                const Insn& in = f_.insns[j].second;
+                if (reads(j, r) && !(conversions_.contains(j) && in.rb() == r)) wanted = true;
+                if (writes(j, r)) continue;
+                // (Live here, so a call, a way out or a point the double version goes on at may want the register itself.)
+                wanted = wanted || succ[j].empty() || (is_branch(j) && (in.lk() || in.op == Op::bcctr || in.op == Op::bclr)) || (single_ && single_->resume[j]) || (resume_ && resume_->resume[j]);
+                if (f_.live_after[j].f >> r & 1) work.insert(work.end(), succ[j].begin(), succ[j].end());
+            }
+            if (!wanted) converted_[k] = "";
+        }
+    }
+    std::string conversion(std::string_view to) const {
+        const auto it = conversions_.find(cur_);
+        return it == conversions_.end() ? std::string() : std::format("fp::convert_{}{}", to, it->second);
+    }
     // The lfd being emitted as its double from its words (kept, or read), or empty.
     std::string forwarded() {
         const auto it = forwards_.find(cur_);
         if (it == forwards_.end()) return {};
         const int32_t slot = f_.insns[cur_].second.simm();
+        if (const auto first = before_.find(cur_); first != before_.end()) {
+            // (Both words in locals of their own: read in the same expression, high word first.)
+            return std::format("([&] {{ {} return (uint64_t{{stk{}}} << 32) | stk{}; }}())", first->second, it->second.first, it->second.second);
+        }
         auto word = [&](int kept, int32_t at) { return kept >= 0 ? std::format("stk{}", kept) : std::format("read32(m, {}{})", R(1), plus(at)); };
         return std::format("(uint64_t{{{}}} << 32) | {}", word(it->second.first, slot), word(it->second.second, slot + 4));
     }
@@ -884,39 +1713,53 @@ public:
         for (const char* name : {"lr", "ctr", "so", "ov", "ca"}) s.own.other |= specials_.contains(name) ? 1u << bit : 0u, ++bit;
         if (writes_gqr_) s.own.other |= RegSet::kWritesGqr;
         for (const Regs& d : defs_) s.assigned |= static_cast<uint32_t>(d.g);
+        for (const Regs& d : defs_) s.writes |= d;
         s.callees = callees_;
+        s.flow = flow_;
+        for (const std::vector<size_t>& to : successors(f_)) {
+            s.next.emplace_back();
+            for (size_t t : to) s.next.back().push_back(static_cast<uint32_t>(t));
+        }
+        for (size_t k : falls_from_) {  // running into the next function: a step of its own after the last instruction
+            s.next[k].push_back(static_cast<uint32_t>(s.flow.size()));
+            Flow onward;
+            onward.way = Flow::kTail, onward.callee = f_.insns[k].first + 4;
+            s.flow.push_back(onward), s.next.emplace_back();
+        }
         return s;
     }
 
     // The text that writes the registers back, and the text that reads them again: all of the
     // function's, or (around a call) those in `only`. The stack pointer goes back either way:
     // an interrupt's handler, at a safe point inside the callee, puts its frame below it.
-    // `dirty`: write back only these (the rest hold what the Cpu has already); null: all.
-    std::pair<std::string, std::string> sync_texts(const RegSet* only, const Regs* dirty = nullptr) const {
+    // `dirty`: write back only these (the rest hold what the Cpu has already, or nothing reads
+    // them), `read`: read only these again; null: all.
+    std::pair<std::string, std::string> sync_texts(const RegSet* only, const Regs* dirty = nullptr, const Regs* read = nullptr) const {
         std::string out_s, in_s;
         auto changed = [&](uint64_t bits, uint64_t bit) { return !dirty || (bits & bit); };
+        auto wanted = [&](const Regs& bit) { return !read || !((*read & bit) == Regs{}); };
         for (unsigned n : gprs_) {
             const bool in = !only || (only->gpr & (1u << n));
             if ((in || n == 1) && changed(dirty ? dirty->g : 0, uint64_t{1} << n)) out_s += std::format("c.r[{0}] = r{0}; ", n);
-            if (in) in_s += std::format("r{0} = c.r[{0}]; ", n);
+            if (in && wanted({uint64_t{1} << n, 0})) in_s += std::format("r{0} = c.r[{0}]; ", n);
         }
         for (unsigned n : fprs_) {
             if (single_) break;  // (single mode writes its halves back at each way out: sync_out)
             if (only && !(only->fpr0 & (1u << n))) continue;
             if (changed(dirty ? dirty->f : 0, uint64_t{1} << n)) out_s += std::format("c.ps0[{0}] = f{0}; ", n);
-            in_s += std::format("f{0} = c.ps0[{0}]; ", n);
+            if (wanted({0, uint64_t{1} << n})) in_s += std::format("f{0} = c.ps0[{0}]; ", n);
         }
         for (unsigned n : ps1s_) {
             if (single_) break;
             if (only && !(only->fpr1 & (1u << n))) continue;
             if (changed(dirty ? dirty->f : 0, uint64_t{1} << (32 + n))) out_s += std::format("c.ps1[{0}] = p{0}; ", n);
-            in_s += std::format("p{0} = c.ps1[{0}]; ", n);
+            if (wanted({0, uint64_t{1} << (32 + n)})) in_s += std::format("p{0} = c.ps1[{0}]; ", n);
         }
         uint32_t keep = 0xFFFFFFFFu;
         std::string merged;
         for (unsigned n : crs_) {
             if (only && !(only->other & (1u << n))) continue;
-            in_s += std::format("cr{0} = (c.cr >> {1}) & 15u; ", n, 28 - 4 * n);
+            if (wanted({uint64_t{1} << (32 + n), 0})) in_s += std::format("cr{0} = (c.cr >> {1}) & 15u; ", n, 28 - 4 * n);
             if (!changed(dirty ? dirty->g : 0, uint64_t{1} << (32 + n))) continue;
             keep &= ~(15u << (28 - 4 * n));
             merged += std::format(" | (cr{} << {})", n, 28 - 4 * n);
@@ -930,20 +1773,22 @@ public:
             const char* field = bit < 10 ? "" : "xer_";
             if (in) {
                 if (changed(dirty ? dirty->g : 0, uint64_t{1} << (32 + bit))) out_s += std::format("c.{1}{0} = {0}; ", s, field);
-                in_s += std::format("{0} = c.{1}{0}; ", s, field);
+                if (wanted({uint64_t{1} << (32 + bit), 0})) in_s += std::format("{0} = c.{1}{0}; ", s, field);
             }
             ++bit;
         }
         return {out_s, in_s};
     }
 
-    // The placeholders: @OUT#k@ and @OUT:callee#k@ (write back before instruction k's way out
-    // or call, as k may leave them), @IN@ and @IN:callee@ (read back), @SP@ (the stack pointer).
+    // The placeholders: @OUT<reason><callee>#k@ (write back before instruction k's way out or
+    // call, as k may leave them), @IN<callee>#k@ (read back after the call k), @ALL@ (read
+    // everything back), @SP@ (the stack pointer).
     std::string expand(const std::string& code) const {
         std::string r;
         r.reserve(code.size() * 2);
         const std::string sp = gprs_.contains(1) ? "c.r[1] = r1; " : "";
-        std::map<uint32_t, std::string> reads;  // per callee (0: all)
+        const auto hex_at = [](std::string_view ph, size_t from) { return static_cast<uint32_t>(std::stoul(std::string(ph.substr(from, 8)), nullptr, 16)); };
+        const auto insn_of = [](std::string_view ph) { return static_cast<size_t>(std::stoul(std::string(ph.substr(ph.find('#') + 1)))); };
         for (size_t at = 0;;) {
             const size_t p = code.find('@', at);
             if (p == std::string::npos) {
@@ -954,24 +1799,37 @@ public:
             r.append(code, at, p - at);
             const std::string_view ph = std::string_view(code).substr(p + 1, q - p - 1);
             at = q + 1;
-            uint32_t callee = 0;
-            if (const size_t colon = ph.find(':'); colon != std::string_view::npos)
-                callee = static_cast<uint32_t>(std::stoul(std::string(ph.substr(colon + 1, 8)), nullptr, 16));
             if (ph == "SP") {
                 r += sp;
+            } else if (ph == "RT") {
+                if (f_.check_stack) r += std::format("if (r1 != entry_r1) [[unlikely]] c.hooks->trap(c, {}, \"returns with another stack pointer than it was called with\"); ", hex(f_.start));
+                for (unsigned n = 14; n < 32; ++n)
+                    for (const bool fpr : {false, true})
+                        if ((fpr ? tested_.f : tested_.g) >> n & 1)
+                            r += std::format("if ({}) [[unlikely]] c.hooks->trap(c, {}, \"returns with another {}{} than it was called with\"); ",
+                                             fpr ? std::format("fp::bits(f{0}) != fp::bits(entry_f{0})", n) : std::format("r{0} != entry_r{0}", n), hex(f_.start), fpr ? 'f' : 'r', n);
+                r += direct_.result ? "return r3;" : direct_.float_result ? "return " + half(1) + ";" : "return;";
+            } else if (ph == "RC") {  // (after code that leaves r3 in the Cpu)
+                r += direct_.result ? "return c.r[3];" : "return;";
+            } else if (ph.starts_with("FN") || ph.starts_with("TL")) {
+                r += call_text(hex_at(ph, 2), insn_of(ph), ph[0] == 'T');
             } else if (ph.starts_with("GQ")) {
                 const size_t eq = ph.find('=');
                 const unsigned n = static_cast<unsigned>(std::stoul(std::string(ph.substr(2, eq - 2))));
                 if (gqrs_.contains(n)) r += std::format(" gqr{} = {};", n, ph.substr(eq + 1));
+            } else if (ph == "ALL") {
+                r += sync_texts(nullptr).second;
             } else if (ph.starts_with("IN")) {
-                auto it = reads.find(callee);
-                if (it == reads.end()) it = reads.emplace(callee, sync_texts(callee ? regs_of(callee) : nullptr).second).first;
-                r += it->second;
+                const uint32_t callee = hex_at(ph, 2);
+                const Regs read = in_mask(callee, insn_of(ph));
+                r += sync_texts(callee ? regs_of(callee) : nullptr, nullptr, &read).second;
             } else {  // OUT
-                const size_t k = std::stoul(std::string(ph.substr(ph.find('#') + 1)));
-                Regs dirty = din_[k];
-                dirty |= defs_[k];
-                r += sync_texts(callee ? regs_of(callee) : nullptr, &dirty).first;
+                const Reason why = static_cast<Reason>(ph[3]);
+                const uint32_t callee = hex_at(ph, 4);
+                const size_t k = insn_of(ph);
+                const Regs all_dirty = din_[k] | defs_[k], dirty = all_dirty & out_mask(why, callee, k);
+                r += sync_texts(why == kCallee && callee ? regs_of(callee) : nullptr, &dirty).first;
+                if (f_.poison) r += garbage(all_dirty - dirty - callers_own_, why == kCallee && callee ? regs_of(callee) : nullptr);
             }
         }
         // A function that touches no state (a lone blr) leaves its parameter unnamed.
@@ -980,10 +1838,146 @@ public:
             const std::string_view rest = std::string_view(r).substr(p + kParam.size());
             if (!rest.contains("c.") && !rest.contains("(c")) r.replace(p, kParam.size(), "(Cpu&) {\n");
         }
+        if (direct_.any() || direct_.floats_beside) only_used(r);
         return r;
+    }
+    static bool names(std::string_view s, std::string_view word) {
+        for (size_t p = 0; (p = s.find(word, p)) != std::string_view::npos; p += word.size())
+            if ((p == 0 || !word_char(s[p - 1])) && (p + word.size() == s.size() || !word_char(s[p + word.size()]))) return true;
+        return false;
+    }
+    // The direct entries' definitions without the locals nothing names, and with the arguments nothing
+    // names marked so (the generated code is compiled with our warnings in the game difftest).
+    static void only_used(std::string& code) {
+        static constexpr std::string_view kHead = "(::qilin::rt::Cpu& c";
+        for (size_t p = 0; (p = code.find(kHead, p)) != std::string::npos; p += kHead.size()) {
+            const size_t open = code.find(") {\n", p);
+            if (open == std::string::npos) return;
+            const size_t body = open + 4;
+            size_t end = code.find("\n}\n", body - 1);
+            for (size_t line = body; line < end && code.compare(line, 4, "    ") == 0;) {
+                const size_t next = code.find('\n', line) + 1;
+                const std::string_view text(code.data() + line, next - line);
+                std::string_view name;
+                if (text.starts_with("    uint32_t r") && text.contains(" = c.r[")) name = text.substr(13, text.find(' ', 13) - 13);
+                else if (text.starts_with("    const Mem m{")) name = "m";
+                if (!name.empty() && !names(std::string_view(code).substr(next, end - next), name)) {
+                    end -= next - line;
+                    code.erase(line, next - line);
+                } else {
+                    line = next;
+                }
+            }
+            std::string unused;
+            for (size_t a = p + kHead.size() - 1; a < open;) {  // "c, uint32_t r1, float f1"
+                const size_t stop = std::min(code.find(',', a), open), from = code.rfind(' ', stop) + 1;
+                const std::string name = code.substr(std::max(from, a), stop - std::max(from, a));
+                if (!names(std::string_view(code).substr(body, end - body), name)) unused += std::format(" static_cast<void>({});", name);
+                a = stop + 1;
+            }
+            if (!unused.empty()) code.insert(body, "   " + unused + "\n");
+        }
     }
 
 private:
+    // The call of a function by its address: instruction k's, or (`last`) the one this function ends in.
+    std::string call_text(uint32_t callee, size_t k, bool last) const {
+        const DirectEntry e = direct_of(callee, k);
+        std::string call = fn_name(callee) + (e.has_floats() ? "_f" : e.any() || e.floats_beside ? "_r" : "") + (e.leaf ? "i(c" : "(c");
+        for (const auto& [local, field] : e.names()) call += ", " + local;
+        for (unsigned n = 1; n <= 8; ++n)
+            if (e.floats >> n & 1) call += ", " + half(n);
+        call += ")";
+        const std::string stack = (e.args & kSp.g) && !(callers_own_.g & kSp.g) ? " c.r[1] = r1;" : "";
+        if (!last) {
+            const Regs r = result_of(callee, k);
+            if (r.f) return vec_ ? "q1 = ps::set_lo(q1, " + call + ");" + wrote(F0(1)) : "f1 = " + call + ";" + wrote(F0(1));
+            return r.g ? "r3 = " + call + ";" : call + ";";
+        }
+        if (direct_.float_result) {  // (find_floats: only where the callee returns it too)
+            if (stack.empty()) return "return " + call + ";";
+            return "{ const float t = " + call + ";" + stack + " return t; }";
+        }
+        if (e.float_result) call = "c.ps0[1] = fp::to_d(" + call + ")";
+        if (direct_.result) {
+            if (e.result && stack.empty()) return "return " + call + ";";
+            if (e.result) return "r3 = " + call + ";" + stack + " return r3;";
+            // (One that takes r3 and doesn't return it can't write it: this function's still.)
+            const bool ours = (e.args >> 3 & 1) && !(facts_of(callee)->may.g >> 3 & 1);
+            return call + ";" + stack + (ours ? " return r3;" : " return c.r[3];");
+        }
+        if (e.result && ((*f_.exit_live).g >> 3 & 1)) return "c.r[3] = " + call + ";" + stack + " return;";
+        return call + ";" + stack + " return;";
+    }
+    // fn_<address>_r where there is an _f: the floats from the Cpu, or the double version if one isn't a single.
+    std::string checked_entry(const DirectEntry& ints) const {
+        std::string s = direct_entry(name_, ints) + " {\n", same, bits, args, back;
+        for (const auto& [local, field] : ints.names()) args += ", " + local, back += std::format("{} = {}; ", field, local);
+        for (unsigned n = 1; n <= 8; ++n)
+            if (direct_.floats >> n & 1) {
+                s += std::format("    float f{} = 0.0f;\n", n), args += std::format(", f{}", n);
+                same += std::format("{}int(fp::to_f_same(c.ps0[{}], f{}))", same.empty() ? "" : " & ", n, n);
+                bits += std::format("{}int(fp::to_f_bits(c.ps0[{}], f{}))", bits.empty() ? "" : " & ", n, n);
+            }
+        if (!same.empty()) s += std::format("    if (!({})) [[unlikely]] {{ if (!({})) {{ {}{}_d(c); return{}; }} }}\n", same, bits, back, name_, ints.result ? " c.r[3]" : "");
+        const std::string call = std::format("{}_f(c{})", name_, args);
+        if (direct_.float_result) return s + std::format("    c.ps0[1] = fp::to_d({});\n    return{};\n}}\n", call, ints.result ? " c.r[3]" : "");
+        return s + std::format("    {}{};\n}}\n", ints.result ? "return " : "", call);
+    }
+    // ... as it stands in a line until then, its arguments named.
+    // A call through a register, with the registers written back before it and read again after it. Where it
+    // nearly always goes to one function, that one is called by name; and if it is small, with its arguments
+    // in hand, there is nothing to write back or read again (kSteady).
+    std::string indirect_call(const std::string& to, uint32_t pc, bool always) {
+        const uint32_t steady = f_.exit_live && f_.steady_call ? f_.steady_call(pc) : 0;
+        const CalleeFacts* const facts = facts_of(steady);
+        if (always) kind_[cur_] = kReadAll;
+        if (!facts) return std::format("{} c.hooks->call(c, {}); {}", sync_out(kCallee), to, sync_in());
+        const DirectEntry e = f_.direct(steady);
+        const Regs changed = facts->may & f_.live_after[cur_];
+        // (Its arguments all in hand, r3 all that is read of what it changes, and none of this function's floats read after it.)
+        const bool in_hand = e.quiet && e.any() && !e.has_floats() && facts->uses - Regs{e.args, 0} == Regs{} && changed - kR3 == Regs{} &&
+                             (e.result || changed == Regs{}) && !(single_ && (single_->need[cur_] || (single_->may[cur_] & f_.live_after[cur_].f)));
+        if (!always || !in_hand)
+            return std::format("{} if (({}) == {}) [[likely]] {{ {}(c); }} else {{ c.hooks->call(c, {}); }} {}", sync_out(kCallee), to, hex(steady),
+                               fn_name(steady), to, sync_in());
+        kind_[cur_] = kSteady;
+        name_all(e);
+        std::string call = fn_name(steady) + (e.leaf ? "_ri(c" : "_r(c");
+        for (const auto& [local, field] : e.names()) call += ", " + local;
+        return std::format("if (({}) == {}) [[likely]] {{ {}{}); }} else {{ {} c.hooks->call(c, {}); {} }}", to, hex(steady),
+                           changed == Regs{} ? "" : "r3 = ", call, sync_out(kCallee), to, sync_in());
+    }
+    std::string onward(uint32_t callee) { return name_args(callee), std::format("@TL{:08X}#{}@", callee, cur_); }
+    void name_args(uint32_t callee) {
+        name_all(direct_of(callee, cur_));
+    }
+    void name_all(const DirectEntry& e) {
+        for (unsigned n = 0; n < 32; ++n)
+            if (e.args >> n & 1) R(n);
+        if (e.args & DirectEntry::kLr) LR();
+        if (e.result) R(3);
+        for (unsigned n = 1; n <= 8; ++n)
+            if ((e.floats >> n & 1) || (n == 1 && e.float_result)) fprs_.insert(n);
+    }
+    // A test's build (LiftInput::poison): the registers a way out leaves stale, as garbage, so that
+    // one something does read gives a wrong result and not, by luck, a right one.
+    std::string garbage(const Regs& stale, const RegSet* only) const {
+        std::string s;
+        for (unsigned n : gprs_)
+            if (n != 1 && (stale.g >> n & 1) && (!only || (only->gpr >> n & 1))) s += std::format("c.r[{}] = 0xBAD0BAD{:X}u; ", n, n & 15);
+        for (unsigned n : crs_)
+            if ((stale.g >> (32 + n) & 1) && (!only || (only->other >> n & 1))) s += std::format("c.cr ^= {}; ", hex(5u << (28 - 4 * n)));
+        if (!single_) {
+            for (unsigned n : fprs_)
+                if ((stale.f >> n & 1) && (!only || (only->fpr0 >> n & 1))) s += std::format("c.ps0[{}] = fp::from_bits(0x7FF4BAD0BAD0BAD0ull); ", n);
+            for (unsigned n : ps1s_)
+                if ((stale.f >> (32 + n) & 1) && (!only || (only->fpr1 >> n & 1))) s += std::format("c.ps1[{}] = fp::from_bits(0x7FF4BAD0BAD0BAD0ull); ", n);
+        }
+        if ((stale.g >> 41 & 1) && specials_.contains("ctr") && (!only || (only->other >> 9 & 1))) s += "c.ctr = 0xBAD0BAD0u; ";
+        if ((stale.g >> 44 & 1) && specials_.contains("ca") && (!only || (only->other >> 12 & 1))) s += "c.xer_ca ^= 1u; ";
+        return s;
+    }
     // The condition of a bc/bclr/bcctr, after decrementing CTR if BO says so.
     std::string condition(const Insn& in, std::string& pre) {
         const unsigned bo = in.rd(), bi = in.ra();
@@ -1010,7 +2004,8 @@ private:
             return false;
         }
         callees_.insert(target);
-        out = std::format("{} {}(c); return;", sync_out(), fn_name(target));
+        flow_[cur_].way = Flow::kTail, flow_[cur_].callee = target;
+        out = std::format("{} {}", sync_out(kOnward, 0, target), onward(target));
         return true;
     }
     // A poll loop's back edge calls hooks->idle (idle.hpp).
@@ -1023,16 +2018,18 @@ private:
     std::string back_to(uint32_t pc, uint32_t target) {
         if (target > pc) return std::format("goto L_{:08X};", target);
         // (The call sits at the function's end, out of the loop's way: one block per back edge.)
-        polls_ += std::format("P_{:08X}: @SP@c.hooks->poll(c); goto L_{:08X};\n", pc, target);
+        polls_ += std::format("P_{:08X}: @SP@poll_now(c); goto L_{:08X};\n", pc, target);
         return std::format("{{ if (poll_due()) [[unlikely]] goto P_{:08X}; goto L_{:08X}; }}", pc, target);
     }
     std::string idle_then(uint32_t target) {
-        return std::format("{{ {} c.hooks->idle(c); {} goto L_{:08X}; }}", sync_out(), sync_in(), target);
+        return std::format("{{ {} c.hooks->idle(c); {} goto L_{:08X}; }}", sync_out(), sync_all_in(), target);
     }
 
     std::string call_to(uint32_t target) {
         callees_.insert(target);
-        return std::format("{} {}(c); @IN:{:08X}@", sync_out(0, target), fn_name(target), target);
+        flow_[cur_].way = Flow::kCall, flow_[cur_].callee = target;
+        name_args(target);
+        return std::format("{} @FN{:08X}#{}@ {}", sync_out(kCallee, 0, target), target, cur_, sync_in(target));
     }
 
     // A paired result: each half computed from the old values, then both written.
@@ -1077,8 +2074,7 @@ private:
         auto op2 = [](const char* f, const std::string& x, const std::string& y) { return std::format("fp::{}({}, {})", f, x, y); };
         auto one = [&](unsigned dst, const std::string& v) { line(std::format("{}{}", set_ps0(dst, v), wrote(F0(dst)))); return true; };
         auto madd = [&](const std::string& x, const std::string& cv, const std::string& y, bool sub, bool neg) {
-            const std::string v = std::format("fp::madd_s({}, {}, {}, {})", x, cv, y, sub);
-            return neg ? "fp::neg_unless_nan_s(" + v + ")" : v;
+            return std::format("fp::{}madd_s({}, {}, {}, {})", neg ? "n" : "", x, cv, y, sub);
         };
         if (double_store(in.op) || double_load(in.op)) {
             const bool x = in.op == Op::stfdx || in.op == Op::stfdux || in.op == Op::lfdx || in.op == Op::lfdux;
@@ -1089,19 +2085,23 @@ private:
             if (double_load(in.op)) {
                 // The register is the Cpu's from here; fetched again as a float if it's read as one.
                 // (sync_out only where there is a fetch: it notes the "written" flags it reads.)
-                const std::string again = single_->need[cur_] ? fetch(single_->need[cur_], sync_out(bit)) : std::string();
-                if (const std::string words = forwarded(); !words.empty())
+                const std::string again = single_->need[cur_] ? fetch(single_->need[cur_], sync_out(kEverything, bit)) : std::string();
+                if (const auto to = converted_.find(cur_); to != converted_.end())
+                    line(to->second.empty() ? std::format("{{{}{} }}", wrote(bit, false), again) : std::format("{{ {}{}{} }}", to->second, wrote(bit, false), again));
+                else if (const std::string words = forwarded(); !words.empty())
                     line(std::format("{{ c.ps0[{}] = fp::from_bits({});{}{} }}", d, words, wrote(bit, false), again));
+                else if (const auto fixed = small_constant(in, 8))
+                    line(std::format("{{ c.ps0[{}] = fp::from_bits(0x{:X}ull);{}{} }}", d, *fixed, wrote(bit, false), again));
                 else
-                    line(std::format("{{ const uint32_t ea = {}; c.ps0[{}] = fp::from_bits(read64(m, ea));{}{}{} }}", ea, d, update,
+                    line(std::format("{{ const uint32_t ea = {}; c.ps0[{}] = readf64(m, ea);{}{}{} }}", ea, d, update,
                                      wrote(bit, false), again));
                 return true;
             }
             // Ours if we wrote it (a flag says, where only some paths did), else the Cpu's.
             std::string value = std::format("c.ps0[{}]", d);
-            if (single_->must[cur_] & bit) value = std::format("fp::to_d({})", F(d));
-            else if (single_->may[cur_] & bit) flags_read_ |= bit, value = std::format("((written & 0x{:X}ull) ? fp::to_d({}) : c.ps0[{}])", bit, F(d), d);
-            line(std::format("{{ const uint32_t ea = {}; write64(m, ea, fp::bits({}));{} }}", ea, value, update));
+            if (single_->must[cur_] & bit) value = as_double(d);
+            else if (single_->may[cur_] & bit) flags_read_ |= bit, value = std::format("((written & 0x{:X}ull) ? {} : c.ps0[{}])", bit, as_double(d), d);
+            line(std::format("{{ const uint32_t ea = {}; writef64(m, ea, {});{} }}", ea, value, update));
             return true;
         }
         // A store taking a half as the register stands (SingleInfo::store_cpu): its double, from
@@ -1111,7 +2111,7 @@ private:
                 const uint64_t bit = uint64_t{1} << h;
                 const std::string theirs = std::format("c.ps{}[{}]", h < 32 ? 0 : 1, h & 31);
                 if ((cpu & bit) && !(single_->may[cur_] & bit)) return theirs;  // (naming no float: none is declared)
-                const std::string ours = std::format("fp::to_d({})", h < 32 ? F(h) : P(h & 31));
+                const std::string ours = as_double(h);
                 if (!(cpu & bit)) return ours;
                 flags_read_ |= bit;
                 return std::format("((written & 0x{:X}ull) ? {} : {})", bit, ours, theirs);
@@ -1121,7 +2121,7 @@ private:
             std::string ea, s;
             if (in.op == Op::stfs || in.op == Op::stfsx || in.op == Op::stfsu || in.op == Op::stfsux) {
                 ea = u ? (x ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm())) : (x ? ea_x() : ea_d());
-                s = std::format("write32(m, ea, fp::store_single({}));", dv(d));
+                s = std::format("writef32(m, ea, fp::to_f({}));", dv(d));
             } else {
                 const unsigned i = x ? in.psqx_i() : in.psq_i(), w = x ? in.psqx_w() : in.psq_w();
                 const std::string base = u ? R(a) : RA0(a);
@@ -1150,22 +2150,22 @@ private:
             line(std::format("{} = fp::compare_s({}, {});", CR(in.crfd()), F(a), F(b)));
             return true;
         case Op::ps_cmpu1: case Op::ps_cmpo1: line(std::format("{} = fp::compare_s({}, {});", CR(in.crfd()), P(a), P(b))); return true;
-        case Op::lfs: return fill(out, d, std::format("fp::ffrom(read32(m, {}))", ea_d()));
-        case Op::lfsx: return fill(out, d, std::format("fp::ffrom(read32(m, {}))", ea_x()));
+        case Op::lfs: return fill(out, d, std::format("readf32(m, {})", ea_d()));
+        case Op::lfsx: return fill(out, d, std::format("readf32(m, {})", ea_x()));
         case Op::lfsu: case Op::lfsux: {
             const std::string ea = in.op == Op::lfsux ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm());
             if (vec_)
-                line(std::format("{{ const uint32_t ea = {}; {} = ps::splat(fp::ffrom(read32(m, ea))); {} = ea;{} }}", ea, Q(d), R(a), wrote(FP(d))));
+                line(std::format("{{ const uint32_t ea = {}; {} = ps::splat(readf32(m, ea)); {} = ea;{} }}", ea, Q(d), R(a), wrote(FP(d))));
             else
-                line(std::format("{{ const uint32_t ea = {}; const float t = fp::ffrom(read32(m, ea)); {} = t; {} = t; {} = ea;{} }}", ea, F(d), P(d), R(a),
+                line(std::format("{{ const uint32_t ea = {}; const float t = readf32(m, ea); {} = t; {} = t; {} = ea;{} }}", ea, F(d), P(d), R(a),
                                  wrote(FP(d))));
             return true;
         }
-        case Op::stfs: line(std::format("write32(m, {}, fp::fbits({}));", ea_d(), F(d))); return true;
-        case Op::stfsx: line(std::format("write32(m, {}, fp::fbits({}));", ea_x(), F(d))); return true;
+        case Op::stfs: line(std::format("writef32(m, {}, {});", ea_d(), F(d))); return true;
+        case Op::stfsx: line(std::format("writef32(m, {}, {});", ea_x(), F(d))); return true;
         case Op::stfsu: case Op::stfsux: {
             const std::string ea = in.op == Op::stfsux ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm());
-            line(std::format("{{ const uint32_t ea = {}; write32(m, ea, fp::fbits({})); {} = ea; }}", ea, F(d), R(a)));
+            line(std::format("{{ const uint32_t ea = {}; writef32(m, ea, {}); {} = ea; }}", ea, F(d), R(a)));
             return true;
         }
         case Op::psq_l: case Op::psq_lu: case Op::psq_lx: case Op::psq_lux:
@@ -1178,12 +2178,14 @@ private:
             const std::string ea = x ? (base == "0u" ? R(b) : std::format("{} + {}", base, R(b)))
                                      : (base == "0u" ? std::format("{}u", static_cast<uint32_t>(in.psq_d())) : base + plus(in.psq_d()));
             std::string s = std::format("{{ const uint32_t ea = {}; ", ea);
+            const uint64_t stored = w ? F0(d) : FP(d);
+            const char* flushed = !load && (single_->flushed[cur_] & stored) == stored ? ", true" : "";
             if (vec_)
                 s += load ? std::format("psq_load_v(m, ea, {}, {}, {}, {});{}", i, GQR(i), w != 0, Q(d), wrote(FP(d)))
-                          : std::format("psq_store_v(m, ea, {}, {}, {}, {});", i, GQR(i), w != 0, Q(d));
+                          : std::format("psq_store_v(m, ea, {}, {}, {}, {}{});", i, GQR(i), w != 0, Q(d), flushed);
             else
                 s += load ? std::format("psq_load_s(m, ea, {}, {}, {}, {}, {});{}", i, GQR(i), w != 0, F(d), P(d), wrote(FP(d)))
-                          : std::format("psq_store_s(m, ea, {}, {}, {}, {}, {});", i, GQR(i), w != 0, F(d), w ? std::string("0.0f") : P(d));
+                          : std::format("psq_store_s(m, ea, {}, {}, {}, {}, {}{});", i, GQR(i), w != 0, F(d), w ? std::string("0.0f") : P(d), flushed);
             if (u) s += std::format(" {} = ea;", R(a));
             line(s + " }");
             return true;
@@ -1203,8 +2205,7 @@ private:
             case Op::ps_madd: case Op::ps_msub: case Op::ps_nmadd: case Op::ps_nmsub: case Op::ps_madds0: case Op::ps_madds1: {
                 const std::string c = in.op == Op::ps_madds0 ? std::format("ps::dup_lo({})", Q(cr))
                                     : in.op == Op::ps_madds1 ? std::format("ps::dup_hi({})", Q(cr)) : Q(cr);
-                const std::string v = std::format("ps::madd({}, {}, {}, {})", Q(a), c, Q(b), sub);
-                return vpair(out, d, neg ? "ps::neg_unless_nan(" + v + ")" : v);
+                return vpair(out, d, std::format("ps::{}madd({}, {}, {}, {})", neg ? "n" : "", Q(a), c, Q(b), sub));
             }
             case Op::ps_sum0: return vpair(out, d, std::format("ps::sum0({}, {}, {})", Q(a), Q(b), Q(cr)));
             case Op::ps_sum1: return vpair(out, d, std::format("ps::sum1({}, {}, {})", Q(a), Q(b), Q(cr)));
@@ -1261,8 +2262,8 @@ private:
         const unsigned d = in.rd(), a = in.ra(), b = in.rb(), cr = in.rc_reg();
         const uint64_t cpu = single_->cpu[cur_];
         auto line = [&](std::string s) { out = "    " + s + "\n"; return true; };
-        auto v = [&](unsigned n) { return (cpu & F0(n)) ? std::format("c.ps0[{}]", n) : std::format("fp::to_d({})", F(n)); };
-        auto vp = [&](unsigned n) { return std::format("fp::to_d({})", P(n)); };  // (only a ps0 is ever a double in the Cpu)
+        auto v = [&](unsigned n) { return (cpu & F0(n)) ? std::format("c.ps0[{}]", n) : as_double(n); };
+        auto vp = [&](unsigned n) { return as_double(32 + n); };  // (only a ps0 is ever a double in the Cpu)
         const bool x = in.op == Op::stfsx || in.op == Op::stfsux || in.op == Op::stfiwx;
         const bool u = in.op == Op::stfsu || in.op == Op::stfsux;
         auto mem = [&](const std::string& s) {
@@ -1283,6 +2284,10 @@ private:
             if (vec_) return line(std::format("{} = ps::splat(fp::single_to_f({}));{}", Q(d), value, wrote(FP(d))));
             return line(std::format("{{ const float t = fp::single_to_f({}); {} = t; {} = t;{} }}", value, F(d), P(d), wrote(FP(d))));
         };
+        auto arith = [&](const char* f, const std::string& left, const std::string& right) {
+            if (vec_) return line(std::format("{} = ps::splat(fp::{}_to_f({}, {}));{}", Q(d), f, left, right, wrote(FP(d))));
+            return line(std::format("{{ const float t = fp::{}_to_f({}, {}); {} = t; {} = t;{} }}", f, left, right, F(d), P(d), wrote(FP(d))));
+        };
         auto madd = [&](bool single) {
             const bool sub = in.op == Op::fmsub || in.op == Op::fnmsub || in.op == Op::fmsubs || in.op == Op::fnmsubs;
             const bool neg = in.op == Op::fnmadd || in.op == Op::fnmsub || in.op == Op::fnmadds || in.op == Op::fnmsubs;
@@ -1292,20 +2297,29 @@ private:
         };
         switch (in.op) {
         case Op::fadd: return dbl(std::format("fp::flush(fp::add({}, {}))", v(a), v(b)));
-        case Op::fsub: return dbl(std::format("fp::flush(fp::sub({}, {}))", v(a), v(b)));
+        case Op::fsub:
+            if (const std::string n = conversion("double"); !n.empty()) return dbl(n);
+            return dbl(std::format("fp::flush(fp::sub({}, {}))", v(a), v(b)));
         case Op::fmul: return dbl(std::format("fp::flush(fp::mul({}, {}))", v(a), v(cr)));
         case Op::fdiv: return dbl(std::format("fp::flush(fp::div({}, {}))", v(a), v(b)));
         case Op::fmadd: case Op::fmsub: case Op::fnmadd: case Op::fnmsub: return dbl(madd(false));
-        case Op::fadds: return rounded(std::format("fp::add({}, {})", v(a), v(b)));
-        case Op::fsubs: return rounded(std::format("fp::sub({}, {})", v(a), v(b)));
-        case Op::fmuls: return rounded(std::format("fp::mul({}, fp::round25({}))", v(a), v(cr)));
-        case Op::fdivs: return rounded(std::format("fp::div({}, {})", v(a), v(b)));
+        case Op::fadds: return arith("add", v(a), v(b));
+        case Op::fsubs:
+            if (const std::string n = conversion("float"); !n.empty()) {
+                if (vec_) return line(std::format("{} = ps::splat({});{}", Q(d), n, wrote(FP(d))));
+                return line(std::format("{{ const float t = {}; {} = t; {} = t;{} }}", n, F(d), P(d), wrote(FP(d))));
+            }
+            return arith("sub", v(a), v(b));
+        case Op::fmuls:
+            // (A float has 24 bits: rounding it to 25 is nothing.)
+            return arith("mul", v(a), (cpu & F0(cr)) ? std::format("fp::round25({})", v(cr)) : v(cr));
+        case Op::fdivs: return arith("div", v(a), v(b));
         case Op::fmadds: case Op::fmsubs: return rounded(std::format("fp::madd_single({}, {}, {}, {})", v(a), v(cr), v(b), in.op == Op::fmsubs));
         case Op::fnmadds: case Op::fnmsubs: return sgl(madd(true));
         case Op::frsp: return rounded(v(b));
         case Op::fres:  // (of a double in the Cpu, the analysis made it a resume point: see analyse_single)
             return line(std::format("{{ const double r = fp::estimate_reciprocal({}); float t; if (!fp::to_f_exact(r, t)) [[unlikely]] {{ {}c.ps0[{}] = r; "
-                                    "c.ps1[{}] = r; {}; return; }} {} }}",
+                                    "c.ps1[{}] = r; {}; @RC@ }} {} }}",
                                     v(b), sync_out(), d, d, twin(single_->resume[cur_]),
                                     vec_ ? std::format("{} = ps::splat(t);{}", Q(d), wrote(FP(d))) : std::format("{} = t; {} = t;{}", F(d), P(d), wrote(FP(d)))));
         case Op::frsqrte: return dbl(std::format("fp::estimate_rsqrt({})", v(b)));
@@ -1322,12 +2336,38 @@ private:
         case Op::fcmpu: case Op::fcmpo: case Op::ps_cmpu0: case Op::ps_cmpo0:
             return line(std::format("{} = fp::compare({}, {});", CR(in.crfd()), v(a), v(b)));
         case Op::ps_cmpu1: case Op::ps_cmpo1: return line(std::format("{} = fp::compare({}, {});", CR(in.crfd()), vp(a), vp(b)));
-        case Op::stfs: case Op::stfsx: case Op::stfsu: case Op::stfsux: return mem(std::format("write32(m, ea, fp::store_single({}));", v(d)));
+        case Op::stfs: case Op::stfsx: case Op::stfsu: case Op::stfsux: return mem(std::format("writef32(m, ea, fp::to_f({}));", v(d)));
         case Op::stfiwx: return mem(std::format("write32(m, ea, static_cast<uint32_t>(fp::bits({})));", v(d)));
         default:
             error_ = std::format("single mode: {} with a double in the Cpu", ppc::spec(in.op).name);
             return false;
         }
+    }
+
+    // The bits of mfcr's word that anything looks at. A compiler turns a comparison into a number
+    // with mfcr and one rlwinm that takes the bit out, and the word's register is written again
+    // straight after: then the other fields needn't be gathered (nor kept, by everything before).
+    uint32_t mfcr_wanted() const {
+        const unsigned d = f_.insns[cur_].second.rd();
+        uint32_t wanted = 0;
+        for (size_t k = cur_ + 1; k < f_.insns.size() && k < cur_ + 12; ++k) {
+            const auto& [a, in] = f_.insns[k];
+            if (a != f_.insns[k - 1].first + 4 || labels_.contains(a)) break;
+            RegEffects e;
+            if (in.op == Op::rlwinm && in.rd() == d) {
+                const uint32_t m = rot_mask(in.mb(), in.me());
+                wanted |= std::rotr(m, static_cast<int>(in.rb()));
+                if (in.ra() == d) return wanted ? wanted : 0xFFFFFFFFu;
+            } else if (const auto& spec = ppc::spec(in.op); (spec.flags & (ppc::kFloat | ppc::kPaired)) &&
+                       (!(spec.flags & (ppc::kLoad | ppc::kStore)) || (in.ra() != d && (!std::string_view(spec.name).ends_with('x') || in.rb() != d)))) {
+                continue;  // (an epilogue's loads of the FPRs it saved)
+            } else if (!simple_effects(in, e) || (e.reads >> d & 1)) {
+                break;
+            } else if (e.writes >> d & 1) {
+                return wanted ? wanted : 0xFFFFFFFFu;
+            }
+        }
+        return 0xFFFFFFFFu;
     }
 
     std::string trap(uint32_t pc, const char* why) {
@@ -1383,7 +2423,9 @@ private:
         // ---------------------------------------------------------------- logical (rA = op(rS, ...))
         case Op::and_: arith(a, std::format("{} & {}", R(d), R(b))); return true;
         case Op::andc: arith(a, std::format("{} & ~{}", R(d), R(b))); return true;
-        case Op::or_: arith(a, std::format("{} | {}", R(d), R(b))); return true;
+        case Op::or_:
+            if (a == d && b == d && !in.rc()) return true;
+            arith(a, std::format("{} | {}", R(d), R(b))); return true;
         case Op::orc: arith(a, std::format("{} | ~{}", R(d), R(b))); return true;
         case Op::xor_: arith(a, std::format("{} ^ {}", R(d), R(b))); return true;
         case Op::nor: arith(a, std::format("~({} | {})", R(d), R(b))); return true;
@@ -1391,7 +2433,9 @@ private:
         case Op::eqv: arith(a, std::format("~({} ^ {})", R(d), R(b))); return true;
         case Op::andi_rc: line(std::format("{0} = {1} & {2}u; {3} = record({0}, {4});", R(a), R(d), in.uimm(), CR(0), SO())); return true;
         case Op::andis_rc: line(std::format("{0} = {1} & {2}u; {3} = record({0}, {4});", R(a), R(d), in.uimm() << 16, CR(0), SO())); return true;
-        case Op::ori: arith(a, std::format("{} | {}u", R(d), in.uimm())); return true;
+        case Op::ori:
+            if (a == d && in.uimm() == 0) return true;  // (nop: it doesn't read the register)
+            arith(a, std::format("{} | {}u", R(d), in.uimm())); return true;
         case Op::oris: arith(a, std::format("{} | {}u", R(d), in.uimm() << 16)); return true;
         case Op::xori: arith(a, std::format("{} ^ {}u", R(d), in.uimm())); return true;
         case Op::xoris: arith(a, std::format("{} ^ {}u", R(d), in.uimm() << 16)); return true;
@@ -1510,7 +2554,9 @@ private:
             return true;
         case Op::mfcr: {
             std::string v;
-            for (unsigned n = 0; n < 8; ++n) v += std::format("{}({} << {})", n ? " | " : "", CR(n), 28 - 4 * n);
+            const uint32_t wanted = mfcr_wanted();
+            for (unsigned n = 0; n < 8; ++n)
+                if (wanted & (0xF0000000u >> (4 * n))) v += std::format("{}({} << {})", v.empty() ? "" : " | ", CR(n), 28 - 4 * n);
             line(std::format("{} = {};", R(d), v));
             return true;
         }
@@ -1577,7 +2623,8 @@ private:
                 }
                 if (in.aa() && f_.outside_image && f_.outside_image(t)) {
                     // `bla` into low memory (exception-vector code, copied there at run time): the dispatcher's.
-                    line(std::format("{} = {}; {} c.hooks->call(c, {}); {}", LR(), hex(pc + 4), sync_out(), hex(t), sync_in()));
+                    flow_[cur_].way = Flow::kIndirect;
+                    line(std::format("{} = {}; {} c.hooks->call(c, {}); {}", LR(), hex(pc + 4), sync_out(kCallee), hex(t), sync_in()));
                     kind_[cur_] = kReadAll;
                     return true;
                 }
@@ -1613,6 +2660,7 @@ private:
                     error_ = std::format("conditional call to {:08X}, which isn't a known function", t);
                     return false;
                 }
+                flow_[cur_].maybe = true;
                 line(std::format("{}if ({}) {{ {} }}", pre, cond, call_to(t)));
                 return true;
             }
@@ -1623,19 +2671,20 @@ private:
             }
             std::string s;
             if (!tail_to(t, s)) return false;
+            flow_[cur_].maybe = true;
             line(std::format("{}if ({}) {{ {} }}", pre, cond, s));
             return true;
         }
         case Op::bclr: {
             std::string pre;
             const std::string cond = condition(in, pre);
+            flow_[cur_].way = in.lk() ? Flow::kIndirect : Flow::kReturn, flow_[cur_].maybe = cond != "true";
             if (in.lk()) {
-                line(std::format("{{ const uint32_t t = {0}; {1}{0} = {2}; if ({3}) {{ {4} c.hooks->call(c, t & ~3u); {5} }} }}", LR(), pre,
-                                 hex(pc + 4), cond, sync_out(), sync_in()));
-                if (cond == "true") kind_[cur_] = kReadAll;
+                line(std::format("{{ const uint32_t t = {0}; {1}{0} = {2}; if ({3}) {{ {4} }} }}", LR(), pre,
+                                 hex(pc + 4), cond, indirect_call("t & ~3u", pc, cond == "true")));
                 return true;
             }
-            line(cond == "true" ? std::format("{}{} return;", pre, sync_out()) : std::format("{}if ({}) {{ {} return; }}", pre, cond, sync_out()));
+            line(cond == "true" ? std::format("{}{} @RT@", pre, sync_out(kCaller)) : std::format("{}if ({}) {{ {} @RT@ }}", pre, cond, sync_out(kCaller)));
             return true;
         }
         case Op::bcctr: {
@@ -1648,21 +2697,26 @@ private:
             }
             std::string pre;
             const std::string cond = condition(in, pre);
+            flow_[cur_].way = in.lk() ? Flow::kIndirect : Flow::kTailIndirect, flow_[cur_].maybe = cond != "true";
             if (in.lk()) {
-                line(std::format("{}{} = {}; if ({}) {{ {} c.hooks->call(c, {} & ~3u); {} }}", pre, LR(), hex(pc + 4), cond, sync_out(), CTR(), sync_in()));
-                if (cond == "true") kind_[cur_] = kReadAll;
+                line(std::format("{}{} = {}; if ({}) {{ {} }}", pre, LR(), hex(pc + 4), cond, indirect_call(CTR() + " & ~3u", pc, cond == "true")));
                 return true;
             }
-            line(std::format("{}if ({}) {{ {} c.hooks->call(c, {} & ~3u); return; }}", pre, cond, sync_out(), CTR()));
+            line(std::format("{}if ({}) {{ {} c.hooks->call(c, {} & ~3u); @RC@ }}", pre, cond, sync_out(kOnward), CTR()));
             return true;
         }
         // ---------------------------------------------------------------- floating point (rt::fp)
         case Op::fadd: line(std::format("{} = fp::flush(fp::add({}, {}));", F(d), F(a), F(b))); return true;
-        case Op::fsub: line(std::format("{} = fp::flush(fp::sub({}, {}));", F(d), F(a), F(b))); return true;
+        case Op::fsub:
+            if (const std::string n = conversion("double"); !n.empty()) line(std::format("{} = {};", F(d), n));
+            else line(std::format("{} = fp::flush(fp::sub({}, {}));", F(d), F(a), F(b)));
+            return true;
         case Op::fmul: line(std::format("{} = fp::flush(fp::mul({}, {}));", F(d), F(a), F(in.rc_reg()))); return true;
         case Op::fdiv: line(std::format("{} = fp::flush(fp::div({}, {}));", F(d), F(a), F(b))); return true;
         case Op::fadds: return fill(out, d, std::format("fp::single(fp::add({}, {}))", F(a), F(b)));
-        case Op::fsubs: return fill(out, d, std::format("fp::single(fp::sub({}, {}))", F(a), F(b)));
+        case Op::fsubs:
+            if (const std::string n = conversion("float"); !n.empty()) return fill(out, d, std::format("fp::to_d_made({})", n));
+            return fill(out, d, std::format("fp::single(fp::sub({}, {}))", F(a), F(b)));
         case Op::fmuls: return fill(out, d, std::format("fp::single(fp::mul({}, fp::round25({})))", F(a), F(in.rc_reg())));
         case Op::fdivs: return fill(out, d, std::format("fp::single(fp::div({}, {}))", F(a), F(b)));
         case Op::fmadd: case Op::fmsub: case Op::fnmadd: case Op::fnmsub: {
@@ -1688,32 +2742,33 @@ private:
         case Op::fsel: line(std::format("{} = {} >= -0.0 ? {} : {};", F(d), F(a), F(in.rc_reg()), F(b))); return true;
         case Op::fcmpu: case Op::fcmpo: line(std::format("{} = fp::compare({}, {});", CR(in.crfd()), F(a), F(b))); return true;
         // FP loads and stores: lfs fills both halves (the manual's bit conversion), lfd only ps0.
-        case Op::lfs: return fill(out, d, std::format("fp::load_single(read32(m, {}))", ea_d()));
-        case Op::lfsx: return fill(out, d, std::format("fp::load_single(read32(m, {}))", ea_x()));
+        case Op::lfs: return fill(out, d, std::format("fp::to_d(readf32(m, {}))", ea_d()));
+        case Op::lfsx: return fill(out, d, std::format("fp::to_d(readf32(m, {}))", ea_x()));
         case Op::lfd:
-            if (const std::string words = forwarded(); !words.empty()) line(std::format("{} = fp::from_bits({});", F(d), words));
-            else line(std::format("{} = fp::from_bits(read64(m, {}));", F(d), ea_d()));
+            if (const auto to = converted_.find(cur_); to != converted_.end()) line(to->second.empty() ? "/* converted below */" : to->second);
+            else if (const std::string words = forwarded(); !words.empty()) line(std::format("{} = fp::from_bits({});", F(d), words));
+            else line(std::format("{} = readf64(m, {});", F(d), ea_d()));
             return true;
-        case Op::lfdx: line(std::format("{} = fp::from_bits(read64(m, {}));", F(d), ea_x())); return true;
+        case Op::lfdx: line(std::format("{} = readf64(m, {});", F(d), ea_x())); return true;
         case Op::lfsu: case Op::lfsux: case Op::lfdu: case Op::lfdux: {
             const bool x = in.op == Op::lfsux || in.op == Op::lfdux, s1 = in.op == Op::lfsu || in.op == Op::lfsux;
             const std::string ea = x ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm());
             if (s1)
-                line(std::format("{{ const uint32_t ea = {}; const double t = fp::load_single(read32(m, ea)); {} = t; {} = t; {} = ea; }}", ea, F(d), P(d), R(a)));
+                line(std::format("{{ const uint32_t ea = {}; const double t = fp::to_d(readf32(m, ea)); {} = t; {} = t; {} = ea; }}", ea, F(d), P(d), R(a)));
             else
-                line(std::format("{{ const uint32_t ea = {}; {} = fp::from_bits(read64(m, ea)); {} = ea; }}", ea, F(d), R(a)));
+                line(std::format("{{ const uint32_t ea = {}; {} = readf64(m, ea); {} = ea; }}", ea, F(d), R(a)));
             return true;
         }
-        case Op::stfs: line(std::format("write32(m, {}, fp::store_single({}));", ea_d(), F(d))); return true;
-        case Op::stfsx: line(std::format("write32(m, {}, fp::store_single({}));", ea_x(), F(d))); return true;
-        case Op::stfd: line(std::format("write64(m, {}, fp::bits({}));", ea_d(), F(d))); return true;
-        case Op::stfdx: line(std::format("write64(m, {}, fp::bits({}));", ea_x(), F(d))); return true;
+        case Op::stfs: line(std::format("writef32(m, {}, fp::to_f({}));", ea_d(), F(d))); return true;
+        case Op::stfsx: line(std::format("writef32(m, {}, fp::to_f({}));", ea_x(), F(d))); return true;
+        case Op::stfd: line(std::format("writef64(m, {}, {});", ea_d(), F(d))); return true;
+        case Op::stfdx: line(std::format("writef64(m, {}, {});", ea_x(), F(d))); return true;
         case Op::stfiwx: line(std::format("write32(m, {}, static_cast<uint32_t>(fp::bits({})));", ea_x(), F(d))); return true;
         case Op::stfsu: case Op::stfsux: case Op::stfdu: case Op::stfdux: {
             const bool x = in.op == Op::stfsux || in.op == Op::stfdux, s1 = in.op == Op::stfsu || in.op == Op::stfsux;
             const std::string ea = x ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm());
             line(std::format("{{ const uint32_t ea = {}; {}; {} = ea; }}", ea,
-                             s1 ? std::format("write32(m, ea, fp::store_single({}))", F(d)) : std::format("write64(m, ea, fp::bits({}))", F(d)), R(a)));
+                             s1 ? std::format("writef32(m, ea, fp::to_f({}))", F(d)) : std::format("writef64(m, ea, {})", F(d)), R(a)));
             return true;
         }
         // ---------------------------------------------------------------- paired singles
@@ -1789,6 +2844,8 @@ private:
     const SingleInfo* single_;  // single mode, with its analysis; else null
     const SingleInfo* resume_;  // the double version of a single-mode function with resume points; else null
     bool twin_;
+    DirectEntry direct_;  // how this function is called directly
+    Regs callers_own_;    // its arguments that neither it nor what it calls can write: still the caller's after the call
     bool vec_;  // vector mode (single mode's FPRs as ps::V)
     std::string name_;
     size_t cur_ = 0;  // the instruction being emitted (an index into f_.insns)
@@ -1799,8 +2856,13 @@ private:
     std::set<unsigned> gqrs_;
     bool writes_gqr_ = false;  // an mtspr to a GQR
     uint64_t flags_read_ = 0;
+    bool uses_pipe_ = false;    // several stores to the write-gather pipe at once (pipe_runs)
     bool uses_memory_ = false;  // a load or store: the function takes the guest's base (Mem) on entry
     std::vector<Regs> defs_, din_;   // per instruction: the locals it assigns; those dirty before it
+    Regs tested_;                    // (LiftInput::check_kept)
+    std::vector<Piece> pieces_;      // the body, by instruction
+    std::vector<Flow> flow_;         // per instruction (double mode)
+    std::vector<size_t> falls_from_;  // the instructions that run into the next function
     std::vector<Kind> kind_;
     std::vector<uint32_t> callee_;   // per kCall instruction
     std::string polls_;  // the safe points' blocks, after the body
@@ -1808,14 +2870,178 @@ private:
     std::map<size_t, unsigned> kept_;  // find_forwards: a stw (by index) whose value stkN keeps
     unsigned kept_count_ = 0;
     std::map<size_t, std::pair<int, int>> forwards_;  // an lfd (by index): its high and low words' stkN (-1: read)
+    // find_conversions: the arguments of a subtraction (by index) that converts an integer; the text of an lfd only such
+    // a one reads; and what one that others read as well has to keep first.
+    std::map<size_t, std::string> conversions_, converted_, before_;
 };
 
 }  // namespace
+
+// r1 before each instruction, as "the start's plus n", followed through stwu r1,n(r1) and addi r1,r1,n;
+// nothing if two paths to an instruction disagree, or if it isn't the start's wherever the function ends.
+std::optional<std::vector<std::optional<int32_t>>> stack_offsets(const LiftInput& f) {
+    const auto succ = successors(f);
+    std::vector<std::optional<int32_t>> at(f.insns.size());
+    std::vector<size_t> work;
+    if (!at.empty()) at[0] = 0, work.push_back(0);
+    while (!work.empty()) {
+        const size_t k = work.back();
+        work.pop_back();
+        const auto& [a, in] = f.insns[k];
+        int32_t n = *at[k];
+        if ((in.op == Op::stwu && in.ra() == 1) || (in.op == Op::addi && in.rd() == 1 && in.ra() == 1)) n += in.simm();
+        else if (in.op == Op::bclr || in.op == Op::bcctr) {
+            if (!in.lk() && !(in.op == Op::bcctr && succ[k].size() > 1) && n != 0) return {};
+        } else if (in.op == Op::b || in.op == Op::bc) {  // (out of the function)
+            if (!in.lk() && n != 0 && std::ranges::none_of(f.insns, [t = in.branch_target(a)](const auto& i) { return i.first == t; })) return {};
+        }
+        if (f.falls_into == a + 4 && !Cfg::is_terminator(in) && n != 0) return {};
+        for (size_t t : succ[k]) {
+            if (at[t] && *at[t] != n) return {};
+            if (!at[t]) at[t] = n, work.push_back(t);
+        }
+    }
+    return at;
+}
+
+// Which of r14 to r31 and f14 to f31 (their ps0) a function's own instructions give back at every way
+// out, and per instruction those it loads again. A register is still the caller's until something
+// writes it; stw, stmw or stfd through r1 saves such a one in the frame, and it is the caller's
+// again when the same width is loaded from that place, with nothing stored through r1 over it since.
+// (A store through another pointer isn't looked at, nor what a callee does to its caller's frame: a
+// program that overwrites its saved registers returns with garbage on the console. qilin's
+// --check-kept has every function test it.)
+Kept kept_registers(const LiftInput& f, std::span<const Flow> flow, bool keeps_stack) {
+    constexpr uint64_t kSaved = 0xFFFFC000u;
+    const size_t n = f.insns.size();
+    Kept result{{kSaved, kSaved | kSaved << 32}, std::vector<Regs>(n), {}};
+    Regs& kept = result.keeps;
+    Regs written;
+    // The compiler's helpers (frame_code), by the call: their loads and stores are this function's.
+    std::map<size_t, std::vector<Insn>> helpers;
+    for (size_t k = 0; k < n; ++k) {
+        written |= flow[k].def;
+        const auto& [a, call] = f.insns[k];
+        if (!f.frame_code || call.op != Op::b || !call.lk() || f.not_calls.contains(a)) continue;
+        std::vector<Insn> code = f.frame_code(call.branch_target(a));
+        for (const Insn& in : code)
+            if (ppc::spec(in.op).flags & ppc::kLoad) (in.op == Op::lfd ? written.f : written.g) |= uint64_t{1} << in.rd();
+        if (!code.empty()) helpers[k] = std::move(code);
+    }
+    if (written.g & kSaved || written.f & (kSaved | kSaved << 32)) {
+        const auto at = stack_offsets(f);
+        if (!at || !keeps_stack) return kept = kept - written, result;
+        std::map<size_t, int32_t> r11;  // where a helper finds the frame: addi r11,r1,n in the straight run before
+        for (const auto& [k, code] : helpers)
+            for (size_t j = k; j-- > 0 && f.insns[j].first + 4 == f.insns[j + 1].first;) {
+                const Insn& in = f.insns[j].second;
+                if (ppc::spec(in.op).flags & ppc::kBranch) break;
+                if (!(flow[j].def.g >> 11 & 1)) continue;
+                if (in.op == Op::addi && in.ra() == 1 && (*at)[j]) r11[k] = *(*at)[j] + in.simm(), result.frame_calls.push_back(k);
+                break;
+            }
+        // The registers an instruction (or a helper) stores or loads through r1 by displacement: found(n for
+        // GPR n or 32 + n for FPR n's ps0, the offset from the start's r1, whether it's a store).
+        const auto moved = [&](size_t k, const auto& found) {
+            const auto one = [&](const Insn& in, int32_t base) {
+                const bool store = (ppc::spec(in.op).flags & ppc::kStore) != 0;
+                switch (in.op) {
+                case Op::stw: case Op::lwz: found(in.rd(), base + in.simm(), store); break;
+                case Op::stmw: case Op::lmw:
+                    for (unsigned r = in.rd(); r < 32; ++r) found(r, base + in.simm() + 4 * static_cast<int32_t>(r - in.rd()), store);
+                    break;
+                case Op::stfd: case Op::lfd: found(32 + in.rd(), base + in.simm(), store); break;
+                default: break;
+                }
+            };
+            if (const auto h = r11.find(k); h != r11.end())
+                for (const Insn& in : helpers.at(k)) one(in, h->second);
+            else if (const Insn& in = f.insns[k].second; in.ra() == 1 && (*at)[k]) one(in, *(*at)[k]);
+        };
+        std::array<std::optional<int32_t>, 64> place;  // each one's, the first it is stored at
+        for (size_t k = 0; k < n; ++k)
+            moved(k, [&](unsigned id, int32_t offset, bool store) {
+                if (store && !place[id]) place[id] = offset;
+            });
+        struct State {
+            uint64_t theirs = 0, saved = 0;  // bit n: GPR n; bit 32 + n: ps0 of FPR n
+            bool operator==(const State&) const = default;
+        };
+        const auto step = [&](size_t k, State s) {
+            const Insn& in = f.insns[k].second;
+            uint64_t gone = (flow[k].def.g & 0xFFFFFFFFu) | flow[k].def.f << 32, saves = 0, loads = 0;
+            const auto over = [&](int32_t offset, unsigned width) {
+                for (unsigned id = 0; id < 64; ++id)
+                    if (place[id] && offset < *place[id] + (id < 32 ? 4 : 8) && *place[id] < offset + static_cast<int32_t>(width)) s.saved &= ~(uint64_t{1} << id);
+            };
+            moved(k, [&](unsigned id, int32_t offset, bool store) {
+                if (store) over(offset, id < 32 ? 4 : 8);
+                else gone |= uint64_t{1} << id;
+                if (place[id] == offset) (store ? saves : loads) |= uint64_t{1} << id;
+            });
+            if (helpers.contains(k) && !r11.contains(k)) gone = ~uint64_t{0}, s.saved = 0;
+            const ppc::Spec& spec = ppc::spec(in.op);
+            if ((spec.flags & (ppc::kStore | ppc::kCache)) && (in.ra() == 1 || (in.rb() == 1 && std::ranges::contains(spec.operands, ppc::Opnd::rB)))) {
+                int32_t offset = 0;
+                unsigned width = 0;
+                if (!(*at)[k]) s.saved = 0;
+                else if (in.op == Op::stwu) over(*(*at)[k] + in.simm(), 4);
+                else if (stack_store(in, offset, width)) over(*(*at)[k] + offset, width);
+                else if (in.op != Op::stmw) s.saved = 0;
+            }
+            s.saved |= saves & s.theirs;
+            loads &= s.saved;
+            s.theirs = (s.theirs & ~gone) | loads;
+            result.loads[k] = {loads & kSaved, loads >> 32 & kSaved};
+            return s;
+        };
+        const auto succ = successors(f);
+        std::vector<State> in(n, State{~uint64_t{0}, ~uint64_t{0}});
+        std::vector<bool> reached(n, false);
+        std::vector<size_t> work{0};
+        in[0] = {~uint64_t{0}, 0}, reached[0] = true;
+        while (!work.empty()) {
+            const size_t k = work.back();
+            work.pop_back();
+            const State s = step(k, in[k]);
+            for (size_t t : succ[k]) {
+                const State both{in[t].theirs & s.theirs, in[t].saved & s.saved};
+                if (reached[t] && both == in[t]) continue;
+                in[t] = both, reached[t] = true, work.push_back(t);
+            }
+        }
+        uint64_t theirs = ~uint64_t{0};
+        for (size_t k = 0; k < n; ++k) {
+            if (!reached[k]) continue;
+            const State s = step(k, in[k]);
+            const Flow::Way way = flow[k].way;
+            if (way == Flow::kReturn || way == Flow::kTail || way == Flow::kTailIndirect || (f.falls_into == f.insns[k].first + 4 && !Cfg::is_terminator(f.insns[k].second)))
+                theirs &= s.theirs;
+        }
+        kept.g &= theirs;
+        kept.f = (kept.f & theirs >> 32 & kSaved) | (kept.f & ~written.f & kSaved << 32);
+    }
+    return result;
+}
 
 CallSummary summarize(const LiftInput& f) {
     Emitter e(f);
     const Lifted l = e.run();
     CallSummary s = e.summary();
+    s.lifted = l.ok;
+    s.quiet = l.ok && !(s.own.gpr >> 1 & 1) && !l.code.contains("poll_now") && !l.code.contains("hooks") &&
+              std::ranges::all_of(s.flow, [](const Flow& w) { return w.way == Flow::kNone || w.way == Flow::kReturn; });
+    // Nothing else may write r1 (the lines' own registers: a load, an update form, lmw).
+    s.keeps_stack = l.ok && stack_offsets(f) && std::ranges::none_of(f.insns, [&, k = size_t{0}](const auto& i) mutable {
+        const Regs& def = s.flow[k++].def;
+        const Insn& in = i.second;
+        return (def.g >> 1 & 1) && !(in.op == Op::stwu && in.ra() == 1) && !(in.op == Op::addi && in.rd() == 1 && in.ra() == 1);
+    });
+    if (l.ok) {
+        const Kept kept = kept_registers(f, s.flow, s.keeps_stack);
+        s.keeps = kept.keeps;
+        for (size_t k : kept.frame_calls) s.flow[k].frame = true;
+    }
     // A stub, or a call through a pointer (the dispatcher's: anything may run): everything.
     if (!l.ok || l.code.contains("c.hooks->call")) s.own.all = true;
     return s;
@@ -1851,6 +3077,60 @@ bool paired_work(const LiftInput& f) {
     return false;
 }
 
+// LiftInput::ints_by_call: each psq access through a GQR other than the float pairs' (GQR0) as the
+// form that calls for the integer types. One that needs no test of its address has it there again.
+std::string ints_by_call(std::string code) {
+    for (const std::string_view name : {std::string_view("psq_load_v"), std::string_view("psq_store_v"), std::string_view("psq_load_s"), std::string_view("psq_store_s")})
+        for (size_t at = code.find(name); at != std::string::npos; at = code.find(name, at + name.size())) {
+            const size_t after = at + name.size(), open = code.compare(after, 6, "_stack") == 0 ? after + 6 : after;
+            if (code.compare(open, 4, "(m, ") != 0) continue;
+            const size_t gqr = code.find(", ", open + 4);  // (the address is a name or a sum: no comma in it)
+            if (gqr == std::string::npos || code[gqr + 2] < '1' || code[gqr + 2] > '7' || code[gqr + 3] != ',') continue;
+            code.replace(after, open - after, "<false, true>");
+        }
+    return code;
+}
+
+// The double version as data for run_double (cpu.hpp): the instructions from the function's lowest
+// to its highest, 0 where one isn't its own, and where each resume point goes on. Empty where the
+// function's parts lie far apart: that one is compiled.
+std::string interpreted_twin(const LiftInput& f, const SingleInfo& info) {
+    const uint32_t first = f.insns.front().first, count = (f.insns.back().first - first) / 4 + 1;
+    if (count > 2 * f.insns.size() + 64) return {};
+    std::vector<uint32_t> code(count, 0), from(info.resumes + 1, (f.start - first) / 4);
+    for (size_t k = 0; k < f.insns.size(); ++k) {
+        const auto& [a, in] = f.insns[k];
+        code[(a - first) / 4] = in.word;
+        if (info.resume[k]) from[info.resume[k]] = (a - first) / 4 + 1;
+    }
+    const auto list = [](const std::vector<uint32_t>& v) {
+        std::string s;
+        for (size_t k = 0; k < v.size(); ++k) s += std::format("{}{}", k == 0 ? "" : k % 16 ? "," : ",\n        ", v[k]);
+        return s;
+    };
+    std::string s = std::format("QILIN_TWIN static void {}_d(Cpu& c{}) {{\n    static constexpr uint32_t code[] = {{{}}};\n",
+                                f.name.empty() ? fn_name(f.start) : f.name, info.resumes ? ", unsigned resume" : "", list(code));
+    if (info.resumes) s += std::format("    static constexpr uint32_t from[] = {{{}}};\n", list(from));
+    return s + std::format("    run_double(c, code, {}u, {}, {});\n}}\n", count, hex(first), info.resumes ? "from[resume]" : std::format("{}u", from[0]));
+}
+
+std::string direct_entry(const std::string& name, const DirectEntry& e) {
+    std::string s = std::format("{} {}_{}(::qilin::rt::Cpu& c", e.float_result ? "float" : e.result ? "uint32_t" : "void", name, e.has_floats() ? "f" : "r");
+    for (const auto& [local, field] : e.names()) s += ", uint32_t " + local;
+    for (unsigned n = 1; n <= 8; ++n)
+        if (e.floats >> n & 1) s += std::format(", float f{}", n);
+    return s + ")";
+}
+
+std::vector<std::pair<std::string, std::string>> DirectEntry::names() const {
+    std::vector<std::pair<std::string, std::string>> v;
+    for (unsigned n = 0; n < 32; ++n) {
+        if (args >> n & 1) v.emplace_back(std::format("r{}", n), std::format("c.r[{}]", n));
+        if (n == 1 && (args & kLr)) v.emplace_back("lr", "c.lr");
+    }
+    return v;
+}
+
 Lifted lift(const LiftInput& f) {
     Emitter e(f);
     Lifted out = e.run();
@@ -1859,7 +3139,8 @@ Lifted lift(const LiftInput& f) {
     // Single mode, where the function's floating point allows it (and nothing in it waits for
     // interrupts: that reads the registers back). With halves read before they're written, the
     // double version stays, for when they don't hold single-precision values.
-    SingleInfo info = analyse_single(f);
+    const uint64_t floats = f.exit_live && f.direct && f.name.empty() && f.native_entry.empty() ? f.direct(f.start).floats : 0;
+    SingleInfo info = analyse_single(f, floats);
     if (!info.ok) return out;
     const bool vectors = f.paired_vectors && paired_work(f);
     uint64_t read = 0;
@@ -1873,13 +3154,46 @@ Lifted lift(const LiftInput& f) {
     Lifted single = s.run();
     if (!single.ok || single.code.contains("c.hooks->idle")) return out;  // (a poll loop reads the registers back)
     single.code = s.expand(single.code);
-    if (info.live_in || info.resumes) {
+    if (f.ints_by_call) single.code = ints_by_call(std::move(single.code));
+    single.single = true;
+    if (info.live_in || info.resumes || floats) {
+        if (f.interpret_double)
+            if (std::string twin = interpreted_twin(f, info); !twin.empty()) {
+                single.code = std::move(twin) + single.code;
+                return single;
+            }
         Emitter d(f, nullptr, &info, true);
         Lifted twin = d.run();
         if (!twin.ok) return out;
         single.code = d.expand(twin.code) + single.code;
     }
     return single;
+}
+
+FloatFacts float_facts(const LiftInput& f) {
+    FloatFacts facts;
+    constexpr uint64_t kArgs = 0x1FE;  // f1 to f8
+    SingleInfo info = analyse_single(f);
+    if (!info.ok) return facts;
+    for (size_t k = 0; k < f.insns.size(); ++k)
+        if (info.call[k] && (info.need[k] & F0(1)) && f.insns[k].second.op == Op::b) facts.f1_wanted.push_back(f.insns[k].second.branch_target(f.insns[k].first));
+    if (info.resumes || (info.live_in & ~kArgs) || f.falls_into) return facts;
+    facts.args = static_cast<uint32_t>(info.live_in);
+    info = analyse_single(f, facts.args);  // (again, with them in hand)
+    if (!info.ok || info.resumes || info.live_in) return facts;
+    facts.pure = facts.returns_f1 = true;
+    std::set<uint32_t> inside;
+    for (const auto& [a, in] : f.insns) inside.insert(a);
+    for (size_t k = 0; k < f.insns.size(); ++k) {
+        const auto& [a, in] = f.insns[k];
+        if (in.lk()) continue;
+        const bool has = ((info.must[k] | info.def[k]) & F0(1)) != 0;
+        if (in.op == Op::bclr && !has) facts.returns_f1 = false;
+        if (in.op == Op::bcctr && std::ranges::none_of(f.jtabs, [a](const JumpTable& t) { return t.at == a; })) facts.returns_f1 = false;
+        if ((in.op == Op::b || in.op == Op::bc) && !inside.contains(in.branch_target(a)) &&
+            !(info.by_float[k] && f.direct(in.branch_target(a)).float_result)) facts.returns_f1 = false;
+    }
+    return facts;
 }
 
 LiftInput lift_input(const Cfg& cfg, const Function& f) {
@@ -1895,6 +3209,17 @@ LiftInput lift_input(const Cfg& cfg, const Function& f) {
     const auto& fs = cfg.functions();
     in.is_function = [&fs](uint32_t a) { return fs.contains(a); };
     in.outside_image = [&cfg](uint32_t a) { return cfg.outside_image(a); };
+    in.frame_code = [&cfg](uint32_t a) {
+        std::vector<Insn> code;
+        for (; cfg.in_text(a) && code.size() < 18; a += 4) {
+            const Insn i = cfg.insn(a);
+            if (i.op == Op::bclr && !i.lk() && (i.rd() & 0x14) == 0x14) return code;
+            const bool save = i.op == Op::stw || i.op == Op::stfd, load = i.op == Op::lwz || i.op == Op::lfd;
+            if (!(save || load) || i.ra() != 11 || i.rd() < 14 || (!code.empty() && i.op != code[0].op)) break;
+            code.push_back(i);
+        }
+        return std::vector<Insn>{};
+    };
     in.pure_call = [&cfg](uint32_t target, RegEffects& e) {
         const FunctionInsns code = [&cfg](uint32_t start) {
             std::vector<std::pair<uint32_t, Insn>> v;

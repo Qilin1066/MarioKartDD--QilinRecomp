@@ -1,5 +1,5 @@
 // When the screen may go off while the game waits (its menu open): a phone left lying with the menu up kept its screen lit
-// until the battery was empty, and a monitor never slept. Pure arithmetic, tested; screen_rest.hpp asks the system.
+// until the battery was empty, and a monitor never slept. Pure arithmetic, tested; display.cpp asks the system.
 #pragma once
 
 #include <algorithm>

@@ -16,6 +16,7 @@
 #include <ctime>
 #include <filesystem>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -299,8 +300,26 @@ void replaced(Cpu& c) {
 }
 #define STUB(a) {a, replaced<a>}
 
+// --crash: what a guest thread's fault says, off the program's own stack (each kind a ctest).
+constexpr uint32_t kFnCrash = 0x800041F0u;
+const char* g_crash = "";
+volatile bool g_dig = true;  // (never false: the compiler mustn't know)
+unsigned dig(volatile unsigned char* above) {  // NOLINT(misc-no-recursion)
+    volatile unsigned char room[1500];
+    room[0] = static_cast<unsigned char>(above ? above[0] + 1 : 0);
+    return g_dig ? dig(room) + room[0] : 0;
+}
+void fn_crash(Cpu&) {
+    if (std::strcmp(g_crash, "fault") == 0) {
+        volatile uintptr_t nowhere = 8;
+        *reinterpret_cast<volatile int*>(nowhere) = 1;
+    }
+    if (std::strcmp(g_crash, "overflow") == 0) std::printf("%u\n", dig(nullptr));
+    throw std::runtime_error("the guest thread's own words");
+}
 const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnHigh, fn_high},
+    {kFnCrash, fn_crash},
     {kFnLowSender, fn_low_sender},
     {kFnMutexTaker, fn_mutex_taker},
     {kFnCounter, fn_counter},
@@ -1273,6 +1292,15 @@ int main(int argc, char** argv) {
     Cpu& c = main_cpu;
     rt::call(c, kOSInit);
 
+    if (argc == 3 && std::strcmp(argv[1], "--crash") == 0) {
+        g_crash = argv[2];
+        rt::install_crash_handler();
+        create(c, kThreadA, kFnCrash, 0, kStackA, 8);
+        os(c, kResumeThread, kThreadA);
+        std::puts("FAIL the thread came back from its crash");
+        return 1;
+    }
+
     // The game's way out, OSResetSystem: a hot reset to the console's menu
     // closes the program; a restart starts it again with the same command line.
     // Each is a ctest of its own (CMakeLists.txt): the first must exit cleanly,
@@ -1382,5 +1410,5 @@ int main(int argc, char** argv) {
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(nullptr);
     qilin::rt::flush_log();
-    std::_Exit(g_failures ? 1 : 0);  // other guest threads are parked on host threads
+    std::_Exit(g_failures ? 1 : 0);
 }

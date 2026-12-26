@@ -1,13 +1,19 @@
-// What a phone's GPU can't keep up with, given up a step at a time and taken back when there is
-// room (Android; elsewhere MKDD_GPU_LOAD=1 turns it on, for tests).
+// What the GPU can't keep up with, given up a step at a time and taken back when there is room
+// (with a window; MKDD_GPU_LOAD=0: never, 1: always, early: as below).
 //
 // Once a second report_timing (main.cpp) says how many of the game's frames were drawn and how long
 // the GPU took for each. A GPU at work nearly all the time, while the game shows fewer frames than it
 // should, for ten seconds in all, first loses the pictures between the game's
-// frames (they are extra work and nothing of the game's), then the doubled columns of a picture
+// frames (they are extra work and nothing of the game's): one at every second refresh, every third or so, by what
+// they cost, or none; the same after four seconds in which the game is on time and they aren't. Then, with render_resolution = auto, as much
+// of the resolution as its time says is too much (the pixels' work goes with its square: a small GPU on
+// a large screen was left at 3x and half speed), then the doubled columns of a picture
 // wider than 4:3 (request_widening: half the pixels). Neither touches the player's settings: the
 // caller only applies the second with render_resolution = auto, the menu says when one is in effect,
 // and choosing a setting there starts afresh (reset).
+//
+// Early (asked for, not the default): after three seconds, and from the moment the GPU works through
+// nearly all of a frame's time, before frames are late, so that the player needn't sit through the slow ones.
 //
 // Taken back in the opposite order after thirty seconds in which the GPU, by its times now, would do
 // the fuller picture with a quarter to spare. Once each: a scene at the edge mustn't switch
@@ -16,6 +22,9 @@
 // A GPU taken for a low-end one starts with both given up (start_given_up): without timestamps
 // (gpu_ms 0) nothing here could ever see that it is slow.
 #pragma once
+
+#include <algorithm>
+#include <cstdint>
 
 namespace mkdd {
 
@@ -27,49 +36,118 @@ public:
         double field_hz = 60;    // the game's own rate
         double picture_hz = 60;  // pictures shown a second with those between frames
         bool between = false;    // pictures between frames are asked for (and not already given up)
+        unsigned pictures = 0;   // pictures shown in it, those between frames too (0: not known)
+        double picture_ms = 0;   // the GPU's time for one picture between (0: not known: all of them go at once)
         bool wide = false;       // the EFB has columns to give up (and hasn't yet)
+        bool early = false;      // give up before frames are late
+        unsigned scale = 0;      // the render resolution the window's size asks for, on auto (0: the player's own)
     };
-    enum class Change { none, drop_between, drop_columns, restore_columns, restore_between };
+    enum class Change { none, fewer_between, more_between, drop_between, lower_scale, drop_columns, restore_columns, raise_scale, restore_between };
 
     Change second(const Second& s) {
         const double period = 1000.0 / (s.field_hz > 0 ? s.field_hz : 60.0);
         const bool timed = s.gpu_ms > 0 && s.frames > 0;
         const bool late = double(s.frames) < 0.95 * s.field_hz;
         // (By how busy it is, not by one frame's time: races of three and four players run at 30.)
-        const bool over = timed && late && s.gpu_ms * s.frames > kBusyMs;
+        const double busy = s.gpu_ms * s.frames;
+        const bool over = timed && (late ? busy > kBusyMs : s.early && busy > kFullMs);
         // (A second or two of loading in between only takes a little off the count.)
         slow_ = over ? slow_ + 1 : slow_ > 2 ? slow_ - 2 : 0;
-        if (slow_ >= kSlowSeconds) {
-            slow_ = roomy_ = 0;
-            if (s.between && !between_off_) return between_off_ = true, Change::drop_between;
+        // The game on time, its GPU always at work, and still a tenth of the pictures between missing: they come
+        // when they are done, not when they are due. Fewer, each at its refresh, move more evenly.
+        const bool ragged = s.between && timed && !late && s.picture_ms > 0 && s.pictures > 0 && s.gpu_ms * s.frames > kBusyMs &&
+                            s.pictures < 0.9 * s.picture_hz / share_;
+        ragged_ = ragged ? ragged_ + 1 : 0;
+        if (slow_ >= (s.early ? kEarlySeconds : kSlowSeconds) || ragged_ >= kRaggedSeconds) {
+            slow_ = roomy_ = ragged_ = 0;
+            if (s.between && !between_off_) {
+                // The frame itself, less the pictures drawn beside it.
+                const double drawn = std::max(0.0, double(s.pictures) / double(std::max(s.frames, 1u)) - 1), own = std::max(0.0, s.gpu_ms - drawn * s.picture_ms);
+                unsigned share = share_ + 1;
+                const auto rate = [&s](unsigned n) { return s.picture_hz / double(std::max(n, 1u)); };
+                while (share < 16 && rate(share) > 1.2 * s.field_hz && own + (rate(share) / s.field_hz - 1) * s.picture_ms > 0.8 * period) ++share;
+                if (share_ == raised_share_) kept_share_ = true;  // (tried again and too much again)
+                if (s.picture_ms > 0 && rate(share) > 1.2 * s.field_hz) return share_ = share, Change::fewer_between;
+                return between_off_ = true, Change::drop_between;
+            }
+            const unsigned now = scale_for(s.scale);
+            if (now > 1) {
+                // The largest that fits a frame's time with some to spare, one step lower at the least.
+                unsigned fits = now - 1;
+                while (fits > 1 && s.gpu_ms * double(fits * fits) / double(now * now) > 0.8 * period) --fits;
+                if (now == raised_) never_ = now;  // (tried again and too much again: given up for good)
+                return most_ = fits, Change::lower_scale;
+            }
             if (s.wide && !columns_off_) return columns_off_ = true, Change::drop_columns;
         }
         // The fuller picture's time: twice the columns are at most twice the work; a picture between
         // frames is at most another frame.
         const bool columns_next = columns_off_ && !columns_back_;
-        const bool between_next = !columns_off_ && between_off_ && !between_back_;
-        const double times = columns_next ? 2.0 : between_next ? (s.picture_hz > s.field_hz ? s.picture_hz / s.field_hz : 1.0) : 0.0;
+        const unsigned scale = scale_for(s.scale);
+        const bool scale_next = !columns_next && scale && scale < s.scale && scale + 1 < never_;
+        const bool between_next = !columns_next && !scale_next && between_off_ && !between_back_;
+        const bool share_next = !columns_next && !scale_next && !between_off_ && s.between && share_ > 1 && !kept_share_ && s.picture_ms > 0;
+        const double times = columns_next ? 2.0 : scale_next ? double((scale + 1) * (scale + 1)) / double(scale * scale)
+                             : between_next ? (s.picture_hz > s.field_hz ? s.picture_hz / share_ / s.field_hz : 1.0)
+                             : share_next && s.gpu_ms > 0 ? 1.0 + (s.picture_hz / double(std::max(share_ - 1, 1u)) - s.picture_hz / share_) / s.field_hz * s.picture_ms / s.gpu_ms : 0.0;
         roomy_ = times > 0 && timed && !late && s.gpu_ms * times < 0.75 * period ? roomy_ + 1 : 0;
         if (roomy_ < kRoomySeconds) return Change::none;
         roomy_ = slow_ = 0;
         if (columns_next) return columns_off_ = false, columns_back_ = true, Change::restore_columns;
+        if (share_next) return raised_share_ = --share_, Change::more_between;
+        if (scale_next) return most_ = raised_ = scale + 1, Change::raise_scale;
         return between_off_ = false, between_back_ = true, Change::restore_between;
     }
     void reset() { *this = GpuLoad{}; }
+    // The render resolution to draw at, of the one the window's size asks for.
+    unsigned scale_for(unsigned wanted) const { return wanted < most_ ? wanted : most_; }
+    // A device known to be a small one starts low instead of ten seconds too slow, and is raised if it can.
+    void start_at(unsigned scale) { most_ = scale ? scale : 1; }
     // A low-end GPU (phone.hpp's low_end_gpu, or the player's setting): both given up from the start,
     // each taken back as above once its times show room. (A GPU that can't be timed keeps them so.)
-    // `columns`: the columns too (only with render_resolution = auto, as for drop_columns).
-    void start_given_up(bool columns) { *this = GpuLoad{}, between_off_ = true, columns_off_ = columns; }
+    // `columns`: the columns too (only with render_resolution = auto, as for drop_columns). What start_at
+    // said stays: a choice in the menu starts afresh by reset, first.
+    void start_given_up(bool columns) { between_off_ = true, columns_off_ = columns; }
     bool between_off() const { return between_off_; }
+    // Pictures between frames come at every so many-th of the refreshes (or of the player's own number).
+    unsigned share() const { return share_; }
     bool columns_off() const { return columns_off_; }
 
-    static constexpr unsigned kSlowSeconds = 10, kRoomySeconds = 30;
+    static constexpr unsigned kSlowSeconds = 10, kEarlySeconds = 3, kRoomySeconds = 30, kRaggedSeconds = 4;
     static constexpr double kBusyMs = 850;  // of a second (the rest: waits for the processor's side between frames)
+    static constexpr double kFullMs = 930;  // every frame in time still, and the next heavier scene's not
 
 private:
-    unsigned slow_ = 0, roomy_ = 0;
+    unsigned slow_ = 0, roomy_ = 0, ragged_ = 0;
+    unsigned share_ = 1, raised_share_ = 0;  // the pictures between: one in so many, and that last tried again
+    bool kept_share_ = false;                // it was too much again: not tried any more
+    unsigned most_ = 8, raised_ = 0, never_ = 9;  // the resolution's limit now, the last size tried again, the least that never fits
     bool between_off_ = false, columns_off_ = false;
     bool between_back_ = false, columns_back_ = false;  // taken back once already: not again
+};
+
+// Whether the GPU is what limits this machine, or near it: at work for half of the time, two seconds running. The
+// renderer then makes the pipelines that only save the GPU work (its output_pipeline); others needn't compile them.
+// Once so, it stays so: they are made then.
+class GpuBusy {
+public:
+    // Each frame: the GPU's work since the start, and the time now. True once, at the moment it is.
+    bool add(uint64_t gpu_ns, uint64_t now_ns) {
+        if (busy_) return false;
+        if (!since_) return since_ = now_ns, before_ = gpu_ns, false;
+        const uint64_t time = now_ns - since_;
+        if (time < 1'000'000'000u) return false;
+        // (A gap, as when a course loads or the program was stopped, says nothing.)
+        seconds_ = time < 2'000'000'000u && (gpu_ns - before_) * 2 >= time ? seconds_ + 1 : 0;
+        since_ = now_ns, before_ = gpu_ns;
+        return busy_ = seconds_ >= 2;
+    }
+    bool busy() const { return busy_; }
+
+private:
+    uint64_t since_ = 0, before_ = 0;
+    unsigned seconds_ = 0;
+    bool busy_ = false;
 };
 
 }  // namespace mkdd

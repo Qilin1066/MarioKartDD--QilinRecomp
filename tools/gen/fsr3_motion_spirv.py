@@ -9,7 +9,7 @@ import tempfile
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
-from shader_build_common import check_generated, compile_words, find_compiler, shader_stage, validate_spirv, write_generated
+from shader_build_common import check_generated, compile_words, find_compiler, shader_stage, validate_spirv, without_names, write_generated
 
 
 SHADERS = [
@@ -36,6 +36,7 @@ def build(root, compiler, validator):
             words = compile_words(compiler, sources / source, binary, (include, *flags))
             if validator:
                 validate_spirv(validator, binary, "vulkan1.3", source)
+            words = without_names(words)
             lines.append(f"inline constexpr uint32_t {name}[] = {{")
             for i in range(0, len(words), 4):
                 lines.append("    " + " ".join(f"0x{word:08x}," for word in words[i:i + 4]))

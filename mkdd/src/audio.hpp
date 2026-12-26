@@ -55,6 +55,9 @@ inline constexpr uint64_t aram_dma_ticks(uint32_t bytes, uint64_t timer_hz) {
     return uint64_t{bytes / 32} * 246 * timer_hz / 486000000u;
 }
 
+// (MKDD_DSP_RECORD: told of what the CPU puts in ARAM.)
+inline void (*g_aram_written)(uint32_t at, const uint8_t* data, uint32_t bytes) = nullptr;
+
 // Both the native AR API and the DSP registers use the same physical ARAM.
 inline void copy_aram_dma(std::span<uint8_t> main, uint32_t aram_address, bool from_aram) {
     if (main.empty()) return;
@@ -63,7 +66,10 @@ inline void copy_aram_dma(std::span<uint8_t> main, uint32_t aram_address, bool f
     while (!main.empty()) {
         const size_t bytes = std::min(main.size(), kAramSize - offset);
         if (from_aram) std::memcpy(main.data(), aram + offset, bytes);
-        else std::memcpy(aram + offset, main.data(), bytes);
+        else {
+            std::memcpy(aram + offset, main.data(), bytes);
+            if (g_aram_written) [[unlikely]] g_aram_written(static_cast<uint32_t>(offset), main.data(), static_cast<uint32_t>(bytes));
+        }
         main = main.subspan(bytes);
         offset = 0;
     }

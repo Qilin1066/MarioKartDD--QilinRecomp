@@ -1,5 +1,16 @@
 # The headers the lifted code reads, and no others: what a kit's include folder is made from (check-kit-includes.py).
 mkdd/src/dsp_core.hpp
+runtime/include/qilin/rt/ahead.hpp
 runtime/include/qilin/rt/cpu.hpp
+runtime/include/qilin/rt/lifted.hpp
+runtime/include/qilin/rt/native_course.hpp
+runtime/include/qilin/rt/native_jaudio.hpp
+runtime/include/qilin/rt/native_jsystem.hpp
+runtime/include/qilin/rt/native_lists.hpp
+runtime/include/qilin/rt/native_math.hpp
 runtime/include/qilin/rt/native_memory.hpp
-runtime/include/qilin/rt/system.hpp
+runtime/include/qilin/rt/native_models.hpp
+runtime/include/qilin/rt/native_szs.hpp
+runtime/include/qilin/rt/native_texgen.hpp
+runtime/include/qilin/rt/native_thp.hpp
+runtime/include/qilin/rt/native_vec.hpp

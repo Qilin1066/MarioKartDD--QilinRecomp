@@ -445,14 +445,16 @@ struct Image::Impl {
 
     Result<Chunk> load_group(uint32_t index) const {
         const Group& g = groups[index];
-        auto out = std::make_shared<std::vector<uint8_t>>(g.size);
-        if (g.stored == 0) return out;  // all zero
+        if (g.stored == 0) return std::make_shared<const std::vector<uint8_t>>(g.size);  // all zero
         auto stored = file(g.file_offset, g.stored);
         if (!stored) return fail(std::move(stored.error()));
         const uint64_t lists = g.partition ? std::max<uint64_t>(1, chunk_size / kExceptionSpan) : 0;
+        if (!g.compressed && method != kPurge && !lists && !g.packed && stored->size() == g.size)
+            return std::make_shared<const std::vector<uint8_t>>(std::move(*stored));
         const uint64_t lists_max = lists * (2 + uint64_t{kMaxExceptions} * kExceptionSize);
         std::span<const uint8_t> data;
         std::vector<uint8_t> decompressed;
+        std::shared_ptr<std::vector<uint8_t>> out;
         const auto at = [&](std::span<const uint8_t> whole, bool aligned) -> Result<void> {
             auto after = skip_exceptions(whole, 0, lists);
             if (!after) return fail(std::move(after.error()));
@@ -463,6 +465,7 @@ struct Image::Impl {
             return {};
         };
         if (method == kPurge) {
+            out = std::make_shared<std::vector<uint8_t>>(g.size);
             if (auto r = at(*stored, true); !r) return fail(std::move(r.error()));
             if (g.packed) return fail("a WIA chunk claims RVZ packing");
             if (auto r = unpurge(data, *out); !r) return fail(std::move(r.error()));
@@ -474,9 +477,12 @@ struct Image::Impl {
             const uint64_t capacity = lists_max + std::max<uint64_t>(g.size, g.packed);
             auto d = decompress(*stored, capacity, false);
             if (!d) return fail(std::move(d.error()));
+            // A game disc's chunk, whole as it comes out: kept, not copied into another of its size.
+            if (!lists && !g.packed && d->size() == g.size) return std::make_shared<const std::vector<uint8_t>>(std::move(*d));
             decompressed = std::move(*d);
             if (auto r = at(decompressed, false); !r) return fail(std::move(r.error()));
         }
+        out = std::make_shared<std::vector<uint8_t>>(g.size);
         if (g.packed) {
             if (data.size() > g.packed) data = data.first(g.packed);
             if (auto r = unpack(data, *out, g.offset); !r) return fail(std::move(r.error()));

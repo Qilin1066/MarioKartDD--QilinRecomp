@@ -165,6 +165,10 @@ std::unique_ptr<Link> Link::open(const Options& options, std::string& why) {
     DWORD returned = 0;
     WSAIoctl(d.s, SIO_UDP_CONNRESET, &report, sizeof report, nullptr, 0, &returned, nullptr, nullptr);
 #endif
+    // The console's input, sixty times a second, in small frames: marked as such (DSCP EF), a Wi-Fi
+    // network sends them in its voice queue, ahead of downloads. (Windows takes no notice of it.)
+    const int low_delay = 0xB8;
+    setsockopt(d.s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&low_delay), sizeof low_delay);
     // Several copies of the game on one computer share the port: each gets the group's datagrams.
     const int yes = 1;
     setsockopt(d.s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof yes);

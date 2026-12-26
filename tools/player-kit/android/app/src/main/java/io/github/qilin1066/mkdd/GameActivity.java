@@ -27,17 +27,22 @@ public final class GameActivity extends SDLActivity {
     static final String TOUCH = "io.github.qilin1066.mkdd.touch";
     // Their size and strength in percent, from its sliders. (TouchLayoutTest checks both ends of the size.)
     static final String TOUCH_SIZE = "io.github.qilin1066.mkdd.touch-size", TOUCH_OPACITY = "io.github.qilin1066.mkdd.touch-opacity";
+    // Where the player put them (TouchLayout.place), and whether a press is felt.
+    static final String TOUCH_PLACES = "io.github.qilin1066.mkdd.touch-places", TOUCH_BUZZ = "io.github.qilin1066.mkdd.touch-buzz";
     static final int LEAST_SIZE = 60, MOST_SIZE = 120, LEAST_OPACITY = 20;
     static native void nativeTouch(int buttons, int x, int y);
     static native void nativeCancelTouch();
     static native void nativeConfigure(boolean touch);
     static native void nativeResumed(boolean resumed);
-    static native int nativeUiState();
+    // Waits until the game's state isn't `known` any more (PhoneRules' bits), or nativeWakeUi.
+    static native int nativeWaitUiState(int known);
+    static native void nativeWakeUi();
+    static native void nativeSparing(boolean sparing);
     static native void nativeSettings();
     static native void nativeDisplayRefresh(float hz);
     private TouchControls controls;
-    // The display's refresh, told to the game as it changes (mkdd/src/priority.cpp): the game asks for
-    // 60 Hz on a 90 Hz screen, for frames shown evenly, and paces itself by what the screen then runs at.
+    // The display's refresh, told to the game as it changes (mkdd/src/priority.cpp): the game paces itself by
+    // what the screen runs at once askRefresh has been answered.
     private DisplayManager displays;
     private float toldRefresh;
     private boolean refreshUnknown;  // a game built before the app knew this (built on the phone): not asked again
@@ -70,40 +75,128 @@ public final class GameActivity extends SDLActivity {
     private String launchDisc;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private int lastUiState = -1;
-    private final Runnable refresh = new Runnable() {
+    // The game says when something changed for the screen (the menu, driving, what it asks of the
+    // display): a thread of its own waits for it, so nothing wakes up while nothing does.
+    private Watch watch;
+    private final class Watch extends Thread {
+        volatile boolean over;
+        Watch() { super("game-state"); setDaemon(true); }
         @Override public void run() {
-            if (controls == null || isFinishing()) return;
-            int state = nativeUiState();
-            if (state != lastUiState) {
-                boolean open = (state & 1) != 0;
-                controls.setState(open, (state & 2) != 0);
-                if (lastUiState < 0 || ((state ^ lastUiState) & 1) != 0)
-                    settings.setText(Say.it(GameActivity.this, open ? "Close" : "Settings"));
-                lastUiState = state;
+            int known = -1;
+            while (!over) {
+                int state = nativeWaitUiState(known);
+                if (over || state == known) continue;
+                known = state;
+                handler.post(() -> { if (!over) changed(state); });
             }
-            handler.postDelayed(this, 33);
         }
+    }
+    private void changed(int state) {
+        if (controls == null || isFinishing() || state == lastUiState) return;
+        int was = lastUiState < 0 ? ~state : lastUiState;
+        lastUiState = state;
+        boolean open = (state & PhoneRules.MENU) != 0;
+        controls.setState(open, (state & PhoneRules.DRIVING) != 0);
+        if (((state ^ was) & PhoneRules.MENU) != 0) settings.setText(Say.text(open ? "Close" : "Settings"));
+        if (((state ^ was) & PhoneRules.LAN) != 0) lan((state & PhoneRules.LAN) != 0);
+        if (((state ^ was) & PhoneRules.HOT) != 0) sustain((state & PhoneRules.HOT) != 0);
+        askRefresh();
+        tellGameState(state);
+    }
+    private void watchState(boolean on) {
+        if (watch != null) {
+            watch.over = true;
+            nativeWakeUi();
+            watch = null;
+        }
+        if (!on) return;
+        lastUiState = -1;
+        watch = new Watch();
+        watch.start();
+    }
+
+    // The display's rate for what the game shows now (PhoneRules.refresh). Again whenever the
+    // surface is made anew: a surface's wish goes with it.
+    private boolean sparing;
+    private void askRefresh() {
+        if (mSurface == null || lastUiState < 0) return;
+        android.view.Surface surface = mSurface.getHolder().getSurface();
+        android.view.Display display = getDisplay();
+        if (surface == null || !surface.isValid() || display == null) return;
+        android.view.Display.Mode now = display.getMode();
+        java.util.ArrayList<Float> same = new java.util.ArrayList<>();
+        for (android.view.Display.Mode mode : display.getSupportedModes())
+            if (mode.getPhysicalWidth() == now.getPhysicalWidth() && mode.getPhysicalHeight() == now.getPhysicalHeight()) same.add(mode.getRefreshRate());
+        float[] rates = new float[same.size()];
+        for (int i = 0; i < rates.length; ++i) rates[i] = same.get(i);
+        float wish = PhoneRules.refresh(rates, (lastUiState & PhoneRules.BETWEEN) != 0, PhoneRules.number(lastUiState),
+                                        (lastUiState & PhoneRules.FIFTY) != 0, (lastUiState & PhoneRules.QUICK) != 0,
+                                        sparing || (lastUiState & PhoneRules.HOT) != 0);
+        try {
+            // The frames come at this rate whatever the display does (FIXED_SOURCE), and a switch that isn't seamless
+            // is taken too (a moment's black): a 90 Hz screen that has no other way to 60 stayed at 90.
+            surface.setFrameRate(wish, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, android.view.Surface.CHANGE_FRAME_RATE_ALWAYS);
+        } catch (RuntimeException e) {  // (the surface let go in between)
+            AppLog.event(this, "the display's rate can't be asked for (" + e + ")");
+        }
+    }
+    private final android.view.SurfaceHolder.Callback surfaceMade = new android.view.SurfaceHolder.Callback() {
+        @Override public void surfaceCreated(android.view.SurfaceHolder holder) {}
+        @Override public void surfaceChanged(android.view.SurfaceHolder holder, int format, int width, int height) { askRefresh(); }
+        @Override public void surfaceDestroyed(android.view.SurfaceHolder holder) {}
     };
+    // A hot phone: clocks it can keep up, rather than full speed and then a drop (where the phone has them).
+    private void sustain(boolean hot) {
+        android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+        if (power != null && power.isSustainedPerformanceModeSupported()) getWindow().setSustainedPerformanceMode(hot);
+    }
+    // The phone's game mode, read each time the game comes to the front (it is changed over the game).
+    private void gameMode() {
+        android.app.GameManager games = getSystemService(android.app.GameManager.class);
+        android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+        int mode = games != null ? games.getGameMode() : 0;
+        sparing = mode == PhoneRules.MODE_BATTERY || (mode != PhoneRules.MODE_PERFORMANCE && power != null && power.isPowerSaveMode());
+        nativeSparing(sparing);
+        askRefresh();
+    }
+    // Racing isn't to be interrupted; the menus may be (the system's own work and notices wait for them).
+    private void tellGameState(int state) {
+        android.app.GameManager games = getSystemService(android.app.GameManager.class);
+        if (games == null) return;
+        games.setGameState(new android.app.GameState(false, (state & PhoneRules.DRIVING) != 0
+            ? android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE : android.app.GameState.MODE_GAMEPLAY_INTERRUPTIBLE));
+    }
     // SDL's activity runs the game once per process: created again in the same process (Android
     // re-creating the screen), SDL ends the process at once (SDLActivity.onCreate), which looks
     // like the app not opening. The manifest's configChanges keep that rare; this says when.
     private static boolean created;
     // LAN play's multicast group (mkdd/src/lan.hpp): Wi-Fi drivers drop multicast to save power
     // unless an app holds this, so the other consoles on the network would never be heard.
-    // Held while the game is in front.
+    // And its low-latency lock: a phone's Wi-Fi otherwise sleeps between packets, and each console waits
+    // for the others' input every frame. Both only with LAN play on (they keep the radio awake), and
+    // while the game is in front.
     private WifiManager.MulticastLock multicast;
-    private void holdMulticast(boolean hold) {
+    private WifiManager.WifiLock quickWifi;
+    private void lan(boolean hold) {
+        if (!hold && multicast == null) return;
         try {
             if (multicast == null) {
                 WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
                 if (wifi == null) return;
                 multicast = wifi.createMulticastLock("mkdd-lan");
                 multicast.setReferenceCounted(false);
+                quickWifi = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "mkdd-lan");
+                quickWifi.setReferenceCounted(false);
             }
-            if (hold) multicast.acquire();
-            else if (multicast.isHeld()) multicast.release();
+            if (hold) {
+                multicast.acquire();
+                quickWifi.acquire();
+            } else {
+                if (multicast.isHeld()) multicast.release();
+                if (quickWifi.isHeld()) quickWifi.release();
+            }
         } catch (RuntimeException e) {
-            AppLog.event(this, "LAN: the Wi-Fi multicast lock can't be " + (hold ? "held" : "let go") + " (" + e + ")");
+            AppLog.event(this, "LAN: the Wi-Fi can't be " + (hold ? "held" : "let go") + " (" + e + ")");
         }
     }
     @Override protected void onCreate(Bundle state) {
@@ -112,6 +205,7 @@ public final class GameActivity extends SDLActivity {
         if (created) AppLog.event(this, "the game's screen was created again in the same process: SDL closes the app (open it again)");
         else AppLog.event(this, "the game starts: " + launchDisc);
         created = true;
+        Phrases.open(this);
         super.onCreate(state);
         if (stale) {
             if (isTaskRoot()) startActivity(new android.content.Intent(this, LauncherActivity.class));
@@ -124,10 +218,12 @@ public final class GameActivity extends SDLActivity {
         }
         boolean enabled = getIntent().getBooleanExtra(TOUCH, true);  // (LauncherActivity.gameIntent)
         nativeConfigure(enabled);
-        controls = new TouchControls(this, enabled, getIntent().getIntExtra(TOUCH_SIZE, 100), getIntent().getIntExtra(TOUCH_OPACITY, 100));
+        controls = new TouchControls(this, enabled, getIntent().getIntExtra(TOUCH_SIZE, 100), getIntent().getIntExtra(TOUCH_OPACITY, 100),
+            getIntent().getStringExtra(TOUCH_PLACES), getIntent().getBooleanExtra(TOUCH_BUZZ, false), null);
+        if (mSurface != null) mSurface.getHolder().addCallback(surfaceMade);
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         float density=getResources().getDisplayMetrics().density;
-        settings=new Button(this); settings.setText(Say.it(this, "Settings")); settings.setAllCaps(false); settings.setTextSize(12);
+        settings=new Button(this); settings.setText(Say.text("Settings")); settings.setAllCaps(false); settings.setTextSize(12);
         settings.setFocusable(false); settings.setTextColor(Color.WHITE);
         settings.setBackgroundTintList(ColorStateList.valueOf(Color.argb(185,24,28,35)));
         RelativeLayout.LayoutParams position=new RelativeLayout.LayoutParams(Math.round(96*density),Math.round(48*density));
@@ -150,11 +246,13 @@ public final class GameActivity extends SDLActivity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
-        holdMulticast(true);
         if (controls != null) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, systemBack);
             nativeResumed(true);
-            handler.post(refresh);
+            // A controller's sticks as they move, not once a frame (as for the fingers: TouchControls).
+            if (mSurface != null) mSurface.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_JOYSTICK);
+            gameMode();
+            watchState(true);
             if (displays == null) displays = (DisplayManager) getSystemService(DISPLAY_SERVICE);
             if (displays != null) displays.registerDisplayListener(displayChanged, handler);
             tellRefresh();
@@ -162,10 +260,10 @@ public final class GameActivity extends SDLActivity {
     }
     @Override protected void onPause() {
         resumed = false;
-        holdMulticast(false);
+        lan(false);
         backPress.clear();
-        handler.removeCallbacks(refresh);
         if (controls != null) {
+            watchState(false);
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(systemBack);
             controls.release();
             nativeResumed(false);

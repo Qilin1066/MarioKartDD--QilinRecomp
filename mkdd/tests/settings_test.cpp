@@ -19,8 +19,11 @@
 #include <utility>
 #include <vector>
 
+#include "menu_text.hpp"
 #include "settings.hpp"
+#include "qilin/host/file_worker.hpp"
 #include "qilin/host/pad.hpp"
+#include "qilin/host/settings_storage.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/options.hpp"
 
@@ -39,21 +42,23 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
         a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
+        a.brightness != b.brightness || a.contrast != b.contrast || a.gamma != b.gamma || a.saturation != b.saturation || a.colour_aid != b.colour_aid || a.colour_aid_strength != b.colour_aid_strength ||
         a.scale != b.scale || a.low_end_gpu != b.low_end_gpu || a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
-        a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.menu_scale != b.menu_scale || a.low_latency != b.low_latency || a.gpu != b.gpu ||
+        a.frame_rate != b.frame_rate || a.frame_rate_hz != b.frame_rate_hz || a.menu_scale != b.menu_scale || a.menu_language != b.menu_language || a.low_latency != b.low_latency || a.gpu != b.gpu ||
         a.performance_overlay != b.performance_overlay || a.match_refresh != b.match_refresh ||
         a.variable_refresh != b.variable_refresh || a.volume != b.volume || a.mute_unfocused != b.mute_unfocused ||
         a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.stick_deadzone != b.stick_deadzone ||
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
         a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound || a.progressive != b.progressive ||
-        a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.reset != b.reset ||
+        a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.disc_speed != b.disc_speed || a.reset != b.reset ||
         a.lan != b.lan || a.lan_port != b.lan_port || a.lan_multicast != b.lan_multicast || a.lan_peers != b.lan_peers ||
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.window_width != b.window_width ||
         a.window_height != b.window_height || a.window_x != b.window_x || a.window_y != b.window_y || a.window_maximized != b.window_maximized ||
-        a.pause_unfocused != b.pause_unfocused || a.pause_asleep != b.pause_asleep || a.pause_on_disconnect != b.pause_on_disconnect)
+        a.pause_unfocused != b.pause_unfocused || a.pause_asleep != b.pause_asleep || a.pause_on_disconnect != b.pause_on_disconnect || a.touch != b.touch || a.touch_size != b.touch_size ||
+        a.touch_opacity != b.touch_opacity || a.touch_places != b.touch_places)
         return false;
     for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
-        if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble || a.players[p].wheel != b.players[p].wheel) return false;
+        if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble || a.players[p].wheel != b.players[p].wheel || a.players[p].dpad_steers != b.players[p].dpad_steers) return false;
         for (unsigned c = 0; c < mkdd::kControlCount; ++c)
             if (a.players[p].controls[c] != b.players[p].controls[c]) return false;
     }
@@ -384,7 +389,7 @@ int main() {
                       error_has("[display]\nframe_rate = fast\n", "frame_rate is original, display, unlimited"),
                   "a frame rate that isn't offered");
             check(mkdd::parse_settings("[display]\nmenu_scale = 150\n", own, e) && own.menu_scale == 150 &&
-                      error_has("[display]\nmenu_scale = 74\n", "from 75 to 200"),
+                      error_has("[display]\nmenu_scale = 74\n", "from 75 to 200") && error_has("[display]\nmenu_language = klingon\n", "menu_language is auto"),
                   "the menu's size");
             mkdd::apply_preset(own, true);
             check(own.scale == 1 && own.aspect_w == 4 && own.frame_rate == mkdd::FrameRate::original && own.menu_scale == 150, "the low-end preset");
@@ -404,9 +409,14 @@ int main() {
         check(mkdd::parse_settings("[display]\nsmaa = true\nfsr = true\nsharpness = 0\n", s, e) && s.smaa && s.fsr && s.sharpness == 0,
               "SMAA, FSR and its sharpness");
         const host::Picture p = mkdd::picture_of(s);
+        using mkdd::PadStyle;
+        const auto shown = [](uint32_t bit, PadStyle style) { return std::string(mkdd::pad_label(bit, style)); };
+        check(shown(host::kPadX, PadStyle::playstation) == "Square" && shown(host::kPadX, PadStyle::nintendo) == "B" && shown(host::kPadRB, PadStyle::gamecube) == "Z" &&
+                  shown(host::kPadX, PadStyle::xbox) == "Pad X" && shown(host::kPadUp, PadStyle::playstation) == "Pad Up", "a pad's inputs by what is printed on it");
         check(p.smaa && p.fsr && p.sharpness == 0.0f && p.low_latency == s.low_latency && p.vsync, "and the display is told");
     }
     check(error_has("[display]\nlook = vhs\n", "look is plain or crt"), "an unknown look");
+    check(error_has("[display]\nbrightness = 40\n", "from 50 to 150") && error_has("[display]\ncolour_aid = red\n", "protan"), "the picture's colours out of range");
     check(error_has("[display]\nscanlines = 101\n", "from 0 to 100") && error_has("[display]\nmask = 101\n", "from 0 to 100"),
           "scanlines and mask out of range");
     check(error_has("[display]\nscaling = zoom\n", "scaling is integer, fit or stretch"), "an unknown scaling");
@@ -466,6 +476,21 @@ int main() {
     // [controls]
     check(error_has("[controls]\nstick_threshold = 0\n", "from 5 to 95") && error_has("[controls]\ntrigger_threshold = 96\n", "from 5 to 95"),
           "threshold ranges");
+    {
+        mkdd::Settings s;
+        s.scale = 4, s.msaa = 8, s.frame_rate = mkdd::FrameRate::original, s.fsr3_frame_generation = true, s.low_latency = false;
+        const mkdd::FrameRate rate = s.frame_rate;
+        mkdd::least_delay(s);
+        check(s.frame_rate == rate && !s.fsr3_frame_generation && !s.vsync && s.low_latency && s.scale == 4 && s.msaa == 8,
+              "settings: the least delay is without vsync, the frame rate and the look kept");
+    }
+    {
+        mkdd::Settings s;
+        std::string e;
+        check(s.disc_speed == 1 && mkdd::parse_settings("[console]\ndisc_speed = 4x\n", s, e) && s.disc_speed == 4 &&
+                  mkdd::settings_text(s).find("disc_speed = 4x\n") != std::string::npos && error_has("[console]\ndisc_speed = 3x\n", "instant"),
+              "settings: the drive's speed is the console's unless asked, and only the speeds offered are taken");
+    }
     check(error_has("[controls]\nstick_deadzone = 51\n", "from 0 to 50") && error_has("[controls]\nrumble_strength = 101\n", "from 0 to 100"),
           "dead zone and rumble strength ranges");
     {
@@ -591,12 +616,14 @@ int main() {
         s.hud_placement = mkdd::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
         s.fsr3 = mkdd::Fsr3::balanced, s.fsr3_frame_generation = true;
+        s.brightness = 50, s.contrast = 150, s.gamma = 200, s.saturation = 0, s.colour_aid = 3, s.colour_aid_strength = 40;
         s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.draw_distance = 16, s.low_end_gpu = mkdd::LowEndGpu::off, s.msaa = 8, s.true_color = false, s.vsync = false;
-        s.frame_rate = mkdd::FrameRate::unlimited, s.menu_scale = 125, s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
+        s.frame_rate = mkdd::FrameRate::unlimited, s.menu_scale = 125, s.menu_language = "pt", s.low_latency = false, s.gpu = "AMD Radeon RX 6600", s.performance_overlay = true;
         s.match_refresh = false, s.variable_refresh = true;
         s.texture_dump = true, s.texture_load = false;
         s.window_width = 1600, s.window_height = 900, s.window_x = -1200, s.window_y = 40, s.window_maximized = true;
         s.pause_unfocused = true, s.pause_asleep = false, s.pause_on_disconnect = true;
+        s.touch = mkdd::TouchControls::on, s.touch_size = 140, s.touch_opacity = 35, s.touch_places = "Drift=0.9000,0.7500;Menu=1.0000,0.0000;";
         s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2";
         s.sound_latency_ms = 15;
         s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;
@@ -613,7 +640,8 @@ int main() {
         s.players[3].controls[mkdd::kCtlCUp] = {{Binding::kMouse, 0, {}}, {Binding::kPad, host::kPadRSDown, {}}, {Binding::kPad, host::kPadP3, {}}, {Binding::kPad, host::kPadTouchpad, {}}, {Binding::kKey, 0, "#"}};
         s.players[3].controller = "guid:n:23#:0", s.gpu = " #GPU";
         s.players[2].controls[mkdd::kCtlStart].clear();
-        s.sound = 0, s.progressive = false, s.component_cable = false, s.eu_rgb60 = true, s.language = 1;
+        s.sound = 0, s.progressive = false, s.component_cable = false, s.eu_rgb60 = true, s.disc_speed = 0, s.language = 1;
+        for (mkdd::Player& pl : s.players) pl.dpad_steers = true;
         s.reset = {{Binding::kKey, 0, "Right Ctrl"}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kMouse, 0, {}}};
         s.lan = true, s.lan_port = 40000, s.lan_multicast = false, s.lan_peers = "10.0.0.9 #2:40001";
         mkdd::Settings back;
@@ -719,6 +747,44 @@ int main() {
         changed.look = host::Look::crt;
         changed.players[1].controls[mkdd::kCtlA] = {{Binding::kKey, 0, "Q"}};
         const mkdd::Settings again = mkdd::save_settings(dir, changed) ? mkdd::load_settings(dir) : s;
+        {   // The last good copy, for a file a power cut emptied; a file the player removed is still the defaults.
+            const auto waited = [] { qilin::host::file_writes().wait(); };
+            waited();
+            check(std::filesystem::exists(dir / "mkdd.ini.good"), "a file that read whole is kept as the last good one");
+            const std::string whole = mkdd::settings_text(changed);
+            const std::string holed = whole.substr(0, 4096) + std::string(whole.size() - 4096, '\0'), cut = whole.substr(0, whole.find("[player1]") - 7);
+            for (const std::string& left : {std::string(), std::string(4096, '\0'), std::string("\r\n"), holed, cut}) {
+                check(qilin::rt::write_file_atomically(dir / "mkdd.ini", left), "an emptied file");
+                std::vector<std::string> told;
+                check(same(mkdd::load_settings(dir, &told), changed) && told.size() == 1 && same(mkdd::load_settings(dir), changed),
+                      "an emptied or cut mkdd.ini is read from its last good copy, and written back");
+                waited();
+            }
+            {   // A file that is something else, as large as one is read: the start doesn't wait on it for long.
+                const std::filesystem::path other = dir / "junk";
+                std::filesystem::create_directories(other);
+                std::string junk;
+                while (junk.size() < qilin::settings_io::max_settings_bytes - 8) junk += "x\n";
+                check(qilin::rt::write_file_atomically(other / "mkdd.ini", junk), "a file of half a million lines");
+                const auto began = std::chrono::steady_clock::now();
+                std::vector<std::string> told;
+                const mkdd::Settings s2 = mkdd::load_settings(other, &told);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+                std::printf("half a million bad lines: %.0f ms\n", ms);
+                check(same(s2, mkdd::default_settings()) && told.size() <= 6 && ms < 5000, "a huge file of nothing: the defaults, soon");
+            }
+        }
+        {   // The menu's words.
+            mkdd::speak("de_AT.UTF-8");
+            check(mkdd::spoken() == "de" && std::string(mkdd::tr("Close (Esc)")) == "Schließen (Esc)" && std::string(mkdd::tr("no such text")) == "no such text" &&
+                      std::string(mkdd::label("Add##reset")) == "Hinzufügen###Add##reset" && std::string(mkdd::label("##hint")) == "##hint" &&
+                      mkdd::filled("Deleted {0} from card {1}.", "{1}", "B") == "{1} von Karte B gelöscht.",
+                  "the menu in German");
+            for (const char* other : {"ja", "d", "", "deu", "auto"}) {
+                mkdd::speak(other);
+                check(mkdd::spoken() == "en" && std::string(mkdd::label("Add")) == "Add", "another language is English");
+            }
+        }
 #if defined(_WIN32)
         {
             const auto deep = dir / std::string(135, 'a') / std::string(135, 'b');
@@ -733,6 +799,7 @@ int main() {
                       qilin::rt::read_file(deep / "mkdd.ini.bad", old) && old == invalid &&
                       same(mkdd::load_settings(deep), repaired),
                   "repair keeps the original and good settings at a long path");
+            qilin::host::file_writes().wait();  // (the last good copy's)
             std::filesystem::remove_all(qilin::rt::storage_path(deep));
         }
 #endif
@@ -839,6 +906,7 @@ int main() {
                   return mkdd::parse_settings(std::string(std::istreambuf_iterator<char>(in), {}), reread, e) && same(reread, kept);
               }(),
               "and mkdd.ini is written back clean");
+        qilin::host::file_writes().wait();
         std::filesystem::remove_all(dir);
     }
     {

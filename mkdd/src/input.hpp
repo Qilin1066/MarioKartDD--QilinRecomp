@@ -25,6 +25,28 @@ void set_gc_wheel_force(int port, int level);
 namespace mkdd {
 
 inline constexpr int kGcPorts = 4;
+
+// After the menu or another window the game gets nothing until all is let go (the press that closed the menu isn't
+// play). But a worn stick or trigger never rests, and a key may be held for another program: after this long what is
+// still held counts as it is, where the game would otherwise have stayed without any input for good.
+class LetGo {
+public:
+    static constexpr uint64_t kMostMs = 1500;
+    // Something is to be let go first (again): said at each pass while it is so.
+    void ask() { waiting_ = true, since_ms_ = 0; }
+    bool waiting() const { return waiting_; }
+    // A look at the controls; whether the game is to have nothing of this one.
+    bool look(bool any_held, uint64_t now_ms) {
+        if (!waiting_) return false;
+        if (since_ms_ == 0) since_ms_ = now_ms ? now_ms : 1;
+        if (!any_held || now_ms - since_ms_ >= kMostMs) waiting_ = false;
+        return true;
+    }
+
+private:
+    bool waiting_ = false;
+    uint64_t since_ms_ = 0;
+};
 enum GcButton : uint16_t {
     kGcLeft = 0x0001, kGcRight = 0x0002, kGcDown = 0x0004, kGcUp = 0x0008, kGcZ = 0x0010, kGcR = 0x0020, kGcL = 0x0040,
     kGcA = 0x0100, kGcB = 0x0200, kGcX = 0x0400, kGcY = 0x0800, kGcStart = 0x1000,
@@ -34,6 +56,10 @@ enum GcButton : uint16_t {
 // `live` is the player's input before scripts and probes modify `pad`.
 // Passing null clears presses buffered for the next PADRead.
 void set_gc_pad(int port, const GcPad& pad, const GcPad* live = nullptr);
+// A last look at a port's input as PADRead takes it (late_input.hpp), on the guest's thread: true if
+// it made `pad`, which holds what was published, anew. Before the game starts; null: none.
+using LateLook = bool (*)(int port, GcPad& pad);
+void set_late_look(LateLook look);
 bool gc_rumble_wanted(int port);
 // The settings' device for a port: the steering wheel, or a controller (the main thread, at any time).
 void set_gc_wheel(int port, bool wheel);

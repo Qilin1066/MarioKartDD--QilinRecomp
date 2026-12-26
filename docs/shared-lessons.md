@@ -270,6 +270,11 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Look: `|=` on status registers that a worker writes; the count of sound frames against the count of sound interrupts.
 - Model: RHF `recomp/runtime/interrupts.cpp` `deliver`; Bus `tokyobus/src/intc.cpp` `raise_events`; APB `nmi_edges_`; Toy `dreamcast/src/pvr.cpp` `g_external_status`.
 
+**A thread at another program's priority waits for its turn.** On a full computer a woken main thread came 14 to 34 ms late: at the same level Windows lets a busy thread use up its 16 ms first. Joining the multimedia class and then calling SetThreadPriority took the class's level back.
+- Rule: the threads that pace the picture one level above what other games ask for (class above normal, thread highest: 12). Leave out the multimedia class: it puts a thread that works most of a frame at priority 1 for 2 ms in 10.
+- Look: `AvSetMmThreadCharacteristics` next to `SetThreadPriority`; two test runs at once on one computer.
+- Model: MKDD `mkdd/src/priority.cpp`.
+
 **Exact wake-ups are expensive; most aren't needed.** Every timer woke to the microsecond by spinning, which kept a core half busy in a sleeping game. In a sister, one 150 Hz speaker alarm still did after the cure.
 - Rule: only the picture's retrace and slow or one-shot alarms are exact; sound and pads may come 0.2 to 0.5 ms late. Learn the system's own lateness from real waits and cap what is learned, so that the wait that corrects it still happens. Sleep to that point, then spin the last stretch at raised priority with a pause instruction, not a yield: a yield gives the core away for 10 to 20 ms on a busy computer.
 - Look: time spent yielding per frame, by the source that asked for it; `yield()` in the pacer.
@@ -432,7 +437,7 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Model: Sports `rp/src/texture.hpp` `kCacheBytes`; RR7 `ridgeracer7/src/renderer.cpp` `kEvictedPerFlush`; GBTG `host/d3d.cpp` `vertex_pressure_sweep`.
 
 **Many small allocations.** One `vkAllocateMemory` per texture is 0.5 to 1 ms and can hit the driver's limit of 4,096.
-- Rule: textures share 64 MB blocks; render targets keep their own memory.
+- Rule: textures share blocks (16, 16, 32, 32, then 64 MB); render targets keep their own memory.
 - Look: allocations counted in a scene's first frame (120 textures took 62 ms).
 - Model: Sports `host/src/vulkan.cpp` `ImagePool`.
 

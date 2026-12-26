@@ -80,20 +80,12 @@ jobs:
           sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
-          sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers ccache
-      # Compiled files kept between runs: a push compiles only what it changed.
-      - name: Cache compiled files
-        if: runner.os == 'Linux'
-        uses: actions/cache@v4
+          sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers
+      - uses: ./.github/actions/ccache
+        if: runner.os != 'Windows'   # (Visual Studio's projects don't take a compiler launcher)
         with:
-          path: ~/.cache/ccache
-          key: ccache-${{ matrix.name }}-${{ github.sha }}
-          restore-keys: ccache-${{ matrix.name }}-
-      - name: Use the cache
-        if: runner.os == 'Linux'
-        run: |
-          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
-            echo "CCACHE_DIR=$HOME/.cache/ccache"; echo "CCACHE_MAXSIZE=600M"; } >> "$GITHUB_ENV"
+          name: ${{ matrix.name }}
+          size: 600M
       - name: Configure
         shell: bash
         run: |
@@ -106,7 +98,9 @@ jobs:
           fi
           bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
-        run: cmake --build build --config Release --parallel ${{ matrix.cxx == 'g++-14' && '1' || '' }}
+        # (A number: "--parallel" alone is make's "-j", every file of a program at once, on 7 to 16 GB.)
+        shell: bash
+        run: cmake --build build --config Release --parallel ${{ matrix.cxx == 'g++-14' && '1' || '"${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}"' }}
       - name: Test
         shell: bash
         run: |
@@ -141,7 +135,7 @@ jobs:
       - name: Shaders up to date
         if: matrix.sweep
         run: |
-          sudo apt-get install -y glslang-tools
+          sudo apt-get install -y -qq --no-install-recommends glslang-tools
           python3 tools/build_shaders.py --check
           python3 tools/tests/shader_build_test.py
 
@@ -164,6 +158,10 @@ jobs:
           sudo apt-get install -y -qq g++-14 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev xvfb xauth libvulkan1 mesa-vulkan-drivers llvm-18
+      - uses: ./.github/actions/ccache
+        with:
+          name: asan-ubsan
+          size: 700M
       - name: Configure
         run: |
           # The tests that draw preload lavapipe (after the ASan runtime, which must come first): the Vulkan
@@ -209,6 +207,10 @@ jobs:
           grep -qw avx2 /proc/cpuinfo || { echo "this runner has no AVX2"; exit 1; }
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-14 clang-19 ninja-build
+      - uses: ./.github/actions/ccache
+        with:
+          name: lifted-avx2-${{ matrix.opt }}
+          size: 200M
       - name: Configure
         run: |
           bash tools/player-kit/try-again.sh cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQILIN_HOST=OFF -DQILIN_WERROR=ON \
@@ -231,12 +233,16 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-14 clang-19
           sudo sysctl vm.mmap_rnd_bits=28
+      - uses: ./.github/actions/ccache
+        with:
+          name: tsan
+          size: 200M
       - name: Configure
         run: |
           bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=thread -DQILIN_HOST=OFF \
             -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
       - name: Build
-        run: cmake --build build --parallel --target mkdd_threads_test mkdd_guest_clock_test mkdd_interp_test
+        run: cmake --build build --parallel 4 --target mkdd_threads_test mkdd_guest_clock_test mkdd_interp_test
       - name: Test
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1

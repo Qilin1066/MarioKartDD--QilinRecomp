@@ -57,6 +57,17 @@ final class DeviceBuild {
         return context.getDir("recompile", Context.MODE_PRIVATE).toPath();
     }
 
+    // A build begun and not finished, for this app and image: the next one goes on from what it kept.
+    static boolean halfBuilt(Context context) {
+        if (!installed(context)) return false;
+        try {
+            Path keptFor = work(context).resolve("compiled-for");
+            return presentFile(keptFor) && readText(keptFor).equals(inputId(context));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     static File library(Context context) { return work(context).resolve("libmain.so").toFile(); }
 
     private static String kitId(Context context) {
@@ -132,6 +143,7 @@ final class DeviceBuild {
                             StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
                         for (int read; (read = zip.read(buffer)) != -1;) file.write(buffer, 0, read);
                     }
+                    zip.closeEntry();  // (its checksum is checked with this)
                 }
             }
         }
@@ -383,6 +395,12 @@ final class DeviceBuild {
             this.key = key;
             this.sourceBytes = sourceBytes;
         }
+        // The same with more for the compiler, before the source.
+        PendingCompile with(String... more) {
+            List<String> longer = new ArrayList<>(command);
+            longer.addAll(longer.indexOf("-c"), java.util.Arrays.asList(more));
+            return new PendingCompile(index, longer, output, key, sourceBytes);
+        }
     }
 
     // The generated code compiled and linked with the runtime into libmain.so in the stage folder:
@@ -402,6 +420,7 @@ final class DeviceBuild {
         Path include = kit.resolve("sysroot/usr/include");
         String[] objects = new String[sources.size()];
         List<PendingCompile> compiles = new ArrayList<>(sources.size());
+        List<PendingCompile> withHeaders = new ArrayList<>(sources.size());
         List<String> flags = new ArrayList<>(List.of(clang, "clang", "--target=" + PLATFORM,
                 "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
                 "-isystem", include.resolve("c++/v1").toString(),
@@ -426,6 +445,26 @@ final class DeviceBuild {
             compiles.add(new PendingCompile(i, compile, object, key, Files.size(source)));
         }
         if (cache != null) cache.trim();
+        // Every one of the game's files begins with the same header (the runtime's, and in an older lift every
+        // function's declaration): read once, and taken ready-made by each (the same object files, byte for byte).
+        List<String> begins = new ArrayList<>(compiles.size());
+        for (PendingCompile job : compiles) begins.add(firstHeader(job));
+        String shared = Troubleshooting.sharedHeader(begins);
+        Path headers = shared == null ? null : generated.resolve(shared);
+        if (headers != null && !presentFile(headers)) headers = kit.resolve("include").resolve(shared);
+        if (headers != null && presentFile(headers)) {
+            Path ready = stage.resolve("shared.pch");
+            List<String> compile = new ArrayList<>(flags);
+            compile.addAll(List.of("-x", "c++-header", headers.toString(), "-o", ready.toString()));
+            try {
+                run(context, stage, "Precompiled headers", compile);
+                for (int i = 0; i < compiles.size(); ++i)
+                    withHeaders.add(shared.equals(begins.get(i)) ? compiles.get(i).with("-include-pch", ready.toString()) : compiles.get(i));
+                compiles = withHeaders;
+            } catch (IOException e) {  // (then each file reads them itself)
+                android.util.Log.w("QilinBuild", "The headers can't be precompiled", e);
+            }
+        }
         if (!compiles.isEmpty()) compilePending(context, stage, compiles, objects, cache, sources.size(), reused, progress);
         progress.accept("Linking the game runtime…");
         return link(context, kit, stage, clang, List.of(objects));
@@ -434,7 +473,7 @@ final class DeviceBuild {
     private static void compilePending(Context context, Path stage, List<PendingCompile> compiles, String[] objects,
                                        ObjectCache cache, int total, int reused, Consumer<String> progress) throws IOException, InterruptedException {
         // Several files at once, the largest first so that they overlap the smaller ones, each when
-        // the memory it needs is free (CompileRoom): half the cores and at most four, the rest for the
+        // the memory it needs is free (CompileRoom): three quarters of the cores and at most six, the rest for the
         // system, with 512 MB above its low-memory line to spare. The link still uses source order.
         android.app.ActivityManager.MemoryInfo memory = new android.app.ActivityManager.MemoryInfo();
         android.app.ActivityManager manager = context.getSystemService(android.app.ActivityManager.class);
@@ -442,7 +481,7 @@ final class DeviceBuild {
         CompileRoom room = new CompileRoom(memory.availMem - memory.threshold - (512L << 20));
         compiles.sort(Comparator.comparingLong((PendingCompile job) -> job.sourceBytes).reversed());
         int workers = room.atOnce(compiles.get(compiles.size() / 2).sourceBytes,
-            Math.min(Math.min(4, compiles.size()), Runtime.getRuntime().availableProcessors() / 2));
+            Math.min(Math.min(6, compiles.size()), Runtime.getRuntime().availableProcessors() * 3 / 4));
         progress.accept(Troubleshooting.compileProgress(reused, total, reused, workers));
         List<Callable<Void>> tasks = new ArrayList<>(compiles.size());
         List<PendingCompile> killed = java.util.Collections.synchronizedList(new ArrayList<>());
@@ -482,12 +521,33 @@ final class DeviceBuild {
         if (job.key != null) objects[job.index] = cache.keep(job.key, job.output).toString();
     }
 
+    // (CMakeLists.txt's exports.map, for the APK built on a PC.)
+    static final String EXPORTS = "{ global: JNI_OnLoad; SDL_main; Java_*; local: *; };\n";
+    private static Path writeExports(Path stage) throws IOException {
+        Path file = stage.resolve("exports.map");
+        Files.write(file, EXPORTS.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return file;
+    }
+    // The header a file includes before anything else in it (null: it begins otherwise).
+    private static String firstHeader(PendingCompile job) throws IOException {
+        String source = job.command.get(job.command.indexOf("-c") + 1);
+        try (java.io.BufferedReader in = Files.newBufferedReader(java.nio.file.Paths.get(source))) {
+            for (String line; (line = in.readLine()) != null;)
+                if (!line.isEmpty() && !line.startsWith("//")) return Troubleshooting.includedHeader(line);
+        }
+        return null;
+    }
+
     private static Path link(Context context, Path kit, Path stage, String clang, List<String> objects)
             throws IOException, InterruptedException {
         Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
         Path apiLib = abiLib.resolve("33");
         Path output = stage.resolve("libmain.so");
         List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", X86_64 ? "elf_x86_64" : "aarch64linux",
+            // Only what Java and SDL ask for by name is offered to others: every one of the game's thousands
+            // of functions was in the table the phone reads as it loads the library. And that table's
+            // moves of addresses packed as bits (Android 9 on).
+            "--version-script=" + writeExports(stage), "--undefined-version", "--pack-dyn-relocs=relr", "--hash-style=gnu",
             // -Bsymbolic: the library's own functions and variables are its own, so the lifted code calls
             // and reads them directly. Without it every call from one compiled file to another went through
             // a stub and a table, and every read of guest memory's base through the table first.
@@ -586,7 +646,17 @@ final class DeviceBuild {
                 Durable.force(generatedInStage);  // (kept for the next build, which takes it as it is)
                 Files.move(generatedInStage, generated, StandardCopyOption.ATOMIC_MOVE);
             }
-            Path output = compileAndLink(context, kit, stage, generated, new ObjectCache(objects), progress);
+            Path output;
+            try {
+                output = compileAndLink(context, kit, stage, generated, new ObjectCache(objects), progress);
+            } catch (KilledException e) {
+                throw e;
+            } catch (IOException e) {
+                // Recompiled source damaged on this device (a power cut) failed every later build in the same way:
+                // the next one recompiles the game image. Not for a full disk, which says nothing of the source.
+                if (!Troubleshooting.outOfSpace(e.getMessage())) Files.deleteIfExists(keptFor);
+                throw e;
+            }
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
             if (!output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
@@ -595,6 +665,7 @@ final class DeviceBuild {
             // build could keep the receipt and a cut library, "Ready" and never starting.
             Durable.force(output);
             writeText(receipt, Durable.receipt(input, output));
+            Durable.force(receipt);
             Files.deleteIfExists(done);
             Files.move(output, library(context).toPath(), StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE);
@@ -607,7 +678,7 @@ final class DeviceBuild {
             Files.deleteIfExists(keptFor);
             if (root.toFile().getUsableSpace() < KEEP_FREE_SPACE) clearTree(objects);
         } catch (IOException e) {
-            Log.w("QilinBuild", "Cannot remove the kept compiled files", e);
+            Log.w("QilinBuild", "Cannot remove the kept files", e);
         }
     }
 }

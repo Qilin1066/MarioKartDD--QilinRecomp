@@ -12,6 +12,7 @@
 #include "boot.hpp"
 #include "gpu.hpp"
 #include "os.hpp"
+#include "profile.hpp"
 #include "recorder.hpp"
 #include "texture.hpp"
 #include "threads.hpp"
@@ -28,6 +29,7 @@ std::function<void(rt::Cpu&)> interrupt;
 unsigned thread_reports = 0;
 uint32_t shown_width = 0, shown_height = 0;
 uint64_t noted_deadline = 0;
+uint32_t certain_dest = 0;
 }
 
 namespace mkdd {
@@ -38,6 +40,10 @@ RecorderStats& recorder_stats() {
     return s;
 }
 void request_frame_end(int) {}
+bool copy_certain(uint32_t dest, uint64_t) {
+    certain_dest = dest;
+    return true;
+}
 PackStats texture_pack_stats() { return {}; }
 }  // namespace gx
 namespace enhance {
@@ -49,6 +55,8 @@ const AudioStats& audio_stats() {
 }
 Stats gpu_stats() { return {}; }
 uint64_t fifo_wait_ns() { return 0; }
+void sync_decoder() {}
+ProcessMemory process_memory() { return {}; }
 void show_frame(uint32_t, uint32_t width, uint32_t height) {
     shown_width = width;
     shown_height = height;
@@ -66,12 +74,15 @@ uint64_t steady_ns_at(uint64_t ticks) { return ticks * 2000 / 81; }
 void park_if_requested() {}
 uint64_t poll_point_count() { return 0; }
 uint64_t poll_clock_count() { return 0; }
+uint64_t poll_clock_wakes() { return 0; }
+uint64_t idle_spins() { return 0; }
 void guest_callback(rt::Cpu&, uint32_t, uint32_t, uint32_t) {}
 void wait_on(rt::Cpu&, uint32_t) {}
 void wake_all(rt::Cpu&, uint32_t) {}
 void log_threads() { ++thread_reports; }
 void log_dvd_state() {}
 bool sram_eurgb60() { return false; }  // (os.cpp's: a console saved at 50 Hz)
+const char* thread_cpu_unit() { return "ticks"; }
 }  // namespace mkdd
 
 namespace {
@@ -89,11 +100,25 @@ bool set_option(const char* name, const char* value) {
 }
 }  // namespace
 
+namespace {
+// The game's JFWDisplay::beginRender as far as vi.cpp's wrapper looks: the copy to the buffer to
+// draw to, if the one drawn last is displayed.
+constexpr uint32_t kDisplay = 0x80102000u, kVideo = 0x80103000u, kBuffers = 0x80104000u, kMode = 0x80105000u;
+void begin_render(rt::Cpu&) {
+    rt::poke16(kBuffers + 0x18, rt::peek16(kBuffers + 0x16));  // (the retrace it waits for)
+    if (rt::peek16(kBuffers + 0x16) != rt::peek16(kBuffers + 0x18)) return;
+    rt::poke16(kBuffers + 0x16, rt::peek16(kBuffers + 0x14));
+    rt::poke16(kBuffers + 0x14, uint16_t(rt::peek16(kBuffers + 0x14) ^ 1));
+}
+void end_render(rt::Cpu&) {}
+}  // namespace
+
 int main(int argc, char** argv) {
     const bool pal_boot = argc == 2 && std::strcmp(argv[1], "--pal-boot") == 0;
     const bool uncached_mode = argc == 2 && std::strcmp(argv[1], "--uncached-configure") == 0;
     qilin::set_running_build(*qilin::build_named(pal_boot ? "GM4P01" : "GM4E01"));
-    rt::init({{}, {}});
+    static constexpr rt::FunctionEntry wrapped[] = {{0x8007A984u, begin_render}, {0x8007AE78u, end_render}};  // (GM4E01's and GM4P01's)
+    rt::init({{}, {}, wrapped});
     auto cpu = rt::new_cpu();
     const auto vi = [&](const char* name, uint32_t a = 0) {
         cpu.r[3] = a;
@@ -222,6 +247,41 @@ int main(int argc, char** argv) {
     mkdd::set_pal50(false);
     tick();
     check(deadline() - now == mkdd::kTimerHz / 60, "leaving PAL mode restores the latest host refresh rate");
+
+    // beginRender's wrapper: which passes' copies are certain before the retrace.
+    rt::poke32(qilin::running_build()->address("sManager__8JUTVideo"), kVideo);
+    rt::poke32(qilin::running_build()->address("sManager__6JUTXfb"), kBuffers);
+    rt::poke32(kVideo + 4, kMode);
+    rt::poke16(kMode + 4, 608), rt::poke16(kMode + 6, 448), rt::poke16(kMode + 8, 448);
+    rt::poke32(kBuffers, 0x80600000u), rt::poke32(kBuffers + 4, 0x80700000u), rt::poke32(kBuffers + 0x10, 2);
+    rt::poke16(kBuffers + 0x14, 0), rt::poke16(kBuffers + 0x16, 1), rt::poke16(kBuffers + 0x18, 0);
+    rt::poke32(kDisplay + 0x40, 0x01000000u);
+    vi("VISetBlack", 0), vi("VIFlush"), tick();
+    const auto pass = [&] {
+        certain_dest = 0;
+        vi("JFWDisplay::endRender (wrapped: the early frame end)", kDisplay);
+        vi("JFWDisplay::beginRender (wrapped: whether its copy is certain)", kDisplay);
+        return certain_dest;
+    };
+    check(pass() == 0, "the first pass's copy isn't certain: there is none before it to go by");
+    check(pass() == 0x80700000u && pass() == 0x80600000u, "the next ones' are, each to the buffer in turn");
+    rt::poke16(kDisplay + 0x14, 1);
+    check(pass() == 0 && pass() != 0, "a copy with another gamma isn't, and the one after it is");
+    rt::poke32(kMode + 0x32, 0x08080A0Cu);
+    check(pass() == 0 && pass() != 0, "nor one with another copy filter");
+    rt::poke32(kVideo + 0x2C, 0x01000000u);
+    check(pass() == 0, "nor one with a black retrace coming (JUTVideo's flag)");
+    rt::poke32(kVideo + 0x2C, 0);
+    vi("VISetBlack", 1);
+    check(pass() == 0, "nor with VISetBlack");
+    vi("VISetBlack", 0);
+    rt::poke32(kVideo + 0x38 + 0x1C, 1);
+    check(pass() == 0, "nor where a retrace is waiting already, so that no other is waited for");
+    rt::poke32(kVideo + 0x38 + 0x1C, 0);
+    rt::poke32(kDisplay + 0x44, 0x80003100u);
+    check(pass() == 0, "nor with a callback before the copy");
+    rt::poke32(kDisplay + 0x44, 0);
+    check(pass() != 0, "and with all that gone it is again");
 
     return failures ? 1 : 0;
 }

@@ -20,6 +20,7 @@
 #include <unistd.h>
 #endif
 
+#include "fiber.hpp"
 #include "os.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -66,7 +67,9 @@ void restart_program() {
     // An app can't start its process again; the launcher (LauncherActivity, in its own
     // process) sees this file when it comes back in front as the game's process ends, and opens
     // the game again: the reset (or a save restore) lands in the game, not on the launcher.
-    const char* files = SDL_GetAndroidInternalStoragePath();
+    // (Asked of Java, which looks at the stack it is called on: not on a guest thread's own.)
+    const char* files = nullptr;
+    on_thread_stack([](void* path) { *static_cast<const char**>(path) = SDL_GetAndroidInternalStoragePath(); }, &files);
     std::error_code error = std::make_error_code(std::errc::no_such_file_or_directory);
     if (files && *files && qilin::rt::write_file_atomically(qilin::native_path(files) / "restart-game", "the game's reset\n", &error)) {
         qilin::rt::log("reset: closing the game's Android process; the launcher opens it again");
@@ -85,7 +88,7 @@ void restart_program() {
                            "The game starts again when you next open it: it closes now. Open it again from the Home Screen.");
     qilin::rt::flush_log();
     std::fflush(nullptr);
-    std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+    std::_Exit(0);  // the other threads are still at work: no static destructors
 #elif defined(_WIN32)
     // The command line exactly as this process got it: arguments with spaces
     // (game folders often have them) stay quoted as the user quoted them.

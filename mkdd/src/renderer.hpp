@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "gx.hpp"
 #include "interp.hpp"
@@ -11,16 +13,27 @@
 
 namespace mkdd {
 
+// What one draw of a frame cost the GPU, counted (Renderer::draw_costs).
+struct DrawCost {
+    uint32_t packet, shape, stages, textures;       // its place in the frame; TEV stages, texture reads a pixel
+    bool blended, writes_depth;
+    uint64_t vertices, shaded, kept;                // shader runs, and the samples written
+    double vertex_instructions, pixel_instructions;  // of one run, as the driver counts them (0: it doesn't say)
+};
+
 class Renderer {
 public:
     // `scale`: the EFB's resolution as a multiple of the console's 640x528. `msaa`: set_msaa's.
     Renderer(qilin::host::Gpu& gpu, unsigned scale, unsigned anisotropy = 1, unsigned msaa = 1);
-    ~Renderer();  // (good on a lost device too: host::DeviceLost, which any call that draws may throw on a thread that asked for it)
+    ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
     // Draw a frame's work (submitted to the GPU on return).
     void render(gx::Frame& frame);
+    // The same, and what each of its draws cost, whatever the GPU's clock did meanwhile (waits for the GPU;
+    // nothing without QILIN_COUNTERS=1).
+    std::vector<DrawCost> draw_costs(gx::Frame& frame);
     // For pictures between frames (interp.hpp; docs/graphics.md, "Pictures between frames").
     // render_held: render(), and the frame is kept (with the one before it; the one before
     // that goes back to the recorder). Its own picture is xfb()'s as ever.
@@ -34,14 +47,18 @@ public:
     // Between frames, a foretold copy that was wrong (recorder.hpp's real_copy): once the real one
     // has come, the held frame's own picture (xfb()) and its pictures between are drawn with it.
     // Each pass (render_between does it too); nothing waits for it.
-    void take_real_copy();
+    bool take_real_copy();  // (true: the held frame's own picture was drawn again)
     // The frame held (the newer), what the pairing of its matrices with the frame before's
     // found, and the GPU's time for a picture between, averaged over those timed so far.
     const gx::Frame* held() const;
+    // The own picture of the frame before it, where it was made and its frame buffer still
+    // holds it (else null: render_between(0) draws it).
+    const qilin::host::Image* before_held() const;
     // A frame-rate mode or sampler change ends replay history; waits for its GPU work.
     void discard_held();
     const interp::Blender::Counts& pairing() const;
     double between_gpu_ms() const;
+    uint64_t between_timed() const;   // pictures between timed since the start
     uint64_t between_gpu_ns() const;  // ... and all of it since the start
     // The EFB's scale from the next frame drawn (1 to 8): it is made again at
     // the new size between two frames, with the picture it held (its depth
@@ -50,6 +67,9 @@ public:
     // one in use.
     void request_scale(unsigned scale);
     unsigned scale() const;
+    // Made in place of one whose device was lost (device_loss.hpp): what comes may name textures only that one had.
+    void after_device_loss();
+    VkPipelineCache pipeline_cache() const;  // the one kept on disk, for the window's pipelines as well
     // The scale last asked for: scale() is lower where the GPU can't make an EFB that large.
     unsigned requested_scale() const;
     // The picture is shown `times` as wide as the game drew it for (1 to 3; enhance::widening()):
@@ -62,7 +82,7 @@ public:
     std::string take_notice();
     // The latest external frame buffer copied to `address` (in
     // TRANSFER_SRC_OPTIMAL layout, sampled usage), or null if there's none.
-    const qilin::host::Image* xfb(uint32_t address) const;
+    const qilin::host::Image* xfb(uint32_t address);  // (a held frame's is made now, if nobody has asked for it yet)
     // The picture last given to Display::present_image (xfb()'s or render_between()'s), which the
     // display draws again under the settings menu and for a capture (present_again, capture): it
     // isn't reused or destroyed until another takes its place. Null: the display shows its own.
@@ -96,6 +116,7 @@ public:
     // MKDD_EARLY_COVER=0 takes their way elsewhere, to test it.
     static bool early_cover();
     unsigned max_msaa() const;  // the device's most (1: none)
+    uint64_t efb_passes() const;  // rendering passes into the EFB begun since the start (tests)
     // AMD FSR 3 (docs/graphics.md, "FSR 3"): `ratio` 0 off, 1 anti-aliasing alone (native), 1.5,
     // 1.7 or 2 the 3D scene drawn that many times smaller and upscaled; `frame_generation` a
     // frame made between each two (take_made); `sharpness` RCAS's, 0 to 1 (below 0: none). From
@@ -112,8 +133,10 @@ public:
     // Write the pipeline cache and the keys met since the last save, now (the
     // program is about to end without its destructors).
     void save_now();
-    // Tests: the next work given to the GPU is answered with VK_ERROR_DEVICE_LOST.
-    void lose_device();
+    // Whether a race is on, told before each frame: the pipeline cache's periodic save waits for its end.
+    void set_racing(bool on);
+    // The same as save_now, by the saver's own thread and not waited for (the app goes to the background).
+    void save_soon();
     // Whether draws may use pipelines specialised to their shape (on unless
     // MKDD_UBERSHADER is set); off, everything draws with the ubershader.
     void set_specialization(bool on);

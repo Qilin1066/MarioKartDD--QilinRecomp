@@ -9,6 +9,10 @@
 namespace mkdd {
 
 // The main thread: the OS's default thread, running on `main_cpu`.
+// What the recorder keeps for each guest thread (gpu.hpp's set_matrix_context: sets it, returns
+// the one before), exchanged as they switch. Null: nothing. Set before the game runs (hw.cpp).
+inline uint8_t (*g_drawing_context)(uint8_t) = nullptr;
+
 void init_threads(qilin::rt::Cpu& main_cpu);
 std::span<const qilin::rt::Provided> thread_replacements();
 
@@ -28,7 +32,7 @@ void log_threads();
 void run_on_host_thread(void (*fn)(void*), void* arg);
 
 // A guest thread's function returned or it called OSExitThread: hand the guest
-// CPU on. Returns once another thread runs; its host thread then ends.
+// CPU on. It does not return: its stack is let go of by the thread that runs next.
 void finish_thread(qilin::rt::Cpu& c, uint32_t value);
 
 }  // namespace mkdd

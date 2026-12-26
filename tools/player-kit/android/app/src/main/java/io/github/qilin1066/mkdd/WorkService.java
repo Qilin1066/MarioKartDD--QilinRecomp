@@ -58,13 +58,14 @@ public final class WorkService extends Service {
     // How the work ended, for a player in another app: the notification of its progress went without a word, after what may
     // be an hour's build. (Android drops it where notifications aren't allowed.)
     static void done(Context app, String title, String what) {
+        Phrases.open(app);
         NotificationManager notifications = app.getSystemService(NotificationManager.class);
-        notifications.createNotificationChannel(new NotificationChannel(DONE_CHANNEL, Say.it(app, "Finished"), NotificationManager.IMPORTANCE_DEFAULT));
+        notifications.createNotificationChannel(new NotificationChannel(DONE_CHANNEL, Say.text("Finished"), NotificationManager.IMPORTANCE_DEFAULT));
         notifications.notify(DONE, new Notification.Builder(app, DONE_CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle(Say.it(app, title))
-            .setContentText(Say.it(app, what))
-            .setStyle(new Notification.BigTextStyle().bigText(Say.it(app, what)))
+            .setContentTitle(title)
+            .setContentText(what)
+            .setStyle(new Notification.BigTextStyle().bigText(what))
             .setContentIntent(open(app))
             .setAutoCancel(true)
             .build());
@@ -78,7 +79,7 @@ public final class WorkService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         running = this;
         manager = getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel(CHANNEL, Say.it(this, "Copying and building"), NotificationManager.IMPORTANCE_LOW));
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, Say.text("Copying and building"), NotificationManager.IMPORTANCE_LOW));
         builder = new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
@@ -95,7 +96,7 @@ public final class WorkService extends Service {
         return START_NOT_STICKY;
     }
     private Notification notification() {
-        return builder.setContentText(Say.it(this, text.isEmpty() ? "Working…" : text)).build();
+        return builder.setContentText(Say.text(text.isEmpty() ? "Working…" : text)).build();
     }
     private void show() { manager.notify(NOTIFICATION, notification()); }
     private void sleep() {

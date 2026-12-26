@@ -15,6 +15,7 @@
 // Sources: YAGCD 5.11.1 for the registers, US patents 7,034,828 (TEV), 7,002,591 (indirect
 // textures), 6,580,430 (fog), 6,664,958 (Z textures) and 7,061,502 (alpha test), and libogc's gx.h
 // and gx.c. What no source says is marked "observed": this renderer has always done so.
+#define PIXEL_STATE
 #include "state.glsl"
 
 layout(location = 0) in vec4 lit0;
@@ -47,6 +48,15 @@ K(70, K_ALPHA_TEST)
 #ifdef COVERAGE
 layout(constant_id = 73) const uint SAMPLES = 4u;
 #endif
+#ifdef STAGES
+// Draws into an EFB of eight bits a channel, with no logic op to help: 0x80 and the fog's bits of output_shape. What
+// the draw hasn't is then left out, not asked for each pixel. 0: not known.
+layout(constant_id = 74) const uint OUTPUT = 0u;
+#else
+const uint OUTPUT = 0u;
+#endif
+// 1: the device's samplers have no LOD bias (Metal's), and it is added here.
+layout(constant_id = 75) const uint ADD_LOD_BIAS = 0u;
 
 // What one stage reads of them.
 struct Stage {
@@ -77,17 +87,25 @@ struct Stage {
 // What becomes of the pixel, as output_shape has it: bits (0-3 are the fog's projection and curve).
 const uint OUT_FOG_RANGE = 0x10u, OUT_RGBA6 = 0x20u, OUT_DITHER = 0x40u, OUT_ALPHA = 0x80u;
 
-ivec4 sizes(uint i) { return ivec4(state(AT_SIZES + i)); }
-ivec4 tev_start(uint i) { return ivec4(state(AT_TEV + i)); }
-ivec4 konst(uint i) { return ivec4(state(AT_KONST + i)); }
-ivec4 indirect_row(uint i) { return ivec4(state(AT_INDIRECT + i)); }
-ivec2 fog_b() { return ivec2(state(AT_FOG_B).xy); }
-ivec3 fog_color() { return ivec3(state(AT_FOG_COLOR).rgb); }
-vec4 fog_terms() { return uintBitsToFloat(state(AT_FOG)); }
-vec4 fog_range(uint i) { return uintBitsToFloat(state(AT_FOG_RANGE + i)); }
+ivec4 sizes(uint i) { return registers.sizes[i]; }
+vec4 konst(uint i) { return vec4(registers.konst[i]); }
 uint alpha_references() { return bp(0xF3u); }
-uint constant_alpha() { return bp(0x42u); }
+uint constant_alpha() { return draw.flags >> 24u; }
 uint ztexture_bias() { return bp(0xF4u); }
+
+// The console's numbers are whole ones, and are held here as floats: none is past 2^24, up to which a
+// float has every one of them, and every sum, product and halving below is exact. A GPU multiplies and
+// adds floats at its full rate; 32-bit integers it multiplies at a quarter of it, or in several steps.
+float below(float x, float size) { return x - size * floor(x * (1.0 / size)); }  // x modulo a power of two
+vec4 rounded(vec4 unit) { return floor(unit * 255.0 + 0.5); }                     // 0 to 1, in bytes
+
+// Is the draw's shape known as the shader is compiled? Then a stage's shortcuts are choices the compiler
+// makes; otherwise they would be work for each pixel, and the general sums are done.
+#ifdef STAGES
+const bool KNOWN = true;
+#else
+#define KNOWN (SHAPE_KNOWN != 0u)
+#endif
 
 // A register that shapes the pixel: a constant where the draw's shape is known.
 #ifdef STAGES
@@ -98,15 +116,16 @@ uint shape(uint known, uint reg) {
     return bp(reg);
 }
 #endif
-// (No part of the shape: read from the registers in every module.)
+// (No part of the shape: worked out by the renderer, renderer.cpp's output_word, in the flags' third byte.)
 uint output_shape() {
-    uint word = 0u, fog = bp(0xF1u);
-    if ((fog & 0xE00000u) != 0u) word = ((fog >> 20u) & 0xFu) | (((bp(0xE8u) >> 10u) & 1u) << 4u);
-    if ((bp(0x43u) & 7u) == 1u) word |= OUT_RGBA6 | (((bp(0x41u) >> 2u) & 1u) << 6u);
-    return word | (((bp(0x42u) >> 8u) & 1u) << 7u);
+    uint word = (draw.flags >> 16u) & 0xFFu;
+    return OUTPUT != 0u ? (word & OUT_ALPHA) | (OUTPUT & 0x1Fu) : word;
 }
 // The draw's flags. With a second output to blend by, the constant alpha can always be written.
-uint output_flags() { return (draw.flags & FLAG_DUAL_SOURCE) != 0u ? draw.flags & ~FLAG_BLENDS_BY_ALPHA : draw.flags; }
+uint output_flags() {
+    uint flags = (draw.flags & FLAG_DUAL_SOURCE) != 0u ? draw.flags & ~FLAG_BLENDS_BY_ALPHA : draw.flags;
+    return OUTPUT != 0u ? flags & FLAG_BLENDS_BY_ALPHA : flags;
+}
 
 #ifndef STAGES
 Stage stage_of(uint n) {
@@ -130,7 +149,7 @@ Stage stage_of(uint n) {
         default: return STAGE_15;
         }
     }
-    uvec4 combiners = state(AT_BP + ((0xC0u + 2u * n) >> 2u));
+    uvec4 combiners = bp_vector((0xC0u + 2u * n) >> 2u);
     uvec2 pair = (n & 1u) == 0u ? combiners.xy : combiners.zw;
     uint order = bp(0x28u + (n >> 1u)), select = bp(0xF6u + (n >> 1u)), indirect = bp(0x10u + n);
     return (n & 1u) == 0u ? EVEN(pair.x, pair.y, order, select, indirect) : ODD(pair.x, pair.y, order, select, indirect);
@@ -143,19 +162,21 @@ uint swap_table(uint n) {  // two bits a component, red's lowest
     uint blue_alpha = n == 0u ? shape(K_SELECT1, 0xF7u) : n == 1u ? shape(K_SELECT3, 0xF9u) : n == 2u ? shape(K_SELECT5, 0xFBu) : shape(K_SELECT7, 0xFDu);
     return (red_green & 0xFu) | ((blue_alpha & 0xFu) << 4u);
 }
-ivec4 swapped(ivec4 v, uint n) {
+vec4 swapped(vec4 v, uint n) {
     uint t = swap_table(n);
     if (t == 0xE4u) return v;  // (each component itself)
-    return ivec4(v[t & 3u], v[(t >> 2u) & 3u], v[(t >> 4u) & 3u], v[t >> 6u]);
+    return vec4(v[t & 3u], v[(t >> 2u) & 3u], v[(t >> 4u) & 3u], v[t >> 6u]);
 }
 
 // ---- what stages hand on
 
-ivec4 prev, reg0, reg1, reg2;  // the four registers, eleven bits and a sign's worth a component
-ivec4 combined;                // what the last stage run put in its registers
+vec4 prev, reg0, reg1, reg2;   // the four registers, eleven bits and a sign's worth a component
+bvec4 color_byte = bvec4(false), alpha_byte = bvec4(false);  // which of them are known to hold bytes
+vec4 combined;                 // what the last stage run put in its registers
+bool byte_color = false, byte_alpha = false;                 // ... and whether those are bytes
 ivec2 moved = ivec2(0);        // its texture coordinate
 int bump = 0;                  // the last bump alpha an indirect texture gave
-ivec4 texel;                   // the texel it sampled, before its swap table
+vec4 texel;                    // the texel it sampled, before its swap table
 
 // ---- texture coordinates, in 1/128 texel
 
@@ -166,30 +187,30 @@ vec2 coordinate(uint i) {
 }
 
 const float FURTHEST = 1073741824.0;  // (what an int surely holds)
-ivec2 direct_coordinate(uint i) {
-    return ivec2(clamp(coordinate(i) * (128.0 * vec2(sizes(i).zw)), vec2(-FURTHEST), vec2(FURTHEST)));
+vec2 direct_coordinate(uint i) {
+    return trunc(clamp(coordinate(i) * (128.0 * vec2(sizes(i).zw)), vec2(-FURTHEST), vec2(FURTHEST)));
 }
 
-// The LOD bias of a map where the device's samplers have none (0 where they do): the game's, in 1/32
-// from BP 0x80-0x83 and 0xA0-0xA3, and the player's. Without mipmaps the sampler's range leaves level 0.
-uint lod_register(uint map) { return bp((map < 4u ? 0x80u : 0x9Cu) + map); }
+// The LOD bias of a map, for ADD_LOD_BIAS: the game's, in 1/32 from BP 0x80-0x83 and 0xA0-0xA3, and the
+// player's. Without mipmaps the sampler's range leaves level 0.
 float lod_bias(uint map) {
-    if ((draw.flags & FLAG_LOD_BIAS) == 0u) return 0.0;
-    uint mode = lod_register(map);
+    uint mode = first_bp((map < 4u ? 0x80u : 0x9Cu) + map);
     float players = (mode & 0x60u) != 0u ? (float((draw.flags >> LOD_BIAS_AT) & 31u) - 8.0) / 4.0 : 0.0;  // (with mipmaps)
     return float(bitfieldExtract(int(mode), 9, 8)) / 32.0 + players;
 }
 
-ivec4 sampled(uint map, ivec2 at) {
+vec4 sampled(uint map, vec2 at) {
     // By the console's size of the map, which an enlarged copy's or a replacement's isn't.
-    return ivec4(texture(maps[map], vec2(at) / (128.0 * vec2(sizes(map).xy)), lod_bias(map)) * 255.0 + 0.5);
+    vec2 place = at / (128.0 * vec2(sizes(map).xy));
+    if (ADD_LOD_BIAS != 0u) return rounded(texture(maps[map], place, lod_bias(map)));
+    return rounded(texture(maps[map], place));
 }
 // The same, its level of detail that of coordinate i as the vertices have it (GXSetTevIndirect's
 // utcLod): an indirect texture's jumps don't take the texel from a smaller level.
-ivec4 sampled_unmodified(uint map, ivec2 at, uint i) {
+vec4 sampled_unmodified(uint map, vec2 at, uint i) {
     vec2 size = vec2(sizes(map).xy), plain = coordinate(i) * vec2(sizes(i).zw) / size;
-    float wider = exp2(lod_bias(map));
-    return ivec4(textureGrad(maps[map], vec2(at) / (128.0 * size), dFdx(plain) * wider, dFdy(plain) * wider) * 255.0 + 0.5);
+    float wider = ADD_LOD_BIAS != 0u ? exp2(lod_bias(map)) : 1.0;
+    return rounded(textureGrad(maps[map], at / (128.0 * size), dFdx(plain) * wider, dFdy(plain) * wider));
 }
 
 // The direct coordinate's low bits, down to a modulus of 256, 128 .. 16 texels.
@@ -204,7 +225,7 @@ ivec2 moved_coordinate(uint word, ivec2 direct) {
     if (there) {
         uint lookup = shape(K_LOOKUPS, 0x27u) >> (6u * source);
         uint shifts = (source < 2u ? shape(K_SHIFTS0, 0x25u) : shape(K_SHIFTS1, 0x26u)) >> (8u * (source & 1u));
-        stu = sampled(lookup & 7u, direct_coordinate((lookup >> 3u) & 7u) >> ivec2(shifts & 15u, (shifts >> 4u) & 15u)).abg;
+        stu = ivec3(sampled(lookup & 7u, vec2(ivec2(direct_coordinate((lookup >> 3u) & 7u)) >> ivec2(shifts & 15u, (shifts >> 4u) & 15u))).abg);
     }
 
     // The bump alpha is five bits at most, from the byte's low end but for the 8-bit format, at the top of a byte.
@@ -219,9 +240,9 @@ ivec2 moved_coordinate(uint word, ivec2 direct) {
     if (there && matrix != 0u && kind != 3u) {  // (3: observed)
         if (format != 0u) stu >>= int(format) + 2;
         stu += ivec3((uvec3(word) >> uvec3(4u, 5u, 6u)) & 1u) * (format == 0u ? -128 : 1);
-        ivec4 row = indirect_row(2u * matrix - 2u);
+        ivec4 row = registers.indirect[2u * matrix - 2u];
         if (kind == 0u) {
-            ivec3 second = indirect_row(2u * matrix - 1u).xyz;
+            ivec3 second = registers.indirect[2u * matrix - 1u].xyz;
             offset = ivec2(row.x * stu.x + row.y * stu.y + row.z * stu.z, second.x * stu.x + second.y * stu.y + second.z * stu.z) >> 3;
         } else {
             offset = (direct * (kind == 1u ? stu.x : stu.y)) >> 8;
@@ -238,92 +259,166 @@ ivec2 moved_coordinate(uint word, ivec2 direct) {
 
 // ---- a stage's inputs
 
-ivec4 rasterised(uint choice, uint table) {
-    if (choice < 2u) return swapped(ivec4(clamp(choice == 0u ? lit0 : lit1, 0.0, 1.0) * 255.0 + 0.5), table);
-    return ivec4(choice == 5u ? bump : choice == 6u ? bump | (bump >> 5) : 0);
+vec4 rasterised(uint choice, uint table) {
+    if (choice < 2u) return swapped(rounded(clamp(choice == 0u ? lit0 : lit1, 0.0, 1.0)), table);
+    return vec4(choice == 5u ? bump : choice == 6u ? bump | (bump >> 5) : 0);
 }
 
-ivec4 konstant(uint color, uint alpha) {
-    ivec4 v = ivec4(0);  // (what no selection gives: observed)
-    if (color < 8u) v.rgb = ivec3((int(8u - color) * 255 + 4) >> 3);  // eighths, to the nearest (observed)
+vec4 konstant(uint color, uint alpha) {
+    vec4 v = vec4(0.0);  // (what no selection gives: observed)
+    if (color < 8u) v.rgb = vec3((int(8u - color) * 255 + 4) >> 3);  // eighths, to the nearest (observed)
     else if (color >= 12u) {
-        ivec4 k = konst(color & 3u);
-        v.rgb = color < 16u ? k.rgb : ivec3(k[(color >> 2u) & 3u]);
+        vec4 k = konst(color & 3u);
+        v.rgb = color < 16u ? k.rgb : vec3(k[(color >> 2u) & 3u]);
     }
-    if (alpha < 8u) v.a = (int(8u - alpha) * 255 + 4) >> 3;
+    if (alpha < 8u) v.a = float((int(8u - alpha) * 255 + 4) >> 3);
     else if (alpha >= 16u) v.a = konst(alpha & 3u)[(alpha >> 2u) & 3u];
     return v;
 }
 
-struct Inputs { ivec4 tex, ras, konst; };
+struct Inputs { vec4 tex, ras, konst; };
 
-ivec4 held(uint n) { return n == 0u ? prev : n == 1u ? reg0 : n == 2u ? reg1 : reg2; }
-ivec3 color_input(uint n, Inputs i) {
-    if (n >= 12u) return n == 12u ? ivec3(255) : n == 13u ? ivec3(128) : n == 14u ? i.konst.rgb : ivec3(0);
-    ivec4 v = n < 8u ? held(n >> 1u) : n < 10u ? i.tex : i.ras;
+vec4 held(uint n) { return n == 0u ? prev : n == 1u ? reg0 : n == 2u ? reg1 : reg2; }
+const uint C_ONE = 12u, C_ZERO = 15u, A_ZERO = 7u;
+vec3 color_input(uint n, Inputs i) {
+    if (n >= C_ONE) return n == C_ONE ? vec3(255.0) : n == 13u ? vec3(128.0) : n == 14u ? i.konst.rgb : vec3(0.0);
+    vec4 v = n < 8u ? held(n >> 1u) : n < 10u ? i.tex : i.ras;
     return (n & 1u) == 0u ? v.rgb : v.aaa;
 }
-int alpha_input(uint n, Inputs i) {
-    return n < 4u ? held(n).a : n == 4u ? i.tex.a : n == 5u ? i.ras.a : n == 6u ? i.konst.a : 0;
+float alpha_input(uint n, Inputs i) {
+    return n < 4u ? held(n).a : n == 4u ? i.tex.a : n == 5u ? i.ras.a : n == 6u ? i.konst.a : 0.0;
+}
+// Is the input surely a byte? (A register is once a stage has clamped what it wrote there.)
+bool color_is_byte(uint n) { return KNOWN && (n >= 8u || ((n & 1u) == 0u ? color_byte : alpha_byte)[n >> 1u]); }
+bool alpha_is_byte(uint n) { return KNOWN && (n >= 4u || alpha_byte[n]); }
+// A, B and C are bytes, whatever the register holds; D is all of it.
+vec3 color_low(uint n, Inputs i) {
+    vec3 v = color_input(n, i);
+    return color_is_byte(n) ? v : vec3(below(v.r, 256.0), below(v.g, 256.0), below(v.b, 256.0));
+}
+float alpha_low(uint n, Inputs i) {
+    float v = alpha_input(n, i);
+    return alpha_is_byte(n) ? v : below(v, 256.0);
 }
 
 // ---- a stage
 
 // Compare mode: is A above (or equal to) B? The first three operations look at the colour's
 // components as one number, of one, two or three bytes; the fourth at each by itself.
-bvec4 compared(uint word, ivec4 a, ivec4 b) {
+bool compared(uint word, vec3 a, vec3 b) {
     uint size = (word >> 20u) & 3u;
-    bool equal_to = (word & 0x40000u) != 0u;
-    if (size == 3u) return equal_to ? equal(a, b) : greaterThan(a, b);
-    int mask = size == 0u ? 0xFF : size == 1u ? 0xFFFF : 0xFFFFFF;
-    int x = (a.r | (a.g << 8) | (a.b << 16)) & mask, y = (b.r | (b.g << 8) | (b.b << 16)) & mask;
-    return bvec4(equal_to ? x == y : x > y);
+    vec3 place = vec3(1.0, size == 0u ? 0.0 : 256.0, size == 2u ? 65536.0 : 0.0);
+    float x = dot(a, place), y = dot(b, place);
+    return (word & 0x40000u) != 0u ? x == y : x > y;
 }
 
-// (d + bias +- lerp(a, b, c)) x scale, on whole numbers; the four components at once, the colour's
-// register deciding for three of them and alpha's for the last.
-ivec4 mixed(uint color, uint alpha, ivec4 a, ivec4 b, ivec4 c, ivec4 d) {
-    uvec4 word = uvec4(uvec3(color), alpha);
-    uvec4 bias = (word >> 16u) & 3u, scale = (word >> 20u) & 3u;
-    bvec4 minus = notEqual(word & 0x40000u, uvec4(0u)), halved = equal(scale, uvec4(3u));
-    ivec4 up = ivec4(mix(scale, uvec4(0u), halved));
-    // 256ths: 255 is to count as one, so c is one more from 128 up. Taken to the nearest, but for a
-    // halved one, whose fraction is dropped (all observed).
-    ivec4 part = (a << 8) + (b - a) * (c + (c >> 7));
-    ivec4 rounding = mix(mix(ivec4(128), ivec4(127), minus), ivec4(0), halved);
-    part = ((part << up) + rounding) >> 8;
-    ivec4 base = (d + ivec4(bias & 1u) * 128 - ivec4(bias >> 1u) * 128) << up;
-    return (base + mix(part, -part, minus)) >> ivec4(halved);
+// (d + bias +- lerp(a, b, c)) x scale, on whole numbers, and clamped: a stage's sum, for the colour's
+// three components or for alpha (T is vec3 or float). `word` is the register; is_zero and is_one say
+// which inputs are known to be nothing or, c alone, all; d_byte, that d is a byte. `byte`: is the result?
+//
+// 256ths: 255 is to count as one, so c is one more from 128 up. Taken to the nearest, but for a halved
+// one, whose fraction is dropped (all observed).
+#define SUM(NAME, T)                                                                                                    \
+T NAME(uint word, T a, T b, T c, T d, bvec4 is_zero, bool is_one, bool d_byte, out bool byte) {                          \
+    uint bias = (word >> 16u) & 3u, scale = (word >> 20u) & 3u;                                                          \
+    bool minus = (word & 0x40000u) != 0u, halved = scale == 3u, clamped = (word & 0x80000u) != 0u;                       \
+    float up = scale == 1u ? 2.0 : scale == 2u ? 4.0 : 1.0;                                                              \
+    bool no_part = false;                                                                                                \
+    T part;                                                                                                              \
+    if (KNOWN && (is_zero.z || is_one)) {  /* one of the two as it is: no fraction */                                    \
+        no_part = is_one ? is_zero.y : is_zero.x;                                                                        \
+        part = (is_one ? b : a) * up;                                                                                    \
+    } else {                                                                                                             \
+        T share = c + step(T(128.0), c);                                                                                 \
+        if (KNOWN && is_zero.x) no_part = is_zero.y, part = b * share;                                                   \
+        else if (KNOWN && is_zero.y) part = a * (256.0 - share);                                                         \
+        else part = a * 256.0 + (b - a) * share;                                                                         \
+        part = floor(part * (up / 256.0) + (halved ? 0.0 : minus ? 127.0 / 256.0 : 0.5));                                \
+    }                                                                                                                    \
+    float more = bias == 1u ? 128.0 : bias == 2u ? -128.0 : 0.0;                                                         \
+    bool no_base = KNOWN && is_zero.w && more == 0.0;                                                                    \
+    T base = more == 0.0 ? d * up : (d + more) * up;                                                                     \
+    T sum = no_base ? (minus ? -part : part) : KNOWN && no_part ? base : minus ? base - part : base + part;              \
+    if (halved) sum = floor(sum * 0.5);                                                                                  \
+    /* What can't be outside needn't be held inside. */                                                                  \
+    bool above = KNOWN && (no_base || (d_byte && bias != 2u)) && (!minus || no_part);                                    \
+    bool within = KNOWN && up == 1.0 && (no_base || (KNOWN && no_part && d_byte && more == 0.0));                        \
+    byte = KNOWN && (clamped || (above && within));                                                                      \
+    if (above && within) return sum;                                                                                     \
+    if (clamped) return above ? min(sum, T(255.0)) : clamp(sum, T(0.0), T(255.0));                                       \
+    return above && up == 1.0 ? sum : clamp(sum, T(-1024.0), T(1023.0));                                                 \
+}
+SUM(color_sum, vec3)
+SUM(alpha_sum, float)
+
+// The stage's alpha, from its inputs and the colour's A and B (which a comparison may look at).
+float stage_alpha(Stage s, Inputs i, vec3 a, vec3 b, out bool byte) {
+    uvec4 from = (uvec4(s.alpha) >> uvec4(13u, 10u, 7u, 4u)) & 7u;
+    float aa = alpha_low(from.x, i), ab = alpha_low(from.y, i), ac = alpha_low(from.z, i), ad = alpha_input(from.w, i);
+    if ((s.alpha & 0x30000u) != 0x30000u) return alpha_sum(s.alpha, aa, ab, ac, ad, equal(from, uvec4(A_ZERO)), false, alpha_is_byte(from.w), byte);
+    bool met = (s.alpha & 0x300000u) != 0x300000u ? compared(s.alpha, a, b) : (s.alpha & 0x40000u) != 0u ? aa == ab : aa > ab;
+    float r = ad + (met ? ac : 0.0);
+    byte = KNOWN && (s.alpha & 0x80000u) != 0u;
+    return (s.alpha & 0x80000u) != 0u ? clamp(r, 0.0, 255.0) : clamp(r, -1024.0, 1023.0);
 }
 
-void run(Stage s) {
+#if defined(STAGES) && !defined(COVERAGE)
+bool alpha_test(uint test, float alpha);
+// The last stage's alpha is often there before its texel (full-screen effects: two depths compared, then the
+// picture read where they say so). Where it fails the test in all four pixels of a two by two, they end here,
+// without the read. Not one of them alone: the others take their level of detail from the differences.
+void end_early(Stage s, Inputs i) {
+    uvec4 from = (uvec4(s.alpha) >> uvec4(13u, 10u, 7u, 4u)) & 7u;
+    uvec2 a_b = (uvec2(s.color) >> uvec2(12u, 8u)) & 15u;
+    bool compares = (s.alpha & 0x30000u) == 0x30000u && (s.alpha & 0x300000u) != 0x300000u;
+    uint test = K_ALPHA_TEST, join = (test >> 6u) & 3u;
+    bool first = (test & 7u) == 7u, second = ((test >> 3u) & 7u) == 7u;  // (always passed)
+    if ((s.order & 0x40u) == 0u || (join == 0u ? first && second : join == 1u && (first || second))) return;
+    if (any(equal(from, uvec4(4u))) || (compares && any(equal(a_b >> 1u, uvec2(4u))))) return;  // (it does need the texel)
+    bool byte;
+    float alpha = stage_alpha(s, i, color_low(a_b.x, i), color_low(a_b.y, i), byte);
+    float alive = alpha_test(test, byte ? alpha : below(alpha, 256.0)) ? 1.0 : 0.0;
+    alive += abs(dFdxFine(alive));
+    if (alive + abs(dFdyFine(alive)) == 0.0) discard;
+}
+#else
+void end_early(Stage s, Inputs i) {}
+#endif
+
+void run(Stage s, bool last) {
     uint map = s.order & 7u, from = (s.order >> 3u) & 7u, choice = (s.order >> 7u) & 7u;
-    ivec2 at = direct_coordinate(from);
-    if (s.indirect != 0u) at = moved_coordinate(s.indirect, at);
-    moved = at;
+    vec2 at = direct_coordinate(from);
+    if (s.indirect != 0u) {
+        moved = moved_coordinate(s.indirect, ivec2(at));
+        at = vec2(moved);
+    } else {
+        moved = ivec2(at);
+    }
 
     Inputs i;
-    i.tex = texel = ivec4(255);  // (no texture: observed)
+    i.tex = texel = vec4(255.0);  // (no texture: observed)
+    i.ras = rasterised(choice, s.alpha & 3u);
+    i.konst = konstant(s.konst & 31u, (s.konst >> 5u) & 31u);
+    if (last && OUTPUT != 0u) end_early(s, i);  // (a sixth more to compile: only in the pipelines made for a busy GPU)
     if ((s.order & 0x40u) != 0u) {
         texel = (s.indirect & 0x80000u) != 0u ? sampled_unmodified(map, at, from) : sampled(map, at);
         i.tex = swapped(texel, (s.alpha >> 2u) & 3u);
     }
-    i.ras = rasterised(choice, s.alpha & 3u);
-    i.konst = konstant(s.konst & 31u, (s.konst >> 5u) & 31u);
 
-    // A, B and C are bytes, whatever the register holds; D is all of it.
-    ivec4 a = ivec4(color_input((s.color >> 12u) & 15u, i), alpha_input((s.alpha >> 13u) & 7u, i)) & 0xFF;
-    ivec4 b = ivec4(color_input((s.color >> 8u) & 15u, i), alpha_input((s.alpha >> 10u) & 7u, i)) & 0xFF;
-    ivec4 c = ivec4(color_input((s.color >> 4u) & 15u, i), alpha_input((s.alpha >> 7u) & 7u, i)) & 0xFF;
-    ivec4 d = ivec4(color_input(s.color & 15u, i), alpha_input((s.alpha >> 4u) & 7u, i));
+    uvec4 of_color = (uvec4(s.color) >> uvec4(12u, 8u, 4u, 0u)) & 15u;
+    vec3 a = color_low(of_color.x, i), b = color_low(of_color.y, i), c = color_low(of_color.z, i), d = color_input(of_color.w, i);
 
-    bool color_compares = (s.color & 0x30000u) == 0x30000u, alpha_compares = (s.alpha & 0x30000u) == 0x30000u;
-    ivec4 r = ivec4(0);
-    if (!color_compares || !alpha_compares) r = mixed(s.color, s.alpha, a, b, c, d);
-    if (color_compares) r.rgb = d.rgb + mix(ivec3(0), c.rgb, compared(s.color, a, b).rgb);
-    if (alpha_compares) r.a = d.a + (compared(s.alpha, a, b).a ? c.a : 0);
-    r.rgb = (s.color & 0x80000u) != 0u ? clamp(r.rgb, 0, 255) : clamp(r.rgb, -1024, 1023);
-    r.a = (s.alpha & 0x80000u) != 0u ? clamp(r.a, 0, 255) : clamp(r.a, -1024, 1023);
+    vec4 r;
+    bool color_known, alpha_known;  // (to be bytes)
+    if ((s.color & 0x30000u) == 0x30000u) {
+        if ((s.color & 0x300000u) == 0x300000u) r.rgb = d + mix(vec3(0.0), c, (s.color & 0x40000u) != 0u ? equal(a, b) : greaterThan(a, b));
+        else r.rgb = d + (compared(s.color, a, b) ? c : vec3(0.0));
+        color_known = KNOWN && (s.color & 0x80000u) != 0u;
+        r.rgb = (s.color & 0x80000u) != 0u ? clamp(r.rgb, 0.0, 255.0) : clamp(r.rgb, -1024.0, 1023.0);
+    } else {
+        r.rgb = color_sum(s.color, a, b, c, d, equal(of_color, uvec4(C_ZERO)), of_color.z == C_ONE, color_is_byte(of_color.w), color_known);
+    }
+    r.a = stage_alpha(s, i, a, b, alpha_known);
 
     uint color_to = (s.color >> 22u) & 3u, alpha_to = (s.alpha >> 22u) & 3u;
     if (color_to == 0u) prev.rgb = r.rgb;
@@ -334,79 +429,91 @@ void run(Stage s) {
     else if (alpha_to == 1u) reg0.a = r.a;
     else if (alpha_to == 2u) reg1.a = r.a;
     else reg2.a = r.a;
+    color_byte[color_to] = color_known, alpha_byte[alpha_to] = alpha_known;
+    byte_color = color_known, byte_alpha = alpha_known;
     combined = r;
 }
 
 // The pixel the stages make: where the last one wrote, cut to bytes.
-ivec4 combine() {
-    prev = tev_start(0u), reg0 = tev_start(1u), reg1 = tev_start(2u), reg2 = tev_start(3u);
+vec4 combine() {
+    prev = vec4(registers.tev[0]), reg0 = vec4(registers.tev[1]), reg1 = vec4(registers.tev[2]), reg2 = vec4(registers.tev[3]);
 #ifdef STAGES
-    run(STAGE_0);
+    run(STAGE_0, STAGES == 1);
 #if STAGES > 1
-    run(STAGE_1);
+    run(STAGE_1, STAGES == 2);
 #endif
 #if STAGES > 2
-    run(STAGE_2);
+    run(STAGE_2, STAGES == 3);
 #endif
 #if STAGES > 3
-    run(STAGE_3);
+    run(STAGE_3, STAGES == 4);
 #endif
 #if STAGES > 4
-    run(STAGE_4);
+    run(STAGE_4, STAGES == 5);
 #endif
 #if STAGES > 5
-    run(STAGE_5);
+    run(STAGE_5, STAGES == 6);
 #endif
 #if STAGES > 6
-    run(STAGE_6);
+    run(STAGE_6, STAGES == 7);
 #endif
 #if STAGES > 7
-    run(STAGE_7);
+    run(STAGE_7, STAGES == 8);
 #endif
 #if STAGES > 8
-    run(STAGE_8);
+    run(STAGE_8, STAGES == 9);
 #endif
 #if STAGES > 9
-    run(STAGE_9);
+    run(STAGE_9, STAGES == 10);
 #endif
 #if STAGES > 10
-    run(STAGE_10);
+    run(STAGE_10, STAGES == 11);
 #endif
 #if STAGES > 11
-    run(STAGE_11);
+    run(STAGE_11, STAGES == 12);
 #endif
 #if STAGES > 12
-    run(STAGE_12);
+    run(STAGE_12, STAGES == 13);
 #endif
 #if STAGES > 13
-    run(STAGE_13);
+    run(STAGE_13, STAGES == 14);
 #endif
 #if STAGES > 14
-    run(STAGE_14);
+    run(STAGE_14, STAGES == 15);
 #endif
 #if STAGES > 15
-    run(STAGE_15);
+    run(STAGE_15, STAGES == 16);
 #endif
 #else
     uint stages = ((shape(K_COUNTS, 0u) >> 10u) & 15u) + 1u;
-    for (uint n = 0u; n < stages; ++n) run(stage_of(n));
+    for (uint n = 0u; n < stages; ++n) run(stage_of(n), false);
 #endif
-    return combined & 0xFF;
+    vec4 pixel = combined;
+    if (!byte_color) pixel.rgb = vec3(below(pixel.r, 256.0), below(pixel.g, 256.0), below(pixel.b, 256.0));
+    if (!byte_alpha) pixel.a = below(pixel.a, 256.0);
+    return pixel;
 }
 
 // ---- the alpha test
 
 // (Always and never first, so that a known one leaves nothing: a module that never discards keeps
 // the GPU's early depth test.)
-bool passes(uint how, int alpha, int reference) {
+bool passes(uint how, float alpha, float reference) {
     if (how == 7u) return true;
     if (how == 0u) return false;
+    if (KNOWN) {
+        if (how == 1u) return alpha < reference;
+        if (how == 2u) return alpha == reference;
+        if (how == 3u) return alpha <= reference;
+        if (how == 4u) return alpha > reference;
+        return how == 5u ? alpha != reference : alpha >= reference;
+    }
     uint is = alpha < reference ? 1u : alpha == reference ? 2u : 4u;  // the comparison's bits: less, equal, greater
     return (how & is) != 0u;
 }
-bool alpha_test(uint test, int alpha) {
+bool alpha_test(uint test, float alpha) {
     uint references = alpha_references();
-    bool first = passes(test & 7u, alpha, int(references & 0xFFu)), second = passes((test >> 3u) & 7u, alpha, int((references >> 8u) & 0xFFu));
+    bool first = passes(test & 7u, alpha, float(references & 0xFFu)), second = passes((test >> 3u) & 7u, alpha, float((references >> 8u) & 0xFFu));
     uint join = (test >> 6u) & 3u;
     return join == 0u ? first && second : join == 1u ? first || second : join == 2u ? first != second : first == second;
 }
@@ -419,12 +526,12 @@ ivec2 sample_place(uint i) {
     return ivec2((xs >> (4u * i)) & 15u, (ys >> (4u * i)) & 15u);
 }
 // The samples whose own alpha passes.
-int covered(uint test, int alpha) {
-    vec2 slope = vec2(dFdx(float(alpha)), dFdy(float(alpha)));
+int covered(uint test, float alpha) {
+    vec2 slope = vec2(dFdx(alpha), dFdy(alpha));
     int mask = 0;
     for (uint i = 0u; i < SAMPLES; ++i) {
-        float there = float(alpha) + dot(slope, vec2(sample_place(i) - 8) / 16.0);
-        if (alpha_test(test, int(clamp(roundEven(there), 0.0, 255.0)))) mask |= 1 << i;
+        float there = alpha + dot(slope, vec2(sample_place(i) - 8) / 16.0);
+        if (alpha_test(test, clamp(roundEven(there), 0.0, 255.0))) mask |= 1 << i;
     }
     return mask;
 }
@@ -441,7 +548,8 @@ int textured_depth(int depth) {
     uint word = shape(K_ZTEXTURE, 0xF5u), format = word & 3u, how = (word >> 2u) & 3u;
     if (how == 0u) return depth;
     // (Where the bytes are is this renderer's texture decoder's doing.)
-    int z = format == 0u ? texel.a : format == 1u ? texel.r | (texel.a << 8) : (texel.r << 16) | (texel.g << 8) | texel.b;
+    ivec4 t = ivec4(texel);
+    int z = format == 0u ? t.a : format == 1u ? t.r | (t.a << 8) : (t.r << 16) | (t.g << 8) | t.b;
     return (z + int(ztexture_bias() & 0xFFFFFFu) + (how == 1u ? depth : 0)) & 0xFFFFFF;
 }
 
@@ -449,7 +557,7 @@ int textured_depth(int depth) {
 // GX_InitFogAdjTable and GX_SetFogRangeAdj): ten factors, for a pixel 32, 64 .. 320 console pixels to
 // either side of the centre column, where it is one; straight lines between them, and the last beyond.
 // (The console works it out for two by two pixels at a time: libogc. Here it is each pixel's.)
-float range_factor(uint i) { return i == 0u ? 1.0 : fog_range((i - 1u) >> 2u)[(i - 1u) & 3u]; }
+float range_factor(uint i) { return i == 0u ? 1.0 : registers.fog_range[(i - 1u) >> 2u][(i - 1u) & 3u]; }
 float range_adjustment(float centre) {
     float place = min(abs(gl_FragCoord.x / draw.scale_x - centre) / 32.0, 10.0);
     uint i = min(uint(place), 9u);
@@ -457,13 +565,13 @@ float range_adjustment(float centre) {
 }
 
 // How much of the fog's colour a pixel at this depth has, in 256ths.
-int fog_density(uint word, int depth) {
-    vec4 terms = fog_terms();  // A, C, and the range adjustment's centre
+float fog_density(uint word, int depth) {
+    vec4 terms = registers.fog;  // A, C, and the range adjustment's centre
     float eye;
     if ((word & 1u) != 0u) {
         eye = terms.x * float(depth) / DEPTHS;
     } else {
-        ivec2 b = fog_b();
+        ivec2 b = registers.fog_b.xy;
         int below = b.x - (depth >> b.y);
         // (Nothing below the line: as far as can be. No source has it.)
         eye = below != 0 ? terms.x * DEPTHS / float(below) : sign(terms.x) * 1e30;
@@ -478,11 +586,11 @@ int fog_density(uint word, int depth) {
         t = exp2(-8.0 * t);
         f = backward ? t : 1.0 - t;
     }  // (else linear; 1 and 3 too: observed)
-    return int(f * 256.0 + 0.5);
+    return floor(f * 256.0 + 0.5);
 }
 
 void main() {
-    ivec4 pixel = combine();
+    vec4 pixel = combine();
     int depth = textured_depth(pixel_depth());
 
     uint test = shape(K_ALPHA_TEST, 0xF3u);
@@ -496,15 +604,15 @@ void main() {
 #else
     if (!alpha_test(test, pixel.a)) discard;
 #endif
-    if (pixel.a == 1) pixel.a = 0;  // (observed; no source has it)
+    if (pixel.a == 1.0) pixel.a = 0.0;  // (observed; no source has it)
 
     uint word = output_shape(), flags = output_flags();
 #ifdef ZTEX_DEPTH
     gl_FragDepth = float(depth) / DEPTHS;
 #endif
     if ((word & 0xEu) != 0u) {
-        int fog = fog_density(word, depth);
-        pixel.rgb = (pixel.rgb * (256 - fog) + fog_color() * fog) >> 8;
+        float fog = fog_density(word, depth);
+        pixel.rgb = floor((pixel.rgb * (256.0 - fog) + vec3(registers.fog_color.rgb) * fog) * (1.0 / 256.0));
     }
 
     // What the EFB keeps of it: eight bits a channel, or six. (An RGB565 EFB is drawn with eight.)
@@ -515,13 +623,13 @@ void main() {
         // top bits come off first, so white stays white.
         ivec2 at = ivec2(gl_FragCoord.xy / vec2(draw.scale_x, draw.scale_y)) & 1;
         int part = 2 * (at.x ^ at.y) + at.y;
-        pixel.rgb += part - (pixel.rgb >> 6);
+        pixel.rgb += float(part) - floor(pixel.rgb * (1.0 / 64.0));
     }
 
-    int stored = (word & OUT_ALPHA) != 0u && (flags & FLAG_BLENDS_BY_ALPHA) == 0u ? int(constant_alpha() & 0xFFu) : pixel.a;
-    ivec4 bytes = ivec4(pixel.rgb, stored);
-    target = six_bits ? vec4(bytes >> 2) / 63.0 : vec4(bytes) / 255.0;
-    factor = vec4(six_bits ? float(pixel.a >> 2) / 63.0 : float(pixel.a) / 255.0);
+    float stored = (word & OUT_ALPHA) != 0u && (flags & FLAG_BLENDS_BY_ALPHA) == 0u ? float(constant_alpha()) : pixel.a;
+    vec4 bytes = vec4(pixel.rgb, stored);
+    target = six_bits ? floor(bytes * 0.25) / 63.0 : bytes / 255.0;
+    factor = vec4(six_bits ? floor(pixel.a * 0.25) / 63.0 : pixel.a / 255.0);
 
     // Help for a logic op made by blending (renderer.cpp's kLogicBlend).
     uint help = (flags >> 4u) & 3u;

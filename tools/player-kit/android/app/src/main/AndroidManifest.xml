@@ -25,6 +25,10 @@
             android:enableOnBackInvokedCallback="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|navigation|density|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|touchscreen|mcc|mnc|grammaticalGender"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
+        <activity android:name=".ArrangeActivity" android:exported="false" android:screenOrientation="sensorLandscape"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|navigation|density"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
         <service android:name=".WorkService" android:exported="false" android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

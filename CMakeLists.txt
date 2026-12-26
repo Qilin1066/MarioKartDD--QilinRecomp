@@ -91,7 +91,8 @@ if(QILIN_SANITIZE)
     if(MSVC)
         message(FATAL_ERROR "QILIN_SANITIZE is for GCC and Clang")
     endif()
-    add_compile_options(-fsanitize=${QILIN_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
+    # (-g1: the functions and lines a report names. Variables and types, which nobody looks at there, were most of the objects.)
+    add_compile_options(-fsanitize=${QILIN_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer -g1)
     add_link_options(-fsanitize=${QILIN_SANITIZE})
 endif()
 
@@ -142,7 +143,7 @@ function(qilin_tool target)
 endfunction()
 
 # ---- The DOL loader: runtime code too (no std::format) ----
-add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp recomp/src/sha1.cpp recomp/src/builds.cpp)
+add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp recomp/src/sha1.cpp recomp/src/builds.cpp recomp/src/natives.cpp)
 target_include_directories(qilin_dol PUBLIC recomp/src PRIVATE runtime/include)
 target_link_libraries(qilin_dol PRIVATE qilin_warnings)
 
@@ -152,6 +153,7 @@ add_library(qilin_core STATIC
     recomp/src/decoder.cpp
     recomp/src/cfg.cpp
     recomp/src/lift.cpp
+    recomp/src/liveness.cpp
     recomp/src/idle.cpp
 )
 target_include_directories(qilin_core PUBLIC recomp/src)
@@ -159,7 +161,8 @@ target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
 qilin_tool(qilin_core)
 
 add_executable(qilin recomp/src/main.cpp)
-target_link_libraries(qilin PRIVATE qilin_core qilin_warnings)
+find_package(Threads REQUIRED)  # (lift: on every processor)
+target_link_libraries(qilin PRIVATE qilin_core qilin_warnings Threads::Threads)
 qilin_tool(qilin)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
@@ -167,10 +170,24 @@ target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 add_executable(qilin-dsp recomp/src/dsp/dsplift.cpp)
 target_link_libraries(qilin-dsp PRIVATE qilin_dol qilin_warnings)
 qilin_tool(qilin-dsp)
+# What its output includes, whose hash that output carries (dsplift.cpp): a change there makes a new
+# dsp_ucode.cpp, so a player's computer compiles that one file again and nothing else.
+set(QILIN_DSP_HEADERS mkdd/src/dsp_core.hpp)
+option(QILIN_PLAYER_KIT "Build the player kit (tools/player-kit): the game's runtime as one archive, for the downloads" OFF)
+if(QILIN_PLAYER_KIT)
+    set(dsp_header_hashes "")
+    foreach(header IN LISTS QILIN_DSP_HEADERS)
+        file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${header}" hash)
+        string(APPEND dsp_header_hashes "${hash}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${header}")
+    endforeach()
+    string(SHA256 dsp_header_hashes "${dsp_header_hashes}")
+    target_compile_definitions(qilin-dsp PRIVATE QILIN_DSP_HEADERS="${dsp_header_hashes}")
+endif()
 
 # ---- Runtime (what players run: no std::format) ----
 add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp
-            runtime/src/writes_under_way.cpp)
+            runtime/src/writes_under_way.cpp runtime/src/fine_condition.cpp runtime/src/double_mode.cpp runtime/src/flight.cpp runtime/src/program_image.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
 target_link_libraries(qilin PRIVATE qilin_rt)
@@ -338,12 +355,16 @@ if(QILIN_HOST)
     set(SDL_TESTS OFF CACHE BOOL "" FORCE)
     set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
     set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)  # synthetic input: not needed
+    # Parts nothing here calls, in every build, every download and every game a player links: the game
+    # draws with its own Vulkan, and the launcher with the first of Direct3D 11, Metal or OpenGL.
+    foreach(part IN ITEMS GPU CAMERA TRAY RENDER_GPU RENDER_VULKAN RENDER_D3D12)
+        set(SDL_${part} OFF CACHE BOOL "" FORCE)
+    endforeach()
     if(QILIN_IOS)
-        # Not used on iPadOS: OpenGL ES (no OpenGL anywhere), the camera, and
+        # Not used on iPadOS: OpenGL ES (no OpenGL anywhere), and
         # HIDAPI, whose Bluetooth controllers would need a Bluetooth
         # permission; controllers come through Apple's GameController.
         set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
-        set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
         set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
     elseif(ANDROID)
         # The game draws with Vulkan. SDL's OpenGL ES renderer would need
@@ -428,11 +449,11 @@ if(QILIN_HOST)
     endif()
 
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-                host/src/capture.cpp host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/session_end.cpp)
+                host/src/capture.cpp host/src/png_write.cpp host/src/png_read.cpp host/src/precise_sleep.cpp host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/session_end.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES} runtime/include)  # (qilin/path.hpp)
-    target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
+    target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings $<LINK_ONLY:qilin_rt>)  # (qilin_rt: the flight recorder)
     add_executable(qilin_image_test host/tests/image_test.cpp)
-    target_link_libraries(qilin_image_test PRIVATE qilin_host qilin_warnings)
+    target_link_libraries(qilin_image_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     qilin_tool(qilin_image_test)
     add_test(NAME qilin_image_test COMMAND qilin_image_test)
     set_tests_properties(qilin_image_test PROPERTIES TIMEOUT 60)
@@ -442,7 +463,7 @@ if(QILIN_HOST)
     # Vulkan structures are written {sType} with the rest zeroed: that's the idiom, not a mistake.
     # (On the sources, so it comes after -Wextra on the command line.)
     if(NOT MSVC)
-        set_source_files_properties(host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/audio.cpp host/src/paths.cpp host/src/ios.cpp host/tests/vktest.cpp
+        set_source_files_properties(host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/audio.cpp host/src/paths.cpp host/src/ios.cpp host/tests/vktest.cpp host/tests/present_bench.cpp
                                     PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()
     # AMD's header, built for the CPU: its warnings aren't ours.
@@ -454,6 +475,8 @@ if(QILIN_HOST)
     target_link_libraries(qilin_vktest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(qilin_present_bench EXCLUDE_FROM_ALL host/tests/present_bench.cpp)  # (by hand: what each way of showing the picture costs)
+    target_link_libraries(qilin_present_bench PRIVATE qilin_host qilin_warnings)
 
     # The data folder from MKDD_SAVE_DIR named in Japanese and with accents, with
     # no UTF-8 manifest: created where it says, a file written and read back there.
@@ -504,7 +527,7 @@ if(QILIN_HOST)
     set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
     # The game's renderer end to end, without the game: GX register writes through
     # the recorder and renderer, the frame read back (skipped without Vulkan 1.3).
-    add_executable(mkdd_render_test mkdd/tests/render_test.cpp mkdd/src/recorder.cpp mkdd/src/latency.cpp mkdd/src/texture.cpp mkdd/src/pack_names.cpp
+    add_executable(mkdd_render_test mkdd/tests/render_test.cpp mkdd/src/recorder.cpp mkdd/src/latency.cpp mkdd/src/texture.cpp mkdd/src/pack_names.cpp mkdd/src/memory_watch.cpp
                    mkdd/src/renderer.cpp mkdd/src/priority.cpp mkdd/src/gpu.cpp mkdd/src/interp.cpp mkdd/src/mtxtag.cpp mkdd/src/profile.cpp ${mkdd_fsr3_sources})
     target_include_directories(mkdd_render_test PRIVATE mkdd/src)
     target_sources(mkdd_render_test PRIVATE mkdd/src/hud.cpp)  # (the recorder places the HUD)
@@ -514,6 +537,11 @@ if(QILIN_HOST)
         set_source_files_properties(mkdd/tests/render_test.cpp mkdd/src/renderer.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()
     add_test(NAME mkdd_render_test COMMAND mkdd_render_test)
+    add_test(NAME mkdd_vertex_array_test COMMAND mkdd_render_test --vertex-array-test)  # (no GPU needed)
+    # (with every kept list's registers checked against its commands read one by one)
+    set_tests_properties(mkdd_vertex_array_test PROPERTIES TIMEOUT 60 ENVIRONMENT "MKDD_CHECK_DECODE=1")
+    add_test(NAME mkdd_lost_device_test COMMAND mkdd_render_test --lost-device)
+    set_tests_properties(mkdd_lost_device_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     add_test(NAME mkdd_shader_journal_test COMMAND mkdd_render_test --shader-journal-test)
     set_tests_properties(mkdd_shader_journal_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "MKDD_SPECIALIZE_SYNC=1")
     add_test(NAME mkdd_scaled_copy_test COMMAND mkdd_render_test --scaled-copy-test)  # (the deflicker filter at 2x)
@@ -531,6 +559,13 @@ if(QILIN_HOST)
     # And with every renderer multisampled 4x (the menu's setting), as players may have it.
     add_test(NAME mkdd_render_test_msaa COMMAND mkdd_render_test)
     set_tests_properties(mkdd_render_test_msaa PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "MKDD_MSAA=4")
+    # And 8x, the menu's most (skipped where the GPU hasn't it).
+    add_test(NAME mkdd_render_test_msaa8 COMMAND mkdd_render_test)
+    set_tests_properties(mkdd_render_test_msaa8 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "MKDD_MSAA=8")
+    if(APPLE)  # (and as on a card without dual-source blending: Metal then resolves the depth together with a stencil)
+        add_test(NAME mkdd_render_test_msaa_stencil COMMAND mkdd_render_test)
+        set_tests_properties(mkdd_render_test_msaa_stencil PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "MKDD_MSAA=4;MKDD_NO_DUAL_SOURCE=1")
+    endif()
     # What reads the depth and the constant alpha, as on a GPU without dual-source blending (many
     # phones): the depth has a stencil beside it there.
     add_test(NAME mkdd_no_dual_source_test COMMAND mkdd_render_test --no-dual-source-test)
@@ -563,7 +598,7 @@ if(QILIN_HOST)
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
         set_property(TEST qilin_vktest qilin_padtest mkdd_render_test mkdd_shader_journal_test mkdd_render_test_ubershader mkdd_render_test_specialized
-                     mkdd_render_test_full_vertices mkdd_render_test_msaa mkdd_no_dual_source_test mkdd_stencil_resolve_test mkdd_pipe_test mkdd_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+                     mkdd_render_test_full_vertices mkdd_render_test_msaa mkdd_render_test_msaa8 mkdd_no_dual_source_test mkdd_stencil_resolve_test mkdd_pipe_test mkdd_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     # The downloads' launcher, `Play Double Dash` (Windows: .exe; macOS: the
@@ -624,6 +659,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     qilin_tool(qilin_ps_test_neon_shim)
     add_test(NAME qilin_ps_test_neon_shim COMMAND qilin_ps_test_neon_shim)
 endif()
+# The guest routines' native versions, against what their x86 code gives (for ARM64, where no
+# comparison with the game's own code is run).
+add_executable(qilin_native_test recomp/tests/native_test.cpp)
+target_link_libraries(qilin_native_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(qilin_native_test)
+add_test(NAME qilin_native_test COMMAND qilin_native_test)
 # The crash handler's report, from a host thread that says what it is: a bad access, and a stack
 # overflow (which needs the handler's own stack). Judged by the report; not under the sanitizers,
 # which take these faults themselves.
@@ -681,8 +722,19 @@ target_include_directories(qilin_frame_times_test PRIVATE host/include)
 target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)
 qilin_tool(qilin_frame_times_test)
 add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
+add_executable(qilin_fine_condition_test host/tests/fine_condition_test.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(qilin_fine_condition_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+qilin_tool(qilin_fine_condition_test)
+add_test(NAME qilin_fine_condition_test COMMAND qilin_fine_condition_test)
+
+# The flight recorder: what the log says about a late picture (work, a wait, a pause of the game's own).
+add_executable(qilin_flight_test runtime/tests/flight_test.cpp)
+target_link_libraries(qilin_flight_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+qilin_tool(qilin_flight_test)
+add_test(NAME qilin_flight_test COMMAND qilin_flight_test)
 # A capture's files: the PNG and tar writers (no window, no GPU).
-add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
+add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp host/src/png_write.cpp)
 target_include_directories(qilin_capture_test PRIVATE host/include runtime/include)
 find_package(Threads REQUIRED)  # (F9's PNGs made on a thread of their own, as the file thread does)
 target_link_libraries(qilin_capture_test PRIVATE qilin_warnings Threads::Threads)
@@ -691,7 +743,7 @@ add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 
 # The thread model (the game's scheduler and interrupt layer) with guest
 # functions written in C++: no game files needed.
-add_executable(mkdd_threads_test mkdd/tests/threads_test.cpp mkdd/src/threads.cpp mkdd/src/os.cpp mkdd/src/restart.cpp mkdd/src/priority.cpp)
+add_executable(mkdd_threads_test mkdd/tests/threads_test.cpp mkdd/src/threads.cpp mkdd/src/fiber.cpp mkdd/src/os.cpp mkdd/src/restart.cpp mkdd/src/priority.cpp)
 target_include_directories(mkdd_threads_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_threads_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_threads_test)
@@ -699,8 +751,7 @@ add_test(NAME mkdd_threads_test COMMAND mkdd_threads_test)
 add_test(NAME mkdd_refused_threads_test COMMAND mkdd_threads_test --refused-threads)
 set_tests_properties(mkdd_refused_threads_test PROPERTIES TIMEOUT 60)
 # The thread model's tests: 0.3 s on an idle computer, 107 s measured (2026-12-17, Wii Sports) while a
-# parallel build (-j 32 on 16 cores) loaded every core: each guest thread switch waits for a host thread
-# to be woken. 300 s leaves room for a slower runner.
+# parallel build (-j 32 on 16 cores) loaded every core, when each guest thread had a host thread of its own.
 set_tests_properties(mkdd_threads_test PROPERTIES TIMEOUT 300)
 add_test(NAME mkdd_threads_test_shutdown COMMAND mkdd_threads_test)
 set_tests_properties(mkdd_threads_test_shutdown PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
@@ -712,6 +763,26 @@ set_tests_properties(mkdd_threads_test_poweroff PROPERTIES TIMEOUT 60 ENVIRONMEN
 add_test(NAME mkdd_threads_test_restart COMMAND mkdd_threads_test)
 set_tests_properties(mkdd_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
                      PASS_REGULAR_EXPRESSION "OSResetSystem started the program again(.|\n)*all passed" FAIL_REGULAR_EXPRESSION "FAIL")
+# A guest thread's faults, on a stack of its own (fiber.cpp): the report must come all the same, name the
+# guest thread, and tell an overflow of that stack.
+if(NOT QILIN_SANITIZE)
+    foreach(kind fault overflow throw)
+        add_test(NAME mkdd_threads_test_crash_${kind} COMMAND mkdd_threads_test --crash ${kind})
+        set_tests_properties(mkdd_threads_test_crash_${kind} PROPERTIES TIMEOUT 30)
+    endforeach()
+    set_tests_properties(mkdd_threads_test_crash_fault PROPERTIES
+        PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  the guest's thread here:")
+    set_tests_properties(mkdd_threads_test_crash_overflow PROPERTIES
+        PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  the guest's thread here:")
+    set_tests_properties(mkdd_threads_test_crash_throw PROPERTIES
+        PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught[^\n]*: the guest thread's own words\n  the guest's thread here:")
+endif()
+# x86-64's shadow stacks (CET) keep the return addresses a second time, where a switch of stacks written
+# by hand doesn't follow: a program with this file isn't marked as ready for them, whatever the
+# distribution's compiler turns on by itself.
+if(NOT WIN32 AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+    set_property(SOURCE mkdd/src/fiber.cpp APPEND PROPERTY COMPILE_OPTIONS -fcf-protection=none)
+endif()
 # The GPU command stream's scan (the display lists copied as called): in pieces as a byte at a time.
 add_executable(mkdd_command_scan_test mkdd/tests/command_scan_test.cpp)
 target_include_directories(mkdd_command_scan_test PRIVATE mkdd/src)
@@ -719,6 +790,13 @@ target_link_libraries(mkdd_command_scan_test PRIVATE qilin_warnings)
 qilin_tool(mkdd_command_scan_test)
 add_test(NAME mkdd_command_scan_test COMMAND mkdd_command_scan_test)
 set_tests_properties(mkdd_command_scan_test PROPERTIES TIMEOUT 60)
+# What the recorder keeps between draws and frames, and what tells that memory changed.
+add_executable(mkdd_recorder_data_test mkdd/tests/recorder_data_test.cpp mkdd/src/memory_watch.cpp)
+target_include_directories(mkdd_recorder_data_test PRIVATE mkdd/src)
+target_link_libraries(mkdd_recorder_data_test PRIVATE qilin_warnings qilin_rt)
+qilin_tool(mkdd_recorder_data_test)
+add_test(NAME mkdd_recorder_data_test COMMAND mkdd_recorder_data_test)
+set_tests_properties(mkdd_recorder_data_test PROPERTIES TIMEOUT 30)
 # What a weak phone is given: its GPU's load, its cores (no GPU or phone needed).
 add_executable(mkdd_weak_device_test mkdd/tests/weak_device_test.cpp)
 target_include_directories(mkdd_weak_device_test PRIVATE mkdd/src)
@@ -745,8 +823,20 @@ qilin_tool(mkdd_guest_clock_test)
 add_test(NAME mkdd_guest_clock_test COMMAND mkdd_guest_clock_test)
 set_tests_properties(mkdd_guest_clock_test PROPERTIES TIMEOUT 60)
 
+# The poll clock's alarm, and the last stretch before a deadline.
+add_executable(mkdd_idle_test mkdd/tests/idle_test.cpp)
+target_include_directories(mkdd_idle_test PRIVATE mkdd/src runtime/include)
+target_link_libraries(mkdd_idle_test PRIVATE qilin_warnings)
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(mkdd_idle_test PRIVATE Threads::Threads)
+endif()
+qilin_tool(mkdd_idle_test)
+add_test(NAME mkdd_idle_test COMMAND mkdd_idle_test)
+set_tests_properties(mkdd_idle_test PROPERTIES TIMEOUT 30)
+
 # The settings file's reader and writer.
-add_executable(mkdd_settings_test mkdd/tests/settings_test.cpp mkdd/src/settings.cpp mkdd/src/lan.cpp)
+add_executable(mkdd_settings_test mkdd/tests/settings_test.cpp mkdd/src/menu_text.cpp mkdd/src/settings.cpp mkdd/src/lan.cpp)
 target_include_directories(mkdd_settings_test PRIVATE mkdd/src host/include)
 target_link_libraries(mkdd_settings_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_settings_test)
@@ -764,7 +854,7 @@ set_tests_properties(qilin_file_worker_test PROPERTIES TIMEOUT 60)
 # texture.cpp's texture packs read and write PNG files through it (SDL).
 if(QILIN_HOST)
     add_executable(mkdd_enhance_test mkdd/tests/enhance_test.cpp mkdd/src/enhance.cpp mkdd/src/hud.cpp mkdd/src/recorder.cpp mkdd/src/latency.cpp
-                   mkdd/src/texture.cpp mkdd/src/pack_names.cpp mkdd/src/priority.cpp)
+                   mkdd/src/texture.cpp mkdd/src/pack_names.cpp mkdd/src/memory_watch.cpp mkdd/src/priority.cpp)
     target_include_directories(mkdd_enhance_test PRIVATE mkdd/src host/include)
     target_link_libraries(mkdd_enhance_test PRIVATE qilin_dol qilin_rt qilin_host qilin_warnings)
     qilin_tool(mkdd_enhance_test)
@@ -778,7 +868,7 @@ qilin_tool(mkdd_input_test)
 add_test(NAME mkdd_input_test COMMAND mkdd_input_test)
 add_executable(mkdd_touch_test mkdd/tests/touch_test.cpp mkdd/src/android_touch.cpp)
 target_include_directories(mkdd_touch_test PRIVATE mkdd/src)
-target_link_libraries(mkdd_touch_test PRIVATE qilin_dol qilin_rt qilin_warnings)
+target_link_libraries(mkdd_touch_test PRIVATE qilin_dol qilin_rt qilin_warnings Threads::Threads)
 qilin_tool(mkdd_touch_test)
 add_test(NAME mkdd_touch_test COMMAND mkdd_touch_test)
 
@@ -858,6 +948,11 @@ if(QILIN_GAME_DOL)
         target_compile_options(qilin_game_difftest PRIVATE /bigobj /MP6)
         target_link_options(qilin_game_difftest PRIVATE /STACK:16777216)  # lifted calls nest as the guest's do
     endif()
+    # JAudio's native routine against main.dol's own instructions: no lifted code in it, so quick to build.
+    add_executable(qilin_native_audio_check EXCLUDE_FROM_ALL recomp/tests/difftest/native_audio.cpp recomp/tests/difftest/ref.cpp)
+    target_include_directories(qilin_native_audio_check PRIVATE recomp/tests/difftest)
+    target_link_libraries(qilin_native_audio_check PRIVATE qilin_core qilin_rt qilin_warnings)
+    qilin_tool(qilin_native_audio_check)
 endif()
 
 # The runtime's floating-point helpers against exact rational arithmetic
@@ -879,17 +974,15 @@ if(Python3_FOUND)
 endif()
 
 # The game's runtime: everything in mkdd but the code lifted from main.dol.
-set(mkdd_runtime_sources mkdd/src/save_history.cpp mkdd/src/latency.cpp mkdd/src/main.cpp mkdd/src/boot.cpp mkdd/src/os.cpp mkdd/src/dvd.cpp mkdd/src/vi.cpp mkdd/src/threads.cpp mkdd/src/gpu.cpp mkdd/src/video.cpp mkdd/src/pad.cpp mkdd/src/pilot.cpp mkdd/src/card.cpp mkdd/src/exi.cpp mkdd/src/eth.cpp mkdd/src/lan.cpp mkdd/src/ar.cpp mkdd/src/later.cpp mkdd/src/hw.cpp mkdd/src/dsp.cpp mkdd/src/dsp_core.cpp mkdd/src/recorder.cpp mkdd/src/texture.cpp mkdd/src/pack_names.cpp mkdd/src/renderer.cpp mkdd/src/interp.cpp mkdd/src/mtxtag.cpp mkdd/src/settings.cpp mkdd/src/restart.cpp mkdd/src/profile.cpp mkdd/src/menu.cpp mkdd/src/priority.cpp)
+set(mkdd_runtime_sources mkdd/src/save_history.cpp mkdd/src/latency.cpp mkdd/src/main.cpp mkdd/src/boot.cpp mkdd/src/os.cpp mkdd/src/dvd.cpp mkdd/src/vi.cpp mkdd/src/threads.cpp mkdd/src/fiber.cpp mkdd/src/gpu.cpp mkdd/src/video.cpp mkdd/src/pad.cpp mkdd/src/pilot.cpp mkdd/src/card.cpp mkdd/src/exi.cpp mkdd/src/eth.cpp mkdd/src/lan.cpp mkdd/src/ar.cpp mkdd/src/later.cpp mkdd/src/hw.cpp mkdd/src/dsp.cpp mkdd/src/dsp_core.cpp mkdd/src/dsp_fast.cpp mkdd/src/recorder.cpp mkdd/src/texture.cpp mkdd/src/pack_names.cpp mkdd/src/memory_watch.cpp mkdd/src/renderer.cpp mkdd/src/interp.cpp mkdd/src/mtxtag.cpp mkdd/src/settings.cpp mkdd/src/restart.cpp mkdd/src/profile.cpp mkdd/src/menu.cpp mkdd/src/priority.cpp)
 list(APPEND mkdd_runtime_sources mkdd/src/dsp_trace.cpp)  # (MKDD_AUDIO_DUMP, MKDD_AUDIO_TRACE)
-list(APPEND mkdd_runtime_sources mkdd/src/input.cpp)  # the controller ports (input.hpp)
+list(APPEND mkdd_runtime_sources mkdd/src/input.cpp mkdd/src/late_input.cpp mkdd/src/menu_text.cpp mkdd/src/phone.cpp mkdd/src/android_touch.cpp)  # the controller ports (input.hpp)
 list(APPEND mkdd_runtime_sources mkdd/src/enhance.cpp mkdd/src/hud.cpp)  # the widened picture (enhance.hpp)
 list(APPEND mkdd_runtime_sources ${mkdd_fsr3_sources})  # AMD FSR 3 (renderer.cpp)
+list(APPEND mkdd_runtime_sources mkdd/src/dsp_compare.cpp)  # (MKDD_DSP_COMPARE, MKDD_DSP_RECORD)
 # Windows: the game's manifest (UTF-8 for every narrow path and string, long paths): MSVC's linker
 # takes the .manifest, MinGW links the resource (where there is a resource compiler: the option
 # QILIN_WINDOWS_RESOURCES, launcher.cmake's, which enables RC; zig has none).
-if(ANDROID)
-    list(APPEND mkdd_runtime_sources mkdd/src/android_touch.cpp)
-endif()
 function(mkdd_manifest target)
     if(MSVC)
         target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/mkdd/res/mkdd.manifest)
@@ -917,7 +1010,7 @@ if(QILIN_GAME_DOL)
     if(QILIN_IOS)
         message(FATAL_ERROR "iOS builds make the iOS kit only: the game is linked by its Xcode project (tools/player-kit/ios)")
     endif()
-    set(QILIN_LIFT_FILES 32)
+    set(QILIN_LIFT_FILES 64)
     # The library plan: by default the one of main.dol's build, data/<disc ID>/plan.tsv (qilin lift
     # --plans: GM4E01's, or GM4P01's, derived and unchecked); a file here overrides it.
     set(QILIN_GAME_PLAN "" CACHE FILEPATH "A library plan for qilin lift instead of data/<disc ID>/plan.tsv")
@@ -955,7 +1048,7 @@ if(QILIN_GAME_DOL)
     endif()
     target_compile_definitions(mkdd PRIVATE MKDD_VERSION="${PROJECT_VERSION}")
     # Our own sources get the warning set; the lifter's output doesn't (unused labels and locals).
-    set_source_files_properties(mkdd/src/main.cpp mkdd/src/boot.cpp mkdd/src/os.cpp mkdd/src/dvd.cpp mkdd/src/vi.cpp mkdd/src/threads.cpp mkdd/src/gpu.cpp mkdd/src/video.cpp mkdd/src/pad.cpp mkdd/src/pilot.cpp mkdd/src/card.cpp mkdd/src/exi.cpp mkdd/src/eth.cpp mkdd/src/lan.cpp mkdd/src/ar.cpp mkdd/src/later.cpp mkdd/src/hw.cpp mkdd/src/dsp.cpp mkdd/src/ax.cpp mkdd/src/recorder.cpp mkdd/src/texture.cpp mkdd/src/pack_names.cpp mkdd/src/settings.cpp
+    set_source_files_properties(mkdd/src/main.cpp mkdd/src/boot.cpp mkdd/src/os.cpp mkdd/src/dvd.cpp mkdd/src/vi.cpp mkdd/src/threads.cpp mkdd/src/fiber.cpp mkdd/src/gpu.cpp mkdd/src/video.cpp mkdd/src/pad.cpp mkdd/src/pilot.cpp mkdd/src/card.cpp mkdd/src/exi.cpp mkdd/src/eth.cpp mkdd/src/lan.cpp mkdd/src/ar.cpp mkdd/src/later.cpp mkdd/src/hw.cpp mkdd/src/dsp.cpp mkdd/src/ax.cpp mkdd/src/recorder.cpp mkdd/src/texture.cpp mkdd/src/pack_names.cpp mkdd/src/memory_watch.cpp mkdd/src/settings.cpp
         PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-,-Wall;-Wextra;-Wpedantic;-Wshadow>")
     # The renderer writes Vulkan structures {sType} with the rest zeroed, as the host layer does.
     set_source_files_properties(mkdd/src/renderer.cpp mkdd/src/menu.cpp
@@ -984,7 +1077,9 @@ if(QILIN_GAME_DOL)
         if(QILIN_SANITIZE AND NOT QILIN_SANITIZE_LIFTED)
             set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "-w;-fno-sanitize=all;-g0")
         else()
-            set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "-w")
+            # (Clang's and GCC's vectorisers off, as in the player kit: QILIN_LIFTED_OPTIONS below says why.)
+            set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS
+                                        "-w;$<IF:$<CXX_COMPILER_ID:GNU>,-fno-tree-slp-vectorize;-fno-tree-loop-vectorize,-fno-slp-vectorize;-fno-vectorize>")
         endif()
     endif()
     # The DSP microcode, lifted beside the game's code (never into the source tree).
@@ -995,10 +1090,11 @@ if(QILIN_GAME_DOL)
         COMMENT "Lifting the DSP microcode in main.dol to C++")
     target_sources(mkdd PRIVATE ${gen}/dsp_ucode.cpp)
     set_source_files_properties(${gen}/dsp_ucode.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>")
-    set_source_files_properties(mkdd/src/dsp_core.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-,-Wall;-Wextra;-Wpedantic;-Wshadow>")
+    set_source_files_properties(mkdd/src/dsp_compare.cpp mkdd/src/dsp_core.cpp mkdd/src/dsp_fast.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-,-Wall;-Wextra;-Wpedantic;-Wshadow>")
     # The microcode driven without the game (docs/audio.md): run by hand, it needs the disc's files.
-    add_executable(mkdd_dsp_check mkdd/tests/dsp_game_check.cpp mkdd/src/dsp_core.cpp ${gen}/dsp_ucode.cpp)
+    add_executable(mkdd_dsp_check mkdd/tests/dsp_game_check.cpp mkdd/src/dsp_compare.cpp mkdd/src/dsp_core.cpp mkdd/src/dsp_fast.cpp ${gen}/dsp_ucode.cpp)
     target_include_directories(mkdd_dsp_check PRIVATE mkdd/src)
+    target_compile_definitions(mkdd_dsp_check PRIVATE MKDD_DSP_SPOIL_DEAD)  # (--compare: what the native routines leave alone is filled with rubbish)
     target_link_libraries(mkdd_dsp_check PRIVATE qilin_dol)
     qilin_tool(mkdd_dsp_check)
 endif()
@@ -1007,8 +1103,8 @@ endif()
 # For the downloads (tools/player-kit), as Toy Commander's and Punch-Out's:
 # the game's runtime and every library it links (the disc reader, the host
 # layer, SDL3, Dear ImGui, volk) in one archive (kit/lib/libmkdd_kit.a), the
-# headers the lifted code includes (kit/include: the runtime's, and
-# dsp_core.hpp for the DSP microcode's), the tools the launcher's steps run
+# headers the lifted code includes (kit/include: three of the runtime's;
+# kit/sound: dsp_core.hpp for the DSP microcode's), the tools the launcher's steps run
 # (qilin-disc, qilin, qilin-dsp), the library plan (kit/plan.tsv), and
 # kit/build-flags.txt: how the launcher (tools/player-kit/launcher, build.cpp)
 # compiles and links the code it lifts from the player's own disc. Windows:
@@ -1016,10 +1112,16 @@ endif()
 # zig the download bundles, so the archive's libc++ is the one the player's
 # compiles link with (package-linux.sh). macOS: universal, with Apple's clang
 # (package-macos.sh, tools/player-kit/macos.cmake).
-option(QILIN_PLAYER_KIT "Build the player kit (tools/player-kit): the game's runtime as one archive, for the downloads" OFF)
-# What the lifted code is compiled with, in build-flags.txt: as the mkdd
-# target's (CMake's Release flags, and -ffp-contract=off from above).
-set(QILIN_LIFTED_OPTIONS -ffp-contract=off)
+# (QILIN_PLAYER_KIT: above, with qilin-dsp.)
+# What the lifted code is compiled with, in build-flags.txt (all the kits' compilers are Clang), as
+# the mkdd target's:
+# -g0: zig's Clang writes debug information unless told not to, which was a quarter of the player's
+# build time, a third of its memory and four fifths of its objects.
+# No vectorisers: the lifter writes the paired singles as vectors itself. Left on, they gather
+# registers a caller has just stored one by one into the Cpu with 16-byte loads (which wait for the
+# stores to reach the cache), end functions with a vzeroupper, and take a twelfth of the compile time.
+# QILIN_LIFTED_TEXT: cpu.hpp leaves out the headers only the runtime needs.
+set(QILIN_LIFTED_OPTIONS -g0 -ffp-contract=off -fno-vectorize -fno-slp-vectorize -DQILIN_LIFTED_TEXT)
 if(QILIN_PLAYER_KIT)
     if(NOT QILIN_HOST OR NOT TARGET SDL3-static)
         message(FATAL_ERROR "the player kit needs the host layer with SDL3 built statically (QILIN_HOST=ON)")
@@ -1071,11 +1173,16 @@ if(QILIN_PLAYER_KIT)
             # Lifted calls nest deeply: the main thread's stack is the
             # system's (8 MB by default), as the mkdd target's.
             set(kit_system_libraries -lm -ldl -lpthread -lrt)
-            set(kit_ldflags "-O2")
+            # (zig compiles as for a shared library, and with a frame pointer. The lifted functions are
+            # short of registers, and every loop reads the poll flag, through a table without the second.)
+            string(APPEND lifted_text " -fomit-frame-pointer -fvisibility=hidden")
             # -g0: zig c++ writes debug information of its own accord. It took 27 to 35 % of a compile's
             # time and made its object 7 to 14 times as large (measured on lifted code, zig 0.17.1).
             string(PREPEND lifted_text "-g0 ")
-            set(kit_objects "")
+            # -nostdlib++, -rtlib=none: zig's C++ library and compiler runtime are in the kit, built
+            # (package-linux.sh, zig-libraries.sh); zig would compile them from source for the first link.
+            set(kit_ldflags "-O2 -nostdlib++ -rtlib=none")
+            set(kit_objects " $kit/lib/libc++.a $kit/lib/libc++abi.a $kit/lib/libunwind.a $kit/lib/libcompiler_rt.a")
             # For the player's processor: x86-64's -march, ARM's -mcpu.
             if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
                 set(kit_native "native = -mcpu=native\n")
@@ -1090,7 +1197,7 @@ if(QILIN_PLAYER_KIT)
         # lines, $kit the kit's folder.
         file(WRITE "${CMAKE_BINARY_DIR}/kit/build-flags.txt"
             "# Written by CMake for the player kit (QILIN_PLAYER_KIT).\n"
-            "cxxflags = -O2 -DNDEBUG -std=c++23 -w ${lifted_text} -I$kit/include\n"
+            "cxxflags = -O2 -DNDEBUG -std=c++23 -w ${lifted_text} -I$kit/include -I$kit/sound\n"
             "${kit_native}"
             "ldflags = ${kit_ldflags}\n"
             "libs = $kit/lib/libmkdd_kit.a${kit_objects} ${kit_system_text}\n")
@@ -1116,7 +1223,10 @@ if(QILIN_PLAYER_KIT)
     # Each build's plan, for qilin lift --plans kit/plans (GM4P01's derived and unchecked: builds.hpp).
     install(FILES data/GM4E01/plan.tsv DESTINATION kit/plans/GM4E01 COMPONENT mkdd)
     install(FILES data/GM4P01/plan.tsv DESTINATION kit/plans/GM4P01 COMPONENT mkdd)
-    # What qilin-dsp's output includes (the lifted game code includes only the runtime's headers).
+    # The launcher keeps a compiled file while its text and everything in kit/include are the same. So
+    # only what lifted code includes is there (kit-headers.txt), or a change to any of the runtime's other
+    # headers would compile the whole game again on every player's computer; and what qilin-dsp's output
+    # includes has a folder of its own, kit/sound (its hash is in that output: see qilin-dsp).
     include(${CMAKE_SOURCE_DIR}/tools/player-kit/kit-headers.cmake)
     qilin_install_kit_headers(mkdd)
 endif()
@@ -1138,8 +1248,25 @@ if(QILIN_HOST AND NOT QILIN_GAME_DOL AND NOT QILIN_PLAYER_KIT)
     endif()
 endif()
 
+# The settings menu, its hint, the readout and the touch controls drawn in memory (no window, no graphics device),
+# in every language and on many screens: nothing cut off or out of a finger's reach. With a folder: as pictures.
+if(TARGET mkdd_runtime_check)
+    set(menu_view_sources ${mkdd_runtime_sources})
+    list(REMOVE_ITEM menu_view_sources mkdd/src/main.cpp)
+    add_executable(mkdd_menu_view ${menu_view_sources} mkdd/src/dsp_no_ucode.cpp tools/player-kit/link_check.cpp mkdd/tests/menu_view.cpp)
+    target_include_directories(mkdd_menu_view PRIVATE mkdd/src)
+    target_link_libraries(mkdd_menu_view PRIVATE qilin_rt qilin_dol qilin_disc qilin_host qilin_imgui SDL3::SDL3-static qilin_warnings)
+    target_compile_definitions(mkdd_menu_view PRIVATE MKDD_VERSION="${PROJECT_VERSION}")
+    if(WIN32)
+        target_link_libraries(mkdd_menu_view PRIVATE winmm ws2_32)
+    endif()
+    qilin_tool(mkdd_menu_view)
+    add_test(NAME mkdd_menu_view COMMAND mkdd_menu_view)
+    set_tests_properties(mkdd_menu_view PROPERTIES TIMEOUT 120)
+endif()
+
 # The audio DMA registers and timer, without game microcode or a host device.
-add_executable(mkdd_audio_dma_test mkdd/tests/audio_dma_test.cpp mkdd/src/dsp.cpp mkdd/src/dsp_core.cpp mkdd/src/dsp_trace.cpp mkdd/src/dsp_no_ucode.cpp)
+add_executable(mkdd_audio_dma_test mkdd/tests/audio_dma_test.cpp mkdd/src/dsp.cpp mkdd/src/dsp_compare.cpp mkdd/src/dsp_core.cpp mkdd/src/dsp_fast.cpp mkdd/src/dsp_trace.cpp mkdd/src/dsp_no_ucode.cpp)
 target_include_directories(mkdd_audio_dma_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_audio_dma_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_audio_dma_test)
@@ -1147,7 +1274,7 @@ add_test(NAME mkdd_audio_dma_test COMMAND mkdd_audio_dma_test)
 
 # The DSP's boot and control (dsp.cpp) with two small microcodes of the test's own, with and without
 # the DSP's thread; and what must stop with a message, each by the text it has to have.
-add_executable(mkdd_dsp_control_test mkdd/tests/dsp_control_test.cpp mkdd/src/dsp.cpp mkdd/src/dsp_core.cpp mkdd/src/dsp_trace.cpp)
+add_executable(mkdd_dsp_control_test mkdd/tests/dsp_control_test.cpp mkdd/src/dsp.cpp mkdd/src/dsp_compare.cpp mkdd/src/dsp_core.cpp mkdd/src/dsp_fast.cpp mkdd/src/dsp_trace.cpp)
 target_include_directories(mkdd_dsp_control_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_dsp_control_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_dsp_control_test)
@@ -1169,7 +1296,7 @@ add_custom_command(
             -o ${CMAKE_CURRENT_BINARY_DIR}/dsp_test/dsp_synth.cpp
     DEPENDS qilin-dsp ${CMAKE_CURRENT_SOURCE_DIR}/mkdd/tests/dsp_synth.txt
     COMMENT "Lifting the DSP test program")
-add_executable(mkdd_dsp_test mkdd/tests/dsp_test.cpp mkdd/src/dsp_core.cpp ${CMAKE_CURRENT_BINARY_DIR}/dsp_test/dsp_synth.cpp)
+add_executable(mkdd_dsp_test mkdd/tests/dsp_test.cpp mkdd/tests/dsp_fast_plain.cpp mkdd/src/dsp_compare.cpp mkdd/src/dsp_core.cpp mkdd/src/dsp_fast.cpp ${CMAKE_CURRENT_BINARY_DIR}/dsp_test/dsp_synth.cpp)
 target_include_directories(mkdd_dsp_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_dsp_test PRIVATE qilin_warnings)
 set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/dsp_test/dsp_synth.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>")
@@ -1192,11 +1319,18 @@ if(WIN32)
     add_test(NAME mkdd_card_deep_test COMMAND mkdd_card_test --deep)  # a data folder past Windows' usual length limit
 endif()
 
-add_executable(mkdd_pad_test mkdd/tests/pad_test.cpp mkdd/src/pad.cpp mkdd/src/later.cpp mkdd/src/latency.cpp)
+add_executable(mkdd_pad_test mkdd/tests/pad_test.cpp mkdd/src/android_touch.cpp mkdd/src/pad.cpp mkdd/src/later.cpp mkdd/src/latency.cpp)
 target_include_directories(mkdd_pad_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_pad_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_pad_test)
 add_test(NAME mkdd_pad_test COMMAND mkdd_pad_test)
+
+add_executable(mkdd_early_show_test mkdd/tests/early_show_test.cpp)
+target_include_directories(mkdd_early_show_test PRIVATE mkdd/src)
+target_link_libraries(mkdd_early_show_test PRIVATE qilin_warnings)
+qilin_tool(mkdd_early_show_test)
+add_test(NAME mkdd_early_show_test COMMAND mkdd_early_show_test)
+set_tests_properties(mkdd_early_show_test PROPERTIES TIMEOUT 10)
 
 add_executable(mkdd_latency_test mkdd/tests/latency_test.cpp mkdd/src/latency.cpp)
 target_include_directories(mkdd_latency_test PRIVATE mkdd/src)
@@ -1232,7 +1366,7 @@ set_tests_properties(mkdd_vi_pal_boot_test mkdd_vi_uncached_configure_test PROPE
 
 # LAN play: the wire between copies of the game over the loopback interface (lan.cpp), and the
 # Broadband Adapter's driver calls over it (eth.cpp).
-add_executable(mkdd_lan_test mkdd/tests/lan_test.cpp mkdd/src/lan.cpp mkdd/src/eth.cpp mkdd/src/later.cpp)
+add_executable(mkdd_lan_test mkdd/tests/lan_test.cpp mkdd/src/lan.cpp mkdd/src/eth.cpp mkdd/src/later.cpp mkdd/src/priority.cpp)
 target_include_directories(mkdd_lan_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_lan_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 if(WIN32)
@@ -1301,7 +1435,12 @@ if(Python3_FOUND)
         add_test(NAME qilin_cli_output_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/qilin_cli_test.py $<TARGET_FILE:qilin>)
         set_tests_properties(qilin_cli_output_test PROPERTIES TIMEOUT 60)
     endif()
+    add_test(NAME mkdd_menu_text_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/menu_text_test.py)
     add_test(NAME mkdd_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
+    foreach(name IN ITEMS hot_functions lift_report lifted_headers compare_speed trim_zig zig_libraries keep_used_toolchain)
+        add_test(NAME qilin_${name}_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/${name}_test.py)
+        set_tests_properties(qilin_${name}_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endforeach()
     add_test(NAME mkdd_pipeline_seed_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pipeline_seed_test.py)
     add_test(NAME mkdd_picture_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/picture_check_test.py)
     add_test(NAME qilin_decoder_check_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/decoder_check_test.py)
@@ -1394,3 +1533,7 @@ if(NOT QILIN_SANITIZE)
     endif()
     add_test(NAME qilin_dol_load_test COMMAND qilin_dol_load_test "${CMAKE_CURRENT_BINARY_DIR}/dol-load-check-$<CONFIG>")
 endif()
+
+# (Last: when every program is there.)
+include(cmake/compile_once.cmake)
+qilin_compile_once()

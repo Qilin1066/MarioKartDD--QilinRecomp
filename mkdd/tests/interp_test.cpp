@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <tuple>
@@ -9,6 +10,7 @@
 #include <vector>
 #include <thread>
 #include "hud.hpp"
+#include "between_clock.hpp"
 #include "interp.hpp"
 
 namespace mkdd::mtxtag {
@@ -23,6 +25,38 @@ int failures = 0;
 void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++failures; }
 }
+// A picture into `out`; and the same one made second into a buffer that holds another of its pair (its
+// states not copied again): the same bytes.
+void picture(interp::Blender& b, const gx::Frame& cur, float phase, std::vector<gx::State>& out) {
+    std::vector<gx::State> kept(out.size());
+    uint64_t held = 0;
+    b.states(cur, 0.25f, kept.data(), &held);
+    b.states(cur, phase, kept.data(), &held);
+    b.states(cur, phase, out.data());
+    check(std::memcmp(kept.data(), out.data(), cur.states.size() * sizeof(gx::State)) == 0, "a second picture into the same buffer is a whole one");
+    // In parts, each once: what each state then has is what it has whole.
+    const size_t n = cur.states.size();
+    constexpr size_t kMatrices = offsetof(gx::State, postmtx), kLights = offsetof(gx::State, bp) - offsetof(gx::State, lights);
+    std::vector<uint32_t> matrices(n), lights(n);
+    std::vector<uint8_t> parts;
+    for (size_t i = 0; i < n; ++i) {
+        const gx::State own = cur.states[i];
+        const auto place = [&](bool repeats, std::vector<uint32_t>& at, const void* from, size_t bytes) {
+            if (repeats) return void(at[i] = at[i - 1]);
+            at[i] = uint32_t(parts.size());
+            parts.resize(parts.size() + bytes);
+            std::memcpy(parts.data() + at[i], from, bytes);
+        };
+        place(b.repeats(i) & interp::Blender::kMatrices, matrices, &own.posmtx, kMatrices);
+        place(b.repeats(i) & interp::Blender::kLights, lights, &own.lights, kLights);
+    }
+    b.parts(cur, 0.25f, parts.data(), matrices, lights);
+    if (phase < 1.0f) b.parts(cur, phase, parts.data(), matrices, lights);
+    bool same = true;
+    for (size_t i = 0; i < n && phase < 1.0f; ++i)
+        same = same && std::memcmp(parts.data() + matrices[i], out[i].posmtx, kMatrices) == 0 && std::memcmp(parts.data() + lights[i], out[i].lights, kLights) == 0;
+    check(same, "a picture's parts, each written once, are its whole states'");
+}
 void pal_frame_pacing() {
     constexpr double pal = 50.0, ntsc = 60000.0 / 1001.0;
     constexpr uint64_t arrived = 100'000'000;
@@ -30,12 +64,14 @@ void pal_frame_pacing() {
     interp::set_frame_rate(mkdd::FrameRate::display, 60.0);
     check(interp::between_frames(pal) && !interp::between_frames(ntsc),
           "a 60 Hz screen can blend a 50 Hz PAL field while NTSC stays at its own cadence");
-    check(std::fabs(interp::phase(arrived, arrived + 17'000'000, pal) - 0.85) < 1e-9 &&
-              interp::phase(arrived, arrived + 20'000'000, pal) == 1.0,
+    interp::BetweenClock field;
+    field.frame(arrived, 1e9 / pal);
+    check(interp::steps(pal) == 0 && std::fabs(field.phase(arrived, arrived, 1e9 / pal, 0) - 1.0 / 64) < 1e-9 &&
+              std::fabs(field.phase(arrived + 17'000'000, arrived + 17'000'000, 1e9 / pal, 0) - 0.85) < 1e-9 &&
+              field.phase(arrived + 20'000'000, arrived + 20'000'000, 1e9 / pal, 0) == 1.0,
           "PAL interpolation runs for the full 20 ms field");
     interp::set_frame_rate(mkdd::FrameRate::display, 100.0);
-    check(interp::phase(arrived, arrived + 12'000'000, pal) == 0.5,
-          "a 100 Hz display uses two even phases for a PAL field");
+    check(interp::steps(pal) == 2 && interp::steps(ntsc) == 0, "a 100 Hz display uses two even phases for a PAL field");
     interp::set_frame_rate(mkdd::FrameRate::display, 50.0);
     check(!interp::between_frames(pal), "a 50 Hz display shows each PAL frame as it arrives");
     interp::set_frame_rate(mkdd::FrameRate::custom, 45.0);
@@ -46,6 +82,95 @@ void pal_frame_pacing() {
     check(interp::between_frames(pal), "unlimited interpolation can run without a known display rate");
     interp::set_frame_rate(mkdd::FrameRate::original, 0.0);
     mkdd::mtxtag::tagged_matrices = false;
+}
+// A minute on a display at `hz` with vsync: the loop comes round after each vblank, takes a frame finished by
+// then, and its picture is seen at the next. The game finishes its frames up to `jitter_ms` early or late.
+struct Watched {
+    double worst = 0;       // the largest difference between a step of the game's time and the display's own, in ticks
+    double off = 0;         // the steps' usual difference (root mean square)
+    unsigned repeated = 0;  // pictures at the same moment as the one before
+    unsigned own = 0;       // pictures that are a frame itself (nothing drawn)
+    unsigned pictures = 0;
+};
+Watched watch(double hz, double jitter_ms, unsigned steps) {
+    constexpr double tick = 1001.0 / 60000.0 * 1e9;
+    const double refresh = steps ? tick / steps : 1e9 / hz;
+    interp::BetweenClock clock;
+    interp::SeenAt seen_at;
+    Watched w;
+    uint32_t random = 1;
+    const auto finished = [&](int64_t n) {
+        random = random * 1664525u + 1013904223u;
+        return 1e9 + double(n) * tick + (double(random >> 16) / 65535.0 * 2 - 1) * jitter_ms * 1e6;
+    };
+    int64_t newest = -1;
+    double next = finished(0), before = 0;
+    for (unsigned k = 0; k < unsigned(60 * hz); ++k) {
+        const double vblank = 1e9 + double(k) * refresh + 0.3e6;
+        while (next <= vblank) clock.frame(uint64_t(next), tick), next = finished(++newest + 1);
+        if (newest < 0) continue;
+        const uint64_t seen = seen_at(uint64_t(vblank + refresh), uint64_t(refresh));
+        const double phase = clock.phase(uint64_t(vblank), seen, tick, steps), shown = double(newest) + phase;
+        if (k > unsigned(hz)) {  // (settled within a second)
+            const double off = std::fabs(shown - before - refresh / tick);
+            w.worst = std::max(w.worst, off), w.off += off * off, ++w.pictures;
+            w.repeated += shown - before < 1e-6, w.own += phase == 1.0;
+        }
+        before = shown;
+    }
+    w.off = std::sqrt(w.off / w.pictures);
+    return w;
+}
+void even_pictures() {
+    char text[160];
+    const auto say = [&](double hz, const Watched& w) {
+        std::snprintf(text, sizeof text, "%.0f Hz: steps off by %.3f of a tick usually, %.3f at worst; %u of %u repeated", hz, w.off, w.worst, w.repeated, w.pictures);
+        return text;
+    };
+    for (const double hz : {90.0, 100.0, 144.0, 165.0}) {
+        const Watched still = watch(hz, 0, 0), lively = watch(hz, 1.5, 0);
+        check(still.worst < 0.02 && still.repeated == 0, say(hz, still));
+        check(lively.off < 0.05 && lively.repeated < lively.pictures / 200, say(hz, lively));
+    }
+    for (const unsigned n : {2u, 3u, 4u}) {
+        const Watched w = watch(59.94 * n, 0.2, n), lively = watch(59.94 * n, 1.5, n);
+        check(w.worst < 1e-6 && w.repeated == 0 && w.own >= w.pictures / n - 1, say(59.94 * n, w));
+        check(lively.repeated < lively.pictures / 200, say(59.94 * n, lively));  // (found one look late in some ticks)
+    }
+    // The loop twice round between two vblanks, then not at all: each picture still has a refresh of its own.
+    interp::SeenAt seen;
+    const uint64_t p = 7'000'000;
+    check(seen(100 * p, p) == 100 * p && seen(100 * p, p) == 101 * p && seen(102 * p, p) == 102 * p && seen(102 * p + 9, p) == 103 * p && seen(120 * p, p) == 120 * p,
+          "pictures queued for the display are seen one a vblank");
+    // A machine that manages every second frame: the pictures move evenly over both ticks.
+    for (const unsigned n : {0u, 2u}) {
+        interp::BetweenClock half;
+        const double tick = 1e9 / 60, refresh = n ? tick / 2 : 1e9 / 144;
+        double next = 1e9, before = 0, worst = 0;
+        int newest = -1;
+        for (int i = 0; i < 1000; ++i) {
+            const double look = 1e9 + i * refresh + 3e5;
+            while (next <= look) half.frame(uint64_t(next), tick), next += 2 * tick, ++newest;
+            const double shown = newest + half.phase(uint64_t(look), uint64_t(look + refresh), tick, n);
+            if (i > 300) worst = std::max(worst, std::fabs(shown - before - refresh / (2 * tick)));
+            before = shown;
+        }
+        check(worst < 0.02, "a machine that manages every second frame moves evenly");
+    }
+    // A game slower than its rate, and a stop: the newest frame's tick never lies long before it.
+    interp::BetweenClock slow;
+    const double tick = 1e9 / 60;
+    uint64_t at = 1'000'000'000;
+    for (int i = 0; i < 100; ++i) slow.frame(at += 21'000'000, tick);
+    check(slow.phase(at, at, tick, 0) < 0.35, "a game at 48 frames a second: a new frame starts near the one before it");
+    slow.frame(at += 900'000'000, tick);
+    check(slow.phase(at, at, tick, 0) < 0.02, "after a stop the beat starts afresh");
+    check(interp::whole_refreshes(240, 120) == 2 && interp::whole_refreshes(144, 100) == 0 && interp::whole_refreshes(143.98, 72) == 2 && interp::whole_refreshes(0, 60) == 0,
+          "which rates are every few refreshes");
+    uint64_t present = 50 * p + 6'900'000;  // on a vblank, nearly
+    for (int i = 0; i < 200; ++i) present = interp::off_the_vblank(present + 2 * p + 1'000, 0, p);
+    const uint64_t in = present % p;
+    check(in > p / 8 && in < p * 3 / 8, "presents every second refresh settle well inside one");
 }
 void identity(float* m) {
     std::fill(m, m + 12, 0.0f);
@@ -151,7 +276,7 @@ void widened_interpolation() {
             check(paired && b.counts().paired == 1, "widescreen and interpolation work together");
             if (!paired) continue;
             std::vector<gx::State> out(cur.states.size());
-            b.states(cur, 0.5f, out.data());
+            picture(b, cur, 0.5f, out);
             check(std::fabs(out[0].posmtx[0][3] - 0.25f) < 1e-5f, "model moves halfway in a widened frame");
             const auto hud_state = cur.states[cur.draws[0].state];
             check(std::memcmp(&hud_state, &out[cur.draws[0].state], sizeof hud_state) == 0, "interpolation leaves the placed HUD unchanged");
@@ -174,10 +299,10 @@ void independent_views() {
         check(b.pair(prev, cur), "split-screen frames can blend");
         check(b.counts().paired == players - 1u && b.counts().alone == 1, "visibility changes affect only their own player");
         std::vector<gx::State> out(cur.states.size());
-        b.states(cur, 0.5f, out.data());
+        picture(b, cur, 0.5f, out);
         for (uint16_t v = 1; v < players; ++v)
             check(std::fabs(out[v].posmtx[0][3] - (float(v) + 0.1f)) < 1e-5f, "other players' objects keep moving smoothly");
-        b.states(cur, 1.0f, out.data());
+        picture(b, cur, 1.0f, out);
         const auto own = cur.states[1];
         check(std::memcmp(&own, &out[1], sizeof own) == 0, "phase one remains the exact real frame");
     }
@@ -297,7 +422,7 @@ void texture_materials() {
     interp::Blender b;
     check(b.pair(prev, cur), "multi-material frames pair");
     std::vector<gx::State> out(cur.states.size());
-    b.states(cur, 0.5f, out.data());
+    picture(b, cur, 0.5f, out);
     check(std::fabs(out[0].posmtx[30][3] - 0.11f) < 1e-5f, "first material scrolls from its own previous state");
     check(std::fabs(out[1].posmtx[30][3] - 0.21f) < 1e-5f, "second material never scrolls from the first material");
     const auto first = cur.states[0];
@@ -307,14 +432,49 @@ void texture_materials() {
     cur.states.push(only);
     cur.state_info.resize(1);
     b.pair(prev, cur);
-    b.states(cur, 0.5f, out.data());
+    picture(b, cur, 0.5f, out);
     check(out[0].posmtx[30][3] == 0.22f, "ambiguous material counts keep the new texture transform");
     cur.states.push(first);
     cur.state_info.push_back(cur.state_info[0]);
     b.pair(prev, cur);
-    b.states(cur, 0.5f, out.data());
+    picture(b, cur, 0.5f, out);
     check(out[0].posmtx[30][3] == 0.22f && out[1].posmtx[30][3] == 0.12f,
           "reordered image bindings never blend different materials");
+}
+
+// States that share their texture matrices (the blocks of the frame they lie in): prepared once, each state blended
+// all the same; not one of them whose texture coordinates are made otherwise now, nor what lies between.
+void shared_texture_matrices() {
+    gx::Frame prev, cur;
+    add_view(prev), add_view(cur);
+    add_model(prev, 0, 0), add_model(cur, 0, 0.2f);
+    const auto fill = [](gx::Frame& f, float scroll, bool changed) {
+        gx::State s = f.states[0];
+        f.states.clear();
+        for (uint32_t i = 0; i < 6; ++i) {
+            s.posmtx[33][3] = i < 4 ? scroll : 2 * scroll;  // two sets of matrices, the first four states' and the last two's
+            s.bp[0x94 / 4][0x94 % 4] = 0x100 + i;           // another texture each
+            s.texdims[0][2] = changed && i == 2 ? 128 : 64;
+            f.states.push(s);
+            if (i) f.state_info.push_back(f.state_info[0]);
+        }
+    };
+    interp::Blender b;
+    for (unsigned round = 0; round < 3; ++round) {  // (again with other values where the last pair's lay)
+        const float from = 0.1f + 0.01f * float(round), to = from + 0.02f;
+        prev.state_info.resize(1), cur.state_info.resize(1);
+        fill(prev, from, false), fill(cur, to, true);
+        check(b.pair(prev, cur), "frames with shared texture matrices pair");
+        std::vector<gx::State> out(cur.states.size());
+        picture(b, cur, 0.5f, out);
+        bool all = true;
+        for (uint32_t i = 0; i < 6; ++i) {
+            const float times = i < 4 ? 1.0f : 2.0f, want = i == 2 ? to : times * (from + 0.01f);
+            all &= std::fabs(out[i].posmtx[33][3] - want) < 1e-5f;
+        }
+        check(all, "each state with shared texture matrices scrolls, but for the one made otherwise");
+        check(b.counts().textures == 5, "and each is counted");
+    }
 }
 
 void recorded_shape() {
@@ -353,7 +513,7 @@ void perspective_overlay() {
     interp::Blender b;
     check(b.pair(prev, cur), "world geometry still pairs beside a perspective overlay");
     std::vector<gx::State> out(cur.states.size());
-    b.states(cur, 0.5f, out.data());
+    picture(b, cur, 0.5f, out);
     check(std::fabs(out[0].posmtx[0][3] - 0.1f) < 1e-5f, "the world camera still interpolates");
     check(std::memcmp(&overlay, &out[1], sizeof overlay) == 0,
           "a separate perspective overlay keeps its matrices, lights and projection");
@@ -375,7 +535,7 @@ void changed_texgen() {
         interp::Blender b;
         check(b.pair(prev, cur), "changed texgen does not disrupt model interpolation");
         std::vector<gx::State> out(cur.states.size());
-        b.states(cur, 0.5f, out.data());
+        picture(b, cur, 0.5f, out);
         check(out[0].posmtx[30][3] == 0.12f, "a changed texture coordinate system keeps its new transform");
         check(std::fabs(out[1].posmtx[30][3] - 0.21f) < 1e-5f, "an unaffected material still scrolls smoothly");
     }
@@ -392,7 +552,7 @@ void invalid_view_transform() {
         interp::Blender b;
         const bool paired = b.pair(prev, cur);
         std::vector<gx::State> out(cur.states.size());
-        b.states(cur, 0.5f, out.data());
+        picture(b, cur, 0.5f, out);
         const gx::State clean = cur.states[0];
         check(paired && b.counts().cuts == 1 && std::memcmp(&out[0], &clean, sizeof clean) == 0, what);
         check(std::fabs(out[1].posmtx[0][3] - 0.1f) < 1e-5f, "a valid camera still blends beside a cut view");
@@ -695,7 +855,7 @@ void world_marks() {
         interp::Blender b;
         check(b.pair(prev, cur), "frames with a mark pair");
         std::vector<gx::State> out(cur.states.size());
-        b.states(cur, 0.5f, out.data());
+        picture(b, cur, 0.5f, out);
         const float x = out[1].posmtx[0][3];
         check(moves ? std::fabs(x - 0.5f * (100 + to)) < 1e-4f : x == to,
               moves ? "a mark over the scene moves halfway between frames" : "a HUD part, or a mark that jumps, stays where the newer frame has it");
@@ -750,6 +910,7 @@ void projection_cuts() {
 
 int main() {
     pal_frame_pacing();
+    even_pictures();
     projection_cuts();
     still_frames();
     wheel_angle_starts_again();
@@ -763,6 +924,7 @@ int main() {
     clipped_world_marker();
     countdown_overlay();
     texture_materials();
+    shared_texture_matrices();
     recorded_shape();
     perspective_overlay();
     changed_texgen();

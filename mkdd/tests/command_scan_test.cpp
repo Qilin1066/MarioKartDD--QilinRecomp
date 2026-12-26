@@ -175,11 +175,21 @@ std::vector<uint8_t> with_vertices(const std::vector<uint8_t>& commands) {
 void compare(const std::vector<uint8_t>& s, std::mt19937& rng, const std::string& name) {
     Bytewise want;
     want.feed(s.data(), s.size());
-    for (int split = 0; split < 4; ++split) {
+    for (int split = 0; split < 6; ++split) {
         Recorder got;
         for (size_t i = 0; i < s.size();) {  // pieces of 1 to 64 bytes; 32 as the pipe's bursts
-            const size_t piece = split == 0 ? 32 : split == 1 ? 1 : 1 + rng() % 64;
-            const size_t n = std::min(piece, s.size() - i);
+            const size_t piece = split == 0 || split == 4 ? 32 : split == 1 ? 1 : 1 + rng() % 64;
+            size_t n = std::min(piece, s.size() - i);
+            if (split >= 4) {  // as the pipe has it: a cut-off command left for the next time, now and then all of it taken
+                while (true) {
+                    const bool all = rng() % 8 == 0 || i + n == s.size();
+                    const size_t used = got.feed(s.data() + i, n, all);
+                    i += used, n -= used;
+                    if (all) break;
+                    n = std::min(n + piece, s.size() - i);
+                }
+                continue;
+            }
             got.feed(s.data() + i, n);
             i += n;
         }

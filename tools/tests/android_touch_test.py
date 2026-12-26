@@ -2,6 +2,7 @@
 """Run Android launcher and touch models, troubleshooting and save export on a desktop JVM."""
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -28,6 +29,19 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/tests/android/TroubleshootingTest.java')],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.TroubleshootingTest'],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.LauncherPresentationTest'],check=True)
+    # The phone's own side: the display's rate, and the app's texts in each language.
+    source=root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd'
+    subprocess.run([a.javac,'--release','8','-encoding','UTF-8','-cp',tmp,'-d',tmp,str(source/'PhoneRules.java'),str(source/'Say.java')],check=True)
+    subprocess.run([a.javac,'-encoding','UTF-8','-cp',tmp,'-d',tmp,str(root/'tools/tests/android/PhoneRulesTest.java')],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.PhoneRulesTest'],check=True)
+    # Every text the screens say has its line in Say's table.
+    say=(source/'Say.java').read_text(encoding='utf-8')
+    for file in source.glob('*.java'):
+        text=file.read_text(encoding='utf-8')
+        for call in re.finditer(r'Say\.text\(((?:[^()"]|"(?:[^"\\\\]|\\\\.)*")*)\)',text):
+            for literal in re.findall(r'"((?:[^"\\]|\\.)+)"',call[1]):
+                if file.name != 'Say.java' and '{"'+literal+'"' not in say and not literal.startswith((" MB)","settings are kept")) and "are taken off this device" not in literal:
+                    raise SystemExit(f'{file.name}: no translations for "{literal}"')
     # Export saves' zip (SaveExport.java), and Import saves (SaveImport.java).
     subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/SaveExport.java'),

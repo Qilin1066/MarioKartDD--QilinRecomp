@@ -24,11 +24,20 @@ image plus the build's files.
 4. Tap Play. In the game, Settings (or Back) opens the settings menu, which
    has Quit the game.
 
+The start screen has the touch controls' settings: whether they show, their
+size and strength, a tick at each press, and "Arrange the touch controls",
+where each is dragged to where your thumb is. The app speaks English, German,
+French, Spanish, Italian, Dutch or Portuguese, as the phone does.
+In Android's battery saver, or the system's battery game mode, the game draws
+no pictures between its own 60 frames; a hot phone gets fewer.
+
 For the lightest default graphics load, Settings > Display should show
 Auto (1x) for Render resolution and 60 (original) for Frame rate. Auto now
 uses 1x on Android. If you already have an mkdd.ini, check the frame rate
 setting after updating: the app keeps your selected settings. After
-installing an APK update, tap Build game to use the new runtime.
+installing an APK update, tap Build game to use the new runtime: only the
+files the update changed are compiled again, unless the phone has cleared
+the app's cache.
 
 Your saves are in the app's private storage and go with it if you uninstall
 it: tap Export saves first to keep them (a zip with the memory card's .gci

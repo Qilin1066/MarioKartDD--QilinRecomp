@@ -13,7 +13,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -34,12 +33,27 @@ struct BoundInput {
 struct BoundControls {
     std::vector<BoundInput> controls[kControlCount];
     bool has_keys = false;  // a key or the mouse plays this port: it is always connected
+    bool no_dead_zone = false;  // the stick is a steering wheel's (fit_controls)
 };
+
+// What a controller lacks or is, for fit_controls.
+struct PadShape {
+    bool stick = true, triggers = true;  // a left stick; an analogue or digital trigger
+    bool wheel = false;                  // a PC steering wheel on a port that holds a standard controller
+    bool operator==(const PadShape&) const = default;
+};
+// The defaults made playable on a controller that hasn't what they ask for. Without a stick (an arcade stick, a
+// SNES-style pad), or as the player's setting has it, the D-pad steers; without triggers (a single Joy-Con, held
+// sideways) the right shoulder button drifts; a wheel's pedals accelerate and brake, and its right paddle drifts.
+// A control the player has bound otherwise stays as bound.
+void fit_controls(BoundControls& bound, const PadShape& shape, bool dpad_steers);
 
 // What a port's pad isn't: the keyboard and the mouse, as of the last poll.
 struct KeySource {
-    std::function<bool(int)> key_down;  // by key code; null: no keyboard
-    bool mouse = false;                 // the left button
+    const bool* down = nullptr;  // by key code, `count` of them; null: no keyboard
+    int count = 0;
+    bool mouse = false;  // the left button
+    bool held(int code) const { return code >= 0 && code < count && down[code]; }
 };
 
 // One port's controller from its bindings. `clicks` keeps the triggers'

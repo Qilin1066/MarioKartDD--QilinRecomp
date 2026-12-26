@@ -22,12 +22,19 @@
 // by its description, rt::set_thread_role's, or else "start@<address>", the
 // function it started in). "map <start> <end> <offset> <path>" lines list the
 // executable mappings (Windows: the modules), for samples in libraries.
+// MKDD_PROFILE_STACK=<n> (Windows): with each sample up to n of its callers (32 at most), as
+// "stack <count> <n>:<hexaddress> <caller's return address> ..." lines beside the others, for the
+// report's callers of what it names (profile_report.py --callers).
 // MKDD_PROFILE_FROM=<seconds of game time> drops the samples before that (to
-// profile one scene of a scripted run).
+// profile one scene of a scripted run). MKDD_PROFILE_GAPS=<ms> (Windows) also
+// writes <file>.gaps: only the samples from stretches longer than that between
+// two of the game's pictures (its changes of scene), all of the run's together.
 #include "profile.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/flight.hpp"
 #include "qilin/rt/options.hpp"
+#include "qilin/rt/report.hpp"
 
 #include <filesystem>
 
@@ -198,8 +205,11 @@ void start_profiler() {
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <locale>
+#include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -291,8 +301,61 @@ bool in_system_call(DWORD64 rip) {
     return false;
 }
 
-void sampler(std::filesystem::path out, double from, bool wall) {
+// A stopped thread's callers. Unwinding looks functions up under a lock of ntdll's that the thread
+// may hold, so while it is stopped only the top of its stack is copied (take); it is unwound on the
+// copy when the thread runs again (callers), each register that points into the stack moved to the copy.
+struct StackCopy {
+    static constexpr size_t kBytes = 32 * 1024;
+    alignas(16) unsigned char bytes[kBytes + 16];
+    DWORD64 from = 0;  // the stack pointer it was taken at
+    size_t size = 0;
+    CONTEXT ctx{};
+
+    void take(const CONTEXT& c) {
+        ctx = c, from = c.Rsp & ~DWORD64{15}, size = 0;
+        MEMORY_BASIC_INFORMATION m{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(from), &m, sizeof m) || m.State != MEM_COMMIT || (m.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return;
+        size = std::min<size_t>(kBytes, reinterpret_cast<DWORD64>(m.BaseAddress) + m.RegionSize - from);
+        std::memcpy(bytes, reinterpret_cast<const void*>(from), size);
+    }
+    void callers(unsigned most, std::vector<uintptr_t>& out) {
+        const auto base = reinterpret_cast<DWORD64>(bytes);
+        const auto moved = [&](DWORD64& r) { if (r >= from && r < from + size) r += base - from; };
+        for (unsigned i = 0; i < most; ++i) {
+            for (DWORD64* r : {&ctx.Rsp, &ctx.Rbp, &ctx.Rbx, &ctx.Rsi, &ctx.Rdi, &ctx.R12, &ctx.R13, &ctx.R14, &ctx.R15}) moved(*r);
+            if (ctx.Rsp < base || ctx.Rsp + 512 > base + size) return;  // (the rest wasn't copied)
+            DWORD64 image = 0;
+            if (auto* const f = RtlLookupFunctionEntry(ctx.Rip, &image, nullptr)) {
+                // (A function that finds its frame by a register, its unwind information's fourth byte: that must be in the copy too.)
+                const unsigned by = reinterpret_cast<const unsigned char*>(image + f->UnwindData)[3] & 15u;
+                if (by && (&ctx.Rax)[by] - base >= size - 512) return;
+                void* handler = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, f, &ctx, &handler, &frame, nullptr);
+            } else {  // a leaf: its caller is on the stack's top
+                std::memcpy(&ctx.Rip, reinterpret_cast<const void*>(ctx.Rsp), sizeof ctx.Rip);
+                ctx.Rsp += 8;
+            }
+            if (!ctx.Rip) return;
+            out.push_back(uintptr_t(ctx.Rip));
+        }
+    }
+};
+
+void sampler(std::filesystem::path out, double from, bool wall, double gap_ms, unsigned stack) {
+    std::map<std::vector<uintptr_t>, uint64_t> stacks;  // the sample's place as in `counts`, then its callers
+    std::vector<uintptr_t> chain;
+    const auto copy = stack ? std::make_unique<StackCopy>() : nullptr;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    // (A stutter while profiling may be the profiler's own: the flight recorder's blocks say so.)
+    namespace rt = qilin::rt;
+    using rt::flight::Kind;
+    rt::set_thread_role("the profiler");
+    static constexpr rt::flight::Stage kResting{"between samples", Kind::idle}, kLooking{"the profiler, listing the threads", Kind::test},
+        kHolding{"the profiler, holding a thread for longer than a sample takes", Kind::test}, kWriting{"the profiler, writing its file", Kind::test};
+    const auto steady_ns = [] {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
     const ULONG64 per_ms = cycles_per_ms();
     const DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
@@ -300,6 +363,9 @@ void sampler(std::filesystem::path out, double from, bool wall) {
     std::unordered_map<DWORD, unsigned> slots;       // live thread id and its slot
     std::vector<std::pair<DWORD, std::string>> names;  // a slot's thread id and last name
     std::unordered_map<uintptr_t, uint64_t> counts;  // the slot in the top 8 bits, the address below
+    std::unordered_map<uintptr_t, uint64_t> since_picture, in_gaps;  // MKDD_PROFILE_GAPS
+    uint32_t picture = frame_count();
+    auto picture_at = std::chrono::steady_clock::now();
     std::vector<HMODULE> modules(1024);
     auto look_for_threads = [&] {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -326,7 +392,7 @@ void sampler(std::filesystem::path out, double from, bool wall) {
         }
         CloseHandle(snap);
     };
-    auto write = [&] {
+    auto write = [&](const std::filesystem::path& to, const std::unordered_map<uintptr_t, uint64_t>& samples) {
         for (const Sampled& t : live)
             if (t.slot < names.size() && names[t.slot].first == t.tid) names[t.slot].second = thread_name(t.handle);
         std::ostringstream snapshot;
@@ -355,12 +421,21 @@ void sampler(std::filesystem::path out, double from, bool wall) {
             }
             break;
         }
-        for (const auto& [pc, n] : counts)
+        for (const auto& [pc, n] : samples)
             snapshot << (pc >> 56) << ':' << std::hex << (pc & 0x00FFFFFFFFFFFFFFull) << std::dec << ' ' << n << '\n';
-        if (snapshot) qilin::rt::write_file_atomically(out, snapshot.view());
+        for (const auto& [at, n] : stacks) {
+            snapshot << "stack " << n << ' ' << (at[0] >> 56) << ':' << std::hex << (at[0] & 0x00FFFFFFFFFFFFFFull);
+            for (size_t i = 1; i < at.size(); ++i) snapshot << ' ' << at[i];
+            snapshot << std::dec << '\n';
+        }
+        if (snapshot) qilin::rt::write_file_atomically(to, snapshot.view());
     };
+    std::filesystem::path gaps_out = out;
+    gaps_out += ".gaps";
     look_for_threads();
-    auto next_look = std::chrono::steady_clock::now(), next_write = next_look + std::chrono::seconds(5);
+    uint64_t chance = 0x9E3779B97F4A7C15ull;
+    const auto began = std::chrono::steady_clock::now();
+    auto next_look = began, next_write = next_look + std::chrono::seconds(5);
     for (;;) {
         if (timer) {
             LARGE_INTEGER due;
@@ -374,8 +449,14 @@ void sampler(std::filesystem::path out, double from, bool wall) {
         } else {
             Sleep(1);  // (before Windows 10 1803; main.cpp's timeBeginPeriod makes it 1 ms)
         }
+        // The system lets all timers go off at its clock's ticks, half a millisecond apart: a thread that waits
+        // on one too would be looked at just as it wakes, time and again. So a moment of chance after the tick.
+        chance ^= chance << 13, chance ^= chance >> 7, chance ^= chance << 17;
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(chance % 600); std::chrono::steady_clock::now() < until;) YieldProcessor();
         const auto now = std::chrono::steady_clock::now();
+        rt::flight::begin(kResting);
         if (now >= next_look) {  // threads started since; those ended go
+            const rt::flight::Scope looking(kLooking);
             for (size_t i = 0; i < live.size();) {
                 if (WaitForSingleObject(live[i].handle, 0) == WAIT_OBJECT_0) {
                     slots.erase(live[i].tid);
@@ -387,23 +468,37 @@ void sampler(std::filesystem::path out, double from, bool wall) {
                 }
             }
             look_for_threads();
-            next_look = now + std::chrono::milliseconds(100);
+            // (The system lists every program's threads for it: up to 56 ms, and some 10,000 page faults of this program's.
+            // Often only while the game starts its own.)
+            next_look = now + (now - began < std::chrono::seconds(10) ? std::chrono::milliseconds(500) : std::chrono::milliseconds(5000));
         }
-        const bool counting = frame_count() / 60.0 >= from;
+        const uint32_t pictures = frame_count();
+        const bool counting = pictures / 60.0 >= from;
+        if (gap_ms > 0 && pictures != picture) {
+            if (picture && now - picture_at > std::chrono::duration<double, std::milli>(gap_ms))
+                for (const auto& [pc, n] : since_picture) in_gaps[pc] += n;
+            since_picture.clear();
+            picture = pictures, picture_at = now;
+        }
         for (Sampled& t : live) {
             ULONG64 c = t.cycles;
             if (!QueryThreadCycleTime(t.handle, &c)) continue;
             t.credit += c - t.cycles;
             t.cycles = c;
+            // (What ran before the samples count isn't theirs: a thread that slept since would be found with it, up to kHold ms.)
+            if (!counting && gap_ms <= 0) t.credit = 0;
             ULONG64 n = wall ? 1 : t.credit / per_ms;
             if (n == 0) continue;
             // Nothing between the suspend and the resume may take a lock the thread could hold
             // (the heap's): the count is added after.
+            const uint64_t held_from = steady_ns();
             if (SuspendThread(t.handle) == static_cast<DWORD>(-1)) continue;
             CONTEXT ctx{};
-            ctx.ContextFlags = CONTEXT_CONTROL;
+            ctx.ContextFlags = copy ? CONTEXT_FULL : CONTEXT_CONTROL;
             const BOOL got = GetThreadContext(t.handle, &ctx);
+            if (copy && got && counting) copy->take(ctx);
             ResumeThread(t.handle);
+            if (steady_ns() - held_from > 1'000'000) rt::flight::begin_at(kHolding, held_from), rt::flight::begin(kResting);
             if (!got) continue;
             // A thread that ran in short bursts is mostly found waiting in the kernel: its time is
             // kept for when it is caught running (a moment independent of what it runs, so the
@@ -411,10 +506,19 @@ void sampler(std::filesystem::path out, double from, bool wall) {
             if (!wall && in_system_call(ctx.Rip) && n < kHold) continue;
             t.credit = wall ? 0 : t.credit - n * per_ms;
             n = std::min<ULONG64>(n, kHold);
-            if (counting) counts[(ctx.Rip & 0x00FFFFFFFFFFFFFFull) | uintptr_t{t.slot} << 56] += n;
+            const uintptr_t place = (ctx.Rip & 0x00FFFFFFFFFFFFFFull) | uintptr_t{t.slot} << 56;
+            if (counting) counts[place] += n;
+            if (gap_ms > 0) since_picture[place] += n;
+            if (copy && counting) {
+                chain.assign(1, place);
+                copy->callers(stack, chain);
+                stacks[chain] += n;
+            }
         }
         if (now >= next_write) {
-            write();
+            const rt::flight::Scope writing(kWriting);
+            write(out, counts);
+            if (gap_ms > 0) write(gaps_out, in_gaps);
             next_write = now + std::chrono::seconds(5);
         }
     }
@@ -428,7 +532,8 @@ void start_profiler() {
     const double from = qilin::rt::env_finite_real("MKDD_PROFILE_FROM").value_or(0.0);
     const char* wall_text = std::getenv("MKDD_PROFILE_WALL");
     const bool wall = wall_text && *wall_text && *wall_text != '0';
-    std::thread(sampler, path, from, wall).detach();
+    const unsigned stack = unsigned(std::clamp(qilin::rt::env_finite_real("MKDD_PROFILE_STACK").value_or(0.0), 0.0, 32.0));
+    std::thread(sampler, path, from, wall, qilin::rt::env_finite_real("MKDD_PROFILE_GAPS").value_or(0.0), stack).detach();
     qilin::rt::log("profiling to %s (each thread suspended and sampled at 1 kHz of %s)",
                    qilin::utf8_path(path).c_str(), wall ? "real time" : "its CPU time");
 }
@@ -458,13 +563,31 @@ void start_profiler() {
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
+mkdd::ProcessMemory mkdd::process_memory() {
+    PROCESS_MEMORY_COUNTERS m{};
+    m.cb = sizeof m;
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof m)) return {};
+    return {m.WorkingSetSize, m.PageFaultCount};
+}
 uint64_t mkdd::thread_cpu_ticks() {
     ULONG64 c = 0;
     return QueryThreadCycleTime(GetCurrentThread(), &c) ? uint64_t{c} : 0;
 }
 const char* mkdd::thread_cpu_unit() { return "cycles"; }
 #else
+#include <sys/resource.h>
 #include <time.h>
+mkdd::ProcessMemory mkdd::process_memory() {
+    rusage u{};
+    if (getrusage(RUSAGE_SELF, &u) != 0) return {};
+#if defined(__APPLE__)
+    const auto bytes = static_cast<uint64_t>(u.ru_maxrss);
+#else
+    const uint64_t bytes = static_cast<uint64_t>(u.ru_maxrss) * 1024;
+#endif
+    return {bytes, static_cast<uint64_t>(u.ru_minflt + u.ru_majflt)};
+}
 uint64_t mkdd::thread_cpu_ticks() {
     timespec t{};
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return 0;

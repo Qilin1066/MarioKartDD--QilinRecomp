@@ -25,7 +25,9 @@
 // not offered (interp::supported()).
 #include <atomic>
 #include <cstdint>
+#include <iterator>
 #include <span>
+#include <vector>
 
 #include "build.hpp"
 #include "gpu.hpp"
@@ -53,6 +55,9 @@ std::atomic<bool> g_installed{false};
 constexpr uint32_t kWheels = 0xC0, kWheelCount = 32 + 16;
 std::atomic<uint32_t> g_kart_ctrl{0};  // the running build's KartCtrl instance, set with the replacements
 std::atomic<uint32_t> g_wheels[kWheelCount];  // the wheels' ExModels (note_wheels), 0 where there is none
+// One bit for each of the wheels' addresses: nearly every other model is told from them by one look.
+std::atomic<uint64_t> g_wheel_bits[8];
+uint32_t wheel_bit(uint32_t a) { return (a * 0x9E3779B1u) >> 23; }  // 0 to 511
 bool in_ram(uint32_t a) { return a >= 0x80000000u && a < 0x817FF000u && (a & 3u) == 0; }
 struct RestoreMatrixContext {
     uint8_t previous;
@@ -92,6 +97,9 @@ constexpr Site kSites[] = {
 constexpr size_t kSiteCount = sizeof kSites / sizeof kSites[0], kSimpleDraw = kSiteCount - 1;
 // The sites' return addresses in the running build: set with the replacements.
 std::atomic<uint32_t> g_site_lr[kSiteCount];
+// One bit for each of them: most calls come from elsewhere, and skip the search.
+std::atomic<uint64_t> g_site_bits{0};
+uint64_t site_bit(uint32_t lr) { return uint64_t{1} << (lr >> 2 & 63u); }
 // TFlareLine::draw's place (below).
 std::atomic<uint32_t> g_flare{0};
 
@@ -100,11 +108,13 @@ void GXLoadPosMtxImm(Cpu& c) {
     // draw, a 2D pane, the course). Bit 1 says so.
     uint32_t id = 0;
     bool wheel = false;
-    for (size_t i = 0; i < kSiteCount; ++i)
-        if (g_site_lr[i].load(std::memory_order_relaxed) == c.lr) {
-            id = kSites[i].pointer ? rt::read32(c, c.r[kSites[i].reg]) : c.r[kSites[i].reg];
-            wheel = i == kSimpleDraw && is_wheel(id);
-        }
+    if (g_site_bits.load(std::memory_order_relaxed) & site_bit(c.lr))
+        for (size_t i = 0; i < kSiteCount; ++i)
+            if (g_site_lr[i].load(std::memory_order_relaxed) == c.lr) {
+                id = kSites[i].pointer ? rt::read32(c, c.r[kSites[i].reg]) : c.r[kSites[i].reg];
+                wheel = i == kSimpleDraw && is_wheel(id);
+                break;
+            }
     const RestoreMatrixContext restore{set_matrix_context(gx::kContextNone)};
     set_matrix_context(wheel ? gx::kContextWheel : restore.previous);
     load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, g_j3d_sys.load(std::memory_order_relaxed) + kViewMatrix, id);
@@ -152,7 +162,13 @@ const build::Native kReplacements[] = {
 std::span<const rt::Provided> replacements() {
     // The running build's places, for the natives to compare and read (they run later, on the game's threads).
     g_j3d_sys.store(build::at("j3dSys"), std::memory_order_relaxed);
-    for (size_t i = 0; i < kSiteCount; ++i) g_site_lr[i].store(build::at(kSites[i].function) + kSites[i].offset, std::memory_order_relaxed);
+    uint64_t sites = 0;
+    for (size_t i = 0; i < kSiteCount; ++i) {
+        const uint32_t lr = build::at(kSites[i].function) + kSites[i].offset;
+        g_site_lr[i].store(lr, std::memory_order_relaxed);
+        sites |= site_bit(lr);
+    }
+    g_site_bits.store(sites, std::memory_order_relaxed);
     g_flare.store(build::at("draw__10TFlareLineFv"), std::memory_order_relaxed);
     g_kart_ctrl.store(build::at("mCtrl__8KartCtrl"), std::memory_order_relaxed);
     g_installed.store(true, std::memory_order_relaxed);
@@ -168,13 +184,18 @@ bool installed() { return g_installed.load(std::memory_order_relaxed); }
 void note_wheels(bool race) {
     const uint32_t place = g_kart_ctrl.load(std::memory_order_relaxed);
     const uint32_t ctrl = race && place ? rt::peek32(place) : 0;  // (never cleared by the game: only a race's is good)
+    uint64_t bits[std::size(g_wheel_bits)] = {};
     for (uint32_t i = 0; i < kWheelCount; ++i) {
         const uint32_t wheel = in_ram(ctrl) ? rt::peek32(ctrl + kWheels + 4 * i) : 0;
-        g_wheels[i].store(in_ram(wheel) ? rt::peek32(wheel) : 0, std::memory_order_relaxed);
+        const uint32_t model = in_ram(wheel) ? rt::peek32(wheel) : 0;
+        g_wheels[i].store(model, std::memory_order_relaxed);
+        if (model) bits[wheel_bit(model) >> 6] |= uint64_t{1} << (wheel_bit(model) & 63u);
     }
+    for (size_t i = 0; i < std::size(bits); ++i) g_wheel_bits[i].store(bits[i], std::memory_order_relaxed);
 }
 bool is_wheel(uint32_t ex_model) {
-    if (!ex_model) return false;
+    const uint32_t bit = wheel_bit(ex_model);
+    if (!ex_model || !(g_wheel_bits[bit >> 6].load(std::memory_order_relaxed) >> (bit & 63u) & 1u)) return false;
     for (const auto& w : g_wheels)
         if (w.load(std::memory_order_relaxed) == ex_model) return true;
     return false;

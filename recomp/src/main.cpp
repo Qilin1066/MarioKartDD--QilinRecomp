@@ -26,15 +26,20 @@
 // Exit status is non-zero on any error; nothing fails silently.
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <print>
 #include <set>
@@ -42,6 +47,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "cfg.hpp"
@@ -49,9 +55,13 @@
 #include "decoder.hpp"
 #include "builds.hpp"
 #include "dol.hpp"
+#include "cold_loads.hpp"
+#include "hot_functions.hpp"
 #include "identify.hpp"
 #include "sha256.hpp"
+#include "steady_calls.hpp"
 #include "lift.hpp"
+#include "liveness.hpp"
 #include "path.hpp"
 #include "qilin/rt/file.hpp"
 #if defined(_WIN32)
@@ -83,6 +93,7 @@ int usage(std::FILE* to = stderr) {
                "  qilin suspects <main.dol>\n"
                "  qilin polls   <main.dol>\n"
                "  qilin lift    <main.dol> -o <dir> [--plan plan.tsv | --plans <dir>] [--files n] [--leaf-single] [--no-ps-vectors] [--full-sync]\n"
+               "                [--no-liveness] [--no-cold-loads] [--poison] [--check-kept] [--list]\n"
                "  qilin identify <disc image> --json [--build <title>]\n"
                "  qilin --version\n");
     return to == stderr ? 2 : 0;
@@ -92,7 +103,7 @@ struct Args {
     std::string command, input;
     std::optional<std::string> out, json, plan, plans;
     uint32_t base = 0, files = 0;
-    bool list = false, leaf_single = false, full_sync = false, no_ps_vectors = false;
+    bool list = false, leaf_single = false, full_sync = false, no_ps_vectors = false, no_liveness = false, poison = false, check_kept = false, no_cold_loads = false;
 };
 
 uint32_t parse_u32(std::string_view s) {
@@ -159,16 +170,21 @@ Args parse_args(std::span<char*> argv) {
             valid({"disasm"});
             a.base = parse_u32(value());
         } else if (arg == "--list") {
-            valid({"coverage"});
+            valid({"coverage", "lift"});
             a.list = true;
         } else if (arg == "--plan" || arg == "--plans" || arg == "--files" || arg == "--leaf-single" ||
-                   arg == "--no-ps-vectors" || arg == "--full-sync") {
+                   arg == "--no-ps-vectors" || arg == "--full-sync" || arg == "--no-liveness" || arg == "--poison" ||
+                   arg == "--check-kept" || arg == "--no-cold-loads") {
             valid({"lift"});
             if (arg == "--plan") a.plan = value();
             else if (arg == "--plans") a.plans = value();
             else if (arg == "--files") a.files = parse_u32(value());
             else if (arg == "--leaf-single") a.leaf_single = true;
             else if (arg == "--no-ps-vectors") a.no_ps_vectors = true;
+            else if (arg == "--no-liveness") a.no_liveness = true;
+            else if (arg == "--no-cold-loads") a.no_cold_loads = true;
+            else if (arg == "--poison") a.poison = true;
+            else if (arg == "--check-kept") a.check_kept = true;
             else a.full_sync = true;
         } else {
             throw Failure{std::format("unknown option {}", arg)};
@@ -375,8 +391,8 @@ int cmd_polls(const Args& a) {
 }
 
 // Every function, lifted to C++ if it's all in the current slice, else a stub
-// that traps with the reason. Writes functions.hpp, lifted_NNN.cpp, table.cpp
-// and unlifted.txt into the -o directory.
+// that traps with the reason. Writes lifted_NNN.cpp, table.cpp, replaced.cpp,
+// functions.hpp (the tables' declarations) and unlifted.txt into the -o directory.
 // The library plan (data/<build>/plan.tsv): address ranges, each lifted,
 // replaced (native code at the library's API), dropped (never runs) or wrapped
 // (a range of one function: the address is the runtime's, as for replace, and
@@ -437,22 +453,152 @@ std::string cpp_string(std::string_view s) {
     return q + "\"";
 }
 
-const char* native_memory_helper(const Dol& dol, const Build* build, const Function& f) {
-    // Only use a fast path when the lifted routine has the verified SDK instructions, at the
-    // place the build's description gives (builds.cpp); none for a main.dol no build describes.
-    if (!build) return nullptr;
-    for (const MemoryRoutine& routine : build->memory_routines) {
-        if (f.start == routine.address && f.end - f.start == routine.size &&
-            sha256_hex(dol.image().subspan(f.start - dol.base(), routine.size)) == routine.digest)
-            return routine.helper;
-    }
-    return nullptr;
+// A function's native fast path: the call to make on entry, and the header it is in.
+struct NativePath {
+    std::string call;
+    const char* header = nullptr;
+};
+NativePath native_path_of(const Dol& dol, const Build* build, const Function& f) {
+    // Only use a fast path when the lifted routine has the verified instructions, at the place the
+    // build's description gives (builds.cpp), or anywhere where they hold no address (natives.cpp);
+    // none for a main.dol no build describes.
+    if (!build) return {};
+    const uint32_t size = f.end - f.start;
+    std::string digest;
+    const auto matches = [&](uint32_t want_size, std::string_view want) {
+        if (size != want_size) return false;
+        if (digest.empty()) digest = sha256_hex(dol.image().subspan(f.start - dol.base(), size));
+        return digest == want;
+    };
+    const auto call = [](std::string_view helper) { return std::string(helper) + (helper.ends_with(')') ? "" : "(c)"); };
+    for (const MemoryRoutine& r : build->memory_routines)
+        if (f.start == r.address && matches(r.size, r.digest)) return {call(r.helper), r.header};
+    for (const NativeRoutine& r : native_routines())
+        if (matches(r.size, r.digest)) return {call(r.helper), r.header};
+    return {};
 }
 
 constexpr std::string_view kLiftedBanner = "// Generated by qilin lift: do not edit, do not commit.\n";
 
 bool aliases_source(const std::filesystem::path& file, std::span<const std::filesystem::path> sources) {
     return std::ranges::any_of(sources, [&](const auto& path) { return same_file(file, path); });
+}
+
+// A generated file, left alone where its text is the same. Swapped in whole, but not forced to the
+// disk file by file as a save is: a build that a power cut ended starts with the lift again, and two
+// syncs for each of a hundred files take longer than lifting on a phone's or a Raspberry Pi's card.
+void write_generated(const std::filesystem::path& path, const std::string& text) {
+    const std::filesystem::path file = rt::storage_path(path);
+    std::error_code ec;
+    if (std::filesystem::file_size(file, ec) == text.size() && !ec) {
+        std::string old;
+        if (rt::read_file(path, old) && old == text) return;
+    }
+    std::filesystem::path staged = path;
+    staged += ".new";
+    std::FILE* out = rt::open_file(staged, "wb");
+    if (!out) throw Failure{std::format("cannot write {}: {}", utf8_path(path), std::generic_category().message(errno))};
+    const bool written = std::fwrite(text.data(), 1, text.size(), out) == text.size();
+    if (std::fclose(out) != 0 || !written) {
+        const std::string why = std::generic_category().message(errno);
+        std::filesystem::remove(rt::storage_path(staged), ec);
+        throw Failure{std::format("cannot write {}: {}", utf8_path(path), why)};
+    }
+    std::filesystem::rename(rt::storage_path(staged), file, ec);
+    if (ec) {
+        const std::string why = ec.message();
+        std::filesystem::remove(rt::storage_path(staged), ec);
+        throw Failure{std::format("cannot write {}: {}", utf8_path(path), why)};
+    }
+}
+
+// work(0) to work(count - 1) on as many threads as the processor has, `step` at a time. What the
+// first one to fail (by number, so that it is the same one every time) threw is thrown here.
+template <class Work>
+void in_parallel(size_t count, size_t step, const Work& work) {
+    std::atomic<size_t> next{0};
+    std::mutex failing;
+    size_t failed_at = count;
+    std::exception_ptr failure;
+    const auto run = [&] {
+        for (size_t from; (from = next.fetch_add(step)) < count;) {
+            for (size_t i = from; i < std::min(count, from + step); ++i) {
+                try {
+                    work(i);
+                } catch (...) {
+                    const std::scoped_lock lock(failing);
+                    if (i < failed_at) failed_at = i, failure = std::current_exception();
+                    next = count;
+                    return;
+                }
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    const size_t wanted = std::min<size_t>(std::clamp(std::thread::hardware_concurrency(), 1u, 16u), (count + step - 1) / step);
+    threads.reserve(wanted);
+    try {
+        while (threads.size() + 1 < wanted) threads.emplace_back(run);
+    } catch (const std::system_error&) {}  // (no more threads to be had: those there are do it)
+    run();
+    for (std::thread& t : threads) t.join();
+    if (failure) std::rethrow_exception(failure);
+}
+
+static_assert(std::ranges::is_sorted(kHotGm4e01));  // (looked up by halves, in cmd_lift)
+
+// psq_l, psq_st and the rest through a GQR the SDK keeps for integers (GQR0 is the float pairs').
+bool quantised_access(const ppc::Insn& in) {
+    switch (in.op) {
+    case ppc::Op::psq_l: case ppc::Op::psq_lu: case ppc::Op::psq_st: case ppc::Op::psq_stu: return in.psq_i() != 0;
+    case ppc::Op::psq_lx: case ppc::Op::psq_lux: case ppc::Op::psq_stx: case ppc::Op::psq_stux: return in.psqx_i() != 0;
+    default: return false;
+    }
+}
+
+// About what a function costs the compiler, by its guest code alone, in integer instructions (fitted to the
+// compile times of this game's 64 files): a floating-point one 4, a quantised access, a switch over the four
+// integer types, 100. A race's functions cost near twice that: their double versions are compiled too.
+size_t lift_weight(const Cfg& cfg, const Function& f, bool hot) {
+    size_t weight = 4;
+    for (const uint32_t at : f.insns) {
+        const ppc::Insn in = cfg.insn(at);
+        weight += quantised_access(in) ? 100 : ppc::spec(in.op).flags & ppc::kFloat ? 4 : 1;
+    }
+    return hot ? weight * 7 / 4 : weight;
+}
+
+// Declarations for the functions some lifted code names: fn_<address>, fn_<address>_wrapped, or a function's
+// direct entries (lift.hpp's DirectEntry), fn_<address>_r and fn_<address>_f.
+// Of the small ones (DirectEntry::leaf), fn_<address>_ri and fn_<address>_fi: their text.
+std::string declarations(std::string_view code, const Liveness& liveness, const std::map<uint32_t, std::string>& leaves) {
+    std::set<std::string_view> names;
+    const auto part_of_name = [](char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_'; };
+    for (size_t at = 0; (at = code.find("fn_", at)) != std::string_view::npos;) {
+        size_t end = at + 3;
+        while (end < code.size() && part_of_name(code[end])) ++end;
+        const std::string_view name = code.substr(at, end - at);
+        // (fn_<address>_d, a function's double version, is static and stands before its use.)
+        const bool direct = name.size() == 13 ? name.ends_with("_r") || name.ends_with("_f") : name.size() == 14 && (name.ends_with("_ri") || name.ends_with("_fi"));
+        if ((at == 0 || !part_of_name(code[at - 1])) && (name.size() == 11 || direct || name.ends_with("_wrapped"))) names.insert(name);
+        at = end;
+    }
+    std::string out;
+    for (const std::string_view name : names) {
+        if (name.size() != 13 && name.size() != 14) {
+            out += std::format("void {}(Cpu& c);\n", name);
+            continue;
+        }
+        uint32_t start = 0;
+        std::from_chars(name.data() + 3, name.data() + 11, start, 16);
+        if (name.size() == 14) {
+            out += leaves.at(start);
+            continue;
+        }
+        const DirectEntry e = liveness.direct(start);
+        out += direct_entry(std::string(name.substr(0, 11)), name.ends_with("_f") ? e.with_floats() : e.without_floats()) + ";\n";
+    }
+    return out + (names.empty() ? "" : "\n");
 }
 
 void remove_old_chunks(const std::filesystem::path& dir, size_t files, std::span<const std::filesystem::path> sources) {
@@ -474,6 +620,27 @@ void remove_old_chunks(const std::filesystem::path& dir, size_t files, std::span
         if (generated) obsolete.push_back(entry.path());
     }
     for (const auto& path : obsolete) std::filesystem::remove(path);
+}
+
+// "r3-r5 cr0 lr f1 p1": a set of registers as text.
+std::string regs_text(const Regs& regs) {
+    std::string s;
+    const auto runs = [&](uint64_t bits, unsigned from, unsigned count, std::string_view name) {
+        for (unsigned n = 0; n < count; ++n) {
+            if (!(bits >> (from + n) & 1)) continue;
+            unsigned to = n;
+            while (to + 1 < count && (bits >> (from + to + 1) & 1)) ++to;
+            s += std::format("{}{}{}", s.empty() ? "" : " ", name, n);
+            if (to > n) s += std::format("-{}", to);
+            n = to;
+        }
+    };
+    runs(regs.g, 0, 32, "r"), runs(regs.g, 32, 8, "cr");
+    constexpr std::string_view kSpecials[] = {"lr", "ctr", "so", "ov", "ca"};
+    for (unsigned k = 0; k < 5; ++k)
+        if (regs.g >> (40 + k) & 1) s += std::format("{}{}", s.empty() ? "" : " ", kSpecials[k]);
+    runs(regs.f, 0, 32, "f"), runs(regs.f, 32, 32, "p");
+    return s.empty() ? "nothing" : s;
 }
 
 int cmd_lift(const Args& a) {
@@ -525,49 +692,60 @@ int cmd_lift(const Args& a) {
         throw Failure{std::format("cannot make the folder {}: {}", *a.out, ec.message())};
     // A file whose text is unchanged is left alone, so a build after an update
     // recompiles only what the update changed.
-    auto write = [&](const std::string& name, const std::string& text) {
-        {
-            std::ifstream old(rt::storage_path(dir / name), std::ios::binary);
-            if (old && std::string(std::istreambuf_iterator<char>(old), {}) == text) return;
-        }
-        write_text_file(dir / name, text);
-    };
+    auto write = [&](const std::string& name, const std::string& text) { write_generated(dir / name, text); };
 
-    const size_t kChunk = a.files ? (total + a.files - 1) / a.files : kDefaultChunk;
-    std::string header =
-        "// Generated by qilin lift from the game's main.dol: do not edit, do not commit.\n"
-        "#pragma once\n#include \"qilin/rt/system.hpp\"\n\nnamespace qilin::gen {\n";
-    std::string table =
-        "// Generated by qilin lift: every function, by address.\n#include \"functions.hpp\"\n\n"
-        "namespace qilin::gen {\n";
-    table += std::format("extern const char kDolSha256[] = \"{}\";\n", dol.sha256);
-    table += "extern const FunctionEntry kFunctions[] = {\n";
-    header += "using ::qilin::rt::FunctionEntry;\nusing ::qilin::rt::ReplacedEntry;\n"
-              "extern const FunctionEntry kFunctions[];\nextern const unsigned kFunctionCount;\n"
-              "// Functions the plan replaces or drops: each is a thunk into the runtime's registry.\n"
-              "extern const ReplacedEntry kReplaced[];\nextern const unsigned kReplacedCount;\n"
-              "// Functions the plan wraps: the lifted originals (fn_<address>_wrapped), for rt::wrapped.\n"
-              "extern const FunctionEntry kWrapped[];\nextern const unsigned kWrappedCount;\n\n";
-    std::string replaced_table =
-        "// Generated by qilin lift: the functions the plan replaces or drops.\n#include \"functions.hpp\"\n\n"
-        "namespace qilin::gen {\nextern const ReplacedEntry kReplaced[] = {\n";
-    std::string wrapped_table = "extern const FunctionEntry kWrapped[] = {\n";
-    std::string chunk, unlifted;
-    bool chunk_has_native = false;
-    std::map<std::string, size_t> reasons;
-    size_t lifted = 0, stubs = 0, lifted_insns = 0, n = 0, files = 0, thunks = 0, dropped = 0, thunk_insns = 0, wrapped = 0;
     // What each lifted function, with everything it calls, may touch of the Cpu: a call's
     // write-backs and reads are cut down to that (lift.hpp, RegSet). Code the plan doesn't lift
     // has no summary, which makes it, and whatever can reach it, "everything".
     std::map<uint32_t, CallSummary> summaries;
-    if (!a.full_sync)
+    if (!a.full_sync) {
+        std::vector<std::pair<const Function*, CallSummary>> work;
         for (const auto& [start, f] : cfg.functions())
-            if (const PlanRange* r = plan_of(start); !r || r->plan == "lift") summaries[start] = summarize(lift_input(cfg, f));
+            if (const PlanRange* r = plan_of(start); !r || r->plan == "lift") work.emplace_back(&f, CallSummary{});
+        in_parallel(work.size(), 64, [&](size_t i) { work[i].second = summarize(lift_input(cfg, *work[i].first)); });
+        for (auto& [f, summary] : work) summaries.emplace_hint(summaries.end(), f->start, std::move(summary));
+    }
     const std::map<uint32_t, RegSet> effects = close_over_calls(summaries);
     const auto callee_regs = [&effects](uint32_t callee) {
         const auto it = effects.find(callee);
         return it == effects.end() ? nullptr : &it->second;
     };
+    // Which registers anything reads after each call and return (liveness.hpp): the rest aren't
+    // written back. The plan's native functions too, for what the originals read.
+    std::map<uint32_t, ProgramFunction> program;
+    const bool use_liveness = !a.full_sync && !a.no_liveness;  // (--no-liveness: to measure against)
+    const std::set<uint32_t> pointed = pointed_code(cfg, dol);
+    if (use_liveness)
+        for (const auto& [start, f] : cfg.functions()) {
+            const PlanRange* r = plan_of(start);
+            ProgramFunction& p = program[start];
+            const auto it = summaries.find(start);
+            p.summary = it != summaries.end() ? it->second : summarize(lift_input(cfg, f));
+            p.known = p.summary.lifted;
+            p.native = r && r->plan != "lift";
+            p.runs = !r || r->plan == "lift" || r->plan == "wrap";
+            p.pointed = pointed.contains(start);
+            p.steady = build && std::ranges::contains(steady_calls(build->disc_id), start, &SteadyCall::target);
+        }
+    Liveness liveness(program);
+    const uint32_t main_at = build ? build->address("main") : 0;
+    if (use_liveness)
+        for (const auto& [start, f] : cfg.functions())  // (native code looks at these first, and finds its arguments in the Cpu)
+            if (start == main_at || native_path_of(dol, build, f).header) liveness.no_direct(start);
+    if (a.list && use_liveness) {  // --list: each function's registers read after it returns, used and surely written, as they are in Regs
+        std::println("readable where any function returns {}; used by some function {}", regs_text(liveness.unknown_callers()), regs_text(liveness.indirect_uses()));
+        std::println("calls through a register keep r1: {}", liveness.keeps_stack(0));
+        for (const auto& [start, f] : program)
+            if (f.runs && !f.native && !liveness.keeps_stack(start)) std::println("{:08X} may return with another r1{}", start, f.summary.keeps_stack ? " (through a call)" : "");
+        const Regs saved{0xFFFFC000u, 0xFFFFC000u};
+        std::println("calls through a register keep {}", regs_text(liveness.keeps(0)));
+        for (const auto& [start, f] : program)
+            if (const Regs lost = saved - liveness.keeps(start); f.runs && !f.native && !(lost == Regs{}))
+                std::println("{:08X} may return with others in {}{}", start, regs_text(lost), saved - f.summary.keeps == Regs{} ? " (through a call)" : "");
+        for (const auto& [start, f] : program)
+            if (f.runs && f.known)
+                std::println("{:08X} returns {} uses {}", start, regs_text(liveness.exit(start) - liveness.unknown_callers()), regs_text(liveness.facts(start)->uses));
+    }
     // A wrapped function is entered by calls only: a branch or a fall into it from another
     // function would reach the wrapper with that function's frame still up.
     for (const auto& [start, f] : cfg.functions()) {
@@ -592,6 +770,13 @@ int cmd_lift(const Args& a) {
             if (((ppc::spec(in.op).flags & ppc::kOe) && in.oe()) || (in.op == ppc::Op::mtspr && in.spr() == 1)) xer_sticky_zero = false;
         }
     }
+    bool gqr0_zero = !a.full_sync;  // (LiftInput::gqr0_zero)
+    for (const auto& [start, f] : cfg.functions())
+        for (uint32_t at : f.insns)
+            if (const ppc::Insn in = cfg.insn(at); lifted_here(start) && in.op == ppc::Op::mtspr && in.spr() == 912) {
+                std::println(stderr, "qilin: {:08X} writes GQR0 at {:08X}: it stays a register", start, at);
+                gqr0_zero = false;
+            }
     // The small data bases (LiftInput::small_data_fixed): __init_registers' values, which the runtime sets
     // before any lifted code runs and gives every new thread, where no lifted function writes r2 or r13.
     // The lifted main checks them once, as it starts.
@@ -607,102 +792,241 @@ int cmd_lift(const Args& a) {
             small_data_fixed = false;
         }
     }
-    const uint32_t main_at = build ? build->address("main") : 0;
-    const auto program_wide = [&](LiftInput& input) {
-        input.xer_sticky_zero = xer_sticky_zero;
-        input.small_data_fixed = small_data_fixed, input.r2_value = r2_value, input.r13_value = r13_value;
-    };
-    auto flush = [&] {
-        if (chunk.empty() && !a.files) return;
-        write(std::format("lifted_{:03}.cpp", files++),
-              std::string(kLiftedBanner) + "#include \"functions.hpp\"\n" +
-                  (chunk_has_native ? "#include \"qilin/rt/native_memory.hpp\"\n" : "") +
-                  "\nnamespace qilin::gen {\nusing namespace ::qilin::rt;\n\n" + chunk + "}  // namespace qilin::gen\n");
-        chunk.clear();
-        chunk_has_native = false;
-    };
+    // The constants of r2's area (LiftInput::constant), where nothing lifted stores through r2: the words of the
+    // sections with contents that lie there.
+    bool constants = small_data_fixed;
     for (const auto& [start, f] : cfg.functions()) {
-        header += std::format("void {}(::qilin::rt::Cpu& c);\n", fn_name(start));
-        table += std::format("    {{0x{:08X}u, {}}},\n", start, fn_name(start));
-        if (const PlanRange* r = plan_of(start); r && r->plan == "wrap") {
+        if (!constants || !lifted_here(start)) continue;
+        for (uint32_t at : f.insns)
+            if (const ppc::Insn in = cfg.insn(at); (ppc::spec(in.op).flags & ppc::kStore) && in.ra() == 2) {
+                std::println(stderr, "qilin: {:08X} stores through r2 at {:08X}: the constants there are read from memory", start, at);
+                constants = false;
+            }
+    }
+    const auto constant = [&dol](uint32_t at) -> std::optional<uint32_t> {
+        for (const DolSection& s : dol.sections)
+            if (!s.text && at >= s.address && at + 4 <= s.end() && at % 4 == 0) return dol.u32(at);
+        return {};
+    };
+    const auto program_wide = [&](LiftInput& input) {
+        if (constants) input.constant = constant;
+        input.xer_sticky_zero = xer_sticky_zero, input.gqr0_zero = gqr0_zero;
+        input.small_data_fixed = small_data_fixed, input.r2_value = r2_value, input.r13_value = r13_value;
+        if (use_liveness) liveness.give(input);
+        if (build) input.steady_call = [disc = build->disc_id](uint32_t call) { return steady_call(disc, call); };
+        input.poison = a.poison, input.check_kept = a.check_kept;
+        input.shared_checks = !a.full_sync;
+    };
+    if (use_liveness)
+        liveness.find_floats([&](uint32_t start) {
+            LiftInput input = lift_input(cfg, cfg.functions().at(start));
+            input.single_leaf_only = a.leaf_single, input.paired_vectors = !a.no_ps_vectors, input.callee_regs = callee_regs;
+            program_wide(input);
+            return input;
+        }, [](size_t count, const std::function<void(size_t)>& work) { in_parallel(count, 32, work); });
+    // The small functions that call nothing (DirectEntry::leaf): their text, for every file that calls one.
+    std::map<uint32_t, std::string> leaves;
+    if (use_liveness)
+        for (const auto& [start, f] : cfg.functions()) {
+            const DirectEntry e = liveness.direct(start);
+            if (!lifted_here(start) || !e.quiet || !e.any() || f.insns.size() > 12) continue;
+            const auto memory = std::ranges::count_if(f.insns, [&](uint32_t at) { return (ppc::spec(cfg.insn(at).op).flags & (ppc::kLoad | ppc::kStore)) != 0; });
+            if (memory > 3) continue;
+            LiftInput input = lift_input(cfg, f);
+            input.single_leaf_only = a.leaf_single, input.paired_vectors = !a.no_ps_vectors, input.callee_regs = callee_regs;
+            program_wide(input);
+            const Lifted l = lift(input);
+            const std::string name = direct_entry(fn_name(start), e.has_floats() ? e.with_floats() : e);
+            const size_t from = l.ok ? l.code.find(name + " {") : std::string::npos, to = from == std::string::npos ? from : l.code.find("\n}\n", from);
+            if (to == std::string::npos) continue;
+            std::string text = l.code.substr(from, to + 3 - from);
+            if (text.contains("_d(c")) continue;  // (one that may go over to its double version, which only its own file has)
+            text.insert(text.find('('), "i");
+            leaves.emplace(start, "static inline " + text);
+        }
+    for (const auto& [start, text] : leaves) liveness.set_leaf(start);
+    // One generated file's share of the functions, in address order, and what lifting them gave.
+    struct Share {
+        std::vector<const Function*> functions;
+        std::string code, replaced, wrapped, unlifted;
+        std::vector<std::string> wrapped_names;
+        std::map<std::string, size_t> reasons;
+        std::set<std::string_view> natives;  // the headers of its functions' native fast paths
+        size_t largest = 0;                  // the code of its largest function, in characters
+        size_t lifted = 0, stubs = 0, lifted_insns = 0, thunks = 0, dropped = 0, thunk_insns = 0, wraps = 0;
+    };
+    constexpr size_t kLargeCode = 100'000;  // (cpu.hpp: QILIN_LARGE_FUNCTIONS)
+    std::vector<Share> shares(chunks);
+    // Shared out by the guest's own instructions, so that no file takes the compiler several times as
+    // long (and as much memory) as another. Neither the plan nor the lifter's output counts: the
+    // functions of a file stay together from one version to the next, and only a file whose text
+    // changed is compiled again. The functions a race runs come first (hot_functions.hpp), in files of
+    // their own, so they lie together in the program.
+    const std::span<const uint32_t> known_cold = build ? cold_loads(build->disc_id) : std::span<const uint32_t>{};  // (cold_loads.hpp)
+    const std::span<const uint32_t> known_hot = build ? hot_functions(build->disc_id) : std::span<const uint32_t>{};
+    {
+        std::vector<std::pair<const Function*, size_t>> hot, rest;
+        size_t hot_weight = 0, rest_weight = 0;
+        for (const auto& [start, f] : cfg.functions()) {
+            const PlanRange* r = plan_of(start);
+            const bool is_hot = std::ranges::binary_search(known_hot, start) && (!r || r->plan == "lift");  // (the others are thunks)
+            const size_t own = lift_weight(cfg, f, is_hot);
+            (is_hot ? hot : rest).emplace_back(&f, own);
+            (is_hot ? hot_weight : rest_weight) += own;
+        }
+        const auto share_out = [&shares](const std::vector<std::pair<const Function*, size_t>>& functions, size_t weight, size_t first, size_t count) {
+            size_t before = 0;
+            for (const auto& [f, own] : functions) {
+                shares[first + (before + own / 2) * count / weight].functions.push_back(f);
+                before += own;
+            }
+        };
+        size_t first = 0;  // (one file, or few functions known: all in address order)
+        if (chunks > 1 && hot_weight) first = std::clamp<size_t>((hot_weight * chunks + (hot_weight + rest_weight) / 2) / (hot_weight + rest_weight), 1, chunks - 1);
+        if (!first && hot_weight) {
+            rest.insert(rest.end(), hot.begin(), hot.end());
+            std::ranges::sort(rest, {}, [](const auto& each) { return each.first->start; });
+            rest_weight += hot_weight;
+        } else if (first) {
+            share_out(hot, hot_weight, 0, first);
+        }
+        if (rest_weight) share_out(rest, rest_weight, first, chunks - first);
+    }
+    const auto lift_share = [&](Share& out, const Function& f) {
+        const uint32_t start = f.start;
+        const PlanRange* r = plan_of(start);
+        if (r && r->plan == "wrap") {
             // The address is the runtime's; the original is lifted beside the thunk, under its other name.
             LiftInput input = lift_input(cfg, f);
             input.callee_regs = callee_regs;
             input.name = fn_name(start) + "_wrapped";
             program_wide(input);
+            input.interpret_double = !a.full_sync && !known_hot.empty();
             const Lifted l = lift(input);
             if (!l.ok) throw Failure{std::format("can't wrap {:08X}: {} at {:08X}", start, l.why, l.why_at)};
-            header += std::format("void {}(::qilin::rt::Cpu& c);\n", input.name);
-            chunk += std::format("void {}(Cpu& c) {{ c.hooks->replaced(c, 0x{:08X}u); }}\n\n", fn_name(start), start) + l.code + "\n";
-            replaced_table += std::format("    {{0x{:08X}u, {}, false}},\n", start, cpp_string(r->library));
-            wrapped_table += std::format("    {{0x{:08X}u, {}}},\n", start, input.name);
-            ++thunks;
-            ++wrapped;
-            lifted_insns += f.insns.size();
-            if (++n % kChunk == 0) flush();
-            continue;
+            out.code += std::format("void {}(Cpu& c) {{ c.hooks->replaced(c, 0x{:08X}u); }}\n\n", fn_name(start), start) + l.code + "\n";
+            out.replaced += std::format("    {{0x{:08X}u, {}, false}},\n", start, cpp_string(r->library));
+            out.wrapped += std::format("    {{0x{:08X}u, {}}},\n", start, input.name);
+            out.wrapped_names.push_back(input.name);
+            ++out.thunks;
+            ++out.wraps;
+            out.lifted_insns += f.insns.size();
+            return;
         }
-        if (const PlanRange* r = plan_of(start); r && r->plan != "lift") {
-            chunk += std::format("void {}(Cpu& c) {{ c.hooks->replaced(c, 0x{:08X}u); }}\n\n", fn_name(start), start);
-            replaced_table += std::format("    {{0x{:08X}u, {}, {}}},\n", start, cpp_string(r->library), r->plan == "drop");
-            ++thunks;
-            dropped += r->plan == "drop";
-            thunk_insns += f.insns.size();
-            if (++n % kChunk == 0) flush();
-            continue;
+        if (r && r->plan != "lift") {
+            out.code += std::format("void {}(Cpu& c) {{ c.hooks->replaced(c, 0x{:08X}u); }}\n\n", fn_name(start), start);
+            out.replaced += std::format("    {{0x{:08X}u, {}, {}}},\n", start, cpp_string(r->library), r->plan == "drop");
+            ++out.thunks;
+            out.dropped += r->plan == "drop";
+            out.thunk_insns += f.insns.size();
+            return;
         }
         LiftInput input = lift_input(cfg, f);
         input.single_leaf_only = a.leaf_single;  // (single mode as it was, to measure against)
         input.paired_vectors = !a.no_ps_vectors;  // (paired singles as floats, to measure against)
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
         program_wide(input);
-        const char* native = a.full_sync ? nullptr : native_memory_helper(dol, build, f);
-        if (native) input.native_entry = std::format("    if ({}(c)) return;\n", native);
+        // (A race's own are compiled: hot_functions.hpp. All of them for a build it says nothing of.)
+        input.interpret_double = !a.full_sync && !known_hot.empty() && !std::ranges::binary_search(known_hot, start);
+        if (!a.full_sync && !a.no_cold_loads && !known_cold.empty())
+            input.cold_load = [&known_cold](uint32_t at) { return std::ranges::binary_search(known_cold, at); };
+        NativePath native = a.full_sync ? NativePath{} : native_path_of(dol, build, f);
+        // ("name<>": told which halves of the FPRs a caller may still read, it leaves no others.)
+        if (const size_t at = native.call.find("<>"); at != std::string::npos && use_liveness) native.call.insert(at + 1, std::format("0x{:X}ull", liveness.exit(start).f));
+        // (Two of the SDK's three movie decoders, for picture sizes this game has no movie of: with everything
+        // inline they took as long to compile as five other files.)
+        input.ints_by_call = !native.header && !known_hot.empty() && !std::ranges::binary_search(known_hot, start) &&
+                             std::ranges::count_if(input.insns, [](const auto& each) { return quantised_access(each.second); }) >= 100;
+        if (native.header) input.native_entry = std::format("    if ({}) return;\n", native.call);
         if (small_data_fixed && start == main_at)  // (the runtime's small data bases against these, once, as the game starts)
             input.native_entry += std::format("    if (c.r[2] != 0x{:08X}u || c.r[13] != 0x{:08X}u) [[unlikely]] c.hooks->trap(c, 0x{:08X}u, \"r2 or r13 isn't the small data base the program was lifted with\");\n",
                                               r2_value, r13_value, start);
         const Lifted l = lift(input);
         if (l.ok) {
-            chunk += l.code + "\n";
-            chunk_has_native |= native != nullptr;
-            ++lifted;
-            lifted_insns += f.insns.size();
+            out.code += l.code + "\n";
+            if (native.header) out.natives.insert(native.header);
+            if (l.code.contains("g_trail.")) out.natives.insert("qilin/rt/ahead.hpp");
+            out.largest = std::max(out.largest, l.code.size());
+            ++out.lifted;
+            out.lifted_insns += f.insns.size();
         } else {
-            chunk += std::format("void {}(Cpu& c) {{ c.hooks->trap(c, 0x{:08X}u, \"not lifted: {} at {:08X}\"); }}\n\n",
-                                 fn_name(start), start, l.why, l.why_at);
-            unlifted += std::format("{:08X} {} at {:08X}\n", start, l.why, l.why_at);
-            ++reasons[l.why];
-            ++stubs;
+            out.code += std::format("void {}(Cpu& c) {{ c.hooks->trap(c, 0x{:08X}u, \"not lifted: {} at {:08X}\"); }}\n\n",
+                                    fn_name(start), start, l.why, l.why_at);
+            out.unlifted += std::format("{:08X} {} at {:08X}\n", start, l.why, l.why_at);
+            ++out.reasons[l.why];
+            ++out.stubs;
         }
-        if (++n % kChunk == 0) flush();
+    };
+    in_parallel(chunks, 1, [&](size_t i) {
+        Share& share = shares[i];
+        for (const Function* f : share.functions) lift_share(share, *f);
+        std::string includes;
+        for (const std::string_view header : share.natives) includes += std::format("#include \"{}\"\n", header);
+        write(std::format("lifted_{:03}.cpp", i),
+              std::string(kLiftedBanner) + (share.largest > kLargeCode ? "#define QILIN_LARGE_FUNCTIONS\n" : "") + "#include \"qilin/rt/cpu.hpp\"\n" +
+                  includes +
+                  "\nnamespace qilin::gen {\nusing namespace ::qilin::rt;\n\n" + declarations(share.code, liveness, leaves) + share.code + "}  // namespace qilin::gen\n");
+        share.code = {};
+    });
+
+    std::string table =
+        "// Generated by qilin lift: every function, by address.\n#include \"functions.hpp\"\n\n"
+        "namespace qilin::gen {\n";
+    std::string rows = std::format("extern const char kDolSha256[] = \"{}\";\nextern const FunctionEntry kFunctions[] = {{\n", dol.sha256);
+    for (const auto& [start, f] : cfg.functions()) {
+        table += std::format("void {}(::qilin::rt::Cpu&);\n", fn_name(start));
+        rows += std::format("    {{0x{:08X}u, {}}},\n", start, fn_name(start));
     }
-    if (!chunk.empty()) flush();  // (not when the last chunk came out full: that would be a file too many)
-    while (a.files && files < a.files) flush();
-    if (a.files && files != a.files) throw Failure{std::format("{} functions don't fit {} files", n, a.files)};
-    header += "}  // namespace qilin::gen\n";
-    replaced_table += std::format("{}}};\nextern const unsigned kReplacedCount = {};\n", thunks ? "" : "    {0u, nullptr, false},\n", thunks);
-    replaced_table += wrapped_table + std::format("{}}};\nextern const unsigned kWrappedCount = {};\n}}  // namespace qilin::gen\n",
-                                                  wrapped ? "" : "    {0u, nullptr},\n", wrapped);
-    write("replaced.cpp", replaced_table);
-    table += std::format("}};\nextern const unsigned kFunctionCount = {};\n}}  // namespace qilin::gen\n", n);
-    write("functions.hpp", header);
+    table += rows + std::format("}};\nextern const unsigned kFunctionCount = {};\n}}  // namespace qilin::gen\n", total);
+
+    Share all;
+    std::string wrapped_declarations;
+    for (const Share& share : shares) {
+        all.replaced += share.replaced, all.wrapped += share.wrapped, all.unlifted += share.unlifted;
+        for (const std::string& name : share.wrapped_names) wrapped_declarations += std::format("void {}(::qilin::rt::Cpu&);\n", name);
+        for (const auto& [why, k] : share.reasons) all.reasons[why] += k;
+        all.lifted += share.lifted, all.stubs += share.stubs, all.lifted_insns += share.lifted_insns;
+        all.thunks += share.thunks, all.dropped += share.dropped, all.thunk_insns += share.thunk_insns, all.wraps += share.wraps;
+    }
+    write("replaced.cpp",
+          "// Generated by qilin lift: the functions the plan replaces or drops.\n#include \"functions.hpp\"\n\nnamespace qilin::gen {\n" +
+              wrapped_declarations + "extern const ReplacedEntry kReplaced[] = {\n" + all.replaced +
+              std::format("{}}};\nextern const unsigned kReplacedCount = {};\nextern const FunctionEntry kWrapped[] = {{\n",
+                          all.thunks ? "" : "    {0u, nullptr, false},\n", all.thunks) +
+              all.wrapped +
+              std::format("{}}};\nextern const unsigned kWrappedCount = {};\n}}  // namespace qilin::gen\n",
+                          all.wraps ? "" : "    {0u, nullptr},\n", all.wraps));
+    // The tables alone, the same for every program: a header that named the functions would make
+    // every file depend on all of them (the launcher keeps an object as long as every header is the same).
+    write("functions.hpp",
+          "// Generated by qilin lift: do not edit, do not commit.\n"
+          "#pragma once\n#include \"qilin/rt/lifted.hpp\"\n\nnamespace qilin::gen {\n"
+          "using ::qilin::rt::FunctionEntry;\nusing ::qilin::rt::ReplacedEntry;\n"
+          "extern const char kDolSha256[];\n"
+          "extern const FunctionEntry kFunctions[];\nextern const unsigned kFunctionCount;\n"
+          "// Functions the plan replaces or drops: each is a thunk into the runtime's registry.\n"
+          "extern const ReplacedEntry kReplaced[];\nextern const unsigned kReplacedCount;\n"
+          "// Functions the plan wraps: the lifted originals (fn_<address>_wrapped), for rt::wrapped.\n"
+          "extern const FunctionEntry kWrapped[];\nextern const unsigned kWrappedCount;\n"
+          "}  // namespace qilin::gen\n");
     write("table.cpp", table);
-    write("unlifted.txt", unlifted);
-    remove_old_chunks(dir, files, sources);
+    write("unlifted.txt", all.unlifted);
+    remove_old_chunks(dir, chunks, sources);
 
     size_t insns = 0;
     for (const auto& [start, f] : cfg.functions()) insns += f.insns.size();
+    const size_t files = chunks + 3;
     if (plan_path) {
         std::println("{} functions: {} lifted, {} replaced{} and {} dropped (thunks into the runtime), {} stubs; "
                      "{} of the {} instructions outside replaced and dropped code lifted ({}); {} files",
-                     n, lifted, thunks - dropped - wrapped, wrapped ? std::format(", {} wrapped", wrapped) : "", dropped, stubs, lifted_insns, insns - thunk_insns,
-                     percent(lifted_insns, insns - thunk_insns, 1), files + 3);
+                     total, all.lifted, all.thunks - all.dropped - all.wraps, all.wraps ? std::format(", {} wrapped", all.wraps) : "", all.dropped,
+                     all.stubs, all.lifted_insns, insns - all.thunk_insns, percent(all.lifted_insns, insns - all.thunk_insns, 1), files);
     } else {
         std::println("{} functions: {} lifted ({}), {} stubs; {} of {} instructions lifted ({}); {} files",
-                     n, lifted, percent(lifted, n, 1), stubs, lifted_insns, insns, percent(lifted_insns, insns, 1), files + 3);
+                     total, all.lifted, percent(all.lifted, total, 1), all.stubs, all.lifted_insns, insns, percent(all.lifted_insns, insns, 1), files);
     }
     std::vector<std::pair<size_t, std::string>> by;
-    for (const auto& [why, k] : reasons) by.emplace_back(k, why);
+    for (const auto& [why, k] : all.reasons) by.emplace_back(k, why);
     std::ranges::sort(by, std::greater{});
     for (size_t k = 0; k < by.size() && k < 15; ++k) std::println("  {:6} {}", by[k].first, by[k].second);
     return 0;

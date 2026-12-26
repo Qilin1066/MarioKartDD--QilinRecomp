@@ -143,6 +143,18 @@ int main() {
         g.process(copy.data(), 1);
         check(copy[0] == 5000 && copy[1] == -5000, "a device opened takes the volume at once");
     }
+    // A steady volume: every sample to its nearest value (cut off towards 0, all were up to a step short).
+    for (const float volume : {0.01f, 0.3f, 0.5f, 0.99f}) {
+        AudioGain g;
+        g.set_rate(32000);
+        g.jump(volume);
+        std::vector<int16_t> all(65536);
+        for (int i = 0; i < 65536; ++i) all[size_t(i)] = static_cast<int16_t>(i - 32768);
+        g.process(all.data(), 32768);
+        bool nearest = true;
+        for (int i = 0; i < 65536; ++i) nearest &= std::lround(float(i - 32768) * volume) == all[size_t(i)];
+        check(nearest, "a volume below the full one rounds to the nearest sample");
+    }
     // A change of the game's DMA rate (32028 <-> 48043 Hz): the queued sound is made again at the
     // new rate, the same time's worth at the same pitch (it was dropped), playing as it was.
     {

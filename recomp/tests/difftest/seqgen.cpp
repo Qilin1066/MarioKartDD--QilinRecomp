@@ -29,6 +29,7 @@
 
 #include "decoder.hpp"
 #include "lift.hpp"
+#include "liveness.hpp"
 #include "seq_cases.hpp"
 
 using namespace qilin;
@@ -47,9 +48,10 @@ std::mt19937 g_rng(20261202);
 unsigned below(unsigned n) { return static_cast<unsigned>(g_rng() % n); }
 
 bool is_protected(unsigned r) { return r == 1 || r == 2 || r == 13 || r >= 25; }
-// The registers instructions compute with: few, so that one's result is often the next one's operand.
+// The registers instructions compute with: few, so that one's result is often the next one's operand. (r20
+// and r21: those a callee may save and restore.)
 unsigned any_gpr() {
-    static const unsigned pool[] = {0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    static const unsigned pool[] = {0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20, 21};
     return pool[below(std::size(pool))];
 }
 unsigned any_fpr() { return below(8) ? below(6) : below(32); }
@@ -203,18 +205,78 @@ unsigned cond_bo() {
     return bos[below(3)];
 }
 
-// The callee: random instructions, a conditional return now and then, a forward branch, blr.
-std::vector<uint32_t> make_callee() {
+// The callee: random instructions, a conditional return now and then, a forward branch, blr. One in two has a
+// frame, in which it saves some of r20, r21, f30 and f31 and loads them again at its end (find_kept, liveness.hpp),
+// now and then one from the wrong place or not at all. (The saved words lie out of the other instructions' reach.)
+// With `last`, it calls that function, mostly on one path only: what it was given in its caller's registers is
+// then still its own on one path and the other function's result on the other, at one and the same return.
+std::vector<uint32_t> make_callee(uint32_t start, uint32_t last) {
     std::vector<uint32_t> w;
     const unsigned n = 1 + below(10);
+    const bool framed = below(2);
     for (unsigned k = 0; k < n; ++k) {
-        if (below(8) == 0) w.push_back(0x4C000020u | (cond_bo() & 12u) << 21 | below(32) << 16);  // bclr 4/12, bi
+        if (!framed && below(8) == 0) w.push_back(0x4C000020u | (cond_bo() & 12u) << 21 | below(32) << 16);  // bclr 4/12, bi
         else w.push_back(random_insn(true));
     }
     if (n >= 3 && below(2)) {  // a forward branch over part of it
         const unsigned at = below(n - 1), over = 1 + below(n - at);
         w.insert(w.begin() + at, bc(cond_bo(), below(32), static_cast<int32_t>(over) + 1));
     }
+    if (last) {  // (at the end, where no branch above is over it, or in front of all)
+        const bool front = below(3) == 0;
+        std::vector<uint32_t> call{0};
+        if (below(4)) call.insert(call.begin(), bc(cond_bo(), below(32), 2));
+        w.insert(front ? w.begin() : w.end(), call.begin(), call.end());
+    }
+    if (framed) {
+        const int32_t size = 0x1000, saved = 0xE00;
+        std::vector<uint32_t> before{d_form(37, 1, 1, -size)}, after;
+        for (unsigned k = 0; k < 4; ++k) {
+            if (below(4) == 0) continue;
+            const unsigned reg = k < 2 ? 20 + k : 28 + k;
+            const int32_t at = saved + 8 * static_cast<int32_t>(k);
+            before.push_back(d_form(k < 2 ? 36 : 54, reg, 1, at));  // stw, stfd
+            if (below(8)) after.push_back(d_form(k < 2 ? 32 : 50, reg, 1, below(8) ? at : at ^ 8));
+        }
+        w.insert(w.begin(), before.begin(), before.end());
+        w.insert(w.end(), after.begin(), after.end());
+        w.push_back(d_form(14, 1, 1, size));
+    }
+    w.push_back(kBlr);
+    for (size_t k = 0; k < w.size(); ++k)
+        if (w[k] == 0) w[k] = branch(start + 4 * static_cast<uint32_t>(k), last, true);
+    return w;
+}
+// The function a callee calls: an instruction or a few.
+std::vector<uint32_t> make_last() {
+    std::vector<uint32_t> w;
+    for (unsigned k = 1 + below(4); k-- > 0;) w.push_back(random_insn(true));
+    if (below(2)) w.push_back(0xEC20082Au | below(6) << 16 | below(6) << 11);  // fadds f1,fa,fb: a float for a result
+    w.push_back(kBlr);
+    return w;
+}
+
+// The same two for floats alone, which the lifter hands across as such (DirectEntry::floats): single-precision
+// arithmetic from f1 to f4 (f0 is no argument), and the last function called on one path or both.
+uint32_t random_single() {
+    static const uint32_t ops[] = {0xEC00002Au, 0xEC000028u, 0xEC000032u, 0xEC00003Au};  // fadds, fsubs, fmuls, fmadds
+    const uint32_t op = ops[below(4)];
+    const auto from = [] { return 1 + below(4); };
+    const uint32_t b = op == 0xEC000032u ? 0 : from() << 11, c = op == 0xEC000032u || op == 0xEC00003Au ? from() << 6 : 0;
+    return op | below(5) << 21 | from() << 16 | b | c;
+}
+std::vector<uint32_t> make_float_callee(uint32_t start, uint32_t last) {
+    std::vector<uint32_t> w;
+    for (unsigned k = 1 + below(3); k-- > 0;) w.push_back(random_single());
+    if (below(8)) w.push_back(bc(cond_bo(), below(32), 2));
+    w.push_back(branch(start + 4 * static_cast<uint32_t>(w.size()), last, true));
+    if (below(2)) w.push_back(random_single());
+    w.push_back(kBlr);
+    return w;
+}
+std::vector<uint32_t> make_float_last() {
+    std::vector<uint32_t> w;
+    for (unsigned k = 1 + below(2); k-- > 0;) w.push_back(random_single());
     w.push_back(kBlr);
     return w;
 }
@@ -287,7 +349,7 @@ std::vector<uint32_t> make_caller(uint32_t start, bool has_callee, uint32_t call
     return w;
 }
 
-LiftInput input_for(uint32_t start, const std::vector<uint32_t>& words, uint32_t callee) {
+LiftInput input_for(uint32_t start, const std::vector<uint32_t>& words, uint32_t callee) {  // (0: it calls nothing)
     LiftInput in;
     in.start = start;
     for (size_t i = 0; i < words.size(); ++i) in.insns.emplace_back(start + 4 * static_cast<uint32_t>(i), ppc::decode(words[i]));
@@ -330,18 +392,28 @@ int main(int argc, char** argv) {
         g_fp_bias = k >= count && k < count + fp_count;
         g_psq_bias = k >= count + fp_count;
         const uint32_t start = kSeqBase + kCaseStride * k, callee = below(3) ? start + kCalleeOffset : 0;
-        const std::vector<uint32_t> cw = callee ? make_callee() : std::vector<uint32_t>{};
-        const std::vector<uint32_t> w = make_caller(start, callee != 0, callee);
+        const uint32_t last = callee && below(2) ? start + seqtest::kLastOffset : 0;
+        const bool floats = last && g_fp_bias && below(2);
+        const std::vector<uint32_t> cw = floats ? make_float_callee(callee, last) : callee ? make_callee(callee, last) : std::vector<uint32_t>{};
+        const std::vector<uint32_t> lw = floats ? make_float_last() : last ? make_last() : std::vector<uint32_t>{};
+        std::vector<uint32_t> w = make_caller(start, callee != 0, callee);
+        const auto calls = [&] {
+            for (size_t i = 0; i < w.size(); ++i)
+                if (w[i] == branch(start + 4 * static_cast<uint32_t>(i), callee, true)) return true;
+            return false;
+        };
+        while (floats && !calls()) w = make_caller(start, true, callee);
         if (w.size() > kMaxWords || cw.size() > kMaxWords) {
             --k;
             continue;
         }
         // As the lifter lifts a game: each function's summary, closed over the calls, cuts a
         // call's write-backs down to what the callee may touch.
-        LiftInput caller_in = input_for(start, w, callee), callee_in = input_for(callee, cw, 0);
+        LiftInput caller_in = input_for(start, w, callee), callee_in = input_for(callee, cw, last), last_in = input_for(last, lw, 0);
         std::map<uint32_t, CallSummary> summaries;
         summaries[start] = summarize(caller_in);
         if (callee) summaries[callee] = summarize(callee_in);
+        if (last) summaries[last] = summarize(last_in);
         const std::map<uint32_t, RegSet> effects = close_over_calls(summaries);
         const auto regs = [&effects](uint32_t a) {
             const auto it = effects.find(a);
@@ -349,6 +421,7 @@ int main(int argc, char** argv) {
         };
         caller_in.callee_regs = regs;
         callee_in.callee_regs = regs;
+        last_in.callee_regs = regs;
         // SO, OV, r2 and r13 known, as the lifter has them for a game where nothing sets the
         // first two or writes the others (main.cpp), for half the programs where that holds.
         const auto sets_xer = [](const std::vector<uint32_t>& ws) {
@@ -358,19 +431,44 @@ int main(int argc, char** argv) {
             }
             return false;
         };
-        const bool constants = !sets_xer(w) && !sets_xer(cw) && below(2);
-        for (LiftInput* in : {&caller_in, &callee_in}) {
+        const bool constants = !sets_xer(w) && !sets_xer(cw) && !sets_xer(lw) && below(2);
+        for (LiftInput* in : {&caller_in, &callee_in, &last_in}) {
             in->xer_sticky_zero = in->small_data_fixed = constants;
+            in->interpret_double = k % 2 != 0;  // (every other program: half are compiled, half the runtime's interpreter's)
+            in->ints_by_call = k % 4 >= 2;
             in->r2_value = seqtest::kSmallData2, in->r13_value = seqtest::kSmallData13;
         }
-        std::string words = "{", cwords = "{";
+        // And the liveness, for half the programs, with garbage in what it says nobody reads: the
+        // caller's own caller reads a random part of the registers.
+        Regs read = Regs::all();
+        std::map<uint32_t, ProgramFunction> program;
+        if (below(2)) {
+            const auto bits = [] { return uint64_t{g_rng()} << 32 | g_rng(); };
+            read = {(bits() & bits()) | uint64_t{1} << 1, (bits() & bits()) | (floats ? 0x1Eu : 0u)};
+            for (const auto& [a, s] : summaries) {
+                ProgramFunction& p = program[a];
+                p.summary = s, p.known = s.lifted, p.runs = true;
+            }
+        }
+        Liveness liveness(program, read);
+        if (!program.empty()) {
+            liveness.find_floats([&](uint32_t at) { return at == start ? caller_in : at == callee ? callee_in : last_in; });
+            for (LiftInput* in : {&caller_in, &callee_in, &last_in}) {
+                if (in->insns.empty()) continue;
+                liveness.give(*in);
+                in->poison = true;
+            }
+        }
+        std::string words = "{", cwords = "{", lwords = "{";
         for (uint32_t x : w) words += std::format("0x{:08X}u,", x);
         for (uint32_t x : cw) cwords += std::format("0x{:08X}u,", x);
-        words += "}", cwords += "}";
-        if (callee) {
-            const Lifted l = lift(callee_in);
+        for (uint32_t x : lw) lwords += std::format("0x{:08X}u,", x);
+        words += "}", cwords += "}", lwords += "}";
+        for (const LiftInput* in : {&last_in, &callee_in}) {
+            if (in->insns.empty()) continue;
+            const Lifted l = lift(*in);
             if (!l.ok) {
-                std::println(stderr, "seqtest_gen: case {}: callee: {} at {:08X}", k, l.why, l.why_at);
+                std::println(stderr, "seqtest_gen: case {}: {}: {} at {:08X}", k, in == &last_in ? "last" : "callee", l.why, l.why_at);
                 return 1;
             }
             fns += l.code + "\n";
@@ -383,8 +481,9 @@ int main(int argc, char** argv) {
         }
         fns += l.code + "\n";
         single += l.code.contains("float f") || l.code.contains("ps::V q"), vector += l.code.contains("ps::V q");
-        table += std::format("    {{0x{:08X}u, {}u, {}, {}u, {}, ::qilin::gen::{}, {}}},\n", start, w.size(), words, cw.size(), cwords, fn_name(start),
-                             constants);
+        table += std::format("    {{0x{:08X}u, {}u, {}, {}u, {}, {}u, {}, ::qilin::gen::{}, {}, {}, {}, 0x{:X}ull, 0x{:X}ull}},\n", start, w.size(), words, cw.size(), cwords, lw.size(), lwords, fn_name(start),
+                             callee ? "::qilin::gen::" + fn_name(callee) : std::string("nullptr"), last ? "::qilin::gen::" + fn_name(last) : std::string("nullptr"),
+                             constants, read.g, read.f);
     }
     std::ofstream f(argv[1], std::ios::binary);
     f << "// Generated by qilin_seqtest_gen: the sequence test's cases.\n"

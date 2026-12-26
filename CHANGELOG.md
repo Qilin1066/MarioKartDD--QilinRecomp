@@ -4,13 +4,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
-- Android: the app speaks German, French, Spanish and Italian as well as English: your phone's language, or the one chosen for the app in Android's settings.
 - The European disc: a frame in a PAL picture size was taken one line too tall, which reached into the game's own memory.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
 - Android: a new installation pauses the game while another app is in front: in split screen, under the notifications, on a call's screen. It goes on when you are back. "Pause when another app is in front" in the menu turns this on or off.
 - Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
 - When the game stops with an error, the launcher offers "Save crash report": one file with the logs and your newest F9 capture, to send with a report. Nothing is sent by itself.
 - Android: another game's disc image (.iso, .rvz) is refused after its first bytes, with the code on its disc. It was copied whole first.
+- The sun's glare is no longer drawn wrongly for a moment when the computer is so busy that drawing a picture takes over a second.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - "Previous saves" lists each copy under the date it was made on, also after your computer's clock was ahead and then set right.
 - Memory cards: a file in the card's folder that can't be read (no right to it, a damaged disk) no longer keeps the game from making or importing saves. A message names the file and says to move it away.
@@ -25,7 +25,6 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - "Room on the disk" in the launcher also shows the download itself and what updates that didn't finish left beside it, which can be removed there.
 - The launcher's line on which file to choose is in German, French, Spanish and Italian too.
 - Windows: the game starts a little sooner.
-- The processor takes in a scene of many small objects faster: 9 to 29 % less time for its drawing commands, by the kind of scene, in the project's own measurement.
 - Windows: the launcher finds a disc's files in a very deep folder, on a network drive too.
 - Windows: with the data folder very deep in other folders, the game finds its save at the next start. It made a new one beside it each time.
 - Windows: a file with half a character in its name (rare) no longer ends the program when it lies beside a disc.
@@ -40,10 +39,46 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: plain messages, with what to do, when the game has to be built first, when an SD card or USB drive is taken out during a copy, and when the phone doesn't give the app its storage. In that case the app asked for the game again; it now says that your game is still there.
 - Android: a saves file that was cut off while it was copied is always refused, and your saves stay as they are. One cut exactly between two files was taken for whole, and only the saves before the cut came back.
 - Android: after later updates of the app only what they changed is compiled again, not all of the game. The compiled files (hundreds of MB) stay on the phone for this while it has 2 GB free, and go when a new copy of the game needs the room.
-- Android: up to four of the game's files are compiled at once, as far as the phone's memory allows. Many phones compiled only one or two at a time.
+- Android: up to six of the game's files are compiled at once, as far as the phone's memory allows. Many phones compiled only one or two at a time.
 - Leftover files of up to 100 MB in the data folder, from a game that ended while it saved its compiled shaders, are removed.
 - The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
-- When the graphics driver stops or restarts while you play (a driver update, an overheating card, a PC woken from sleep), the game parks, lets a save finish, starts drawing again on the restarted driver and goes on where it was. Controllers keep their players. While no graphics card is there the window waits and can be closed. Before, the game ended there and the race was lost.
+- The game asks far less of the processor. On one computer with a GTX 1080 Ti, in races without a window, the game's own work for a picture went from 6.1-6.8 ms to 3.3-3.7 with one player, and from 8.9-9.2 to 3.7-3.9 with four.
+- The same races: preparing a picture takes 0.31 ms instead of 0.74 with one player and 0.65 instead of 2.05 with four, and drawing it 0.6 ms instead of 1.09, and 1.1 instead of 2.7.
+- The graphics card has less to do for the same picture: fewer pixels are worked out and then covered by others, and grey textures take a quarter to half of the memory.
+- The sound's work on the processor is about a tenth of what it was with many voices playing.
+- Pictures between the game's frames (90, 120, 144 Hz and more) cost the graphics card about a quarter less with one player and half with four, measured on the same computer.
+- Fewer stutters: the game no longer stands still while a busy drive is asked about the memory card, which could take seconds. Saves are written while the game goes on.
+- Fewer stutters: compiled shaders are no longer saved in the middle of a race, and those the first pictures need are ready before the first picture.
+- Smoother while other programs keep the computer busy. The game wakes on time for its next picture, where it had been over a millisecond late about one time in seven.
+- A button press shows sooner at the game's own frame rate: after about 30 ms instead of 41 on the title screen, and 36 instead of 40 in a race on a busy computer (measured without a display).
+- Pictures between frames are spaced evenly at rates that aren't a multiple of 60, such as 90, 144 and 165 Hz.
+- A graphics card that can't keep up gives up only as many of the pictures between frames as don't fit, then some of an automatic resolution, and has both back when there is room. This now works on computers too.
+- The window closes at once when you quit. It could stay for a second while shaders were saved.
+- The menu, SMAA and FSR keep their compiled shaders for the next start, too.
+- Less graphics memory: what SMAA, FSR and pictures between frames used is given back soon after you turn them off.
+- Less heat and battery use in menus and pauses: the processor is woken far less often, and the open menu is drawn only a few times a second while nothing changes.
+- Texture packs: PNG textures load about twice as fast. Screenshots and dumped textures are saved faster and are a little smaller.
+- Building the game needs less memory, so a computer with 4 to 8 GB free can compile more files at once.
+- New: disc speed, for shorter loading times: 2, 4 or 8 times the console's, or as fast as your computer reads. How the game plays doesn't change. It stays at the console's speed until you choose another.
+- New: brightness, contrast, gamma and saturation, and an aid for each of three kinds of colour blindness. All are off, and the picture is the game's own, until you set them.
+- New: a "Least delay" button in the menu sets everything that shortens the time from a press to the picture, and keeps your frame rate. The picture may tear.
+- New: the menu is in English, German, French, Spanish, Italian, Dutch or Portuguese. It follows your system's language, or the one you choose. The Android app speaks the same seven: your phone's language, or the one chosen for the app in Android's settings.
+- New: touch controls on an iPad or iPhone, shown while no controller is connected. On a computer with a touch screen they are off until you turn them on.
+- New: touch controls can be moved by finger, on Android as well, and their size and strength set.
+- New: "The D-pad steers", for each player, off by default. An arcade stick, or a controller without a stick, steers that way by itself.
+- Controllers: a single Joy-Con held sideways and a steering wheel can be played with without setting anything up.
+- Controllers: the menu names buttons as they are printed on yours (Cross, ZR, Z), and has a page to test controllers and see their battery. LB and RB turn its pages.
+- Controllers: one button in the menu sets up two players with a keyboard and one controller.
+- Controllers: a stick or key that hangs after the menu closes no longer keeps the game from taking any input.
+- A graphics driver that resets no longer ends the game: the window stays and the race goes on. While no graphics card is there (a driver update) the game waits, and its window can be closed. Only a third reset within two minutes ends it.
+- A short lack of graphics memory, for a screenshot or a texture, no longer ends the game.
+- Settings emptied or cut short by a power cut or a full drive come back from their last good copy.
+- A drive or network folder that goes away while you play no longer freezes the window.
+- Sound: with the volume under 100 %, quiet sounds are no longer slightly distorted.
+- Full screen moved to another monitor takes that monitor's refresh rate.
+- The performance overlay (F3) says what is holding the frame rate back.
+- Android: without a controller, the phone's own motor plays the rumble. "Feel each press" makes the touch buttons buzz, and is off by default.
+- Android: the game eases off while the phone is hot or saves its battery, with fewer or no pictures between the game's own.
 
 ## [0.9.1] - 2026-12-25
 

@@ -100,7 +100,7 @@ One guest function becomes one C++ function, `void fn_<address>(Cpu& c)`, over t
 
 - **Register model.** The GPRs, CR fields, LR, CTR and XER's SO, OV and CA that a function uses are host locals, loaded at entry. They're written back to the `Cpu` before anything outside the function can see them (a call, a return, a trap, an indirect jump), and loaded again after a call. CR fields are separate locals, so the C++ compiler drops any compare result nothing reads: that's the CR elimination the design asks for, done by the host compiler for now. A dataflow pass that also removes the write-backs nobody reads comes later, with measurements.
 - **Control flow.** Branches inside the function are `goto`s to labels at their targets; proven jump tables are a `switch` on CTR whose default traps; a branch out of the function is a tail call (`fn_X(c); return;`); `bl` is a call; `bctrl`, `blrl` and an unresolved `bctr` go through the runtime's dispatcher (`hooks->call`), with the low two bits of the target cleared as the hardware does; falling into the next function calls it. The get-PC idiom only sets LR.
-- **Memory.** Loads and stores go through `read8/16/32` and `write8/16/32`: cached MEM1 is host memory at `mem + address` (and so is the locked cache), byte-swapped (one `bswap`/`rev`); anything from `0xC0000000` to `0xDFFFFFFF` (the uncached mirror, the hardware registers, the write-gather pipe) takes the out-of-line branch ("The guest machine", below), which is where the GX FIFO decoder will sit.
+- **Memory.** Loads and stores go through `read8/16/32` and `write8/16/32`: cached MEM1 is host memory at `mem + address`, byte-swapped (one `bswap`/`rev`); any address with bit 30 set (the uncached mirror, the locked cache, the hardware registers, the write-gather pipe) takes the out-of-line branch ("The guest machine", below), which is where the GX FIFO decoder will sit.
 - **The slice:** integer arithmetic (with carries, `mulhw`, `divw` …), logic, rotates and shifts, compares, all the CR operations, `mfcr`/`mtcrf`/`mcrxr`, integer loads and stores (update, indexed, byte-reversed, `lmw`/`stmw`, `lwarx`/`stwcx.`), `dcbz` and the cache and ordering hints (no-ops on a coherent host), LR, CTR, XER and the GQRs, traps, and every branch. The game uses no overflow-enable (`o`) forms and no string loads or stores, so those stay out and fail loudly if met. `divw`'s undefined cases (by zero, INT_MIN / −1) give all ones for a negative dividend and zero otherwise (observed: no public source gives them).
 - **Anything outside the lifter** (in slice 1 floating point and paired singles; now only privileged and system instructions, FPSCR access and the locked cache) makes the function a stub that traps with the reason and address when called, so the whole program always links and nothing is skipped silently.
 
@@ -133,7 +133,7 @@ The rules come from the same sources. A NaN stored to an integer type gives the 
 
 **Known answers** for the conversions (types, signed scales, clamping, truncation, NaN, the float store's flushing), and **the differential test** now has all 44 paired-single instructions too, from random GQRs (a valid type in both halves 15 times in 16; invalid types must trap in both): 5,061 cases, 323,904 runs, 0 differences.
 
-`qilin lift main.dol -o generated/ [--plan plan.tsv] [--files n]` writes `functions.hpp`, `lifted_NNN.cpp`, `table.cpp` (every function by address, for the dispatcher), `replaced.cpp` and `unlifted.txt`. On this game:
+`qilin lift main.dol -o generated/ [--plan plan.tsv] [--files n]` writes `lifted_NNN.cpp`, `table.cpp` (every function by address, for the dispatcher), `replaced.cpp`, `functions.hpp` (the tables' declarations, the same for every program) and `unlifted.txt`. The functions are shared out to the files by their guest instructions, floating point counted twice (it is mostly lifted twice), so that the files take the compiler about equally long; and each file declares the functions it calls and includes only `cpu.hpp`, so a changed function compiles one file again. A file whose text is the same isn't written. On this game:
 
 | | Functions | Lifted | Replaced | Dropped | Stubs | Instructions lifted |
 |---|---|---|---|---|---|---|
@@ -146,7 +146,7 @@ The 90 functions the lifter refuses all use what a recompiled program has no use
 
 **Differential test** (`qilin_difftest`, in CI on every configuration, no game files). At build time `qilin_difftest_gen` makes 24 random valid encodings of each of the slice's non-branch instructions (193 with floating point and paired singles) (the decoder decides validity; memory operands are steered into a test window), and `bc`, `bclr` and `bcctr` programs over every BO the decoder accepts and a spread of BI, and lifts them: 5,061 cases. Each runs 64 times from random states (with the edge values 0, ±1, INT_MIN, INT_MAX … mixed in), lifted and on a reference interpreter (`recomp/tests/difftest/ref.cpp`) written separately from the manual's definitions: packed CR and XER, carries in 64 bits, memory byte by byte. GPRs, both halves of all 32 FPRs (bit for bit), CR, XER, LR, CTR, GQRs, the reservation, traps, indirect calls and the whole memory window must agree: 323,904 runs, 0 differences, in about 12 s. Planted bugs (`subf`'s operands swapped, `rlwimi`'s mask wrong, the CTR test inverted) each fail on the first trial.
 
-**Differential test over the game's own code** (`qilin_game_difftest`, `recomp/tests/difftest/game.cpp`; needs `main.dol`, so not in CI: configure with `-DQILIN_GAME_DOL=...`, build the target, run it on the DOL). The test above checks each instruction alone; this one checks what the lifter makes of whole functions: the register model across calls, branches, jump tables, tail calls, falling into the next function, single mode and the write-backs on every way out.
+**Differential test over the game's own code** (`qilin_game_difftest`, `recomp/tests/difftest/game.cpp`; needs `main.dol`, so not in CI: configure with `-DQILIN_GAME_DOL=...`, build the target, run it on the DOL). The test above checks each instruction alone; this one checks what the lifter makes of whole functions: the register model across calls, branches, jump tables, tail calls, falling into the next function, single mode and the write-backs on every way out. A run in which a pointer writes over a register saved in a frame, and the frame then loads it back, is skipped and counted: random arguments make a digit loop do that (`__dec2num`, `__timesdec`), the console returns with garbage, and the lift rests on no such store ("Registers nobody reads again").
 - **How:** `main.dol` is lifted with the plan and linked into the test. For each lifted function and trial the reference interpreter runs first, on the DOL's image with everything around it made to look like a running game's memory: a heap of 64-byte objects whose first word is mostly one of the image's own vtables (found by their shape: type info, a zero, then function addresses), the rest pointers to other objects, small numbers, zeros and floats; BSS and the stack likewise; and the first megabyte of the address space backed too, so that a null or small "pointer" reads something on both sides instead of ending the run. Arguments follow each function's own first use of a register: one it loads through gets an object (or a global of the image), one it indexes with a small multiple of 4, one it compares with a small constant a number near it; `r2` and `r13` are the real small-data bases. The interpreter follows calls as the lifted code makes them (a `bl` must come back to the instruction after it; `bctrl`, `blrl` and an unresolved `bctr` must reach a function's start; a switch outside its table traps). Code the plan replaces or drops returns at once on both sides (the lifted thunk calls `hooks->replaced`, which does nothing here). A run counts when it returns or traps having stayed inside the test's memory within 20,000 instructions. Then the lifted function runs from the same state, and all 32 GPRs, both halves of all 32 FPRs, CR, XER, LR, CTR, the GQRs, the reservation, the trap and its address, and every byte of memory must agree. Runs that go astray are skipped and counted by reason.
 - **Result:** 40 trials a function: **510,200 runs, 273,127 compared, in 9,861 of the 12,755 lifted functions, 277,916 of their 702,205 instructions executed (39.6%), 0 differences**. A longer run (120 trials, 50,000 instructions a run, on a slightly earlier mix of inputs) compared 815,308 runs in 9,960 functions and reached 42.4%, also with 0 differences. The first version of the test (random registers over a soup of pointers, replaced code ending the run) reached 28.7% at 40 trials. What still stops runs: wild accesses (172,039 of the 40-trial runs: code words, hardware registers at `0xCC...` and large numbers used as addresses) and calls through a word that isn't a function (58,425).
 - **What it found:** no difference on either side, in the lifter or the reference, on this game. (The instruction-level test did lose `lmw` when the decoder began accepting the invalid form, because its generator judged each instruction by its all-zero encoding; that is fixed, and it is back to 5,061 cases, 323,904 runs, 0 differences.)
@@ -192,6 +192,8 @@ Single-mode functions in this game: 522 as leaves, **2,073** now (453 with resum
 - `fused()` asks the CPU once and uses the FMA instruction where it is there, on an x86-64 build for every CPU: MinGW's library `fma` is software (the 17 ns), and that is the compiler a Windows player's build uses. A build with FMA enabled, and ARM64, use the instruction directly as before.
 - Single mode's quantised `psq_l`/`psq_st` stay in floats (a movie's DCT coefficients are loaded as `s16` pairs), and `pow2f` is the exponent field, not `ldexp`.
 
+**Native starts.** The hottest library routines (the SDK's matrices and vectors, J3D's face shapes and animation keys, GX's and J3D's matrix and register writers, the movie decoder's rows, JSystem's Yaz0 readers, a wheel's ground search, a shape's texture matrices) begin with a call of a native version: `if (try_native_x(c)) return;`. It either does the whole routine, leaving memory and every register as the original does, or says no with nothing changed that the original wouldn't find so, and the lifted original follows. (One that stands for a whole chain of calls, `native_texgen.hpp`, doesn't reproduce what those left on the stack below r1.) It says no where the host's arithmetic and the console's could part (a NaN, an infinity, a result under the smallest normal number), where arguments overlap in a way the order of the original's loads and stores would show, on addresses that aren't plain memory, and without fused multiply-add. A routine is taken only by its exact bytes (SHA-256): `recomp/src/natives.cpp` lists those that name no address and so fit any build, a build's `memory_routines` (`recomp/src/builds.cpp`) those that do. The code is in `runtime/include/qilin/rt/native_*.hpp`. `qilin_game_difftest main.dol --natives 3000` compares each with the interpreter on ordinary and edge inputs, `--time 40` measures them; a new one needs a line in `native_cases.hpp`. The native side starts with garbage in every register the liveness says a caller may leave stale, and must have right what a caller may read; a lift made with `--no-liveness` and `--all-registers 1` compares every register instead.
+
 **Measured on the decoder itself** (`qilin_game_difftest main.dol --thp movie.thp`: `THPInit`, then `THPVideoDecode` on the first frames of the disc's movie, on the reference interpreter and lifted, every register and every byte compared, the locked cache included; then the lifted decode alone, timed):
 
 | | Before | After |
@@ -218,8 +220,8 @@ A fourth kind beside lift, replace and drop, for native code that wants to run *
 
 ## The guest machine: a GameCube
 `runtime/` is what lifted code compiles against (`cpu.hpp`) and the memory, dispatcher and fatal-error layer under it (`system.hpp`). For this game it is a GameCube:
-- **MEM1**, 24 MB at `0x80000000`, and the **locked cache**, 16 KB at `0xE0000000`, are backed host memory at `mem + address`: a load or store there is one range check (`a - 0xC0000000 < 0x20000000`, never true for them), a `mov` and a byte swap. There is **no MEM2**: nothing is committed at `0x90000000`, so an access there faults and the crash report names it.
-- `0xC0000000`–`0xDFFFFFFF` takes the out-of-line branch: the uncached mirror of MEM1 (`0xC0000000`–`0xC17FFFFF`) is the same memory; a store to the write-gather pipe (`0xCC008000`–`0xCC00801F`) goes straight to `rt::g_pipe_write` when the game's runtime has set one; everything else goes to the hooks, which give `0xCC000000`–`0xCC008FFF` (the GameCube's hardware registers) to the handlers set with `rt::set_mmio` and stop the runtime on anything else.
+- **MEM1**, 24 MB at `0x80000000`, and the **locked cache**, 16 KB at `0xE0000000`, are backed host memory at `mem + address`: a load or store in MEM1 is a test of one address bit, a `mov` and a byte swap. (Until 2026-12-25 the test was the range `0xC0000000`-`0xDFFFFFFF`, three instructions on ARM64 and four on x86-64 where one bit takes one and two: 7.7 % of the instructions on the usual path of a file of lifted code for ARM64, 3.1 % of all of them for x86-64. The locked cache has the bit too, so it goes the long way; only the movie decoder uses it, and natively but for the last row of a picture.) There is **no MEM2**: nothing is committed at `0x90000000`, so an access there faults and the crash report names it.
+- An address with bit 30 set takes the out-of-line branch: the uncached mirror of MEM1 (`0xC0000000`–`0xC17FFFFF`) is the same memory, the locked cache is itself; a store to the write-gather pipe (`0xCC008000`–`0xCC00801F`) goes straight to `rt::g_pipe_write` when the game's runtime has set one; everything else goes to the hooks, which give `0xCC000000`–`0xCC008FFF` (the GameCube's hardware registers) to the handlers set with `rt::set_mmio` and stop the runtime on anything else.
 - No signature in `runtime/include` changed from the base. What changed is behaviour: `rt::init` commits MEM1 and the locked cache only; `rt::guest_ptr(0x90000000...)` is no longer memory; the hardware range ends at `0xCC008FFF` (the Wii's `0xCD000000` registers are fatal).
 - Lifted code calls the hooks as before: `read`/`write` (the slow range), `call` (`bctrl`, `blrl`, an unresolved `bctr`; new: a `bla` into low memory, with the address), `trap`, `replaced`, `idle`.
 - FPSCR is fixed, as in the base, and that holds here: this game's `OSInit` calls `PPCSetFpNonIEEEMode` too (at `800E5C0C`). `OSSetErrorHandler` and `__OSUnhandledException` read and write FPSCR through `PPCMffpscr`/`PPCMtfpscr` (the exception enables); they are replaced OS code, and lifted code never sees an FP exception.
@@ -403,12 +405,15 @@ measure for it is `qilin_game_difftest --thp` (above), not a run.
 - **Twins cold and small** (`QILIN_TWIN`): the double versions are `[[gnu::cold]]` (GCC builds them for size and puts
   them out of the hot code's way) and, under Clang, `minsize`. Neither profile (the race, the title) has a single
   sample in a twin, and they were a quarter of the lifted code (12.9 MB of 51 MB in `mkdd.exe`).
+- **Twins as data** (`LiftInput::interpret_double`): only the functions a race runs (`hot_functions.hpp`) have their
+  double version compiled. The others' is the function's own instructions in an array, and `run_double`
+  (`runtime/src/double_mode.cpp`) runs them one by one from where the single version left off, each with the helpers
+  the lifter would have emitted; its calls go through `hooks->call`. `qilin_difftest` holds every form of every
+  instruction in it to the lifted one, `qilin_seqtest` every other program to the reference.
 - **ARM64 forms**: `ordinary()` tests the exponent field (`ubfx`, small immediates) instead of the x86 form's two
   32-bit constants, which ARM64 rebuilt with `mov`/`movk` at every check (780 `movk` in the THP row function); exponent 1
   (below 2^-125) is tested last, so the answer is the x86 form's exactly. (A first version sent all of exponent 1 the
-  careful way, which gives the same results but fails the unit test that pins `ordinary` itself: caught on ARM64 CI.) `is_slow_n` tests the last byte only (two small immediates instead of
-  a constant pair); an access from the very end of the slow range into the locked cache then faults on unbacked memory
-  where the hooks would have stopped the runtime.
+  careful way, which gives the same results but fails the unit test that pins `ordinary` itself: caught on ARM64 CI.) `is_slow_n` tests the first byte only (one bit, since 2026-12-25).
 - **`to_f_exact`** (single mode's entry checks and fetches after calls, 2,341 sites) is the host's conversion and a
   compare where the value is within a single's range; NaNs, infinities and anything larger go the manual's bitwise
   way, out of line.
@@ -450,22 +455,117 @@ lift (`e4b5d52`) with this one (`work/cpu2/bench.sh`); the race varies more betw
 | `Race2D` constructor and its twin, x86-64 / ARM64 | 490 / 346 KB | **287 / 181 KB** |
 | `lifted_023.cpp` (468 functions), x86-64 / ARM64 | 2,295 / 1,611 KB | **1,575 / 1,045 KB** (-31% / -35%) |
 
+## Efficiency, round 6 (2026-12-25)
+Measured as instructions in the 44 hottest functions of a race, compiled by Clang -O2: all of them, and those up to each
+function's last return ("warm": the compiler puts what it was told is unlikely after it).
+
+| | ARM64, all | warm | x86-64, all | warm |
+|---|---|---|---|---|
+| Before | 57,201 | 32,885 | 75,626 | 51,773 |
+| Registers nobody reads again | 49,426 | | 66,544 | |
+| + one slow-range test per block and register, base + displacement | | 27,452 | | 38,974 |
+| + GQR0 known, stores without the subnormal test, floats loaded in place | 44,601 | 25,250 | 57,274 | 36,670 |
+
+### Registers nobody reads again (`recomp/src/liveness.*`)
+A function stored every register it had written before it returned or called; most of the volatile ones nobody looks at
+again. The liveness of every register (GPRs, CR fields, LR, CTR, CA, both halves of the FPRs) is worked out over the whole
+program, and one no code reads again isn't stored, nor loaded again after a call. No calling convention is assumed of the
+game's code:
+- A function's *uses* (read before written on some path, by it or its callees) and *must* (written on every path to its
+  return) go up the call graph; what is live after each call goes down to the callees' returns, to a fixed point.
+- A function whose address is in the program's data or built by its code may be called through a pointer: what is live
+  after *every* call through a register is live at its return. That is why r5-r10 and f2-f8 mostly still go back there.
+  The others return only to the calls that name them, and to native code.
+- A call through a register needs the uses of every function whose address is in the program's data or built by its code.
+- mfcr of "compare, take one bit out" reads only that CR field (`mfcr_wanted`).
+
+**What native code must keep to** (`native_uses`, `native_reads_back`), since the lifter can't see it: a native function in
+place of one of the game's reads r1-r10, r13-r31, LR, and of the FPRs those the original reads; after calling the game's
+code it reads no more than r1-r4, r13-r31, CR2-CR4, f1 (its ps0) and f14-f31; it returns with r1 as it was. The rest may hold what an earlier function left.
+A native whose helper is spelled `name<>` (natives.cpp, builds.cpp) is told which halves of the FPRs may still be read after it,
+as a template argument, and leaves no others.
+`qilin lift --no-liveness` lifts without all this; `--list` prints each function's sets.
+
+**Checked with garbage**: `qilin lift --poison` stores a wrong value wherever a register is left stale. The sequence test
+does so in half its programs; the game difftest is built from such a lift and compares, after each function, the
+registers the liveness calls live.
+
+### Calls between lifted functions (`DirectEntry`, `Liveness::find_direct`, `find_stack`, `find_floats`)
+A guest register went from caller to callee as a store to the Cpu and a load from it. Where both ends are lifted code and the
+call names the callee, it is now an argument of a C++ function:
+- `fn_X_r(c, r1, lr, r3...)` has the function's body, with r1, LR and up to five of r3-r10 that it reads as arguments, and
+  returns r3 where something reads it. `fn_X(c)`, for the dispatcher's table, native code and calls through a register, is a
+  small function around it.
+- **Exact** because who holds a value that the Cpu hasn't got treats it as one it wrote itself ("dirty"): the callee stores an
+  argument wherever something that looks into the Cpu may read it (native code, a call through a register, the double
+  version), by the rules it had for its own. An argument it can't write stays the caller's, which still has it after the call.
+- **r1** is never reloaded after a call: every function returns with the r1 it was called with. That is proven from the
+  instructions (stwu and addi balance on every path; so do the callees') for all but one, the SDK's audio callback
+  switch at 800B1148, which keeps r1 in a global: it tests r1 as it returns, and stops the program if it is another.
+- A function without r1, calls or safe points ("quiet") gets no r1, and its caller doesn't even store it. Any other may let an
+  interrupt in, whose handler puts its frame below the Cpu's r1: it has r1 and stores it first.
+- `fn_X_f(c, ..., float f1, ...)`: a function in single mode that can never go over to its double version takes f1-f8 as floats,
+  unchecked, and returns f1's float if a caller reads it as one. `fn_X_r` then fetches and checks them for the other callers.
+  With the result known to be a single, its callers have no check after the call, and may qualify themselves (a fixed point).
+  Such an argument counts as written by the function itself from its first instruction (`SingleInfo::args`, the start value of
+  the `written` flags too): the Cpu hasn't got it, so a way out that leaves it as it was has to store it.
+- **Small ones in place**: a function of at most 12 instructions that calls nothing is also written, as `fn_X_ri` or `fn_X_fi`,
+  `static inline` at the top of every generated file that calls it, so the compiler can put it where the call was (getters,
+  short vector routines; the original still stands in its own file for everyone else).
+- **r14-r31 and f14-f31** are the caller's locals across a call: a function that writes them gives them back, proven from its
+  instructions (`kept_registers`: saved through r1 before anything writes them, loaded from the same place on every way out,
+  nothing stored through r1 over it) and from what it calls (`Liveness::find_kept`). The caller still stores one it changed
+  before a call whose callee reads it (to save it), and never loads it again; a callee that hasn't stored its own over the
+  Cpu's needn't store the one it loaded again. What isn't proven: that no pointer writes over a frame's saved registers
+  (the console would return with garbage). `qilin lift --check-kept` makes every such function test them as it returns.
+- **Steady calls** (`steady_calls.hpp`, `LiftInput::steady_call`): a call through a register that was counted going nearly
+  always to one function compares the target with it and calls it by name, in place if it is small; the registers go to the
+  Cpu and back only on the other side of the comparison. A wrong line in that table costs a comparison, never a result.
+- `qilin_game_difftest main.dol --times file --reps 40` writes the best time of every run that agrees, to compare two
+  lifts with (their clocks differ by several percent from one run of the program to the next: take the best of a few, in turn).
+
+### Loads and stores (`Emitter::regions`, `At` in cpu.hpp)
+- The address goes to the host as register + displacement, and the slow range's test is the *register's*: accesses through
+  one register in a block share it. Where it says slow, a copy of the block after the function's end looks at each
+  address by itself. A run takes in at most 4 floating-point operations: they would be in the copy too.
+- No test where the register is r1 plus a constant, or a constant address (`find_known`); stores to the write-gather
+  pipe's address go straight to it (`write32_pipe`).
+- The slow range is every address with bit 30 set (`is_slow`): 0xC0000000 on, the locked cache too, which the slow branch
+  takes as plain memory. One bit is one `tbnz` on ARM64 (it was a shift and a comparison) and a `test` on x86.
+- An access may land just outside the guest's space: the reservation has 64 KB of nothing on both sides.
+- The slow branches and the safe points' hook are `QILIN_RARE`, so they cost the common path no saved registers.
+- **Stores to the write-gather pipe** (`Emitter::pipe_runs`, cpu.hpp's `pipe_room`): the address is known from the constants
+  (`lis`, `addi`, an update form's base too), so no test for it. Those that follow each other in a block with nothing between
+  them that could look at the pipe ask once for room for all, and each is a byte swap and a store; without the room (a
+  burst about to be looked at) they go one by one as before. A matrix's rows (`psq_st` with GQR0) go there as whole pairs;
+  they used to take the slow way for hardware addresses.
+
+### Memory asked for ahead (`qilin/rt/ahead.hpp`, `cold_loads.hpp`)
+- A race's drawing walks models, packets and controls all over the guest's memory, cold since the frame before. The walks are
+  nearly the same from view to view, so 47 loads and stores (`cold_loads.hpp`) and ExModel::setCurrentViewNo's native tell
+  the runtime's `Trail` their address, and it prefetches what came 20 visits further on the last time. Hints only: no
+  result depends on it. `qilin lift --no-cold-loads` leaves the lifted ones out.
+- A visit costs some 22 cycles, so only a load that misses more often than about one time in three gains. With 398 loads
+  on the list a frame was 20 to 35 % slower; the calculating half gained nothing with any list.
+- Measured with whole frames of a race from saved memory, the variants in turn, caches emptied first: the drawing half
+  takes 9 to 10 % fewer cycles with one player and with four. For the US disc; another build has the native's visits only.
+- Tried and left out, no gain that could be told from the clock's own spread: an indirect call's last target kept at the
+  call's own place, and the next node of a list asked for in every loop that calls something (478 places).
+
+### Floating point
+- GQR0 is 0 where no lifted function writes it: psq_l and psq_st through it are plain float pairs.
+- psq_st stores a subnormal as zero; a value arithmetic made is none (`made_flushed`), so its store has no test.
+- ARM64: the ordinary-result test of a pair has constants of one instruction each; floats are loaded, byte-swapped and
+  stored in vector registers.
+- **Constants of the program** (`LiftInput::constant`): what a function loads through r2 (the second small data area, where
+  the compiler puts literals) is written into the code as its value, where it lies in a section of main.dol and no lifted
+  function stores through r2. The compiler keeps such a one in a register over stores and calls, and computes with it.
+  17,600 loads in this game. What isn't proven: that nothing stores there through a pointer (the area is the compiler's
+  constants, 571 addresses of it are taken); `qilin_game_difftest` compares runs that would show it.
+- **Integers converted to floating point** (`Emitter::find_conversions`): the PowerPC has no instruction for it, so compilers
+  store 0x43300000 and the integer, load both as a double and subtract 2^52 (and 2^31, for a signed one). Where the constant
+  is known on every path and the words come from this function's own stores, that is `fp::convert_float` or `convert_double`:
+  one instruction (`scvtf`, `cvtsi2ss`), behind a test that the high word is the expected one. The stores stay, the load
+  and the double go where nothing else reads them. 3,267 in this game.
+
 ## Cheap wins noted, not taken
-- **A function's FPR halves written back on the way out only where a caller can read them: not taken, because it
-  can't be made provably safe here.** It would save 10-25% of a small single-mode leaf (`PSMTXCopy` 21 -> 16 ns,
-  `PSMTXMultVec` 37 -> 32 in `mbench`, with every write-back removed). Why not:
-  - *Callers aren't all known.* 5,676 functions are reached through pointers in data and 592 through addresses built
-    in code; any function the dispatcher can reach (every one is in its table) may be called through a pointer the
-    analysis can't see: one computed at run time, or held by native code (`mkdd/src/build.hpp`'s addresses, the
-    wrappers, callbacks the runtime calls). For those every half has to go back.
-  - *Liveness after a return is interprocedural and transitive.* A double-mode caller reloads, after a call, every
-    FPR of the callee's set that it uses and writes all of them back at its own exit, so a stale half would reach the
-    caller's caller as a register value. A half is dead only if it is dead in every caller, and in their callers
-    wherever it passes through unchanged. That needs a fixed point over the whole call graph with summaries of
-    what passes through each function, and any function with an unknown caller (above) stops it.
-  - *The EABI says f0-f13 are dead after a call (but f1 and the paired f1-f4 returns).* Taking that as given would
-    be an assumption about every routine in the game, the SDK's hand-written assembly included. A single routine
-    that breaks it would give wrong results with no fatal error, so the rule against unproven assumptions keeps it out.
-  - *The game difftest couldn't check it.* It compares every register after each function. With halves left out on
-    purpose it would have to skip them, so it couldn't catch an analysis that got one wrong.
-- `ps1` of an FPR is carried through functions that only use scalar singles; a per-function "ps1 never read" would drop half the FP write-backs there.

@@ -828,7 +828,7 @@ class WindowsPackagingTests(unittest.TestCase):
              "build.gradle", "settings.gradle", "gradle.properties", "app/build.gradle",
              "app/src/main/AndroidManifest.xml", "app/src/main/cpp/CMakeLists.txt",
              "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties",
-             "lib/libmkdd_android_kit.a", "include/qilin/rt/system.hpp", "include/dsp_core.hpp",
+             "lib/libmkdd_android_kit.a", "include/qilin/rt/lifted.hpp", "include/dsp_core.hpp",
              "plan.tsv", "plans/GM4E01/plan.tsv")
 
     @staticmethod

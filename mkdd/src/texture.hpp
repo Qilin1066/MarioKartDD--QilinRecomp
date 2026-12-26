@@ -19,6 +19,8 @@ void load_tlut(uint32_t source, uint32_t tmem_address, uint32_t bytes);
 // decoded into `frame` if it's new or its memory changed. Width and height
 // out. -1 if the map has no address.
 int32_t texture_for(const uint32_t* bp, unsigned map, Frame& frame, uint32_t& width, uint32_t& height);
+// One more whenever texture_for's answer for the same registers may have changed (the recorder's thread).
+inline uint64_t g_textures_serial = 1;
 
 // An EFB copy to a texture at `address` in copy format `format` (Copy::format, for the bytes it
 // covers): the id it becomes. Later reads of
@@ -37,6 +39,11 @@ inline constexpr size_t kCacheBytes = size_t(512) << 20;
 void textures_end_frame(Frame& frame);
 // BP 0x66: the GPU's texture cache was invalidated (texture data may have changed).
 void textures_invalidated();
+// The renderer's device was lost, and its textures with it (device_loss.hpp): from the next frame's end every texture is
+// decoded and sent again as it is used. Any thread.
+void send_textures_again();
+// The first frame (Frame::serial) since then that has all it uses; UINT64_MAX while none has been recorded. 0: never lost.
+uint64_t textures_whole_from();
 
 // ---- copies the CPU reads (Copy::to_memory), answered on the game's thread
 //
@@ -51,19 +58,17 @@ void cpu_copies_queued(const Frame& frame);
 // The renderer: the copy to `dest` (`rgba`: 4 bytes a pixel, rows of 4 pixels; good until
 // cpu_copies_reached passes `ticket`; null: not read back, memory is left) is ready once the
 // GPU passes `ticket`.
-void cpu_copy_submitted(uint32_t dest, uint64_t ticket, const uint8_t* rgba, uint32_t width, uint32_t height);
+// `pixels`: what the four bytes are: the copy's texture, red first, or the depth buffer's own numbers
+// (a float, or 24 bits), made into a Z24X8 copy's bytes here.
+enum class CpuPixels : uint8_t { rgba, depth_float, depth_24 };
+void cpu_copy_submitted(uint32_t dest, uint64_t ticket, const uint8_t* rgba, uint32_t width, uint32_t height, CpuPixels pixels = CpuPixels::rgba);
+// A depth pixel's bytes as copy.frag makes a Z24X8 copy's: the number's three, highest first, and 255.
+void depth_copy_bytes(const uint8_t* depth, CpuPixels pixels, uint8_t rgba[4]);
 // The renderer: the GPU has passed `ticket`: those copies go to guest memory now.
 void cpu_copies_reached(uint64_t ticket);
-// The main thread: a frame taken from the recorder goes back without being drawn (after a lost
-// device): its copies for the CPU won't come, and nothing waits for them.
+// The main thread: a frame taken from the recorder goes back without being drawn (the window closed while no graphics
+// card is there): its copies for the CPU won't come, and nothing waits for them.
 void frame_dropped(const Frame& frame);
-// Every texture the renderer had is gone (it was made again after its device was lost): from the
-// frame after the one being recorded, each is decoded and handed over again. What was only on the
-// GPU, the EFB's copies, stays lost until the game copies again. Frames recorded with the textures
-// of before (Frame::textures_age other than textures_age()) can't be drawn: main.cpp drops them.
-// Any thread.
-void textures_lost();
-uint32_t textures_age();
 // How a waiting thread waits for the GPU to pass a ticket (the renderer's timeline
 // semaphore; true if it did within the time). Passing null cancels pending reads
 // and waits for any active callback before the caller destroys its context.
@@ -71,8 +76,16 @@ using TicketWait = bool (*)(void* context, uint64_t ticket, uint64_t timeout_ns)
 void set_ticket_wait(TicketWait wait, void* context);
 // The renderer: it took a frame to draw (a step on its way to the copies a game's thread waits for).
 void cpu_copies_progress();
+// The renderer: a frame is being drawn while one of these lives. A thread waiting for a copy then waits
+// on, however long a busy machine keeps the renderer from its next step (5 s in all, as below).
+struct CpuCopiesDrawing {
+    CpuCopiesDrawing();
+    ~CpuCopiesDrawing();
+    CpuCopiesDrawing(const CpuCopiesDrawing&) = delete;
+    CpuCopiesDrawing& operator=(const CpuCopiesDrawing&) = delete;
+};
 // The game's thread: every copy to `dest` handed to the renderer is in guest memory on
-// return (false, logged: the renderer stood still for a second before reaching it, or it took
+// return (false, logged: the renderer drew nothing for a second before reaching it, or it took
 // more than 5 s in all; or nothing renders).
 bool await_cpu_copy(uint32_t dest);
 // Waits that found a copy not yet in memory, and their time in all (for the log).

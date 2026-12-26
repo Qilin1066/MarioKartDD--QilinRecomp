@@ -1,30 +1,55 @@
 #version 450
 // AMD FidelityFX Super Resolution 1 (GPUOpen, MIT: third_party.txt) before the
 // picture is shown: EASU scales it up to the size it is shown at, RCAS sharpens
-// the result. 32-bit floats throughout (16-bit ones aren't everywhere, the
-// Raspberry Pi's V3D among them). Built with -DEASU or -DRCAS into
+// the result. In 32-bit floats, or with -DHALF AMD's own versions in 16-bit ones for the
+// GPUs that have them (half the registers and, on phones, up to twice the arithmetic a
+// clock; not everywhere, the Raspberry Pi's V3D among those without). Built with -DEASU or -DRCAS into
 // src/post_shaders.inc by tools/build_shaders.py; nothing compiles at run time.
+// With -DDRAW as well, RCAS is a fragment shader that draws into the window's image: what a
+// compute pass, an image of the window's size and a copy of it into the window did.
 #extension GL_GOOGLE_include_directive : enable
+#if defined(HALF)
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#endif
 
 layout(push_constant) uniform Constants {
     uvec4 con0;  // EASU: FsrEasuCon's four; RCAS: FsrRcasCon's in con0
     uvec4 con1;
     uvec4 con2;
     uvec4 con3;
-    uvec4 size;  // the output's width and height
+    uvec4 size;  // the output's width and height; DRAW: its left and top in the window (z, w)
 };
 layout(set = 0, binding = 0) uniform sampler2D source;
+#if defined(DRAW)
+// (RCAS reads con0 alone: the player's colours have the next three, and the power the size's first.)
+#include "grade.glsl"
+layout(location = 0) out vec4 colour;
+#else
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D target;
+#endif
 
 #define A_GPU 1
 #define A_GLSL 1
+#if defined(HALF)
+#define A_HALF 1
+#define A_SKIP_EXT 1  // (no 16-bit storage: only arithmetic)
+#endif
 #include "ffx_a.h"
 
-#if defined(EASU)
+#if defined(EASU) && defined(HALF)
+#define FSR_EASU_H 1
+AH4 FsrEasuRH(AF2 p) { return AH4(textureGather(source, p, 0)); }
+AH4 FsrEasuGH(AF2 p) { return AH4(textureGather(source, p, 1)); }
+AH4 FsrEasuBH(AF2 p) { return AH4(textureGather(source, p, 2)); }
+#elif defined(EASU)
 #define FSR_EASU_F 1
 AF4 FsrEasuRF(AF2 p) { return textureGather(source, p, 0); }
 AF4 FsrEasuGF(AF2 p) { return textureGather(source, p, 1); }
 AF4 FsrEasuBF(AF2 p) { return textureGather(source, p, 2); }
+#elif defined(RCAS) && defined(HALF)
+#define FSR_RCAS_H 1
+AH4 FsrRcasLoadH(ASW2 p) { return AH4(texelFetch(source, clamp(ASU2(p), ASU2(0), textureSize(source, 0) - ASU2(1)), 0)); }
+void FsrRcasInputH(inout AH1 r, inout AH1 g, inout AH1 b) {}
 #elif defined(RCAS)
 #define FSR_RCAS_F 1
 // (Clamped: RCAS reads the pixels around each, and one outside the picture is undefined in Vulkan: a dark or
@@ -34,10 +59,30 @@ void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
 #endif
 #include "ffx_fsr1.h"
 
+#if defined(DRAW)
+void main() {
+#if defined(HALF)
+    AH3 c;
+    FsrRcasH(c.r, c.g, c.b, AU2(gl_FragCoord.xy) - size.zw, con0);
+#else
+    AF3 c;
+    FsrRcasF(c.r, c.g, c.b, AU2(gl_FragCoord.xy) - size.zw, con0);
+#endif
+    colour = vec4(graded(vec3(c), uintBitsToFloat(con1), uintBitsToFloat(con2), uintBitsToFloat(con3), uintBitsToFloat(size.x)), 1.0);
+}
+#else
 void apply(AU2 pos) {
     if (pos.x >= size.x || pos.y >= size.y) return;
+#if defined(HALF)
+    AH3 c;
+#else
     AF3 c;
-#if defined(EASU)
+#endif
+#if defined(EASU) && defined(HALF)
+    FsrEasuH(c, pos, con0, con1, con2, con3);
+#elif defined(HALF)
+    FsrRcasH(c.r, c.g, c.b, pos, con0);
+#elif defined(EASU)
     FsrEasuF(c, pos, con0, con1, con2, con3);
 #else
     FsrRcasF(c.r, c.g, c.b, pos, con0);
@@ -57,3 +102,4 @@ void main() {
     p.x -= 8u;
     apply(p);
 }
+#endif

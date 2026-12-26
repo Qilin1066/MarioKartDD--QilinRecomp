@@ -47,7 +47,11 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "build.hpp"
 #include "lan.hpp"
@@ -78,6 +82,8 @@ struct Adapter {
     std::vector<Mac> groups;               // ETHAddMulticastAddress's
     std::unique_ptr<lan::Link> link;
     std::string link_note;
+    std::thread opening;  // opens the link while the game starts (set_lan); joined by ETHInit
+    std::string open_note;
     // The receiver thread's side.
     std::mutex lock;
     std::deque<std::vector<uint8_t>> inbox;
@@ -102,6 +108,17 @@ std::string mac_text(const Mac& m) {
     char text[24];
     std::snprintf(text, sizeof text, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
     return text;
+}
+
+// The link opened: the socket, its group and each peer's address. A peer given by a name is asked of the
+// name server, which can take seconds to say it knows none.
+void open_link() {
+    Adapter& a = adapter();
+    lan::Options o;
+    o.port = a.settings.port;
+    o.multicast = a.settings.multicast;
+    o.peers = a.settings.peers;
+    a.link = lan::Link::open(o, a.open_note);
 }
 
 // The adapter's receive filter: this console's address, broadcast, a group it joined; one of the
@@ -198,6 +215,9 @@ uint64_t adapter_deadline() {
 
 void receive_loop(lan::Link* link) {
     run_on_any_core();
+    // It only passes frames on, and the race on every console waits for them: ahead of the work that
+    // merely has to be done (at normal priority it waited behind the shader compiler's threads).
+    set_this_thread_priority(Priority::high);
     Adapter& a = adapter();
     std::vector<uint8_t> frame;
     for (;;) {
@@ -210,7 +230,7 @@ void receive_loop(lan::Link* link) {
                 a.inbox.pop_front();
                 a.dropped.fetch_add(1, std::memory_order_relaxed);
             }
-            a.inbox.push_back(frame);
+            a.inbox.push_back(std::move(frame));  // (its memory too: receive makes another)
             a.waiting.store(true, std::memory_order_relaxed);
         }
         wake_idle();
@@ -241,12 +261,9 @@ void ETHInit(Cpu& c) {  // (mode) -> 1
     if (!a.initialised) {
         a.initialised = true;
         a.mac = random_mac();
-        lan::Options o;
-        o.port = a.settings.port;
-        o.multicast = a.settings.multicast;
-        o.peers = a.settings.peers;
-        std::string why;
-        a.link = lan::Link::open(o, why);
+        if (a.opening.joinable()) a.opening.join();  // (long done, but for a name server that doesn't answer)
+        else open_link();
+        std::string why = std::move(a.open_note);
         if (a.link) {
             a.link_note = a.link->description();
             rt::log("LAN: the Broadband Adapter is %s, on %s%s%s", mac_text(a.mac).c_str(), a.link_note.c_str(), why.empty() ? "" : "; ",
@@ -303,8 +320,7 @@ void ETHSendAsync(Cpu& c) {  // (frame, length, done)
             rt::log("LAN: the game sent a frame of %u bytes at %08X: not one the adapter sends", length, frame);
         status = 0x80;  // (an error, as GoCallback counts them)
     } else if (a.link) {
-        uint8_t bytes[lan::kMaxFrame];
-        for (uint32_t i = 0; i < length; ++i) bytes[i] = uint8_t(rt::read8(c, frame + i));
+        const uint8_t* const bytes = rt::guest_ptr(0x80000000u | (frame & 0x1FFFFFFFu));
         log_frame("out", bytes, length);
         if (a.link->send(bytes, length)) a.sent.fetch_add(1, std::memory_order_relaxed);
     }
@@ -337,6 +353,11 @@ void set_lan(const LanSettings& lan) {
     a.fitted = lan.on && build::current().address("ETHInit") != 0;
     if (lan.on && !a.fitted) rt::log("LAN: this build's description has no Broadband Adapter driver: LAN play is off");
     g_bba_fitted.store(a.fitted, std::memory_order_relaxed);
+    if (a.fitted && !a.opening.joinable() && !a.initialised) {
+        try {
+            a.opening = std::thread(open_link);  // (the game stood still in ETHInit while the peers' names were looked up)
+        } catch (const std::system_error&) {}  // (ETHInit opens it)
+    }
 }
 
 std::string lan_status() {

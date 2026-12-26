@@ -5,6 +5,7 @@
 // there while its handler runs, or begin_report sees it); one on another
 // thread waits for the first report to end the program.
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/memory_fault.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -300,7 +301,9 @@ const void* fault_pc(const void* context) {
     return nullptr;
 #endif
 }
+std::atomic<bool (*)(const void*)> g_memory_fault{nullptr};
 void on_signal(int sig, siginfo_t* info, void* context) {
+    if (const auto handled = g_memory_fault.load(std::memory_order_acquire); handled && write_refused(sig, info, context) && handled(info->si_addr)) return;
     begin_report();
     const char* kind = sig == SIGSEGV ? "a segmentation fault"
                        : sig == SIGBUS ? "a bus error"
@@ -358,6 +361,21 @@ void install_crash_handler() {
 #endif
     prepare_crash_stack();
     std::set_new_handler(wait_for_memory);
+}
+
+bool on_memory_fault(bool (*handled)(const void*)) {
+#if defined(_WIN32)
+    (void)handled;
+#else
+    // Both signals a write to read-only memory comes as (SIGBUS on a Mac) must come to on_signal.
+    for (const int sig : {SIGSEGV, SIGBUS}) {
+        struct sigaction now;
+        std::memset(&now, 0, sizeof now);
+        if (sigaction(sig, nullptr, &now) != 0 || !(now.sa_flags & SA_SIGINFO) || now.sa_sigaction != on_signal) return false;
+    }
+    g_memory_fault.store(handled, std::memory_order_release);
+#endif
+    return true;
 }
 
 void prepare_crash_stack() {

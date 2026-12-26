@@ -27,11 +27,9 @@ Self-test compiler version
 Self-test recompiler
 Preparing the game on this device\n
 Could not make the game runtime read-only.
-Cannot remove the kept compiled files
 Mario Kart: Double Dash!! (USA)
  was ended by Android for want of memory: started again\n
 the display refreshes at 
-LAN: the Wi-Fi multicast lock can't be 
 the game's screen was created again in the same process: SDL closes the app (open it again)
 the game starts: 
 SDL couldn't start the game (its library didn't load, or the screen was re-created)
@@ -51,7 +49,6 @@ Cannot ask what storage can be freed
 the game ended by itself (reason 
 , status 
 the game reset itself: opening it again
-Mario Kart: Double Dash!!
 a game image was copied (
 saves exported (
 yyyy-MM-dd HH-mm-ss
@@ -72,7 +69,6 @@ yyyy-MM-dd HH:mm:ss.SSS
 timed out
 : none
 , the last 
- kept from an earlier build)
 CISO, cut short
 CISO with an invalid block size
 CISO with no first block
@@ -82,3 +78,14 @@ CISO holding
 GameCube ISO 
 not a GameCube disc image this app reads
 Cannot start the foreground service
+Precompiled headers
+The headers can't be precompiled
+{ global: JNI_OnLoad; SDL_main; Java_*; local: *; };\n
+Cannot remove the kept files
+the display's rate can't be asked for (
+LAN: the Wi-Fi can't be 
+No space left on device
+#include "
+GameCube ISO
+CISO holding GameCube ISO
+not a

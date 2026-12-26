@@ -25,7 +25,7 @@ with zipfile.ZipFile(a.kit) as z:
     if len(tops) != 1:
         p.error('the Android kit ZIP must contain one top-level folder')
     top = tops.pop() + '/'
-    required = ['lib/libmkdd_android_kit.a', 'include/qilin/rt/system.hpp', 'include/dsp_core.hpp',
+    required = ['lib/libmkdd_android_kit.a', 'include/qilin/rt/lifted.hpp', 'include/dsp_core.hpp',
                 'app/src/main/java/org/libsdl/app/SDLActivity.java', 'app/src/main/java/io/github/qilin1066/mkdd/GameActivity.java',
                 'gradlew', 'gradlew.bat', 'gradle/wrapper/gradle-wrapper.jar', 'build-apk.py', 'plan.tsv', 'VERSION',
                 'README.txt', 'android_setup.py', 'dependencies.json', 'LICENSE.txt', 'LICENSES/libc++-NOTICE.txt']
@@ -51,7 +51,7 @@ assert re.search(r"^\s*Machine:\s*AArch64\s*$", elf_header, re.MULTILINE), elf_h
 symbols = subprocess.check_output([a.readelf, '--dyn-syms', '--wide', a.library], text=True)
 for name in ('JNI_OnLoad', 'SDL_main', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeTouch',
              'Java_io_github_qilin1066_mkdd_GameActivity_nativeConfigure', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeResumed',
-             'Java_io_github_qilin1066_mkdd_GameActivity_nativeUiState', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeSettings',
+             'Java_io_github_qilin1066_mkdd_GameActivity_nativeWaitUiState', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeSettings',
              'Java_io_github_qilin1066_mkdd_GameActivity_nativeDisplayRefresh'):
     assert re.search(r'\bGLOBAL\s+DEFAULT\s+(?!UND)\S+\s+' + name + r'\b', symbols), name
 headers = subprocess.check_output([a.readelf, '--program-headers', '--wide', a.library], text=True)

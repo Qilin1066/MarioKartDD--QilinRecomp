@@ -11,7 +11,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -52,10 +54,10 @@ constexpr std::string_view kTemporary = ".qilin.tmp.cache.";
 
 // "<kTemporary><digits>.<digits>", as replace() names them.
 bool is_temporary(const std::filesystem::path& path) {
+    static const std::filesystem::path::string_type start = std::filesystem::path(kTemporary).native();
     const std::filesystem::path::string_type name = path.filename().native();
-    size_t at = 0;
-    for (const char c : kTemporary)
-        if (at >= name.size() || name[at++] != static_cast<std::filesystem::path::value_type>(c)) return false;
+    if (!name.starts_with(start)) return false;
+    size_t at = start.size();
     const auto digits = [&] {
         const size_t from = at;
         while (at < name.size() && name[at] >= '0' && name[at] <= '9') ++at;
@@ -123,7 +125,8 @@ void remove_abandoned(const std::filesystem::path& folder) {
     const auto now = std::filesystem::file_time_type::clock::now();
     for (std::filesystem::directory_iterator it(folder.empty() ? std::filesystem::path(".") : folder, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code each;
-        if (!is_temporary(it->path()) || !std::filesystem::is_regular_file(it->symlink_status(each)) || each) continue;
+        if (!is_temporary(it->path())) continue;
+        if (!std::filesystem::is_regular_file(it->symlink_status(each)) || each) continue;
         const auto written = std::filesystem::last_write_time(it->path(), each);
         if (!each && now - written > std::chrono::hours(1)) std::filesystem::remove(it->path(), each);
     }
@@ -246,6 +249,12 @@ bool write(const std::filesystem::path& path, std::string_view bytes) {
     return replace(detail::storage_path(path), [&](std::FILE* file) { return put(file, bytes); });
 }
 
+void clear_abandoned(const std::filesystem::path& path) {
+    if (!valid_path(path)) return;
+    const std::lock_guard lock(cache_updates);
+    remove_abandoned(detail::storage_path(path).parent_path());
+}
+
 bool write_sealed(const std::filesystem::path& path, std::string_view bytes) {
     char seal[kSealBytes] = {};
     const uint64_t numbers[2] = {bytes.size(), hash_of(bytes)};
@@ -255,7 +264,8 @@ bool write_sealed(const std::filesystem::path& path, std::string_view bytes) {
     const std::lock_guard lock(cache_updates);
     const auto destination = detail::storage_path(path);
     // The same again (every pipeline came out of the cache: most runs of a game played before): tens of
-    // megabytes were written and synced for nothing, at each save.
+    // megabytes were written and synced for nothing, at each save. (All of it compared: one damaged on the
+    // disk, whose seal is still right, has to be written.)
     if (holds(destination, {seal, sizeof seal}, bytes)) {
         remove_abandoned(destination.parent_path());
         return true;
@@ -271,6 +281,32 @@ std::optional<std::string_view> unsealed(std::string_view file) {
     const std::string_view bytes = file.substr(kSealBytes);
     if (numbers[0] != bytes.size() || numbers[1] != hash_of(bytes)) return std::nullopt;
     return bytes;
+}
+
+Contents read_sealed(const std::filesystem::path& path) {
+    Contents out;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(detail::storage_path(path), ec);
+    if (ec || size == 0 || size > SIZE_MAX / 2) return out;
+    std::FILE* f = rt::open_file(path, "rb");
+    if (!f) return out;
+    out.size = static_cast<size_t>(size);
+    out.file.reset(new (std::nothrow) char[out.size]);  // (not cleared first: it can be hundreds of megabytes)
+    std::setvbuf(f, nullptr, _IONBF, 0);                // (straight into it)
+    size_t got = 0;
+    while (out.file && got < out.size) {
+        const size_t n = std::fread(out.file.get() + got, 1, out.size - got, f);
+        if (n == 0) break;
+        got += n;
+    }
+    std::fclose(f);
+    if (out.file && got == out.size)
+        if (const auto bytes = unsealed({out.file.get(), got})) {
+            out.bytes = *bytes;
+            return out;
+        }
+    out.file.reset();
+    return out;
 }
 
 // Keep a key journal whole on failure, so the producer can retry every byte

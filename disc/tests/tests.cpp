@@ -13,6 +13,7 @@
 #include <map>
 #include <print>
 #include <random>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -31,6 +32,7 @@
 #endif
 
 #include "archive_test.hpp"
+#include "checksums.hpp"
 #include "compressed_disc_test.hpp"
 #include "container.hpp"
 #include "file.hpp"
@@ -1311,6 +1313,37 @@ void test_image_check(const fs::path& dir, const Bytes& disc) {
     expect("hurt-deflated.zip", zip, "damaged");
 }
 
+// The checksums of every length and start, whole and in two parts, against a bit at a time.
+void checksums() {
+    Bytes data(300);
+    uint32_t x = 1;
+    for (uint8_t& b : data) x = x * 1664525u + 1013904223u, b = static_cast<uint8_t>(x >> 24);
+    const auto crc64_of = [](std::span<const uint8_t> bytes) {
+        uint64_t c = ~uint64_t{0};
+        for (const uint8_t b : bytes) {
+            c ^= b;
+            for (int i = 0; i < 8; ++i) c = c >> 1 ^ (c & 1 ? 0xC96C5795D7870F42u : 0);
+        }
+        return ~c;
+    };
+    bool same32 = true, tables = true, same64 = true;
+    for (size_t from = 0; from < 9; ++from)
+        for (size_t size = 0; size <= 40; ++size) {
+            const auto part = std::span<const uint8_t>(data).subspan(from, size);
+            const auto a = part.first(size / 3), b = part.subspan(size / 3);
+            const uint32_t is = crc32_of(Bytes(part.begin(), part.end()));
+            same32 &= crc32_more(0, part) == is && crc32_more(crc32_more(0, a), b) == is;
+            tables &= crc32_tables(crc32_tables(0, a), b) == is;
+            same64 &= crc64_more(0, part) == crc64_of(part) && crc64_more(crc64_more(0, a), b) == crc64_of(part);
+        }
+    CHECK(same32);
+    CHECK(tables);
+    CHECK(same64);
+    const uint8_t nine[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    CHECK(crc32_more(0, nine) == 0xCBF43926u);
+    CHECK(crc64_more(0, nine) == 0x995DC9BBDF1939FAu);
+}
+
 int main() {
     // A name with a space and letters outside ASCII: paths must survive both. Its own to this run:
     // two letters (676 names) let runs at once, as parallel test runs of the sister projects are,
@@ -1322,6 +1355,7 @@ int main() {
     fs::remove_all(dir);
     fs::create_directories(dir);
 
+    checksums();
     const Node root = tree();
     const Bytes image = build(root);
     CHECK(image.size() == 0x11007);

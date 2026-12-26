@@ -13,7 +13,7 @@ set(QILIN_MOLTENVK_STATIC "" CACHE FILEPATH "MoltenVK's libMoltenVK.a for this S
 # static archive, libmkdd_ios_kit.a (the game's runtime, the disc reader, the
 # host layer with its iOS side, SDL3, Dear ImGui, volk, MoltenVK), and
 # build-flags.txt, which the Mac launcher compiles the player's lifted code
-# with (xcrun --sdk iphoneos clang++): the 32 files qilin lift writes and
+# with (xcrun --sdk iphoneos clang++): the 64 files qilin lift writes and
 # qilin-dsp's dsp_ucode.cpp, everything in work/gen. The app around them is
 # the kit's Xcode project (tools/player-kit/ios).
 function(qilin_player_kit_ios)
@@ -59,5 +59,5 @@ function(qilin_player_kit_ios)
     file(WRITE "${kit_dir}/build-flags.txt"
         "# Written by CMake for the iOS kit (QILIN_PLAYER_KIT, CMAKE_SYSTEM_NAME=iOS): ${sdk}, arm64.\n"
         "sdk = ${sdk}\n"
-        "cxxflags = -target ${target} -O2 -DNDEBUG -std=c++23 -w ${lifted_text} -I$kit/include\n")
+        "cxxflags = -target ${target} -O2 -DNDEBUG -std=c++23 -w ${lifted_text} -fvisibility=hidden -I$kit/include\n")
 endfunction()

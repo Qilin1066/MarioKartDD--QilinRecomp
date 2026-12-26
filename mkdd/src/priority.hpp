@@ -20,8 +20,7 @@ namespace mkdd {
 enum class Priority { background, high };
 
 // Sets the calling thread's priority. True if the system took it. On Windows
-// `high` also joins the multimedia scheduler's "Games" class (MMCSS), so the
-// thread isn't held back behind background work.
+// `high` is one level above what another game asks for (priority.cpp).
 bool set_this_thread_priority(Priority p);
 
 // On a phone whose cores aren't all alike (big.LITTLE): the calling thread is kept to the
@@ -68,22 +67,8 @@ constexpr uint64_t faster_cores(std::span<const unsigned long> clocks) {
 // How many background compile threads to run on a machine with `cores` (at least one).
 unsigned background_workers(unsigned cores);
 
-// Android 13 and up (ADPF, the performance hint API): the calling thread joins the game's session, so
-// the system gives its threads the cores and clocks the work they report needs, rather than
-// finding out by itself after a slow frame. The game's threads, the GPU thread, the DSP's and the
-// main loop join it. Elsewhere, and where the system has no such session, nothing.
-void join_performance_session();
-// The game's work in the last retrace (its threads' time not idle) against the retrace's length.
-void report_game_work(uint64_t busy_ns, uint64_t target_ns);
-// The threads in the session (0: none yet; -1: the system has no session for the game, or elsewhere).
-int performance_session_threads();
 // The memory the system has (bytes; 0: not known). Android and Linux only.
 uint64_t physical_memory_bytes();
-// Android 11 and up: the refresh this game's frames want of the display (`native_window` an
-// ANativeWindow; hz 0: no wish), which lets a 90 Hz screen run at 60 for a game at 60. Asked again
-// only when the window or the rate changes: 1 asked, 0 not asked again, -1 the system has no such
-// call, -2 it refused. Elsewhere 0.
-int ask_display_rate(void* native_window, float hz);
 // The display's refresh as Android last said it (GameActivity's display listener), 0 if not known
 // or elsewhere.
 float display_refresh_hz();

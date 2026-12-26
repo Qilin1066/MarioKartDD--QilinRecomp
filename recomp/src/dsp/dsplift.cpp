@@ -299,8 +299,12 @@ const char* kCond[16] = {
 constexpr uint8_t kCondUses[16] = {0x0A, 0x0A, 0x0E, 0x0E, 0x04, 0x04, 0x01, 0x01, 0x10, 0x10, 0x34, 0x34, 0x40, 0x40, 0x02, 0x00};
 std::string cond(int cc) { return kCond[cc]; }
 
+// The one native routine that starts with an address register's ring set (jaudio_natives).
+constexpr uint16_t kWaverLoop = 0x0C5E;
+
 struct Lifter {
     std::vector<uint16_t> words;
+    std::map<uint16_t, std::string> natives;  // calls of native routines, by the address of the lifted one
     std::map<uint16_t, Insn> code;        // reached instructions
     std::set<uint16_t> leaders;           // addresses the dispatcher knows
     std::set<uint16_t> looped;            // instructions repeated by a LOOP before them
@@ -810,6 +814,13 @@ struct Lifter {
                 const Insn inner = decode(words, static_cast<uint16_t>(after));
                 const std::string count = n == "loop" ? rread(in, in.f['r'], true) : num(in.f['i']);
                 body = "for (unsigned n_ = " + count + "; n_; --n_) { " + plain(inner, live) + " }";
+                // One register stored over and over: the memory filled at once.
+                if (inner.name == "srri" && inner.f['s'] != inner.f['d']) {
+                    const std::string at_reg = ar(inner.f['d']);
+                    body = "{ const uint16_t c_ = " + count + "; if (" + wr(inner.f['d']) + " == 0xFFFF && uint32_t{" + at_reg + "} + c_ <= 0x1000) { s.fill(" + at_reg +
+                           ", " + rread(inner, inner.f['s'], true) + ", c_); " + at_reg + " = static_cast<uint16_t>(" + at_reg + " + c_); } else for (unsigned n_ = c_; n_; --n_) { " +
+                           plain(inner, live) + " } }";
+                }
                 last = after + inner.size - 1;
                 unit_end = after + inner.size;
                 // If the repeated instruction is also lifted on its own, it follows here: step over it.
@@ -831,6 +842,8 @@ struct Lifter {
                     body += " if (s.int_due(r.sr)) { r.sr = s.take_int(r.sr, 0x" + hex4(after) + "); goto " + label(0x000E) + "; }";
             }
             o << label(a) << ": ;\n";
+            if (auto native = natives.find(static_cast<uint16_t>(a)); native != natives.end())
+                o << "    if (s.fast" << (a == kWaverLoop ? "" : " && (r.wr0 & r.wr1 & r.wr2 & r.wr3) == 0xFFFF") << ") { " << native->second << " }\n";
             o << "    /* " << hex4(a) << " " << n << (in.ext.empty() ? "" : "'" + in.ext) << " */ " << body << "\n";
             if (tails.contains(static_cast<uint16_t>(a))) o << "T_" << hex4(a) << ": ;\n";
             o << loop_check(last);
@@ -855,12 +868,57 @@ struct Lifter {
 
 // ---- the microcodes this knows ----
 
+// JAudio's hot routines that mkdd/src/dsp_fast.cpp has natively: what is put before the lifted code at
+// each one's first instruction. It goes on to the lifted code unless the native routine answers true.
+// The modes a routine relies on (SR 2000 plain products, 4000 40-bit loads and saturated stores) are
+// looked at here; what a routine leaves in registers is set, and registers nobody reads afterwards are
+// named (MKDD_DSP_DEAD), which a build of the check spoils to show that nobody does.
+std::map<uint16_t, std::string> jaudio_natives() {
+    const auto dead = [](std::initializer_list<const char*> registers) {
+        std::string out;
+        for (const char* r : registers) out += std::string("MKDD_DSP_DEAD(") + r + "); ";
+        return out;
+    };
+    const std::string ret = "s.pc = s.pop(0); goto dispatch; }";
+    std::map<uint16_t, std::string> n;
+    n[0x0CA9] = "int64_t v_ = r.ac1; if ((r.sr & 0x6000) == 0x6000 && fast::mix_ramp(s, r.ar0, r.ar3, v_, ax(r.axh0, r.axl0))) { r.ac1 = v_; " +
+                dead({"ac0", "prod", "ar0", "ar1", "ar3", "axh1", "axl1"}) + ret;
+    n[0x00EB] = "const int64_t n_ = lsr(r.ac1, 1); if (!(r.sr & 0x4000) && fast::mix_gain(s, r.ar0, r.ar3, r.axl0, uint32_t{acm(n_)} * 2)) { r.ac1 = n_; r.sr |= 0x2000; " +
+                dead({"ac0", "prod", "ar0", "ar1", "ar3", "axh0", "axh1"}) + ret;
+    n[0x00FA] = "if (!(r.sr & 0x4000) && fast::copy_gain(s, r.ar0, r.ar3, r.axl0, acm(r.ac1))) { r.sr |= 0x2000; " + dead({"ac0", "prod", "ar0", "ar3", "axh0"}) + ret;
+    n[0x0CC1] = "if (r.sr & 0x2000 && fast::master_level(s, r.ar3, s.rd(0x038E))) { r.sr &= ~0xC000; " + dead({"ac0", "prod", "ar0", "ar3", "axh0", "axl1", "axh1"}) + ret;
+    n[0x00DA] = "const uint32_t n_ = acm(r.ac1) + 2u; if (fast::copy_words(s, r.ar0, r.ar3, n_)) { r.ar0 = static_cast<uint16_t>(r.ar0 + n_); "
+                "r.ar3 = static_cast<uint16_t>(r.ar3 + n_); " + dead({"ac0", "axh0"}) + ret;
+    n[0x0B2E] = "if (!(r.sr & 0x4000) && fast::filter8(s, r.ar0, r.ar1)) { r.sr |= 0x2000; " + dead({"ac0", "prod", "ar0", "ar1", "ar3", "axl0", "axh0"}) + ret;
+    n[kWaverLoop] = "uint16_t a_ = r.ar3, f_ = acl(r.ac0); if (r.wr3 == 0x9F && r.wr0 == 0xFFFF && r.axl1 == 0 && r.ac0 >> 16 == 0 && r.ac1 >> 24 == 0 && "
+                    "fast::waver(s, a_, r.ar0, static_cast<uint32_t>(r.ac1), f_)) { r.ar3 = a_; r.ac0 = f_; " + dead({"ar0", "ix3", "axl0"}) + "goto L_0C66; }";
+    n[0x0D86] = "if ((r.sr & 0x6000) == 0x2000 && r.ar0 == 0x0580 && r.ar1 == 0x0520 && r.axl1 == 0) { fast::resample(s); MKDD_DSP_DEAD_RAM(0x02B0, 80); MKDD_DSP_DEAD_RAM(0x0360, 3); " +
+                dead({"ac0", "ac1", "prod", "ar0", "ar1", "ar2", "ar3", "axl0", "axh0", "axl1", "axh1"}) + ret;
+    n[0x07EB] = "if ((r.sr & 0x6000) == 0x2000 && r.config == 4 && fast::adpcm(s, r.ar3, acm(r.ac0))) { r.ar3 = static_cast<uint16_t>(r.ar3 + 16 * acm(r.ac0)); "
+                "r.ac1 = int64_t{acm(r.ac1)} << 16; MKDD_DSP_DEAD_RAM(0x0360, 2); MKDD_DSP_DEAD_RAM(0x0364, 16); " + dead({"ac0", "prod", "ar0", "ar1", "ar2", "ix0", "axl0", "axh0", "axl1", "axh1"}) + ret;
+    n[0x0A0A] = "if (!(r.sr & 0x4000) && acl(r.ac0) == 0 && fast::pcm(s, r.ar3, r.axh0, false)) { r.ar3 = static_cast<uint16_t>(r.ar3 + r.axh0); " + dead({"ac0", "ar0", "ix0"}) + ret;
+    n[0x0A91] = "if (!(r.sr & 0x4000) && fast::pcm(s, r.ar3, r.axh0, true)) { r.ar3 = static_cast<uint16_t>(r.ar3 + r.axh0); " + dead({"ac0", "ar0", "ix0"}) + ret;
+    // The sub-frame before and after its voices: nothing in registers either.
+    const std::string all_dead = dead({"ac0", "ac1", "prod", "ar0", "ar1", "ar2", "ar3", "ix0", "ix1", "ix2", "ix3", "axl0", "axl1", "axh0", "axh1"});
+    n[0x025C] = "if ((r.sr & 0xE000) == 0x2000 && r.config == 0xFF && fast::begin_subframe(s)) { " + all_dead + "goto L_0262; }";
+    n[0x03CD] = "if ((r.sr & 0xE000) == 0x2000 && r.config == 0xFF && fast::end_subframe(s)) { " + all_dead + "goto L_0417; }";
+    // The loop over the channels, from where one has been released: every register is set again after
+    // it, whichever way it goes on. With no more released only the CPU can: the run ends there.
+    n[0x0270] = "if ((r.sr & 0xE000) == 0x2000 && r.config == 0xFF && s.sp[3] && s.loop_start() == 0x026E) { const fast::Voices v_ = fast::voices(s); " +
+                all_dead + "if (v_ == fast::Voices::done) goto L_03C1; if (v_ == fast::Voices::waits) { s.pc = 0x026E; s.r = r; return; } }";
+    // The end of each DMA routine: the registers written, and the look at "busy", which never is.
+    n[0x0527] = "if (r.config == 0xFF) { const uint16_t c_ = acm_sat(r.sr, r.ac1); r.ac1 = lsl(set_acm(r.sr, r.ac1, r.ar0), 1); "
+                "s.start_dma(c_, acm_sat(r.sr, r.ac0), acl(r.ac0), acm_sat(r.sr, r.ac1)); r.ac0 = set_acm(r.sr, r.ac0, c_ & ~4); r.sr |= 0x40; " + ret;
+    return n;
+}
+
 struct Known {
     uint32_t hash;
     const char* name;
     const char* place;  // its place in a build's description (builds.hpp)
     uint32_t dol_address, bytes;  // dol_address: GM4E01's, for a main.dol no build describes
     std::vector<uint16_t> roots;  // targets of computed jumps
+    std::map<uint16_t, std::string> natives = {};  // (Lifter::natives)
 };
 uint32_t ector_hash(const std::vector<uint8_t>& data) {
     uint32_t h = 0;
@@ -880,14 +938,16 @@ std::vector<Known> known() {
     Known jdsp{0x2FCDF1EC, "jaudio", "jdsp", 0x80343680, 0x1D20, {0x0067, 0x002D, 0x06C5, 0x0617, 0x0618, 0x0658, 0x065B, 0x0073}};
     for (uint16_t a = 0x0075; a <= 0x0093; a += 2) jdsp.roots.push_back(a);
     for (uint16_t a = 0x0891; a <= 0x08AF; a += 2) jdsp.roots.push_back(a);
+    jdsp.natives = jaudio_natives();
     k.push_back(std::move(jdsp));
     return k;
 }
 
 std::string lift_one(const std::vector<uint16_t>& words, const std::vector<uint16_t>& extra_roots, const std::string& where,
-                     const std::string& fn, std::string* summary) {
+                     const std::string& fn, std::string* summary, std::map<uint16_t, std::string> natives = {}) {
     Lifter l;
     l.words = words;
+    l.natives = std::move(natives);
     l.where = where;
     std::vector<uint16_t> roots;
     for (uint16_t v = 0; v <= 0x10 && v < words.size(); v += 2) roots.push_back(v);
@@ -988,6 +1048,9 @@ int main(int raw_argc, char** raw_argv) {
     std::ostringstream out;
     out << "// Generated by qilin-dsp from the player's own files: the game's DSP microcode as C++.\n"
            "// Never to be committed or distributed.\n"
+#if defined(QILIN_DSP_HEADERS)  // (the player kit's: a changed dsp_core.hpp makes this file another one, compiled again)
+           "// Headers " QILIN_DSP_HEADERS "\n"
+#endif
            "#include \"dsp_core.hpp\"\n\nnamespace {\n\nusing namespace mkdd::dsp;\n\n";
     std::string table;
     if (raw) {
@@ -1026,7 +1089,7 @@ int main(int raw_argc, char** raw_argv) {
             char fn[32];
             std::snprintf(fn, sizeof fn, "run_%08x", k.hash);
             std::string summary;
-            out << lift_one(words, k.roots, k.name, fn, &summary) << "\n";
+            out << lift_one(words, k.roots, k.name, fn, &summary, k.natives) << "\n";
             char row[160];
             std::snprintf(row, sizeof row, "    {0x%08Xu, %u, %s, \"%s\"},\n", k.hash, k.bytes, fn, k.name);
             table += row;

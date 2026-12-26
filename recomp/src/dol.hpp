@@ -64,7 +64,7 @@ public:
     uint32_t entry = 0;
     uint32_t file_size = 0;
     std::string sha256;  // of the whole file, lower-case hex
-    std::string sha1;    // likewise: what the decomp records of a build (builds.hpp)
+    std::string sha1;    // likewise: what the decomp records of a build (builds.hpp); empty where the SHA-256 is a known one
 
     // Flat guest image: image()[a - base()].
     uint32_t base() const { return base_; }

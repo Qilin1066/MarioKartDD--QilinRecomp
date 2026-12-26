@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Resolve a MKDD_PROFILE sample file against the executable and print the hottest functions.
 
-    profile_report.py <executable> <samples> [top] [top a thread]
+    profile_report.py <executable> <samples> [top] [top a thread] [--callers <text> [--depth <n>]]
+
+--callers (a run with MKDD_PROFILE_STACK=<n>, Windows): for each function whose name holds <text>,
+the chains of callers it was found under, hottest first, the frames inside the same library left out.
 
 The file (mkdd/src/profile.cpp) starts with "base <hex>", the
 executable's load address; "thread <n> <tid> <name>" lines name the threads
@@ -38,7 +41,7 @@ def address_word(text):
 
 
 def load_samples(path):
-    base, threads, maps, raw = None, {}, [], []
+    base, threads, maps, raw, stacks = None, {}, [], [], []
     mapping_lines = []
     with path.open(encoding='utf-8-sig', errors='replace') as source:
         for line_number, line in enumerate(source, 1):
@@ -71,6 +74,10 @@ def load_samples(path):
                         raise ValueError("mapping needs a file path")
                     maps.append((lo, hi, offset, parts[4].rstrip('\n')))
                     mapping_lines.append(line_number)
+                elif parts[0] == 'stack':
+                    words = line.split()
+                    count, (thread, address) = int(words[1]), words[2].split(':')
+                    stacks.append((int(thread), count, [address_word(address), *map(address_word, words[3:])]))
                 else:
                     if len(parts) != 2:
                         raise ValueError("expected an address and sample count")
@@ -89,7 +96,7 @@ def load_samples(path):
     for (previous, previous_line), (current, line) in zip(ordered, ordered[1:]):
         if current[0] < previous[1]:
             raise ValueError(f"{path}:{line}: mapping overlaps the one on line {previous_line}")
-    return base or 0, threads, maps, raw
+    return base or 0, threads, maps, raw, stacks
 
 
 def nonnegative(text):
@@ -107,6 +114,8 @@ parser.add_argument("executable", type=Path)
 parser.add_argument("samples", type=Path)
 parser.add_argument("top", nargs="?", type=nonnegative, default=40)
 parser.add_argument("per_thread_top", nargs="?", type=nonnegative, default=8)
+parser.add_argument("--callers", action="append", default=[])
+parser.add_argument("--depth", type=nonnegative, default=5)
 args = parser.parse_args()
 if not args.executable.is_file():
     parser.error(f"executable not found: {args.executable}")
@@ -114,7 +123,7 @@ exe = str(args.executable)
 top, per_thread_top = args.top, args.per_thread_top
 windows = sys.platform == 'win32'
 try:
-    base, threads, maps, raw = load_samples(args.samples)
+    base, threads, maps, raw, stacks = load_samples(args.samples)
 except (OSError, ValueError) as error:
     parser.error(str(error))
 if not raw:
@@ -401,7 +410,24 @@ def dbghelp_resolver():
             name = '[the executable, no symbol]'
         cache[a] = name
         return name
+
+    class Line(ctypes.Structure):
+        _fields_ = [('SizeOfStruct', w.DWORD), ('Key', ctypes.c_void_p), ('LineNumber', w.DWORD), ('FileName', ctypes.c_wchar_p), ('Address', ctypes.c_uint64)]
+    dbghelp.SymGetLineFromAddrW64.argtypes = [w.HANDLE, ctypes.c_uint64, ctypes.POINTER(w.DWORD), ctypes.POINTER(Line)]
+
+    def line_of(a):
+        line = Line()
+        line.SizeOfStruct = ctypes.sizeof(Line)
+        if dbghelp.SymGetLineFromAddrW64(process, a, ctypes.byref(w.DWORD(0)), ctypes.byref(line)) and line.FileName:
+            return f'{os.path.basename(line.FileName)}:{line.LineNumber}'
+        return ''
+    global source_line
+    source_line = line_of
     return name_of
+
+
+def source_line(_):  # (where the resolver knows no lines)
+    return ''
 
 
 try:
@@ -449,3 +475,30 @@ for t, d in sorted(per_thread.items(), key=lambda x: (-sum(x[1].values()), x[0])
     print(f'{100 * n / total:6.2f}%  thread {t}: {thread_name(t)}; lifted guest code {100 * lifted / n:.0f}% of it')
     for name, v in hottest(d)[:per_thread_top]:
         print(f'          {100 * v / n:6.2f}%  {name[:130]}')
+
+
+def callers_of(text):
+    # (A return address is just past its call: one byte back is still in the caller, and in the call's own line.)
+    chains, lines, found = {}, {}, 0
+    for t, n, addresses in stacks:
+        names = [name_of(a - 1 if i else a) for i, a in enumerate(addresses)]
+        if text not in names[0]:
+            continue
+        found += n
+        library = re.match(r'\[[^\]]*\]', names[0])
+        rest = [name for name in names[1:] if not (library and name.startswith(library.group()))]
+        key = (threads.get(t, ('', '?'))[1][:24], names[0], tuple(name[:70] for name in rest[:args.depth]))
+        chains[key] = chains.get(key, 0) + n
+        own = next((a - 1 if i else a for i, a in enumerate(addresses) if not names[i].startswith('[')), None)
+        line = source_line(own) if own is not None else ''
+        if line:
+            lines[line] = lines.get(line, 0) + n
+    print(f'--- callers of "{text}": {found} samples, {100 * found / total:.2f}%')
+    for (thread, name, chain), n in hottest(chains)[:top]:
+        print(f'{100 * n / total:6.2f}%  {name[:60]} [{thread}] < ' + ' < '.join(chain))
+    for line, n in hottest(lines)[:top]:  # the first frame of the executable's own
+        print(f'{100 * n / total:6.2f}%  at {line}')
+
+
+for text in args.callers:
+    callers_of(text)

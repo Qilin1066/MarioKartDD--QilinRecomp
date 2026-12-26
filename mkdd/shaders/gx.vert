@@ -23,6 +23,12 @@ layout(location = 1) out vec4 lit1;
 layout(location = 2) out vec3 coord[8];  // s, t, q: divided by q for each pixel
 invariant gl_Position;
 
+// What the pixel shader takes of all this, where the draw's shape is known (renderer.cpp's
+// vertex_needs): how many of the coordinates, counted from the first, and of the colours. The rest is
+// left out: nobody sees it. (Outputs nobody reads were worked out for each vertex all the same.)
+layout(constant_id = 80) const uint COORDINATES = 8u;
+layout(constant_id = 81) const uint COLORS = 2u;
+
 float dot_self(vec3 v) { return dot(v, v); }
 // v at length one; a zero vector stays zero (no source says what the console makes of it).
 vec3 unit(vec3 v) {
@@ -40,9 +46,9 @@ struct Surface {
 
 // One index selects both matrices: the normal matrix's rows are 32 to memory, and wrap (observed).
 vec3 turned(uint row, vec3 v) {
-    return vec3(dot(uintBitsToFloat(state(AT_NORMAL_MATRICES + (row & 31u))).xyz, v),
-                dot(uintBitsToFloat(state(AT_NORMAL_MATRICES + ((row + 1u) & 31u))).xyz, v),
-                dot(uintBitsToFloat(state(AT_NORMAL_MATRICES + ((row + 2u) & 31u))).xyz, v));
+    return vec3(dot(normals.rows[row & 31u].xyz, v),
+                dot(normals.rows[(row + 1u) & 31u].xyz, v),
+                dot(normals.rows[(row + 2u) & 31u].xyz, v));
 }
 
 // ---- lights
@@ -53,7 +59,7 @@ const uint ATTENUATED = 0x200u, SPOT = 0x400u;
 const uint LIGHT_BITS = 0x7FBCu;  // the lights and how they shine: all but the material's and ambient's sources
 uint lights_of(uint control) { return ((control >> 2u) & 0xFu) | ((control >> 7u) & 0xF0u); }
 
-vec4 light_vector(uint light, uint k) { return uintBitsToFloat(state(AT_LIGHTS + 5u * light + k)); }
+vec4 light_vector(uint light, uint k) { return lights.vectors[5u * light + k]; }
 
 // max(0, c0 + c1 x + c2 x^2) over a second polynomial, as a number whatever they are: a light's
 // share is a small integer in the end, so a limit far above any that shows is no loss.
@@ -113,7 +119,7 @@ void light_channels(Surface s, uvec4 controls, uint channels, out ivec4 result[2
         }
         uint control = controls[n];
         ivec4 vertex = ivec4(roundEven((c == 0u ? color0 : color1) * 255.0));
-        ivec4 material = (control & MATERIAL_VERTEX) != 0u ? vertex : ivec4(state(AT_MATERIALS + 2u + c));
+        ivec4 material = (control & MATERIAL_VERTEX) != 0u ? vertex : transform.materials[2u + c];
         ivec4 light = ivec4(255);
         if ((control & LIT) != 0u) {
             if ((control & LIGHT_BITS) != summed) {
@@ -129,7 +135,7 @@ void light_channels(Surface s, uvec4 controls, uint channels, out ivec4 result[2
                 // (Without a colour 0, location 4 holds colour 1: as an alpha it isn't asked for. Observed.)
                 if (c == 0u && (draw.has & HAS_COLOR0) == 0u) ambient.a = 255;
             } else {
-                ambient = ivec4(state(AT_MATERIALS + c));
+                ambient = transform.materials[c];
             }
             // Clamped once, at the end: lights that take away count.
             light = clamp(ambient + sum, ivec4(0), ivec4(255));
@@ -161,14 +167,14 @@ vec3 texgen_input(uint reg) {
 }
 
 void make_coordinates(Surface s, ivec4 lit[2]) {
-    uint count = state(AT_XF + 1u).z;
-    bool dual = (state(AT_XF + 1u).y & 1u) != 0u;
+    uint count = min(transform.xf[1].z, COORDINATES);
+    bool dual = (transform.xf[1].y & 1u) != 0u;
     for (uint i = 0u; i < 8u; ++i) {
-        if (i >= count) {
+        if (i >= COORDINATES || i >= count) {
             coord[i] = vec3(0.0);
             continue;
         }
-        uint reg = state(AT_XF + 2u + (i >> 2u))[i & 3u];
+        uint reg = transform.xf[2u + (i >> 2u)][i & 3u];
         uint kind = texgen_kind(reg);
         vec3 c;
         if (kind == TEXGEN_EMBOSS) {
@@ -187,11 +193,11 @@ void make_coordinates(Surface s, ivec4 lit[2]) {
             if ((reg & 2u) != 0u) c.z = times_point(matrix_row(false, row + 2u), v);
         }
         if (dual) {
-            uint second = state(AT_XF + 4u + (i >> 2u))[i & 3u];
+            uint second = transform.xf[4u + (i >> 2u)][i & 3u];
             if ((second & 0x100u) != 0u) c = unit(c);
-            c = vec3(times_point(uintBitsToFloat(state(AT_DUAL_MATRICES + (second & 63u))), c),
-                     times_point(uintBitsToFloat(state(AT_DUAL_MATRICES + ((second + 1u) & 63u))), c),
-                     times_point(uintBitsToFloat(state(AT_DUAL_MATRICES + ((second + 2u) & 63u))), c));
+            c = vec3(times_point(dual_matrices.rows[second & 63u], c),
+                     times_point(dual_matrices.rows[(second + 1u) & 63u], c),
+                     times_point(dual_matrices.rows[(second + 2u) & 63u], c));
         }
         // Observed: a transformed coordinate that ends with no q.
         if (kind == TEXGEN_REGULAR && c.z == 0.0) c.xy = clamp(c.xy * 0.5, vec2(-1.0), vec2(1.0));
@@ -205,17 +211,19 @@ void main() {
     s.at = eye_position(false, position, s.row);
     gl_Position = clip_position(false, s.at);
 
-    uvec4 xf = state(AT_XF);
+    uvec4 xf = transform.xf[0];
     // Colour 0, alpha 0, colour 1, alpha 1: their control registers.
-    uvec4 controls = uvec4(xf.y, xf.w, xf.z, state(AT_XF + 1u).x);
-    // (The normal is for the lights alone.)
-    s.normal = ((controls.x | controls.y | controls.z | controls.w) & LIT) != 0u ? unit(turned(s.row, normal)) : vec3(0.0);
-
+    uvec4 controls = uvec4(xf.y, xf.w, xf.z, transform.xf[1].x);
     // A channel past those the game asks for is black, but a texture coordinate made from it isn't
     // (observed): it is worked out if one is.
-    bvec4 low = equal(state(AT_XF + 2u) & 0x60u, uvec4(0x20u)), high = equal(state(AT_XF + 3u) & 0x60u, uvec4(0x20u));
+    bvec4 low = equal(transform.xf[2] & 0x60u, uvec4(0x20u)), high = equal(transform.xf[3] & 0x60u, uvec4(0x20u));
+    bool for_coordinates = COORDINATES != 0u && (any(low) || any(high));
+    uint channels = for_coordinates ? 2u : min(xf.x, COLORS);
+    // (The normal is for the lights alone.)
+    s.normal = channels != 0u && ((controls.x | controls.y | controls.z | controls.w) & LIT) != 0u ? unit(turned(s.row, normal)) : vec3(0.0);
+
     ivec4 lit[2];
-    light_channels(s, controls, any(low) || any(high) ? 2u : min(xf.x, 2u), lit);
+    light_channels(s, controls, channels, lit);
     lit0 = xf.x > 0u ? vec4(lit[0]) / 255.0 : vec4(0.0);
     lit1 = xf.x > 1u ? vec4(lit[1]) / 255.0 : vec4(0.0);
 

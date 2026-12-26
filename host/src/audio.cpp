@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -26,6 +28,14 @@ struct StreamLock {
     explicit StreamLock(SDL_AudioStream* s) : stream(SDL_LockAudioStream(s) ? s : nullptr) {}
     ~StreamLock() { if (stream) SDL_UnlockAudioStream(stream); }
     explicit operator bool() const { return stream != nullptr; }
+};
+// While it lives, the game's thread doesn't wait for the device's lock (AudioOut::leaving_).
+struct Leaving {
+    std::atomic<bool>& flag;
+    explicit Leaving(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
+    ~Leaving() { flag.store(false, std::memory_order_release); }
+    Leaving(const Leaving&) = delete;
+    Leaving& operator=(const Leaving&) = delete;
 };
 size_t frames_of(double ms, unsigned rate) { return static_cast<size_t>(ms * double(rate) / 1000.0); }
 // SDL failing on a running stream (a driver hiccup, a device gone in the middle
@@ -183,6 +193,7 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, u
     device_rate_ = device.freq > 0 ? static_cast<unsigned>(device.freq) : 0;
     band_limit_.set(rate_, device_rate_);
     set_target();
+    make_room(frames_of(2.0 * std::max(device_period_ms_, 10.0), rate_) + 1);  // (not on the device's thread, at its first piece)
     surround_.set_rate(rate_);
     transitions_.set_rate(rate_);
     gain_ramp_.set_rate(rate_);
@@ -251,6 +262,7 @@ std::string AudioOut::finish_opening() {
         device_name_ = "none";
         return o->was == "none" ? std::string() : "sound: " + o->was + " stopped, and there is no other sound device: silent until one is connected";
     }
+    const Leaving leaving(leaving_);
     if (preferred) fade_out();  // (the default is playing: faded out, not cut off)
     device_name_ = o->name;  // (a named device's wait is cleared once it has played: keep_playing)
     adopt_shared_stream(o->stream, o->channels, o->rate);
@@ -392,7 +404,10 @@ std::string AudioOut::keep_playing() {
     retry_ns_ = now;
     callback_stream_.store(nullptr, std::memory_order_release);
     stream_device_.store(0, std::memory_order_release);
-    if (stream_) SDL_DestroyAudioStream(stream_);
+    if (stream_) {
+        const Leaving leaving(leaving_);
+        SDL_DestroyAudioStream(stream_);
+    }
     stream_ = nullptr;
     silent_ = 0;
     lost_.store(false, std::memory_order_release);  // (the old stream is gone: nothing more of it)
@@ -498,6 +513,12 @@ void AudioOut::stop_device_for_test() {
     if (stream_) SDL_PauseAudioStreamDevice(stream_);
 }
 
+// Room for `frames` between the queue and SDL.
+void AudioOut::make_room(size_t frames) {
+    if (feeding_.size() < frames * 2) feeding_.resize(frames * 2);
+    if (channels_ == 6 && decoded_.size() < frames * 6) decoded_.resize(frames * 6);
+}
+
 // The device's thread: SDL needs `bytes` more of the stream's own format.
 void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     if (callback_stream_.load(std::memory_order_acquire) != stream) return;
@@ -516,7 +537,13 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
             put(data);  // SDL copies the samples while the callback still holds the stream lock.
         }))
         return;
-    if (feeding_.size() < frames * 2) feeding_.resize(frames * 2);
+    // (Made for the device when it was adopted: only one that asks for more than it said comes here for
+    // memory. With none to have, this piece is silent: SDL's C code can't pass an exception on.)
+    try {
+        make_room(frames);
+    } catch (const std::bad_alloc&) {
+        return;
+    }
     bool ran_dry;
     const size_t n = queue_.pull(feeding_.data(), frames, ran_dry);
     if (ran_dry) empty_.fetch_add(1, std::memory_order_relaxed), ran_dry_.store(true, std::memory_order_relaxed);
@@ -527,7 +554,6 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     pause_faded_.store(pause_ramp_.now() == 0.0f, std::memory_order_relaxed);
     const int16_t* data = feeding_.data();
     if (channels_ == 6) {
-        if (decoded_.size() < frames * 6) decoded_.resize(frames * 6);
         surround_.decode(feeding_.data(), frames, decoded_.data());
         data = decoded_.data();
     }
@@ -538,6 +564,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     if (!frames) return;
     if (!lr || rate == 0 || rate > 192000 || frames > size_t(std::numeric_limits<int>::max()) / 4)
         fail("invalid sound buffer or sample rate");
+    if (leaving_.load(std::memory_order_acquire)) return;
     const std::lock_guard device_lock(device_lock_);  // (before the stream's: keep_playing takes them in this order)
     // No device for now, or a lost one until keep_playing opens another: the sound goes nowhere.
     requested_rate_ = rate;
@@ -631,6 +658,8 @@ void AudioOut::set_paused(bool paused) {
         (void)follow_device_format();
         if (lost_.load(std::memory_order_acquire)) return;
     }
+    std::optional<Leaving> leaving;
+    if (paused) leaving.emplace(leaving_);
     // A pause fades the sound out over 10 ms before the device stops, and playing again fades it
     // in: the device stopped and started in the middle of a waveform, a click each way.
     if (paused) {

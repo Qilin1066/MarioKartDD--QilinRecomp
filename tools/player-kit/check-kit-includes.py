@@ -24,6 +24,7 @@ WRITTEN = re.compile(r'#\s*include (?:\\"([^"\\]+)\\"|<([^>\n]+\.h[px]*)>)')  # 
 NAMED = re.compile(r'^(?!\s*#).*?"((?:[\w.-]+/)+[\w.-]+\.hpp)"', re.M)  # one named elsewhere in it, for an include "{}"
 RAW = re.compile(r'R"([^()\\\s]{0,16})\((.*?)\)\1"', re.S)
 INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>\n]+\.hpp)>)', re.M)
+SOUND = "../sound"  # a desktop kit's kit/sound, beside kit/include: what qilin-dsp's output includes
 
 
 def read(path):
@@ -100,7 +101,8 @@ def main():
             for name, file in headers.items():
                 (include / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(file, include / name)
-        wanted, lacking = look(lambda name: include / name if (include / name).is_file() else None, arguments[1:])
+        places = (include, include / SOUND)
+        wanted, lacking = look(lambda name: next((place / name for place in places if (place / name).is_file()), None), arguments[1:])
         where = "the kit's include folder"
     else:
         wanted, lacking = look(lambda name: headers[name] if name in headers and headers[name].is_file() else None)

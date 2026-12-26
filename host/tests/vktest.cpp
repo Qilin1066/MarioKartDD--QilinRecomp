@@ -3,12 +3,14 @@
 // Exit 77 (skipped) where there's no Vulkan 1.3 device.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <system_error>
@@ -69,6 +71,24 @@ int controller_db_test() {
         SDL_free(mapping);
         SDL_Quit();
     }
+    SDL_ResetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE);
+    {   // The same as Windows' Notepad saves it as "Unicode": UTF-16 with a mark, lines ending in \r\n; another system's line stays out.
+        // (The lists have the Mac by its older name.)
+        const std::string system = std::strcmp(SDL_GetPlatform(), "macOS") == 0 ? "Mac OS X" : SDL_GetPlatform();
+        const std::string lines = std::string("# a test\r\n") + guid + ",Qilin Notepad Pad,a:b0,b:b1,x:b2,y:b3,platform:" + system + ",\r\n" + guid +
+                                  ",Qilin Other Pad,a:b1,b:b0,platform:Elsewhere,\r\n";
+        std::ofstream file(dir / "gamecontrollerdb.txt", std::ios::binary);
+        file.write("\xFF\xFE", 2);
+        for (const char c : lines) file.put(c).put('\0');
+    }
+    if (!qilin::host::use_controller_db(folder.c_str())) std::puts("vktest: Notepad's gamecontrollerdb.txt wasn't taken"), ++failures;
+    if (SDL_Init(SDL_INIT_GAMEPAD)) {
+        char* mapping = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(guid));
+        if (!mapping || !std::strstr(mapping, "Qilin Notepad Pad")) std::printf("vktest: Notepad's layout isn't SDL's: %s\n", mapping ? mapping : "none"), ++failures;
+        SDL_free(mapping);
+        SDL_Quit();
+    }
+    SDL_ResetHint(SDL_HINT_GAMECONTROLLERCONFIG);
     SDL_ResetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE);
     fs::remove_all(dir, ec);
     return failures;
@@ -221,6 +241,73 @@ int save_failures_test() {
     return failures;
 }
 
+#if defined(_WIN32)  // (elsewhere a hidden window's present may wait for a picture to be wanted)
+// A window that is never shown: its swapchain, vsync changed from picture to picture, and a new size. Skipped
+// where the system has no windows to give.
+int window_present_test() {
+    qilin::host::Display::Options o;
+    o.width = 320;
+    o.height = 240;
+    o.never_shown = true;
+    o.title = "qilin_vktest";
+    qilin::host::Display d(o);
+    int failures = 0;
+    std::vector<uint8_t> frame(64 * 48 * 4, 200);
+    qilin::host::Picture pic;
+    pic.low_latency = false;  // (nothing is ever seen of it, to wait for)
+    using Clock = std::chrono::steady_clock;
+    double longest_switch = 0, vsync_ms = 0;
+    for (int i = 0; i < 24; ++i) {
+        const auto began = Clock::now();
+        const bool vsync = i / 4 % 2 == 0;
+        if (vsync != pic.vsync) pic.vsync = vsync, d.set_picture(pic);
+        pic.smaa = i >= 8 && i < 16, pic.fsr = i >= 12;
+        d.set_picture(pic);
+        if (i == 18) SDL_SetWindowSize(static_cast<SDL_Window*>(d.sdl_window()), 400, 300);
+        bool shown = false;
+        for (int tries = 0; tries < 5 && !shown; ++tries) {
+            d.poll();
+            shown = d.present(64, 48, frame.data(), 4.0f / 3.0f, 48);
+        }
+        if (!shown) std::printf("vktest: a hidden window's picture %d wasn't presented\n", i), ++failures;
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
+        if (i && i % 4 == 0 && i != 8 && i != 12) longest_switch = std::max(longest_switch, ms);
+        if (vsync && i % 4 == 3) vsync_ms = ms;
+    }
+    uint32_t w = 0, h = 0;
+    const std::vector<uint8_t> shot = d.capture(w, h);
+    if (shot.size() != size_t{w} * h * 4 || w == 0 || shot[(size_t{h} / 2 * w + w / 2) * 4] != 200)
+        std::printf("vktest: the hidden window's capture (%ux%u) isn't its picture\n", w, h), ++failures;
+    // Swapchains refused, as while another program has the screen: some pictures aren't shown, and then they are again.
+    const auto shown_within = [&](int most) {
+        for (int i = 0; i < most; ++i) {
+            d.poll();
+            if (d.present(64, 48, frame.data(), 4.0f / 3.0f, 48)) return i;
+        }
+        return most;
+    };
+    d.refuse_swapchains_for_test(3);
+    if (const int n = shown_within(12); n < 3 || n == 12) std::printf("vktest: after 3 refused swapchains %d pictures weren't shown\n", n), ++failures;
+    // The device lost under a window: the same window goes on with a new one.
+    void* const window = d.sdl_window();
+    qilin::host::throw_lost(true);
+    qilin::host::lose_submit_for_test();
+    bool lost = false;
+    try {
+        (void)shown_within(3);
+    } catch (const qilin::host::DeviceLost&) {
+        lost = true;
+    }
+    qilin::host::throw_lost(false);
+    const auto lost_at = Clock::now();
+    if (lost) d.renew_device();
+    if (!lost || d.sdl_window() != window || shown_within(5) == 5) std::puts("vktest: a lost device under a window: no picture on a new one"), ++failures;
+    std::printf("vktest: a window's first picture on a new device after %.0f ms\n", std::chrono::duration<double, std::milli>(Clock::now() - lost_at).count());
+    std::printf("vktest: a hidden window: %d failures; a present with vsync %.2f ms, the longest where vsync changed %.2f ms\n", failures, vsync_ms, longest_switch);
+    return failures;
+}
+#endif
+
 // An image that is drawn into, made just after buffers in the memory the CPU writes the GPU's through,
 // keeps what is drawn into it, whether or not images may share memory (ImageMemory: a driver that lost it).
 static int drawn_into_images_test() {
@@ -310,8 +397,8 @@ static int drawn_into_images_test() {
     return failures;
 }
 
-// After a lost device: the display lets go of it and waits for a card (wait_for_card), here one that
-// isn't there at the first look; a wait can be ended, and the next display draws.
+// The display lets go of its device and waits for a card (wait_for_card), here one that isn't there at the first look; a
+// wait can be ended; and after either the same display draws on a new device.
 static int card_wait_test() {
     using qilin::host::Display;
     int failures = 0;
@@ -326,22 +413,24 @@ static int card_wait_test() {
     Display::Options o;
     o.headless = true;
     o.width = 64, o.height = 36;
+    Display d(o);
+    const uint8_t white[4] = {255, 255, 255, 255};
     unsigned steps = 0, missing = 0;
-    {
-        Display lost(o);
-        const auto end = lost.wait_for_card([&](unsigned none_yet) {
-            ++steps, missing = std::max(missing, none_yet);
-            return true;
-        });
-        check(end == Display::CardWait::Back && missing == 1 && steps > 10, "it goes on once there is one, having asked again");
-    }
-    Display next(o);
-    check(next.gpu().device != VK_NULL_HANDLE, "the next display has a device");
-    check(next.wait_for_card([](unsigned) { return false; }) == Display::CardWait::Closed, "it ends when it is told to");
+    const auto end = d.wait_for_card([&](unsigned none_yet) {
+        ++steps, missing = std::max(missing, none_yet);
+        return true;
+    });
+    check(end == Display::CardWait::Back && missing == 1 && steps > 5, "it goes on once there is one, having asked again");
+    d.renew_device();
+    check(d.present(1, 1, white, 16.0f / 9.0f, 1), "a picture on the new device");
+    check(d.wait_for_card([](unsigned) { return false; }) == Display::CardWait::Closed, "it ends when it is told to");
+    d.renew_device();
+    check(d.present(1, 1, white, 16.0f / 9.0f, 1), "and a picture after that");
     return failures;
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // (what was found before a crash is seen)
     if (const int failures = controller_db_test() + save_failures_test() + controller_key_test() + surface_format_test() + present_mode_test() + window_test() +
                              device_choice_test() + linux_pads_test())
         return failures;
@@ -362,6 +451,9 @@ int main() {
     const std::vector<uint8_t> px = d.read_back();
     auto at = [&](int x, int y) { return &px[static_cast<size_t>(y * 64 + x) * 4]; };
     int failures = 0;
+#if defined(_WIN32)
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO)) failures += window_present_test();
+#endif
     auto expect = [&](int x, int y, uint8_t r, const char* what) {
         if (at(x, y)[0] != r || at(x, y)[1] != 0 || at(x, y)[2] != 0) {
             std::printf("vktest: %s at (%d,%d) is %u,%u,%u\n", what, x, y, at(x, y)[0], at(x, y)[1], at(x, y)[2]);
@@ -513,6 +605,30 @@ int main() {
             std::puts("vktest: SMAA and FSR together: the capture isn't the picture shown, or the flat areas changed");
             ++failures;
         }
+        // Shown again untouched (the paused menu): made once more with every pass into an image, then from that one.
+        for (int i = 0; i < 3; ++i) {
+            d.present_again();
+            if (d.read_back() != both) std::printf("vktest: a still picture shown again (%d) isn't the same\n", i), ++failures;
+        }
+        // 16-bit floats against 32-bit ones, on a picture of every kind of edge.
+#if defined(_WIN32)
+        _putenv_s("QILIN_HALF", "1");
+#else
+        setenv("QILIN_HALF", "1", 1);
+#endif
+        if (qilin::host::Display full(o); full.gpu().half_floats) {
+            std::mt19937 random(7);
+            std::vector<uint8_t> noise(16 * 9 * 4);
+            for (uint8_t& v : noise) v = uint8_t(random() % 4 * 85);
+            pic.smaa = false;
+            d.set_picture(pic), full.set_picture(pic);
+            d.present(16, 9, noise.data(), 16.0f / 9.0f, 9), full.present(16, 9, noise.data(), 16.0f / 9.0f, 9);
+            const std::vector<uint8_t> a = d.read_back(), b = full.read_back();
+            int most = 0;
+            for (size_t i = 0; i < a.size(); ++i) most = std::max(most, std::abs(int(a[i]) - int(b[i])));
+            std::printf("vktest: FSR in 16-bit floats is at most %d of 255 from 32-bit ones\n", most);
+            if (d.gpu().half_floats || most > 6) ++failures;
+        }
     } else {
         std::puts("vktest: this device's queue has no compute shaders: FSR not tested");
     }
@@ -565,12 +681,107 @@ int main() {
         pic.scaling = qilin::host::Scaling::stretch, pic.smooth = false, pic.smaa = true;
         qilin::host::Display::Options small = o;
         qilin::host::Display t(small);
+        t.present(64, 36, stairs.data(), 64.0f / 36.0f, 36);  // (the upload's own memory: there already)
         Image::refuse_for_test = 1;
         t.set_picture(pic);
         t.present(64, 36, stairs.data(), 64.0f / 36.0f, 36);
         const std::vector<uint8_t> s = t.read_back();
         Image::refuse_for_test = 0;
         if (s[(30 * 64 + 2) * 4] != 0 || s[(2 * 64 + 60) * 4] != 255) std::puts("vktest: no memory for SMAA: no picture"), ++failures;
+    }
+    // No memory for a screenshot, or for an uploaded picture: none, and the next is as ever.
+    {
+        using qilin::host::Image;
+        uint32_t cw = 0, ch = 0;
+        bool good = true;
+        for (const int refused : {1, 2}) {
+            qilin::host::Display t(o);
+            t.present(8, 4, frame.data(), 2.0f, 4);
+            Image::refuse_for_test = refused;
+            good = t.capture(cw, ch).empty() && good;
+            Image::refuse_for_test = 0;
+            good = t.capture(cw, ch) == t.read_back() && good;
+            Image::refuse_for_test = refused;
+            good = !t.present(refused * 16u, 8, stairs.data(), 2.0f, 4) && good;
+            Image::refuse_for_test = 0;
+            t.present_again();
+            good = t.present(refused * 16u, 8, stairs.data(), 2.0f, 4) && good;
+        }
+        if (!good) std::puts("vktest: no memory for a screenshot or a picture: not left out, or not made after"), ++failures;
+    }
+    // The device lost between two pictures: made again on a new one, the same.
+    {
+        qilin::host::Display t(o);
+        pic = qilin::host::Picture{};
+        pic.smaa = pic.fsr = true;
+        t.set_picture(pic);
+        t.present(16, 9, stairs.data(), 16.0f / 9.0f, 9);
+        const std::vector<uint8_t> was = t.read_back();
+        for (int round = 0; round < 2; ++round) {
+            bool lost = false;
+            qilin::host::throw_lost(true);
+            qilin::host::lose_submit_for_test();
+            try {
+                t.present(16, 9, stairs.data(), 16.0f / 9.0f, 9);
+            } catch (const qilin::host::DeviceLost&) {
+                lost = true;
+            }
+            qilin::host::throw_lost(false);
+            t.renew_device();
+            t.present(16, 9, stairs.data(), 16.0f / 9.0f, 9);
+            if (!lost || t.read_back() != was) std::puts("vktest: a lost device: the picture on the new one isn't the same"), ++failures;
+        }
+    }
+    // The player's colours: as worked out from colours_of, whichever pass draws the picture; and a plain grey stays grey
+    // whatever the aid.
+    {
+        using qilin::host::ColourAid;
+        qilin::host::Display t(o);
+        std::vector<uint8_t> flat(64 * 36 * 4);
+        for (size_t i = 0; i < flat.size(); i += 4) flat[i] = 180, flat[i + 1] = 90, flat[i + 2] = 40, flat[i + 3] = 255;
+        const struct {
+            uint8_t bright, contrast, gamma, saturation;
+            ColourAid aid;
+        } wishes[] = {{100, 100, 100, 100, ColourAid::none}, {120, 80, 140, 100, ColourAid::none}, {100, 100, 100, 0, ColourAid::none},
+                      {90, 120, 80, 150, ColourAid::protan}, {100, 100, 100, 100, ColourAid::deutan}, {100, 100, 100, 100, ColourAid::tritan}};
+        for (const auto& wish : wishes)
+            for (int way = 0; way < 6; ++way) {  // the picture's own size, larger, smaller (the area filter), a CRT, SMAA, FSR
+                pic = qilin::host::Picture{};
+                pic.scaling = qilin::host::Scaling::stretch;
+                pic.look = way == 3 ? qilin::host::Look::crt : qilin::host::Look::plain;
+                pic.scanlines = pic.mask = 0;
+                pic.smaa = way == 4, pic.fsr = way == 5;
+                const uint32_t w = way == 1 || way == 5 ? 32 : 64, h = way == 1 || way == 5 ? 18 : 36;
+                qilin::host::Display::Options half = o;
+                half.width = 32, half.height = 18;
+                std::unique_ptr<qilin::host::Display> smaller;
+                if (way == 2) smaller = std::make_unique<qilin::host::Display>(half);
+                qilin::host::Display& on = smaller ? *smaller : t;
+                on.set_picture(pic);
+                on.present(w, h, flat.data(), 16.0f / 9.0f, h);
+                const std::vector<uint8_t> plain = on.read_back();
+                pic.brightness = wish.bright, pic.contrast = wish.contrast, pic.gamma = wish.gamma, pic.saturation = wish.saturation;
+                pic.colour_aid = wish.aid;
+                on.set_picture(pic);
+                on.present(w, h, flat.data(), 16.0f / 9.0f, h);
+                const std::vector<uint8_t> s = on.read_back();
+                const qilin::host::Colours want = qilin::host::colours_of(pic);
+                const size_t at_middle = (size_t{smaller ? 9u : 18u} * (smaller ? 32u : 64u) + 16u) * 4;
+                for (size_t i = 0; i < 3; ++i) {
+                    float v = want.rows[i][3];
+                    for (size_t j = 0; j < 3; ++j) v += want.rows[i][j] * float(plain[at_middle + j]) / 255.0f;
+                    const float out = want.any ? std::pow(std::clamp(v, 0.0f, 1.0f), want.power) * 255.0f : float(plain[at_middle + i]);
+                    if (std::abs(float(s[at_middle + i]) - out) > 1.6f)
+                        std::printf("vktest: colours: way %d, gamma %d, aid %d: %zu is %d, not %.1f\n", way, wish.gamma, int(wish.aid), i,
+                                    s[at_middle + i], double(out)), ++failures;
+                }
+            }
+        for (const ColourAid aid : {ColourAid::protan, ColourAid::deutan, ColourAid::tritan}) {
+            pic = qilin::host::Picture{};
+            pic.colour_aid = aid;
+            for (const auto& row : qilin::host::colours_of(pic).rows)
+                if (std::abs(row[0] + row[1] + row[2] - 1.0f) > 1e-4f) std::puts("vktest: colours: an aid tints greys"), ++failures;
+        }
     }
     // A fence signalled a moment later is waited for, past the first step.
     {

@@ -281,6 +281,26 @@ int main(int argc, char** argv) {
         }
         std::printf("a device's period read again: %s\n", note.c_str());
     }
+    // Devices that take their sound in pieces of every size phones have, from 2 ms to 93 (Bluetooth): each
+    // plays, at the period it says, with at least two of its pieces aimed for.
+    for (const int piece : {96, 192, 441, 1024, 4096}) {
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(piece).c_str(), SDL_HINT_OVERRIDE);
+        AudioOut::Options options;
+        if (piece == 1024) options.output = qilin::host::SoundOutput::surround;
+        AudioOut out(options);
+        std::atomic<bool> stop{false};
+        std::thread producer([&] { play(out, stop); });
+        const auto stats = stats_after(out, 250);
+        stop.store(true);
+        producer.join();
+        const double period = out.device_period_ms();
+        if (stats.callbacks == 0 || stats.pushes == 0 || period < double(piece) / 48.5 || period > double(piece) / 43.0 || out.target_ms() < 2.0 * period) {
+            std::printf("FAIL pieces of %d: %u callbacks, a %.1f ms period, aiming for %.1f ms\n", piece, stats.callbacks, period, out.target_ms());
+            return 1;
+        }
+    }
+    SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
+    std::puts("devices with pieces of 96 to 4096 frames: passed");
     // The latency setting: what is queued at each push (how far the device's output trails the
     // game's mixing, the device's own period after it), over 2 s once settled. A busy computer that
     // holds one of the threads up for a moment moves the average: a wrong one is measured again, twice

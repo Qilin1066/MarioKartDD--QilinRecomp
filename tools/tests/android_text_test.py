@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The Android app's texts in the player's language (Say.java): every text of its Java has a phrase in res/raw/phrases.txt or
-phrases_game.txt, or is known to be for the log and reports alone; and every phrase has its four translations, with the same
+phrases_game.txt or a line in Say's own table, or is known to be for the log and reports alone; and every phrase has its four translations, with the same
 changing parts. No Android SDK needed."""
 import pathlib
 import re
@@ -50,10 +50,11 @@ def main():
                 if sorted(re.findall(r"\{\d\}", text)) != parts or text.count("\\n") != row[0].count("\\n"):
                     failures.append(f"{name}:{number}: the {language} hasn't the same parts: {text}")
     known = [plain(p) for p in phrases]
+    known += [plain(p) for p in re.findall(r'^        \{' + STRING, (next(APP.glob("java/**/Say.java"))).read_text(encoding="utf-8"), re.M)]
     unseen = [plain(l) for l in (pathlib.Path(__file__).with_name("android_text_unseen.txt")).read_text(encoding="utf-8").split("\n") if l and not l.startswith("# ")]
     used = set()
     for path in sorted(APP.glob("java/**/*.java")):
-        if path.name == "Say.java":
+        if path.name in ("Say.java", "Phrases.java"):
             continue
         for text in texts(path.read_text(encoding="utf-8")):
             if not is_text(text):

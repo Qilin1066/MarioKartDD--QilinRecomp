@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include "decoder.hpp"
 
@@ -31,9 +32,12 @@ struct State {
     uint32_t lo = 0, hi = 0;  // hi == 0: unchecked
     uint32_t low = 0;
     uint32_t extra = 0, extra_size = 0;  // one more range (the locked cache), not tracked in `dirty`
+    bool mirror = false;  // 0xC0000000 on is the uncached mirror of 0x80000000 on, 24 MB of it
+    uint32_t stored_from = 0, stored_to = 0;  // what the last instruction stored to memory (empty if equal); the caller clears it
     bool fault = false;
     uint32_t fault_at = 0;
     uint8_t* dirty = nullptr;
+    std::vector<uint8_t>* pipe = nullptr;  // if set, what is stored to the write-gather pipe goes on the end of it
 };
 
 // Executes one non-branch instruction at pc. Returns false if it isn't one the

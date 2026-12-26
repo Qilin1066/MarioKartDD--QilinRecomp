@@ -77,6 +77,7 @@ void check_all(float a0, float a1, float b0, float b1, float c0, float c1) {
         const float m0 = fp::madd_s(a0, c0, b0, sub), m1 = fp::madd_s(a1, c1, b1, sub);
         bad += !same(ps::madd(a, c, b, sub), m0, m1);
         bad += !same(ps::neg_unless_nan(ps::madd(a, c, b, sub)), fp::neg_unless_nan_s(m0), fp::neg_unless_nan_s(m1));
+        bad += !same(ps::nmadd(a, c, b, sub), fp::neg_unless_nan_s(m0), fp::neg_unless_nan_s(m1));
         bad += !same(ps::madd(a, ps::dup_lo(c), b, sub), fp::madd_s(a0, c0, b0, sub), fp::madd_s(a1, c0, b1, sub));  // ps_madds0
         bad += !same(ps::madd(a, ps::dup_hi(c), b, sub), fp::madd_s(a0, c1, b0, sub), fp::madd_s(a1, c1, b1, sub));  // ps_madds1
     }
@@ -136,9 +137,9 @@ void test_operations() {
     CHECK(g_bad == 0);
 }
 
-// A register's double into a lane (entry, and after a call): fp::to_f_exact's float and answer.
+// A register's double into a lane (entry, and after a call): fp::to_f_same's and fp::to_f_bits' float and answer.
 void test_fetch() {
-    unsigned bad = 0, inexact = 0;
+    unsigned bad = 0, inexact = 0, nans = 0;
     for (unsigned n = 0; n < 400000; ++n) {
         uint64_t x;
         switch (n % 4) {
@@ -151,12 +152,34 @@ void test_fetch() {
         const bool exact = fp::to_f_exact(fp::from_bits(x), f);
         inexact += !exact;
         const float other = operand();
-        V q = ps::make(other, other);
-        bad += ps::fetch_lo(fp::from_bits(x), q) != exact || !same(q, f, other);
-        q = ps::make(other, other);
-        bad += ps::fetch_hi(fp::from_bits(x), q) != exact || !same(q, other, f);
+        // By its bits: the answer for every double. By the host's conversion: the same, but for a NaN's no.
+        const uint32_t word = fp::store_single(fp::from_bits(x));
+        bad += exact != (fp::bits(fp::load_single(word)) == x) || (exact && fp::fbits(f) != word);
+        const bool nan = fp::from_bits(x) != fp::from_bits(x);
+        const float by_bits = fp::ffrom(word), by_host = static_cast<float>(fp::from_bits(x));
+        nans += nan && exact;
+        for (const bool low : {true, false}) {
+            V q = ps::make(other, other), h = q;
+            const bool b = low ? ps::bits_lo(fp::from_bits(x), q) : ps::bits_hi(fp::from_bits(x), q);
+            const bool same_value = low ? ps::same_lo(fp::from_bits(x), h) : ps::same_hi(fp::from_bits(x), h);
+            if (low) {
+                V first = ps::zero();
+                bad += ps::first_lo(fp::from_bits(x), first) != same_value || (!nan && fp::fbits(ps::lo(first)) != fp::fbits(by_host));
+            }
+            bad += b != exact || !same(q, low ? by_bits : other, low ? other : by_bits);
+            bad += same_value != (exact && !nan) || (!nan && !same(h, low ? by_host : other, low ? other : by_host));
+        }
     }
-    CHECK(bad == 0 && inexact > 50000);
+    CHECK(bad == 0 && inexact > 50000 && nans > 1000);
+    // And back: both lanes at once.
+    bad = 0;
+    for (unsigned n = 0; n < 200000; ++n) {
+        const float a = operand(), b = operand();
+        double d0 = 0, d1 = 0;
+        ps::put(ps::make(a, b), d0, d1);
+        bad += fp::bits(d0) != fp::bits(fp::load_single(fp::fbits(a))) || fp::bits(d1) != fp::bits(fp::load_single(fp::fbits(b)));
+    }
+    CHECK(bad == 0);
 }
 
 // psq_l and psq_st of a vector against psq_load_s and psq_store_s: GQR0 and GQR3 (the inline

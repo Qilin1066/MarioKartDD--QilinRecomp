@@ -1,5 +1,6 @@
 #include "ref.hpp"
 
+#include <algorithm>
 #include <cstdint>
 
 #include "qilin/rt/cpu.hpp"
@@ -22,14 +23,32 @@ bool backed(State& s, uint32_t a, unsigned n) {
     s.fault_at = a;
     return false;
 }
+// A register plus a displacement that runs past either end of the address space, where the state has
+// memory at its low end: no address of the lifted code's (cpu.hpp, At), so a fault here as well.
+bool wraps(State& s, uint32_t base, uint32_t displacement) {
+    const int64_t at = int64_t{base} + static_cast<int32_t>(displacement);
+    if (s.low == 0 || (at >= 0 && at <= int64_t{0xFFFFFFFF})) return false;
+    s.fault = true;
+    s.fault_at = base + displacement;
+    return true;
+}
+uint32_t unmirrored(const State& s, uint32_t a) { return s.mirror && a - 0xC0000000u < 0x01800000u ? a - 0x40000000u : a; }
 uint32_t load(State& s, uint32_t a, unsigned n) {
+    a = unmirrored(s, a);
     if (!backed(s, a, n)) return 0;
     uint32_t v = 0;
     for (unsigned k = 0; k < n; ++k) v = (v << 8) | s.mem[a + k];
     return v;
 }
 void store(State& s, uint32_t a, uint32_t v, unsigned n) {
+    a = unmirrored(s, a);
+    if (s.pipe && (a & ~31u) == 0xCC008000u) {
+        for (unsigned k = 0; k < n; ++k) s.pipe->push_back(static_cast<uint8_t>(v >> (8 * (n - 1 - k))));
+        return;
+    }
     if (!backed(s, a, n)) return;
+    if (s.stored_from == s.stored_to) s.stored_from = a, s.stored_to = a + n;
+    s.stored_from = std::min(s.stored_from, a), s.stored_to = std::max(s.stored_to, a + n);
     for (unsigned k = 0; k < n; ++k) s.mem[a + k] = static_cast<uint8_t>(v >> (8 * (n - 1 - k)));
     if (s.dirty && a - s.extra >= s.extra_size) {
         const uint32_t first = a < s.low ? ((s.hi - s.lo) >> 12) + (a >> 12) : (a - s.lo) >> 12;
@@ -91,6 +110,7 @@ bool step_paired(State& s, const ppc::Insn& in) {
         const uint32_t d12 = static_cast<uint32_t>(static_cast<int32_t>(bits(w, 20, 31) << 20) >> 20);
         const unsigned W = x ? bits(w, 21, 21) : bits(w, 16, 16), I = x ? bits(w, 22, 24) : bits(w, 17, 19);
         const uint32_t ea = (u ? r[A] : (A ? r[A] : 0)) + (x ? r[B] : d12);
+        if (!x && A && wraps(s, r[A], d12)) return true;
         const uint32_t g = s.gqr[I];
         const unsigned type = ld ? (g >> 16) & 7 : g & 7, scale = ld ? (g >> 24) & 63 : (g >> 8) & 63;
         if (type >= 1 && type <= 3) {  // invalid: the runtime traps
@@ -244,6 +264,8 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
     const uint32_t simm = static_cast<uint32_t>(exts16(bits(w, 16, 31)));
     const uint32_t uimm = bits(w, 16, 31);
     const uint32_t ea_d = a0 + simm, ea_x = a0 + r[B];
+    if (const ppc::Spec& spec = ppc::spec(in.op); (spec.flags & (ppc::kLoad | ppc::kStore)) && spec.operands[1] == ppc::Opnd::d_rA0 && A && wraps(s, r[A], simm))
+        return true;
     const unsigned SH = bits(w, 16, 20), MB = bits(w, 21, 25), ME = bits(w, 26, 30);
     auto rec_d = [&] { if (Rc) cr0_from(s, r[D]); };
     auto rec_a = [&] { if (Rc) cr0_from(s, r[A]); };

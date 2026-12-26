@@ -35,11 +35,19 @@ uint32_t slow_read(rt::Cpu&, uint32_t a, unsigned) {
     std::println(stderr, "seqtest: unexpected access to {:08X}", a);
     std::abort();
 }
-void slow_write(rt::Cpu&, uint32_t a, uint32_t, unsigned) {
+void slow_write(rt::Cpu& c, uint32_t a, uint32_t v, unsigned size) {
+    if (a - (kWin + 0x40000000u) < kWinSize && size == 4 && a % 4 == 0) {  // dcbz in the uncached mirror
+        const uint32_t s = std::byteswap(v);
+        std::memcpy(c.mem + (a - 0x40000000u), &s, 4);
+        return;
+    }
     std::println(stderr, "seqtest: unexpected store to {:08X}", a);
     std::abort();
 }
-void on_call(rt::Cpu&, uint32_t target) {
+const Case* g_case = nullptr;
+void on_call(rt::Cpu& c, uint32_t target) {  // (only a double version that isn't compiled calls this way: cpu.hpp, run_double)
+    if (g_case->callee && target == g_case->start + seqtest::kCalleeOffset) return g_case->callee(c);
+    if (g_case->last && target == g_case->start + seqtest::kLastOffset) return g_case->last(c);
     std::println(stderr, "seqtest: unexpected indirect call to {:08X}", target);
     std::abort();
 }
@@ -62,6 +70,7 @@ bool run_reference(ref::State& s, const Case& t) {
         uint32_t word;
         if (pc - t.start < 4 * t.count) word = t.words[(pc - t.start) / 4];
         else if (callee && pc - callee < 4 * t.callee_count) word = t.callee_words[(pc - callee) / 4];
+        else if (pc - (t.start + seqtest::kLastOffset) < 4 * t.last_count) word = t.last_words[(pc - (t.start + seqtest::kLastOffset)) / 4];
         else return false;
         const ppc::Insn in = ppc::decode(word);
         switch (in.op) {
@@ -101,6 +110,8 @@ std::string listing(const Case& t) {
     const uint32_t callee = t.start + seqtest::kCalleeOffset;
     for (unsigned i = 0; i < t.callee_count; ++i)
         s += std::format("      {:08X}  {}\n", callee + 4 * i, ppc::disasm(ppc::decode(t.callee_words[i]), callee + 4 * i));
+    const uint32_t last = t.start + seqtest::kLastOffset;
+    for (unsigned i = 0; i < t.last_count; ++i) s += std::format("      {:08X}  {}\n", last + 4 * i, ppc::disasm(ppc::decode(t.last_words[i]), last + 4 * i));
     return s;
 }
 
@@ -200,6 +211,11 @@ int main() {
             c.r[27] = kWin + 0x6000u;  // the base update forms move
             c.r[28] = rng() % 0x400;   // the index
             c.r[29] = kWin + 0x3000u, c.r[30] = kWin + 0xB000u, c.r[31] = kWin + 0xE000u;
+            // Through the uncached mirror as well (one trial in four), some of the bases: the slow
+            // branches, and the copies of the blocks that share a test (lift.cpp, regions).
+            const bool mirror = trial % 8 >= 6;
+            for (unsigned r : {27u, 29u, 30u, 31u})
+                if (mirror && rng() % 3) c.r[r] += 0x40000000u;
             c.cr = static_cast<uint32_t>(rng());
             c.set_xer(static_cast<uint32_t>(rng()) & (t.constants ? 0x3FFFFFFFu : 0xFFFFFFFFu));  // (SO and OV clear where the lift knows them so)
             c.r[2] = seqtest::kSmallData2, c.r[13] = seqtest::kSmallData13;
@@ -231,6 +247,7 @@ int main() {
             s.reserve = c.reserve;
             s.reserve_addr = c.reserved;
             s.mem = memory.base();
+            s.mirror = mirror;
             s.lo = kWin, s.hi = kWin + kWinSize;  // (anything else is a generator bug: `fault`)
 
             // Lifted (with the safe points taken every other trial).
@@ -238,6 +255,7 @@ int main() {
             c.mem = memory.base();
             c.hooks = &kHooks;
             rt::g_poll_due.store(trial % 4 >= 2, std::memory_order_relaxed);
+            g_case = &t;
             bool trapped = false;
             try {
                 t.fn(c);
@@ -255,16 +273,20 @@ int main() {
 
             if (trapped != s.trapped) diffs.push_back(std::format("trap {} vs {}", trapped, s.trapped));
             if (!trapped && !s.trapped) {
+                const auto live = [&t](unsigned bit) { return (t.read_g >> bit & 1) != 0; };
                 for (unsigned r = 0; r < 32; ++r)
-                    if (c.r[r] != s.gpr[r]) diffs.push_back(std::format("r{} {:08X} vs {:08X}", r, c.r[r], s.gpr[r]));
-                if (c.cr != s.cr) diffs.push_back(std::format("cr {:08X} vs {:08X}", c.cr, s.cr));
-                if (c.xer() != (s.xer & 0xE000007Fu)) diffs.push_back(std::format("xer {:08X} vs {:08X}", c.xer(), s.xer & 0xE000007Fu));
-                if (c.lr != s.lr) diffs.push_back(std::format("lr {:08X} vs {:08X}", c.lr, s.lr));
-                if (c.ctr != s.ctr) diffs.push_back(std::format("ctr {:08X} vs {:08X}", c.ctr, s.ctr));
+                    if (live(r) && c.r[r] != s.gpr[r]) diffs.push_back(std::format("r{} {:08X} vs {:08X}", r, c.r[r], s.gpr[r]));
+                uint32_t fields = 0;  // CR's
+                for (unsigned n = 0; n < 8; ++n) fields |= live(32 + n) ? 0xF0000000u >> (4 * n) : 0u;
+                if ((c.cr ^ s.cr) & fields) diffs.push_back(std::format("cr {:08X} vs {:08X}", c.cr, s.cr));
+                const uint32_t xer = 0x7Fu | (live(42) ? 1u << 31 : 0u) | (live(43) ? 1u << 30 : 0u) | (live(44) ? 1u << 29 : 0u);
+                if ((c.xer() ^ s.xer) & xer) diffs.push_back(std::format("xer {:08X} vs {:08X}", c.xer(), s.xer & 0xE000007Fu));
+                if (live(40) && c.lr != s.lr) diffs.push_back(std::format("lr {:08X} vs {:08X}", c.lr, s.lr));
+                if (live(41) && c.ctr != s.ctr) diffs.push_back(std::format("ctr {:08X} vs {:08X}", c.ctr, s.ctr));
                 for (unsigned n = 0; n < 32; ++n) {
                     const uint64_t x0 = std::bit_cast<uint64_t>(c.ps0[n]), x1 = std::bit_cast<uint64_t>(c.ps1[n]);
-                    if (x0 != s.ps0[n]) diffs.push_back(std::format("f{}.ps0 {:016X} vs {:016X}", n, x0, s.ps0[n]));
-                    if (x1 != s.ps1[n]) diffs.push_back(std::format("f{}.ps1 {:016X} vs {:016X}", n, x1, s.ps1[n]));
+                    if ((t.read_f >> n & 1) && x0 != s.ps0[n]) diffs.push_back(std::format("f{}.ps0 {:016X} vs {:016X}", n, x0, s.ps0[n]));
+                    if ((t.read_f >> (32 + n) & 1) && x1 != s.ps1[n]) diffs.push_back(std::format("f{}.ps1 {:016X} vs {:016X}", n, x1, s.ps1[n]));
                 }
                 for (unsigned g = 0; g < 8; ++g)
                     if (c.gqr[g] != s.gqr[g]) diffs.push_back(std::format("gqr{} differs", g));

@@ -37,14 +37,25 @@ struct Place {
     std::string_view witness = {};
 };
 
-// An SDK routine lifted with a native fast path (native_memory.hpp): found at
+// A routine lifted with a native fast path (native_memory.hpp and its neighbours): found at
 // its address in the build, and used only if its bytes are the ones recorded
 // (otherwise it is lifted plainly).
 struct MemoryRoutine {
     uint32_t address, size;
     std::string_view digest;  // SHA-256 of its bytes
-    const char* helper;       // the try_native_ function the lifter calls
+    const char* helper;       // the try_native_ function the lifter calls, or that call spelled out ("name<>": told which FPRs it must leave)
+    const char* header = "qilin/rt/native_memory.hpp";
 };
+// The same for routines that hold no address of their own build (no call out, no address made or
+// loaded relative to anything but r2, whose offsets are among the bytes): found by their bytes
+// wherever they are, in every build (natives.cpp).
+struct NativeRoutine {
+    uint32_t size;
+    std::string_view digest;
+    const char* helper;
+    const char* header;
+};
+std::span<const NativeRoutine> native_routines();
 
 // The console the build is for: what VI and the boot ROM report (vi.cpp, boot.cpp).
 enum class Video { Ntsc, Pal };

@@ -11,7 +11,12 @@ final class DeviceRecipe {
 
     static File input(Context context) { return LauncherActivity.discFile(context); }
     static File identityFile(Context context) { return input(context); }
-    static List<String> compilerFlags() { return List.of(); }
+    static List<String> compilerFlags() {
+        // As the desktop kits' (CMakeLists.txt, QILIN_LIFTED_OPTIONS): the vectorisers cost compile time and gain nothing on
+        // lifted code; and no frame pointer, nor a table between the code and its own library's variables.
+        return List.of("-fno-vectorize", "-fno-slp-vectorize", "-fomit-frame-pointer", "-fvisibility=hidden",
+            "-DQILIN_LIFTED_TEXT");  // (cpu.hpp without the headers only the runtime needs)
+    }
 
     static void checkDisc(Context context, Path work, File disc) throws IOException, InterruptedException {
         DeviceBuild.run(context, work, "Disc check", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
@@ -25,7 +30,7 @@ final class DeviceRecipe {
             "dol", disc.getPath(), dol.toString()), output);
         DeviceBuild.runAgain(context, stage, "Game recompiler", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
             "lift", dol.toString(), "-o", output.toString(), "--plans", kit.resolve("plans").toString(),
-            "--files", "96"), output);
+            "--files", "64"), output);
         DeviceBuild.runAgain(context, stage, "Audio recompiler", List.of(DeviceBuild.tool(context, "qilin_dsp").getPath(),
             "lift", dol.toString(), "-o", output.resolve("dsp_ucode.cpp").toString()), output);
     }

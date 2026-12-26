@@ -13,6 +13,9 @@
 // The lights, viewport, scissor, depth range and fog are from YAGCD, libogc and
 // Nintendo's patents instead (docs/prior-art.md).
 #include "recorder.hpp"
+#include "early_show.hpp"
+#include "memory_watch.hpp"
+#include "same_bytes.hpp"
 #include "latency.hpp"
 
 #include <algorithm>
@@ -21,10 +24,13 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include "qilin/rt/flight.hpp"
+#include "qilin/rt/fine_condition.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -33,6 +39,7 @@
 
 #include "gx.hpp"
 #include "hud.hpp"
+#include "kept_geometry.hpp"
 #include "qilin/rt/system.hpp"
 #include "texture.hpp"
 
@@ -68,7 +75,6 @@ struct ShapeHash {
 std::unordered_map<ShapeWords, uint32_t, ShapeHash> g_shape_ids;  // the guest thread's
 std::mutex g_shapes_lock;
 std::deque<ShapeWords> g_shapes;  // by id
-bool g_dirty = true;
 uint32_t g_state = 0;
 int32_t g_tev_regs[4][4] = {}, g_konst[4][4] = {};
 float g_last_normal[3] = {0, 0, 1}, g_last_tangent[3] = {}, g_last_binormal[3] = {};
@@ -858,20 +864,11 @@ size_t decode_and_check(const Registers& r, const Format& f, const Plan& pl, con
 
 // The parts of a State, by what they're made from: a new state copies the one
 // before and redoes only the parts whose registers changed since (most draws
-// change a matrix or two, not 5 KB of state).
-enum : uint32_t {
-    kPartPos = 1,       // XF 0x000-0x0FF
-    kPartNormal = 2,    // XF 0x400-0x45F
-    kPartPost = 4,      // XF 0x500-0x5FF
-    kPartLights = 8,    // XF 0x600-0x67F
-    kPartXfRegs = 16,   // XF 0x1000 on (and the fog, which reads the viewport)
-    kPartBp = 32,       // BP, the TEV colour registers and konstants
-    kPartAll = 63,
-};
-uint32_t g_parts = kPartAll;  // changed since the last state was built
+// change a matrix or two, not 5 KB of state): recorder.hpp's StatePart, g_parts.
 // The load each matrix slot holds (the frame's loads), and the view last given.
 uint32_t g_slot_load[kMatrixSlots] = {kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad, kNoLoad};
 uint16_t g_view = kNoView;
+uint32_t g_view_number = 0;  // gpu.cpp's for it, 0: none
 // An indirect matrix's scale (GXSetIndTexMtx: its exponent plus 17), six bits: two at bits 22-23
 // of each of its three registers, the low two in the first.
 int ind_mtx_scale(uint32_t A, uint32_t B, uint32_t C) {
@@ -944,14 +941,30 @@ constexpr uint32_t blocks_of(uint32_t parts) {
 static_assert(blocks_of(kPartAll) == (1u << States::kBlocks) - 1 && blocks_of(kPartPos) == 0xFu && blocks_in(0, 0) == 0);
 // The state as last built: each new one is made from it, then kept in the frame's blocks.
 State g_built{};
-// Within the parts, what was written since the last state: XF words [g_pos_lo, g_pos_hi) of the position
+// Within the parts, what was written since the last state: XF words [lo, hi) of the position, normal and texture
 // matrices, and BP registers by bit. A state then copies those alone (most draws load a matrix or two
 // and change a few colours).
-uint32_t g_pos_lo = 0, g_pos_hi = 256;
-uint64_t g_bp_dirty[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+struct Written {
+    uint32_t lo, hi;  // from the part's first word
+    bool any() const { return lo < hi; }
+    void add(uint32_t from, uint32_t to) { lo = std::min(lo, from), hi = std::max(hi, to); }
+};
+constexpr Written kNothing{~0u, 0};
+Written g_pos{0, 0x100}, g_normals{0, 0x60}, g_post{0, 0x100};
+void forget_written() {
+    g_pos = g_normals = g_post = kNothing;
+    g_bp_dirty[0] = g_bp_dirty[1] = g_bp_dirty[2] = g_bp_dirty[3] = 0;
+}
 uint32_t g_draw_shape = kNoLoad;
 unsigned g_texture_maps = 0;
 bool g_texture_maps_known = false;
+// The draw last begun, and which of its parts the registers have been written for since: the next one
+// takes the others as they are (three draws in four change neither viewport nor blending nor textures).
+enum DrawPart : unsigned { kDrawView = 1, kDrawPipeline = 2, kDrawTextures = 4, kDrawAll = 7 };
+Draw g_last_draw{};
+bool g_last_alpha_target = false;
+unsigned g_draw_stale = kDrawAll;
+uint64_t g_draw_textures = 0;  // g_textures_serial when its textures were looked up
 enum BpDerived : unsigned {
     kDerivedTexture = 1, kDerivedTev = 2, kDerivedIndirect = 4,
     kDerivedFog = 8, kDerivedFogViewport = 16, kDerivedZBias = 32, kAllDerived = 63,
@@ -964,18 +977,27 @@ void build_whole(const Registers& r, State& s) {
     build_state(r, s, kPartAll);
     g_draw_shape = kNoLoad;
     g_texture_maps_known = false;
-    g_pos_lo = 256, g_pos_hi = 0;
-    std::fill(std::begin(g_bp_dirty), std::end(g_bp_dirty), 0ull);
+    g_draw_stale = kDrawAll;
+    forget_written();
 }
 // build_state(r, s, parts) on the state last built, copying only what was written; returns the blocks it may have changed.
 uint32_t build_changed(const Registers& r, State& s, uint32_t parts) {
-    uint32_t blocks = blocks_of(parts & (kPartNormal | kPartPost | kPartLights | kPartXfRegs));
-    if ((parts & kPartPos) && g_pos_lo < g_pos_hi) {
-        std::memcpy(&s.posmtx[0][0] + g_pos_lo, r.xf + g_pos_lo, (g_pos_hi - g_pos_lo) * 4);  // (floats by their bits)
-        blocks |= blocks_in(offsetof(State, posmtx) + 4 * g_pos_lo, offsetof(State, posmtx) + 4 * g_pos_hi);
+    uint32_t blocks = blocks_of(parts & (kPartLights | kPartXfRegs));
+    // (Floats by their bits. In whole rows, of a size the compiler knows.)
+    const auto rows = [&](const Written& w, float (*to)[4], uint32_t from, size_t offset) {
+        const uint32_t first = w.lo / 4, last = (w.hi + 3) / 4;
+        for (uint32_t i = first; i < last; ++i) std::memcpy(to[i], r.xf + from + 4 * i, 16);
+        blocks |= blocks_in(offset + 16 * size_t{first}, offset + 16 * size_t{last});
+    };
+    if (g_pos.any()) rows(g_pos, s.posmtx, 0, offsetof(State, posmtx));
+    if (g_post.any()) rows(g_post, s.postmtx, 0x500, offsetof(State, postmtx));
+    if (g_normals.any()) {
+        const uint32_t first = g_normals.lo / 3, last = (g_normals.hi + 2) / 3;
+        for (uint32_t i = first; i < last; ++i) std::memcpy(s.nrmmtx[i], r.xf + 0x400 + 3 * i, 12);
+        blocks |= blocks_in(offsetof(State, nrmmtx) + 16 * size_t{first}, offsetof(State, nrmmtx) + 16 * size_t{last});
     }
-    build_state(r, s, parts & (kPartNormal | kPartPost | kPartLights));
-    if (parts & kPartXfRegs) build_xf_regs(r.xf, s);
+    if (parts & kPartLights) build_lights(r.xf, s);
+    if (parts & kPartXfRegs) build_xf_regs(r.xf, s), g_draw_stale |= kDrawView | kDrawPipeline;
     if (parts & kPartBp) {
         // Only the BP inputs to shape_of(), as opposed to colours or draw state.
         constexpr uint64_t kShapeLow = register_bits(0x10, 0x1F) | register_bits(0x25, 0x2F);
@@ -987,18 +1009,24 @@ uint32_t build_changed(const Registers& r, State& s, uint32_t parts) {
             ((g_bp_dirty[0] & 1) && shape_field_changed(0x00, 0x73C00u)) ||
             ((g_bp_dirty[3] & register_bits(0xF3, 0xF3)) && shape_field_changed(0xF3, 0xFF0000u)) ||
             ((g_bp_dirty[3] & register_bits(0xF5, 0xF5)) && shape_field_changed(0xF5, 0xFu))) g_draw_shape = kNoLoad;
+        constexpr uint64_t kPipelineLow = register_bits(0x00, 0x00) | register_bits(0x22, 0x22), kPipelineMiddle = register_bits(0x40, 0x43),
+                           kPipelineHigh = register_bits(0xF3, 0xF3) | register_bits(0xF5, 0xF5);
+        if ((g_bp_dirty[0] & kPipelineLow) | (g_bp_dirty[1] & kPipelineMiddle) | (g_bp_dirty[3] & kPipelineHigh)) g_draw_stale |= kDrawPipeline;
+        if ((g_bp_dirty[0] & register_bits(0x20, 0x21)) | (g_bp_dirty[1] & register_bits(0x59, 0x59))) g_draw_stale |= kDrawView;
+        if ((g_bp_dirty[0] & (register_bits(0x27, 0x2F) | register_bits(0x00, 0x00))) | g_bp_dirty[2]) g_draw_stale |= kDrawTextures;
         constexpr uint64_t kTextureMapRegs = (uint64_t{0x1FF} << 0x27) | 1;  // BP 0x27?0x2F and 0x00
         if (g_bp_dirty[0] & kTextureMapRegs) g_texture_maps_known = false;
         for (unsigned w = 0; w < 4; ++w)
             for (uint64_t m = g_bp_dirty[w]; m; m &= m - 1) {
                 const unsigned reg = 64 * w + unsigned(std::countr_zero(m));
                 s.bp[reg / 4][reg % 4] = r.bp[reg];
-                blocks |= blocks_in(offsetof(State, bp) + 4 * reg, offsetof(State, bp) + 4 * reg + 4);
+                blocks |= 1u << ((offsetof(State, bp) + 4 * reg) / States::kBlock);
             }
     }
     if (parts & (kPartBp | kPartXfRegs)) {
         // (The write mask, 0xFE, changes without a BP write's notice: set by its own write, cleared by the next.)
-        s.bp[0xFE / 4][0xFE % 4] = r.bp[0xFE];
+        if (uint32_t& mask = s.bp[0xFE / 4][0xFE % 4]; mask != r.bp[0xFE])
+            mask = r.bp[0xFE], blocks |= blocks_in(offsetof(State, bp) + 4 * 0xFE, offsetof(State, bp) + 4 * 0xFF);
         unsigned derived = (parts & kPartXfRegs) ? kDerivedFogViewport : 0u;
         if (g_bp_dirty[0] & register_bits(0x30, 0x3F) ||
             g_bp_dirty[2] & (register_bits(0x88, 0x8B) | register_bits(0xA8, 0xAB))) derived |= kDerivedTexture;
@@ -1008,10 +1036,13 @@ uint32_t build_changed(const Registers& r, State& s, uint32_t parts) {
         if (g_bp_dirty[3] & register_bits(0xE8, 0xE8)) derived |= kDerivedFogViewport;
         if (g_bp_dirty[3] & register_bits(0xF4, 0xF4)) derived |= kDerivedZBias;
         if (derived) build_bp_derived(r, s, derived);
-        blocks |= blocks_in(offsetof(State, bp) + 4 * 0xFE, sizeof(State));
+        // (What each writes. All three blocks were compared for any BP write: two times in three nothing there had changed.)
+        if (derived & kDerivedTexture) blocks |= blocks_in(offsetof(State, texdims), offsetof(State, tev_regs));
+        if (derived & kDerivedTev) blocks |= blocks_in(offsetof(State, tev_regs), offsetof(State, indmtx));
+        if (derived & kDerivedIndirect) blocks |= blocks_in(offsetof(State, indmtx), offsetof(State, misc));
+        if (derived & (kDerivedFog | kDerivedFogViewport | kDerivedZBias)) blocks |= blocks_in(offsetof(State, misc), sizeof(State));
     }
-    g_pos_lo = 256, g_pos_hi = 0;
-    std::fill(std::begin(g_bp_dirty), std::end(g_bp_dirty), 0ull);
+    forget_written();
     return blocks;
 }
 
@@ -1122,8 +1153,8 @@ void build_bp_derived(const Registers& r, State& s, unsigned changed) {
         std::memcpy(s.tev_regs, g_tev_regs, sizeof g_tev_regs);
         std::memcpy(s.konst, g_konst, sizeof g_konst);
     }
-    log_indirect(r);
     if (changed & kDerivedIndirect) {
+        log_indirect(r);
         // Indirect matrices: 11-bit signed S0.10 entries; the scale is 2^(scale - 17).
         for (int i = 0; i < 3; ++i) {
             const uint32_t A = r.bp[0x06 + 3 * i], B = r.bp[0x07 + 3 * i], C = r.bp[0x08 + 3 * i];
@@ -1286,6 +1317,7 @@ unsigned texture_maps(const Registers& r) {
 
 void bind_textures(const Registers& r, Draw& d) {
     for (auto& t : d.textures) t = -1;
+    for (Sampler& s : d.samplers) s = Sampler{};
     for (unsigned used = texture_maps(r); used; used &= used - 1) {
         const unsigned m = static_cast<unsigned>(std::countr_zero(used));
         uint32_t w, h;
@@ -1311,26 +1343,35 @@ void bind_textures(const Registers& r, Draw& d) {
 // Never destroyed: the GPU thread (detached) may be waiting in submit() at exit,
 // where glibc's pthread_cond_destroy would block (see gpu.cpp).
 std::mutex& g_queue_lock = *new std::mutex;
-std::condition_variable& g_queue_cv = *new std::condition_variable;
+qilin::rt::FineCondition& g_queue_cv = *new qilin::rt::FineCondition;  // (its waits are of a millisecond and less)
 std::deque<std::unique_ptr<Frame>> g_queue;
 bool g_rendering = false;
 
 }  // namespace
 
 void set_rendering(bool on) {
-    std::lock_guard l(g_queue_lock);
-    g_rendering = on;
+    {
+        std::lock_guard l(g_queue_lock);
+        g_rendering = on;
+    }
+    if (!on) g_queue_cv.notify_all();  // (a frame waiting for its place in the queue: there will be none)
 }
 
 void submit(std::unique_ptr<Frame> frame) {
+    frame->ended_ns = now_ns();
     std::unique_lock l(g_queue_lock);
     if (!g_rendering) return;
     // Two frames ahead at most: the CPU waits, as it does on a full FIFO.
-    const uint64_t t0 = now_ns();
-    g_queue_cv.wait(l, [] { return g_queue.size() < 2 || !g_rendering; });
-    g_stats.wait_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+    if (g_queue.size() >= 2) {
+        static constexpr qilin::rt::flight::Stage kTwoAhead{"the main thread, two frames behind", qilin::rt::flight::Kind::wait};
+        const qilin::rt::flight::Scope held(kTwoAhead);
+        const uint64_t t0 = now_ns();
+        g_queue_cv.wait(l, [] { return g_queue.size() < 2 || !g_rendering; });
+        g_stats.wait_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+    }
     g_queue.push_back(std::move(frame));
     cpu_copies_queued(*g_queue.back());  // (the game's read of them waits from now on: texture.hpp)
+    l.unlock();  // (woken before, the other thread would only wait for the lock)
     g_queue_cv.notify_all();
 }
 
@@ -1354,13 +1395,18 @@ static std::unique_ptr<Frame> spare_frame() {
 std::unique_ptr<Frame> next_frame(unsigned timeout_ms) { return next_frame_us(uint64_t{timeout_ms} * 1000); }
 std::unique_ptr<Frame> next_frame_us(uint64_t timeout_us, bool (*stop)()) {
     std::unique_lock l(g_queue_lock);
-    if (timeout_us)
+    static constexpr qilin::rt::flight::Stage kNoFrame{"no frame of the game yet", qilin::rt::flight::Kind::idle};
+    if (timeout_us) {
+        const uint64_t until = now_ns() + timeout_us * 1000;
+        if (g_queue.empty()) qilin::rt::flight::begin(kNoFrame);
         g_queue_cv.wait_for(l, std::chrono::microseconds(timeout_us), [stop] { return !g_queue.empty() || (stop && stop()); });
+        qilin::rt::flight::woke(until);
+    }
     if (g_queue.empty()) return nullptr;
     auto f = std::move(g_queue.front());
     g_queue.pop_front();
-    g_queue_cv.notify_all();
     l.unlock();
+    g_queue_cv.notify_all();
     cpu_copies_progress();  // (a game's thread waiting for a copy in a later frame waits on)
     return f;
 }
@@ -1375,9 +1421,10 @@ void state_changed() {
     g_parts = kPartAll;
     cp_changed();
 }
-void matrix_loaded(uint32_t address, const uint32_t* words, uint32_t tag, const float* view, uint32_t id, uint8_t context) {
+void matrix_loaded(uint32_t address, const uint32_t* words, uint32_t tag, const float* view, uint32_t id, uint8_t context, uint32_t view_number) {
     Frame& f = *g_frame;
-    if (view) {
+    // (Under the view of the load before, mostly: known by its number, not by its 48 bytes.)
+    if (view && (view_number == 0 || view_number != g_view_number || g_view == kNoView)) {
         // The frame's views, each once: a handful (a camera a player, and whatever 2D is drawn under).
         uint16_t found = kNoView;
         if (g_view != kNoView && std::memcmp(f.views[g_view].m, view, 48) == 0) found = g_view;
@@ -1389,19 +1436,21 @@ void matrix_loaded(uint32_t address, const uint32_t* words, uint32_t tag, const 
             std::memcpy(v.m, view, 48);
             v.has_projection = false;
         }
-        g_view = found;
+        g_view = found, g_view_number = view_number;
     }
     if (address % 12 != 0 || address / 12 >= kMatrixSlots) return;  // a texture matrix, or not a whole slot
     Load& l = f.loads.emplace_back();
     l.tag = tag, l.id = id, l.context = context, l.slot = uint16_t(address / 12), l.view = g_view;
     std::memcpy(l.mv, words, 48);
     g_slot_load[l.slot] = uint32_t(f.loads.size() - 1);
-    g_dirty = true, g_parts |= kPartPos;  // (the same matrix again is still another load: the state's info changes)
+    g_dirty = true, g_parts |= kPartPos, g_pos.add(address, address + 12);  // (the same matrix again is still another load: the state's info changes)
 }
 
 void xf_changed(uint32_t address, uint32_t count) {
     const uint32_t end = address + count;
+    // [lo, hi) of XF memory: whether some of it was written, and what of it.
     const auto overlaps = [&](uint32_t lo, uint32_t hi) { return address < hi && end > lo; };
+    const auto add = [&](Written& w, uint32_t lo, uint32_t hi) { w.add(std::max(address, lo) - lo, std::min(end, hi) - lo); };
     // A partial or untagged write supersedes the old object's load too.
     // Full tagged loads follow this call and install their new provenance.
     if (count && address < kMatrixSlots * 12) {
@@ -1410,9 +1459,9 @@ void xf_changed(uint32_t address, uint32_t count) {
         std::fill(g_slot_load + first, g_slot_load + past_last, kNoLoad);
     }
     uint32_t parts = 0;
-    if (overlaps(0x000, 0x100)) parts |= kPartPos, g_pos_lo = std::min(g_pos_lo, address), g_pos_hi = std::max(g_pos_hi, std::min(end, 0x100u));
-    if (overlaps(0x400, 0x460)) parts |= kPartNormal;
-    if (overlaps(0x500, 0x600)) parts |= kPartPost;
+    if (overlaps(0x000, 0x100)) parts |= kPartPos, add(g_pos, 0x000, 0x100);
+    if (overlaps(0x400, 0x460)) parts |= kPartNormal, add(g_normals, 0x400, 0x460);
+    if (overlaps(0x500, 0x600)) parts |= kPartPost, add(g_post, 0x500, 0x600);
     if (overlaps(0x600, 0x680)) parts |= kPartLights;
     if (overlaps(0x1000, 0x1060)) parts |= kPartXfRegs;
     if (parts) g_dirty = true, g_parts |= parts;  // the rest of XF memory isn't in the state
@@ -1428,16 +1477,19 @@ static struct {
 } g_join;
 // A plan for each vertex attribute table. Updating the shared matrix indices
 // refreshes the defaults for a table when it is next used.
-static struct {
+struct KeptFormat {
     Format fmt;
     Plan plan;
-} g_kept[8];
+};
+static KeptFormat g_kept[8];
 // (A bit a table each: its format and plan, its default matrix indices, its arrays known.)
 static unsigned g_format_known = 0, g_matrices_known = 0, g_arrays_known = 0;
 void cp_changed() { g_format_known = 0; }
 void cp_vat_changed(unsigned vat) { g_format_known &= ~(1u << vat); }
 void cp_matrices_changed() { g_matrices_known = 0; }
 void cp_arrays_changed() { g_arrays_known = 0; }
+static void drop_old_shapes();
+static uint64_t g_frame_number = 1;  // of the frame being recorded: kept lists know by it whether it has their vertices
 static bool g_capture_next = false;
 void mark_captured_frame() { g_capture_next = true; }
 static uint32_t g_primitive_serial = 0;
@@ -1498,8 +1550,10 @@ QILIN_RECORDER_OUT_OF_LINE static uint32_t read_general(const Registers& r, cons
     };
     if (small == kLayoutTiny) {
         compact(f.tiny);
+        first += f.kept_tiny;
     } else if (small == kLayoutSmall) {
         compact(f.small);
+        first += f.kept_small;
     } else {
         first = uint32_t(f.vertices.size());
         f.vertices.append(decoded.data(), count);
@@ -1558,14 +1612,10 @@ static void add_triangles(PodBuffer<uint32_t>& ix, unsigned kind, uint32_t base,
     write_triangles(ix.grow(triangle_indices(kind, n)), kind, base, n);
 }
 
-QILIN_RECORDER_OUT_OF_LINE static void new_draw(const Registers& r, Frame& f, unsigned type, uint32_t first, uint32_t count, uint32_t has,
-                                                uint8_t small);
-
-// (Forced inline into record_primitive: the two calls a primitive, and their frames, cost more than a short strip's decode.)
-QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
-    if (count == 0) return;
-    Frame& f = *g_frame;
-    const unsigned vat = opcode & 7, bit = 1u << vat;
+// The format and plan of vertex format `vat` as the CP's registers have them now. `to_decode` false: without
+// the arrays and default matrices, which change with nearly every model and which only decoding reads.
+QILIN_RECORDER_INLINE static const KeptFormat& kept_format(const Registers& r, unsigned vat, bool to_decode = true) {
+    const unsigned bit = 1u << vat;
     auto& cached_layout = g_kept[vat];
     if (!(g_format_known & bit)) {
         cached_layout.fmt = format_of(r, vat);
@@ -1573,7 +1623,7 @@ QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uin
         g_format_known |= bit;
         g_matrices_known |= bit;
         g_arrays_known |= bit;
-    } else {
+    } else if (to_decode) {
         // Only the arrays' bases or strides changed (a model's own arrays in the same format, the
         // common case): the plan holds, the arrays and the choice of decoder are worked out again.
         if (!(g_arrays_known & bit)) {
@@ -1586,6 +1636,52 @@ QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uin
             g_matrices_known |= bit;
         }
     }
+    return cached_layout;
+}
+
+QILIN_RECORDER_OUT_OF_LINE static void new_draw(const Registers& r, Frame& f, unsigned type, uint32_t first, uint32_t count, uint32_t has,
+                                                uint8_t small);
+static void begin_draw(const Registers& r, Frame& f, unsigned type, uint8_t direct, uint32_t first_index, uint32_t index_count, uint32_t has,
+                       uint8_t small);
+// Whether a primitive or kept list of these vertices joins the draw before it (record_primitive_timed).
+QILIN_RECORDER_INLINE static bool joins(const Frame& f, unsigned type, uint32_t has, uint8_t small) {
+    return g_join_on && type <= 4 && !g_dirty && g_join.valid && g_join.has == has && g_join.small == small && !g_dff_use &&
+           !f.packets.empty() && f.packets.back().kind == Packet::kDraw && f.packets.back().index == g_join.draw;
+}
+// Room for `added` more indices at the end of draw `d` (the last), its own made an indexed list at the
+// end of the frame's indices first where they aren't one: drawn as they come (direct), or a kept
+// list's, which other draws name too and other indices follow.
+static uint32_t next_index(const Frame& f) { return f.kept_indices + uint32_t(f.indices.size()); }
+QILIN_RECORDER_INLINE static uint32_t* extend_draw(Frame& f, Draw& d, size_t added) {
+    auto& ix = f.indices;
+    if (d.direct) [[unlikely]] {
+        const uint32_t v0 = d.first_index, n = d.index_count;
+        const unsigned kind = d.direct == 2 ? 3 : 2;
+        const size_t own = triangle_indices(kind, n);
+        d.first_index = next_index(f);
+        uint32_t* o = ix.grow(own + added);
+        write_triangles(o, kind, v0, n);
+        d.direct = 0;
+        d.index_count = uint32_t(own + added);
+        return o + own;
+    }
+    if (d.first_index + d.index_count != next_index(f)) [[unlikely]] {
+        const uint32_t from = d.first_index, n = d.index_count;
+        d.first_index = next_index(f);
+        uint32_t* o = ix.grow(n + added);
+        std::memcpy(o, from < f.kept_indices ? kept_geometry().indices() + from : ix.data() + (from - f.kept_indices), size_t(n) * 4);
+        d.index_count = uint32_t(n + added);
+        return o + n;
+    }
+    d.index_count += uint32_t(added);
+    return ix.grow(added);
+}
+
+// (Forced inline into record_primitive: the two calls a primitive, and their frames, cost more than a short strip's decode.)
+QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
+    if (count == 0) return;
+    Frame& f = *g_frame;
+    const auto& cached_layout = kept_format(r, opcode & 7);
     const Format& fmt = cached_layout.fmt;
     uint32_t has = 0;
     const Plan& plan = cached_layout.plan;
@@ -1602,8 +1698,8 @@ QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uin
     if (plan.usable) {  // straight into the frame's vertices
         has = plan.has;
         small = layout_for(has, no_last_nbt);
-        if (small == kLayoutTiny) first = decode_into(f.tiny, r, fmt, plan, data, count);
-        else if (small == kLayoutSmall) first = decode_into(f.small, r, fmt, plan, data, count);
+        if (small == kLayoutTiny) first = f.kept_tiny + decode_into(f.tiny, r, fmt, plan, data, count);
+        else if (small == kLayoutSmall) first = f.kept_small + decode_into(f.small, r, fmt, plan, data, count);
         else first = decode_into(f.vertices, r, fmt, plan, data, count);
     } else {  // the general reader (rare formats), then the layout
         first = read_general(r, fmt, data, count, f, has, small);
@@ -1611,7 +1707,6 @@ QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uin
     if (g_dff_use) [[unlikely]]
         for (unsigned a = 0; a < 16; ++a)
             if (g_use_lo[a] < g_use_hi[a]) dff_use_memory(r.cp[0xA0 + a] + g_use_lo[a], g_use_hi[a] - g_use_lo[a]);
-    auto& ix = f.indices;
     const unsigned type = (opcode >> 3) & 7;
     // A primitive drawn with exactly the state of the draw before it joins that
     // draw: no register the state reads was written in between (g_dirty), no
@@ -1621,27 +1716,760 @@ QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uin
     // The joined draw is an indexed triangle list, in the primitives' order.
     // (Not while MKDD_DFF captures, which numbers draws by primitive;
     // MKDD_JOIN=0 gives every primitive its own draw.)
-    if (g_join_on && type <= 4 && !g_dirty && g_join.valid && g_join.has == has && g_join.small == small && !g_dff_use &&
-        !f.packets.empty() && f.packets.back().kind == Packet::kDraw && f.packets.back().index == g_join.draw) {
-        // (The indices written inline, the room made once.)
-        Draw& d = f.draws[g_join.draw];
-        const size_t added = triangle_indices(type, count);
-        if (d.direct) [[unlikely]] {  // the first to join it: its own vertices as indices
-            const uint32_t v0 = d.first_index, n = d.index_count;
-            const unsigned kind = d.direct == 2 ? 3 : 2;
-            const size_t own = triangle_indices(kind, n);
-            d.first_index = uint32_t(ix.size());
-            uint32_t* o = ix.grow(own + added);
-            write_triangles(o, kind, v0, n);
-            write_triangles(o + own, type, first, count);
-            d.direct = 0;
-        } else {
-            write_triangles(ix.grow(added), type, first, count);
-        }
-        d.index_count = uint32_t(ix.size()) - d.first_index;
+    if (joins(f, type, has, small)) {
+        write_triangles(extend_draw(f, f.draws[g_join.draw], triangle_indices(type, count)), type, first, count);
         return;
     }
     new_draw(r, f, type, first, count, has, small);
+}
+
+// ---- kept lists (recorder.hpp)
+struct ListShapes {
+    // What the vertices depend on besides the list's bytes and the arrays'.
+    struct Inputs {
+        uint32_t vcd_lo, vcd_hi, vat[3], indices[2];
+        uint32_t layout;
+        uint32_t base[12], stride[12];  // of the arrays its indices name; 0 for the rest
+        bool operator==(const Inputs& o) const { return same_bytes(this, &o, sizeof *this); }  // (in line; words alone: no gaps)
+    };
+    struct Span {
+        uint32_t physical, bytes, at;  // read from memory, and where in `arrays` as it was
+        uint64_t stamp;                // the memory's, while it has held those bytes (memory_watch.hpp)
+    };
+    struct Shape {
+        Inputs in{};
+        uint32_t has = 0, vertices = 0, primitives = 0;
+        uint32_t stored = 0;  // vertices in `data` or the kept geometry: `vertices`, or fewer once welded (weld_shape)
+        uint8_t type = 3, direct = 0;  // the first primitive's; Draw::direct when it is the only one
+        bool own_normals = false;
+        float normal[3] = {};      // the normal its vertices were given (none of their own), or the last of their own
+        std::vector<Span> spans;
+        PodBuffer<uint8_t> arrays;
+        PodBuffer<uint8_t> data;       // the vertices, in the layout's bytes
+        PodBuffer<uint32_t> triangles;  // indices from the first vertex on
+        // Where the frame being recorded has them.
+        uint64_t frame = 0, checked = 0;
+        uint64_t quiet = 0;  // memory_openings() when every span's stamp held: the same still, none was written to
+        struct Place {
+            uint32_t first = kNoLoad, first_index = kNoLoad;  // kNoLoad: not there
+        } own;  // among the frame's own
+        float placed_normal[3] = {};
+        // Where all frames have them, once a few have drawn it unchanged (kept_geometry.hpp; `data` is then empty).
+        Place kept;
+        // The same with another normal, where the vertices have none of their own: a race's largest list is drawn after
+        // another than the one it was first kept after, and all its vertices were copied each frame.
+        struct Twin {
+            float normal[3];
+            uint8_t frames = 0;  // drawn so
+            uint64_t used = 0;
+            Place kept;  // after a few
+        };
+        static constexpr size_t kTwins = 4;
+        std::vector<Twin> twins;
+        uint8_t unchanged = 0;  // frames in which its arrays were looked at and had not changed
+        uint64_t used = 0;
+        uint8_t failed = 0;       // times running the arrays had changed
+        uint32_t pass_over = 0;   // calls to leave alone before it is kept again
+        size_t bytes() const { return arrays.capacity() + data.capacity() + 4 * triangles.capacity(); }
+    };
+    // One for each way it is drawn: a race calls one list with five sets of arrays a frame, and eight karts could
+    // share one. (With room for four, such a list was read and kept anew at every call.)
+    static constexpr size_t kMost = 12;
+    std::vector<std::unique_ptr<Shape>> shapes;
+    size_t next = 0;  // the one after the last found: calls mostly come in the same order again
+    Shape* find(const Inputs& in) {
+        const size_t n = shapes.size();
+        for (size_t k = 0, i = next < n ? next : 0; k < n; ++k, i = i + 1 < n ? i + 1 : 0)
+            if (shapes[i]->in == in) return next = i + 1, shapes[i].get();
+        return nullptr;
+    }
+    // A list whose arrays the game writes anew for every frame (a model it bends itself: eight of them share one list,
+    // from two buffers in turn each): its vertices can't be kept, but what the list says of them can. Its different
+    // corners once each, as commands to decode, and its triangles between them. (It was taken for a new list at each
+    // call, read through and kept, for nothing.)
+    struct Mesh {
+        Shape shape;            // `data`: the corners' commands
+        uint32_t least[12] = {}, most[12] = {};  // the lowest and highest index into each array
+        uint32_t last = 0;      // which of the corners the list ends with (its normal is the last sent)
+        // Where the frame being recorded has it, by the arrays' places: a frame draws each such model more than once.
+        struct Drawn {
+            uint32_t base[12];
+            uint64_t batch;
+            float given[3], normal[3];  // the last normal before it, and after
+            Shape::Place place;
+            PodBuffer<uint8_t> arrays;  // as they were read
+        };
+        static constexpr size_t kMostDrawn = 16;
+        std::vector<Drawn> drawn;
+        size_t in_frame = 0;  // of them, this frame's
+        uint64_t frame = 0;
+    };
+    struct Moving {
+        Inputs in{};          // but for the arrays' places
+        uint32_t misses = 0;  // times its vertices had to be made again, less the times they hadn't
+        uint32_t left = 0;    // calls to draw it so, before it is seen whether its arrays still change
+        Mesh whole, plain;    // plain: for a draw that doesn't read the normals, corners that differ in nothing else are one
+    };
+    static constexpr uint32_t kMovingAfter = 16, kMovingFor = 240;
+    static constexpr size_t kMostMoving = 4;
+    std::vector<std::unique_ptr<Moving>> moving;
+    Moving* find_moving(const Inputs& in) const {
+        if (moving.empty()) return nullptr;
+        Inputs any = in;
+        std::fill(std::begin(any.base), std::end(any.base), 0u);
+        for (const auto& m : moving)
+            if (m->in == any) return m.get();
+        return nullptr;
+    }
+    // Its vertices were made again: the list, if that is what mostly happens to it.
+    Moving* missed(const Inputs& in) {
+        Moving* m = find_moving(in);
+        if (!m) {
+            if (moving.size() >= kMostMoving) return nullptr;
+            m = moving.emplace_back(new Moving).get();
+            m->in = in;
+            std::fill(std::begin(m->in.base), std::end(m->in.base), 0u);
+        }
+        return ++m->misses >= kMovingAfter ? m : nullptr;
+    }
+    void found(const Inputs& in) {
+        if (Moving* const m = find_moving(in); m && m->misses && --m->misses == 0 && !m->whole.shape.vertices)
+            std::erase_if(moving, [m](const auto& a) { return a.get() == m; });
+    }
+    ListShapes() { all().push_back(this); }
+    ~ListShapes() {
+        for (const auto& s : shapes) drop(*s);
+        for (const auto& m : moving) drop(m->whole.shape), drop(m->plain.shape);
+        auto& a = all();
+        a.erase(std::find(a.begin(), a.end(), this));
+    }
+    ListShapes(const ListShapes&) = delete;
+    ListShapes& operator=(const ListShapes&) = delete;
+    static std::vector<ListShapes*>& all() {
+        static auto& a = *new std::vector<ListShapes*>;
+        return a;
+    }
+    static size_t& held() {
+        static size_t bytes = 0;
+        return bytes;
+    }
+    static KeptGeometry::Row row(const Shape& s) { return (s.in.layout & 0xFF) == kLayoutTiny ? KeptGeometry::kTiny : KeptGeometry::kSmall; }
+    static void drop(Shape& s) {
+        held() -= s.bytes();
+        give_back(s, s.kept, s.used);
+        for (const Shape::Twin& t : s.twins) give_back(s, t.kept, t.used);
+        s = Shape{};
+    }
+    static void give_back(const Shape& s, const Shape::Place& place, uint64_t used) {
+        if (place.first != kNoLoad) kept_geometry().release(row(s), place.first, s.stored, used);
+        if (place.first_index != kNoLoad) kept_geometry().release(KeptGeometry::kIndices, place.first_index, uint32_t(s.triangles.size()), used);
+    }
+};
+void ListShapesDelete::operator()(ListShapes* s) const { delete s; }
+
+static uint64_t g_batch = 1;
+void new_command_batch() { ++g_batch; }
+
+static constexpr size_t kMostKept = size_t{48} << 20;  // of kept lists' vertices, indices and arrays
+// Past kMostKept: those not drawn for the longest go, until a quarter is free (never one of the last two frames').
+QILIN_RECORDER_OUT_OF_LINE static void bound_kept_lists() {
+    std::vector<ListShapes::Shape*> old;
+    for (ListShapes* l : ListShapes::all())
+        for (const auto& s : l->shapes)
+            if (s->vertices && s->used + 2 < g_frame_number) old.push_back(s.get());
+    std::sort(old.begin(), old.end(), [](const auto* a, const auto* b) { return a->used < b->used; });
+    for (ListShapes::Shape* s : old) {
+        if (ListShapes::held() <= kMostKept / 4 * 3) break;
+        ListShapes::drop(*s);
+    }
+}
+
+// The kept geometry's room is used up: what no frame of the last ten seconds drew goes.
+static void drop_old_shapes() {
+    for (ListShapes* l : ListShapes::all())
+        for (const auto& s : l->shapes)
+            if (s->vertices && s->used + 600 < g_frame_number) ListShapes::drop(*s);
+}
+
+// Whether a draw made now reads its vertices' normals where the format has none. Only gx.vert's lights do, and of
+// those only one that shines (light_channels, shine): in a channel that is worked out (the second is for a draw of
+// two colours, or with a texture coordinate made from a colour), lit, by a light it names, by the angle to the
+// normal (a diffuse function, or the attenuation that isn't a spot's).
+// (The control bits alone said yes for a course's largest lists, whose second channel is lit but not asked for: all
+// their vertices were copied again in every frame that drew something else before them.)
+static bool normals_read(const Registers& r) {
+    const auto shines = [](uint32_t control) {
+        return (control & 0x2) != 0 && (control & 0x783C) != 0 && ((control & 0x180) != 0 || (control & 0x600) == 0x200);
+    };
+    const bool first = shines(r.xf[0x100E]) || shines(r.xf[0x1010]), second = shines(r.xf[0x100F]) || shines(r.xf[0x1011]);
+    if (!first && !second) return false;
+    const uint32_t colours = r.xf[0x1009] & 3;
+    if (colours > 1 || (colours == 1 && first)) return true;
+    for (unsigned i = 0; i < 8; ++i)
+        if ((r.xf[0x1040 + i] & 0x60) == 0x20) return true;  // (made from a colour: both channels are worked out)
+    return false;
+}
+
+// Whether a draw made now reads the normals its vertices have: for the lights, or as a texture coordinate's source
+// (gx.vert's texgen_input).
+static bool own_normals_read(const Registers& r) {
+    for (uint32_t i = 0, n = std::min(r.xf[0x103F] & 15, 8u); i < n; ++i)
+        if ((r.xf[0x1040 + i] >> 7 & 31) == 1) return true;
+    return normals_read(r);
+}
+
+static ListShapes::Inputs list_inputs(const Registers& r, const Format& fmt, const Plan& plan, unsigned vat, uint8_t layout) {
+    ListShapes::Inputs in{};
+    in.vcd_lo = fmt.vcd_lo, in.vcd_hi = fmt.vcd_hi, in.vat[0] = fmt.a, in.vat[1] = fmt.b, in.vat[2] = fmt.c;
+    in.indices[0] = r.cp[0x30], in.indices[1] = r.cp[0x40];
+    in.layout = layout | vat << 8;
+    for (unsigned i = 0; i < plan.count; ++i) {
+        const Step& st = plan.steps[i];
+        if (st.kind == Step::kPosMtx || st.kind == Step::kTexMtx || st.how < 2) continue;
+        const unsigned a = st.kind == Step::kPos ? 0u : st.kind == Step::kNormal ? 1u : st.kind == Step::kColor ? 2u + st.slot : 4u + st.slot;
+        in.base[a] = r.cp[0xA0 + a], in.stride[a] = r.cp[0xB0 + a];
+    }
+    return in;
+}
+
+// The last normals sent are all zero but the normal itself (what the compact layouts need: layout_for).
+static bool no_last_tangents() {
+    return std::memcmp(g_last_tangent, kZero3, 12) == 0 && std::memcmp(g_last_binormal, kZero3, 12) == 0;
+}
+
+template <class V>
+static void patch_normals(V* v, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) std::memcpy(v[i].normal, g_last_normal, 12);
+}
+// The shape's vertices as they were kept.
+static const uint8_t* shape_data(const ListShapes::Shape& s) {
+    return s.kept.first != kNoLoad ? kept_geometry().at(ListShapes::row(s), s.kept.first) : s.data.data();
+}
+template <class Vec>
+static uint32_t place_vertices(Vec& to, const ListShapes::Shape& s, bool patch) {
+    const uint32_t first = uint32_t(to.size());
+    auto* v = to.grow(s.stored);
+    std::memcpy(v, shape_data(s), size_t(s.stored) * sizeof *v);
+    if (patch) patch_normals(v, s.stored);
+    return first;
+}
+// Indices of a kept list moved to where its vertices are in the frame.
+static void write_moved(uint32_t* o, const PodBuffer<uint32_t>& triangles, uint32_t first) {
+    const uint32_t* const t = triangles.data();
+    for (size_t i = 0, n = triangles.size(); i < n; ++i) o[i] = t[i] + first;
+}
+// The shape's vertices that are the same byte for byte made one, numbered as its triangles first name
+// them, and those no triangle has left out. The game's models are strips of five vertices, each strip
+// beginning again with corners of the last: as they come the GPU transforms every corner anew, and a
+// tiled GPU writes it out and bins it again too. (Once a shape, when it is given its lasting place.)
+static void weld_shape(ListShapes::Shape& s) {
+    if (s.direct || s.stored != s.vertices) return;
+    const size_t each = KeptGeometry::kBytes[ListShapes::row(s)], n = s.triangles.size();
+    PodBuffer<uint32_t> table, number;  // 1 + the new number of the vertex in this place (its hash's); an old vertex's new number + 1
+    const size_t places = std::bit_ceil(size_t(s.vertices) * 2);
+    std::fill_n(table.grow(places), places, 0u);
+    std::fill_n(number.grow(s.vertices), s.vertices, 0u);
+    PodBuffer<uint8_t> data;
+    data.resize(s.data.size());
+    uint32_t stored = 0;
+    const auto welded = [&](uint32_t old) {
+        const uint8_t* const v = s.data.data() + old * each;
+        uint64_t h = 0;
+        for (size_t at = 0; at < each; at += 4) {  // (both layouts are whole words)
+            uint32_t w;
+            std::memcpy(&w, v + at, 4);
+            h = (h ^ w) * 0x9E3779B97F4A7C15u, h ^= h >> 32;
+        }
+        for (size_t p = size_t(h) & (places - 1);; p = (p + 1) & (places - 1)) {
+            if (!table[p]) {
+                std::memcpy(data.data() + stored * each, v, each);
+                return table[p] = ++stored;
+            }
+            if (std::memcmp(data.data() + (table[p] - 1) * each, v, each) == 0) return table[p];
+        }
+    };
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t& to = number[s.triangles[i]];
+        if (!to) to = welded(s.triangles[i]);
+        s.triangles[i] = to - 1;
+    }
+    data.resize(stored * each);
+    ListShapes::held() -= s.bytes();
+    s.data = std::move(data), s.stored = stored;
+    ListShapes::held() += s.bytes();
+}
+
+// A place among the vertices kept for all frames, and its indices written there; none if there is no room yet.
+// (A course's 30,000 vertices are all due in the same frame: some of them each frame, the rest are asked for again
+// when next drawn unchanged.)
+static ListShapes::Shape::Place place_for_all_frames(const ListShapes::Shape& s) {
+    KeptGeometry& all = kept_geometry();
+    ListShapes::Shape::Place place;
+    const uint32_t first = all.place(ListShapes::row(s), s.stored);
+    if (first == KeptGeometry::kNone) return place;
+    if (!s.direct) {
+        const uint32_t n = uint32_t(s.triangles.size()), at = all.place(KeptGeometry::kIndices, n);
+        if (at == KeptGeometry::kNone) return all.release(ListShapes::row(s), first, s.stored, 0), place;
+        PodBuffer<uint32_t> moved;
+        write_moved(moved.grow(n), s.triangles, first);
+        all.write(KeptGeometry::kIndices, at, moved.data(), n);
+        place.first_index = at;
+    }
+    place.first = first;
+    return place;
+}
+static bool may_place(uint32_t vertices) {
+    static uint64_t frame = 0;
+    static uint32_t placed = 0;
+    if (frame != g_frame_number) frame = g_frame_number, placed = 0;
+    if (placed >= 6000) return false;
+    placed += vertices;
+    return true;
+}
+// The shape given a place there, if there is one.
+static void keep_for_all_frames(ListShapes::Shape& s) {
+    if (!may_place(s.vertices)) return;
+    weld_shape(s);
+    s.kept = place_for_all_frames(s);
+    if (s.kept.first == kNoLoad) return;
+    kept_geometry().write(ListShapes::row(s), s.kept.first, s.data.data(), s.stored);
+    ListShapes::held() -= s.bytes();
+    s.data = {};
+    ListShapes::held() += s.bytes();
+}
+// The kept shape with the last normal sent in place of the one it was kept with: its place, once a few frames have
+// drawn it so (none before that).
+static ListShapes::Shape::Place* twin_of(ListShapes::Shape& s) {
+    using Twin = ListShapes::Shape::Twin;
+    auto t = std::find_if(s.twins.begin(), s.twins.end(), [](const Twin& a) { return std::memcmp(a.normal, g_last_normal, 12) == 0; });
+    if (t == s.twins.end()) {
+        if (s.twins.size() < ListShapes::Shape::kTwins) t = s.twins.emplace(t);
+        else {  // (one of those a frame has not drawn for a while)
+            t = std::min_element(s.twins.begin(), s.twins.end(), [](const Twin& a, const Twin& b) { return a.used < b.used; });
+            if (t->used + 2 >= g_frame_number) return nullptr;
+            ListShapes::give_back(s, t->kept, t->used);
+        }
+        *t = {};
+        std::memcpy(t->normal, g_last_normal, 12);
+    }
+    if (t->used != g_frame_number) {
+        t->used = g_frame_number;
+        if (t->kept.first == kNoLoad && ++t->frames >= 4) {
+            t->frames = 0;
+            if (may_place(s.stored)) t->kept = place_for_all_frames(s);
+            if (t->kept.first != kNoLoad) {
+                const KeptGeometry::Row row = ListShapes::row(s);
+                PodBuffer<uint8_t> data;
+                std::memcpy(data.grow(s.stored * KeptGeometry::kBytes[row]), shape_data(s), s.stored * KeptGeometry::kBytes[row]);
+                if (row == KeptGeometry::kTiny) patch_normals(reinterpret_cast<TinyVertex*>(data.data()), s.stored);
+                else patch_normals(reinterpret_cast<SmallVertex*>(data.data()), s.stored);
+                kept_geometry().write(row, t->kept.first, data.data(), s.stored);
+            }
+        }
+    }
+    return t->kept.first != kNoLoad ? &t->kept : nullptr;
+}
+
+// The kept list, its vertices at `place`, drawn: with the draw before it or as one of its own.
+static void draw_shape(const Registers& r, Frame& f, ListShapes::Shape& s, ListShapes::Shape::Place& place, uint8_t small, uint32_t serial) {
+    g_primitive_serial = serial;
+    s.used = g_frame_number;
+    if (joins(f, s.type, s.has, small)) {
+        write_moved(extend_draw(f, f.draws[g_join.draw], s.triangles.size()), s.triangles, place.first);
+    } else if (s.direct) {
+        begin_draw(r, f, s.type, s.direct, place.first, s.vertices, s.has, small);
+    } else {
+        if (place.first_index == kNoLoad) {
+            place.first_index = next_index(f);
+            write_moved(f.indices.grow(s.triangles.size()), s.triangles, place.first);
+        }
+        begin_draw(r, f, s.type, 0, place.first_index, uint32_t(s.triangles.size()), s.has, small);
+    }
+    if (s.own_normals) std::memcpy(g_last_normal, s.normal, 12);
+}
+
+// MKDD_CHECK_DECODE: the frame's copy of a kept list against the per-vertex reader.
+template <class V>
+QILIN_RECORDER_OUT_OF_LINE static void check_shape(const Registers& r, const KeptFormat& k, const ListShapes::Shape& s, const V* placed,
+                                                   const uint8_t* bytes, size_t size, unsigned vertex_size, bool normals, bool plain = false) {
+    float last[3];
+    std::memcpy(last, g_last_normal, 12);
+    uint32_t at = 0;
+    PodBuffer<uint32_t> triangles;
+    std::vector<V> read;
+    for (size_t used = 0; used < size;) {
+        if (bytes[used] == 0) {
+            ++used;
+            continue;
+        }
+        const unsigned type = (bytes[used] >> 3) & 7;
+        const uint32_t count = uint32_t{bytes[used + 1]} << 8 | bytes[used + 2];
+        used += 3;
+        add_triangles(triangles, type, at, count);
+        for (uint32_t i = 0; i < count; ++i, ++at, used += vertex_size) {
+            V v;
+            decode_vertex(r, k.fmt, k.plan, bytes + used, v);
+            if (!normals) std::memcpy(v.normal, placed[0].normal, 12);  // (all were given the one)
+            read.push_back(v);
+        }
+    }
+    // Corner by corner: the kept ones may be fewer and in another order (weld_shape).
+    if (at != s.vertices || triangles.size() != s.triangles.size()) rt::fatal(nullptr, "MKDD_CHECK_DECODE: a kept display list's triangles differ");
+    const auto check = [&](uint32_t i, uint32_t kept) {
+        if (plain && kept < s.stored) std::memcpy(read[i].normal, placed[kept].normal, 12);  // (not read)
+        if (kept >= s.stored || std::memcmp(&read[i], placed + kept, sizeof(V)) != 0)
+            rt::fatal(nullptr, "MKDD_CHECK_DECODE: vertex %u of a kept display list differs", i);
+    };
+    for (size_t i = 0; i < triangles.size(); ++i) check(triangles[i], s.triangles[i]);
+    if (s.stored == s.vertices)
+        for (uint32_t i = 0; i < at; ++i) check(i, i);
+    std::memcpy(g_last_normal, last, 12);
+}
+
+// ... and bytes nothing is said to have written to against those kept.
+QILIN_RECORDER_OUT_OF_LINE static void check_unwritten(const uint8_t* live, const uint8_t* kept, uint32_t at, uint32_t size, uint64_t stamp) {
+    if (std::memcmp(live, kept, size) != 0 && memory_same(at, size, stamp))
+        rt::fatal(nullptr, "MKDD_CHECK_DECODE: memory at %08X changed without its write being seen", at);
+}
+
+// The array an attribute's index is into, and the bytes there of one vertex's.
+static unsigned step_array(const Step& st) {
+    return st.kind == Step::kPos ? 0u : st.kind == Step::kNormal ? 1u : st.kind == Step::kColor ? 2u + st.slot : 4u + st.slot;
+}
+static unsigned step_bytes(const Step& st) {
+    return st.kind == Step::kPos ? st.cs * st.n : st.kind == Step::kNormal ? st.cs * 3u * st.n : st.kind == Step::kColor ? st.cs : st.cs * st.n;
+}
+static bool step_indexed(const Step& st) { return st.kind != Step::kPosMtx && st.kind != Step::kTexMtx && st.how >= 2; }
+
+// What a list whose arrays always change (ListShapes::Mesh) has whatever they hold, from its bytes, which are whole
+// primitives of triangles (draw_and_keep_list). `plain`: corners that differ in the normal alone are one.
+static void make_mesh(ListShapes::Mesh& m, const ListShapes::Inputs& in, const Plan& plan, const uint8_t* bytes, size_t size, unsigned vertex_size,
+                      uint32_t vertices, uint32_t primitives, unsigned first_type, const uint32_t (&least)[12], const uint32_t (&most)[12], bool plain) {
+    ListShapes::Shape& s = m.shape;
+    s.in = in, s.has = plan.has, s.vertices = vertices, s.primitives = primitives, s.type = uint8_t(first_type);
+    s.own_normals = (plan.has & kHasNormal) != 0;
+    std::copy(std::begin(least), std::end(least), m.least), std::copy(std::begin(most), std::end(most), m.most);
+    unsigned normal_at = 0, normal_bytes = 0;  // in a vertex's commands
+    for (unsigned i = 0, off = 0; plain && i < plan.count; ++i) {
+        const Step& st = plan.steps[i];
+        const unsigned n = st.kind == Step::kPosMtx || st.kind == Step::kTexMtx ? 1 : st.how == 1 ? step_bytes(st) : st.how == 2 ? 1 : 2;
+        if (st.kind == Step::kNormal) normal_at = off, normal_bytes = n;
+        off += n;
+    }
+    PodBuffer<uint32_t> table, number;  // 1 + the corner in this place (its hash's); a vertex's corner
+    const size_t places = std::bit_ceil(size_t(vertices) * 2);
+    std::fill_n(table.grow(places), places, 0u);
+    uint32_t* const numbers = number.grow(vertices);
+    uint8_t* const corners = s.data.grow(size_t(vertices) * vertex_size);
+    const auto corner = [&](uint32_t i) { return corners + size_t(i) * vertex_size; };
+    const unsigned behind = normal_at + normal_bytes;
+    const auto alike = [&](const uint8_t* a, const uint8_t* b) {
+        return std::memcmp(a, b, normal_at) == 0 && std::memcmp(a + behind, b + behind, vertex_size - behind) == 0;
+    };
+    uint32_t at = 0, stored = 0;
+    const uint8_t* final_vertex = nullptr;
+    for (size_t used = 0; used < size;) {
+        if (bytes[used] == 0) {
+            ++used;
+            continue;
+        }
+        const uint32_t count = uint32_t{bytes[used + 1]} << 8 | bytes[used + 2];
+        add_triangles(s.triangles, (bytes[used] >> 3) & 7, at, count);
+        used += 3;
+        for (uint32_t i = 0; i < count; ++i, used += vertex_size) {
+            const uint8_t* const v = final_vertex = bytes + used;
+            uint64_t h = 0;
+            for (unsigned k = 0; k < vertex_size; ++k)
+                if (k < normal_at || k >= behind) h = (h ^ v[k]) * 0x9E3779B97F4A7C15u, h ^= h >> 32;
+            size_t p = size_t(h) & (places - 1);
+            while (table[p] && !alike(corner(table[p] - 1), v)) p = (p + 1) & (places - 1);
+            if (!table[p]) std::memcpy(corner(stored), v, vertex_size), table[p] = ++stored;
+            numbers[at++] = table[p] - 1;
+        }
+    }
+    for (size_t i = 0; i < s.triangles.size(); ++i) s.triangles[i] = numbers[s.triangles[i]];
+    m.last = numbers[vertices - 1];
+    std::memcpy(corner(m.last), final_vertex, vertex_size);  // (with the normal the list ends with)
+    s.stored = stored;
+    s.data.resize(size_t(stored) * vertex_size);
+    ListShapes::held() += s.bytes();
+}
+
+static const uint8_t* g_check_bytes = nullptr;  // MKDD_CHECK_DECODE: the list's own (check_kept_list)
+static size_t g_check_size = 0;
+static unsigned g_check_vertex = 0;
+void check_kept_list(const uint8_t* bytes, size_t size, unsigned vertex_size) { g_check_bytes = bytes, g_check_size = size, g_check_vertex = vertex_size; }
+
+// The list with what its arrays hold now; false (nothing done) if they don't reach as far as it reads.
+static bool draw_moving(const Registers& r, ListShapes::Mesh& m, unsigned format, uint8_t small, uint32_t serial, ListTotals& totals, bool plain) {
+    const KeptFormat& k = kept_format(r, format);
+    Frame& f = *g_frame;
+    ListShapes::Shape& s = m.shape;
+    struct {
+        const uint8_t* at;
+        size_t bytes;
+    } reads[12];
+    unsigned arrays = 0;
+    size_t total = 0;
+    uint32_t base[12] = {};
+    for (unsigned i = 0; i < k.plan.count; ++i) {
+        const Step& st = k.plan.steps[i];
+        if (!step_indexed(st)) continue;
+        const unsigned a = step_array(st);
+        const auto& from = k.fmt.arrays[a];
+        if (!from.any || m.most[a] > from.last || arrays == std::size(reads)) return false;
+        base[a] = r.cp[0xA0 + a];
+        const size_t bytes = size_t(m.most[a] - m.least[a]) * from.stride + step_bytes(st);
+        reads[arrays++] = {rt::guest_ptr(0x80000000u | ((base[a] & 0x03FFFFFFu) + m.least[a] * from.stride)), bytes};
+        total += bytes;
+    }
+    if (m.frame != g_frame_number) m.frame = g_frame_number, m.in_frame = 0;
+    ListShapes::Mesh::Drawn* d = nullptr;
+    const bool given_shows = !s.own_normals && !plain;  // (its vertices have the last normal sent)
+    for (size_t i = m.in_frame; i-- > 0 && !d;)
+        if (std::memcmp(m.drawn[i].base, base, sizeof base) == 0 && (!given_shows || std::memcmp(m.drawn[i].given, g_last_normal, 12) == 0)) d = &m.drawn[i];
+    if (d && d->batch != g_batch) {  // (written to since? Seldom: its other passes come right after)
+        const uint8_t* had = d->arrays.data();
+        for (unsigned i = 0; i < arrays && d; had += reads[i++].bytes)
+            if (!same_bytes(reads[i].at, had, reads[i].bytes)) d = nullptr;
+        if (d) d->batch = g_batch;
+    }
+    if (!d) {
+        if (m.in_frame == ListShapes::Mesh::kMostDrawn) m.in_frame = 0;
+        if (m.in_frame == m.drawn.size()) m.drawn.emplace_back();
+        d = &m.drawn[m.in_frame++];
+        std::memcpy(d->base, base, sizeof base), std::memcpy(d->given, g_last_normal, 12);
+        d->batch = g_batch, d->place = {};
+        // (Before the vertices are read: a write in between leaves the two apart, and the next look finds it.)
+        d->arrays.resize(total);
+        uint8_t* to = d->arrays.data();
+        for (unsigned i = 0; i < arrays; to += reads[i++].bytes) std::memcpy(to, reads[i].at, reads[i].bytes);
+        const auto decode = [&](auto& vertices) {
+            const uint8_t* at = s.data.data();
+            const uint32_t first = decode_into(vertices, r, k.fmt, k.plan, at, s.stored);
+            std::memcpy(d->normal, vertices[first + m.last].normal, 12);
+            return first;
+        };
+        d->place.first = small == kLayoutTiny ? f.kept_tiny + decode(f.tiny) : f.kept_small + decode(f.small);
+    }
+    if (g_check_decode && g_check_bytes) [[unlikely]] {
+        if (small == kLayoutTiny) check_shape(r, k, s, &tiny_vertex(f, d->place.first), g_check_bytes, g_check_size, g_check_vertex, true, plain);
+        else check_shape(r, k, s, &small_vertex(f, d->place.first), g_check_bytes, g_check_size, g_check_vertex, true, plain);
+    }
+    std::memcpy(s.normal, d->normal, 12);
+    draw_shape(r, f, s, d->place, small, serial);
+    totals = {s.primitives, s.vertices};
+    return true;
+}
+static bool draw_moving(const Registers& r, ListShapes::Moving& m, unsigned format, uint8_t small, uint32_t serial, ListTotals& totals) {
+    const bool plain = m.whole.shape.own_normals ? !own_normals_read(r) : !normals_read(r);
+    return draw_moving(r, plain ? m.plain : m.whole, format, small, serial, totals, plain);
+}
+
+bool draw_kept_list(const Registers& r, const ListShapesPtr& shapes, unsigned format, uint32_t serial, ListTotals& totals) {
+    if (!shapes || g_dff_use || g_force_full || !g_join_on || !no_last_tangents()) return false;
+    const KeptFormat& k = kept_format(r, format, false);
+    if (!k.plan.usable) return false;
+    const uint8_t small = layout_for(k.plan.has, true);
+    if (small == kLayoutFull) return false;
+    const ListShapes::Inputs in = list_inputs(r, k.fmt, k.plan, format, small);
+    if (ListShapes::Moving* const m = shapes->find_moving(in); m && m->left) {
+        --m->left;
+        if (draw_moving(r, *m, format, small, serial, totals)) return true;
+        m->left = 0;
+    }
+    ListShapes::Shape* const s = shapes->find(in);
+    if (!s || !s->vertices) return false;
+    if (s->checked != g_batch) {
+        const uint64_t openings = memory_openings();
+        if (s->quiet != openings || g_check_decode) {
+            bool told = true;
+            for (ListShapes::Span& span : s->spans) {
+                const uint8_t* const live = rt::guest_ptr(0x80000000u | span.physical);
+                if (memory_same(span.physical, span.bytes, span.stamp)) {
+                    if (g_check_decode) [[unlikely]] check_unwritten(live, s->arrays.data() + span.at, span.physical, span.bytes, span.stamp);
+                    continue;
+                }
+                span.stamp = memory_stamp(span.physical, span.bytes);  // (before the bytes are read)
+                told = told && span.stamp;
+                if (!same_bytes(live, s->arrays.data() + span.at, span.bytes)) return false;
+            }
+            s->quiet = told ? openings : 0;
+        }
+        s->checked = g_batch, s->failed = 0;
+        if (s->used != g_frame_number && s->kept.first == kNoLoad && ++s->unchanged >= 3) s->unchanged = 0, keep_for_all_frames(*s);
+    }
+    Frame& f = *g_frame;
+    // The normal its vertices were given, where the format has none, isn't the one to give them now, and is read.
+    const bool normals = s->own_normals || normals_read(r);
+    const auto other_normal = [&](const float (&given)[3]) { return normals && !s->own_normals && std::memcmp(given, g_last_normal, 12) != 0; };
+    ListShapes::Shape::Place* place = &s->kept;
+    if (s->kept.first == kNoLoad) place = &s->own;
+    else if (other_normal(s->normal)) {
+        place = twin_of(*s);
+        if (!place) place = &s->own;
+    }
+    if (place == &s->own) {
+        if (s->frame != g_frame_number || s->own.first == kNoLoad || other_normal(s->placed_normal)) {
+            const bool patch = !s->own_normals && std::memcmp(s->normal, g_last_normal, 12) != 0;
+            s->own.first = small == kLayoutTiny ? f.kept_tiny + place_vertices(f.tiny, *s, patch) : f.kept_small + place_vertices(f.small, *s, patch);
+            s->own.first_index = kNoLoad;
+            s->frame = g_frame_number;
+            std::memcpy(s->placed_normal, g_last_normal, 12);
+        }
+    }
+    if (g_check_decode && g_check_bytes) [[unlikely]] {
+        (void)kept_format(r, format);
+        if (small == kLayoutTiny) check_shape(r, k, *s, &tiny_vertex(f, place->first), g_check_bytes, g_check_size, g_check_vertex, normals);
+        else check_shape(r, k, *s, &small_vertex(f, place->first), g_check_bytes, g_check_size, g_check_vertex, normals);
+    }
+    if (s->used != g_frame_number) shapes->found(in);  // (not a second draw of what this frame made)
+    draw_shape(r, f, *s, *place, small, serial);
+    totals = {s->primitives, s->vertices};
+    return true;
+}
+
+// The bytes of the vertex arrays the list's `n` vertices at `at` read, added to the spans of each array.
+static bool span_indices(const Plan& plan, const Format& fmt, const uint8_t* at, uint32_t n, unsigned vertex_size, uint32_t (&lo)[12], uint32_t (&hi)[12]) {
+    unsigned off = 0;
+    for (unsigned i = 0; i < plan.count; ++i) {
+        const Step& st = plan.steps[i];
+        if (st.kind == Step::kPosMtx || st.kind == Step::kTexMtx) {
+            off += 1;
+            continue;
+        }
+        const unsigned bytes = st.kind == Step::kPos ? st.cs * st.n : st.kind == Step::kNormal ? st.cs * 3u * st.n : st.kind == Step::kColor ? st.cs : st.cs * st.n;
+        if (st.how == 1) {
+            off += bytes;
+            continue;
+        }
+        const unsigned a = st.kind == Step::kPos ? 0u : st.kind == Step::kNormal ? 1u : st.kind == Step::kColor ? 2u + st.slot : 4u + st.slot;
+        uint32_t l = lo[a], h = hi[a];
+        if (st.how == 2)
+            for (uint32_t v = 0; v < n; ++v) l = std::min<uint32_t>(l, at[size_t(v) * vertex_size + off]), h = std::max<uint32_t>(h, at[size_t(v) * vertex_size + off]);
+        else
+            for (uint32_t v = 0; v < n; ++v) {
+                const uint32_t x = be16(at + size_t(v) * vertex_size + off);
+                l = std::min(l, x), h = std::max(h, x);
+            }
+        lo[a] = l, hi[a] = h;
+        if (n && (!fmt.arrays[a].any || h > fmt.arrays[a].last)) return false;  // (reported where it is decoded as it comes)
+        off += st.how == 2 ? 1 : 2;
+    }
+    return off == vertex_size;
+}
+
+bool draw_and_keep_list(const Registers& r, ListShapesPtr& shapes, const uint8_t* bytes, size_t size, unsigned format, unsigned vertex_size,
+                        uint32_t serial, ListTotals& totals) {
+    if (g_dff_use || g_force_full || !g_join_on || !no_last_tangents()) return false;
+    const KeptFormat& k = kept_format(r, format);
+    const Format& fmt = k.fmt;
+    const Plan& plan = k.plan;
+    if (!plan.usable) return false;
+    const uint8_t small = layout_for(plan.has, true);
+    if (small == kLayoutFull) return false;
+    const ListShapes::Inputs in = list_inputs(r, fmt, plan, format, small);
+    ListShapes::Shape* s = shapes ? shapes->find(in) : nullptr;
+    ListShapes::Moving* const moving = shapes ? shapes->missed(in) : nullptr;
+    if (!moving && s && s->vertices) {  // its arrays had changed: kept again, but not for ever at every call (nor read through for nothing)
+        if (s->pass_over) {
+            --s->pass_over;
+            return false;
+        }
+        if (++s->failed >= 8) {
+            s->failed = 4, s->pass_over = 32;
+            return false;
+        }
+    }
+    // Its primitives: whole ones of this format that draw triangles, and nothing else.
+    uint32_t vertices = 0, primitives = 0, drawing = 0;
+    unsigned first_type = 0;
+    uint32_t lo[12], hi[12] = {};
+    std::fill(std::begin(lo), std::end(lo), ~0u);
+    for (size_t used = 0; used < size;) {
+        const uint8_t op = bytes[used];
+        if (op == 0) {
+            ++used;
+            continue;
+        }
+        if ((op & 0xC0) != 0x80 || (op & 7u) != format || ((op >> 3) & 7) > 4 || size - used < 3) return false;
+        const uint32_t count = uint32_t{bytes[used + 1]} << 8 | bytes[used + 2];
+        if ((size - used - 3) / std::max(vertex_size, 1u) < count) return false;
+        if (!span_indices(plan, fmt, bytes + used + 3, count, vertex_size, lo, hi)) return false;
+        if (triangle_indices((op >> 3) & 7, count) && drawing++ == 0) first_type = (op >> 3) & 7;
+        vertices += count, ++primitives;
+        used += 3 + size_t{count} * vertex_size;
+    }
+    if (!vertices || !drawing) return false;
+    if (moving) {
+        moving->misses = 0;
+        for (const auto& a : shapes->shapes) a->failed = 0, a->pass_over = 0;  // (looked at again when that is over)
+        if (!moving->whole.shape.vertices) {
+            make_mesh(moving->whole, moving->in, plan, bytes, size, vertex_size, vertices, primitives, first_type, lo, hi, false);
+            make_mesh(moving->plain, moving->in, plan, bytes, size, vertex_size, vertices, primitives, first_type, lo, hi, true);
+        }
+        if (draw_moving(r, *moving, format, small, serial, totals)) return moving->left = ListShapes::kMovingFor, true;
+    }
+    if (!shapes) shapes.reset(new ListShapes);
+    if (!s) {
+        if (shapes->shapes.size() < ListShapes::kMost) s = shapes->shapes.emplace_back(new ListShapes::Shape).get();
+        else s = std::min_element(shapes->shapes.begin(), shapes->shapes.end(), [](const auto& a, const auto& b) { return a->used < b->used; })->get();
+    }
+    const uint8_t failed = s->in == in ? s->failed : uint8_t(0);
+    if (s->kept.first != kNoLoad) ListShapes::drop(*s);
+    PodBuffer<uint8_t> arrays = std::move(s->arrays), data = std::move(s->data);
+    PodBuffer<uint32_t> triangles = std::move(s->triangles);
+    std::vector<ListShapes::Span> spans = std::move(s->spans);
+    ListShapes::held() -= arrays.capacity() + data.capacity() + 4 * triangles.capacity();
+    arrays.clear(), data.clear(), triangles.clear(), spans.clear();
+    *s = {};
+    s->in = in, s->has = plan.has, s->vertices = s->stored = vertices, s->primitives = primitives, s->failed = failed;
+    s->type = uint8_t(first_type), s->direct = primitives == 1 && first_type == 2 && vertices % 3 == 0 ? 1 : primitives == 1 && first_type == 3 ? 2 : 0;
+    s->own_normals = (plan.has & kHasNormal) != 0;
+    // The arrays' bytes first, then the vertices from memory: a write in between leaves the two apart, and the next look finds it.
+    size_t total = 0;
+    for (unsigned i = 0; i < plan.count; ++i) {
+        const Step& st = plan.steps[i];
+        if (st.kind == Step::kPosMtx || st.kind == Step::kTexMtx || st.how < 2) continue;
+        const unsigned a = st.kind == Step::kPos ? 0u : st.kind == Step::kNormal ? 1u : st.kind == Step::kColor ? 2u + st.slot : 4u + st.slot;
+        const unsigned each = st.kind == Step::kPos ? st.cs * st.n : st.kind == Step::kNormal ? st.cs * 3u * st.n : st.kind == Step::kColor ? st.cs : st.cs * st.n;
+        const uint32_t from = lo[a] * fmt.arrays[a].stride, n = (hi[a] - lo[a]) * fmt.arrays[a].stride + each;
+        spans.push_back({(r.cp[0xA0 + a] & 0x03FFFFFFu) + from, n, uint32_t(total), memory_stamp((r.cp[0xA0 + a] & 0x03FFFFFFu) + from, n)});
+        total += n;
+    }
+    arrays.resize(total);
+    for (const ListShapes::Span& span : spans) std::memcpy(arrays.data() + span.at, rt::guest_ptr(0x80000000u | span.physical), span.bytes);
+    Frame& f = *g_frame;
+    float given[3];
+    std::memcpy(given, g_last_normal, 12);
+    const auto decode_all = [&](auto& to) {
+        const uint32_t first = uint32_t(to.size());
+        for (size_t used = 0; used < size;) {
+            if (bytes[used] == 0) {
+                ++used;
+                continue;
+            }
+            const uint32_t count = uint32_t{bytes[used + 1]} << 8 | bytes[used + 2];
+            const uint8_t* at = bytes + used + 3;
+            add_triangles(triangles, (bytes[used] >> 3) & 7, uint32_t(to.size()) - first, count);
+            if (count) decode_into(to, r, fmt, plan, at, count);
+            used += 3 + size_t{count} * vertex_size;
+        }
+        const size_t n = size_t(vertices) * sizeof(to[0]);
+        data.resize(n);
+        std::memcpy(data.data(), to.data() + first, n);
+        return first;
+    };
+    s->own.first = small == kLayoutTiny ? f.kept_tiny + decode_all(f.tiny) : f.kept_small + decode_all(f.small);
+    std::memcpy(s->normal, s->own_normals ? g_last_normal : given, 12);
+    std::memcpy(s->placed_normal, given, 12);
+    s->frame = g_frame_number, s->checked = g_batch;
+    s->arrays = std::move(arrays), s->data = std::move(data), s->triangles = std::move(triangles), s->spans = std::move(spans);
+    ListShapes::held() += s->bytes();
+    draw_shape(r, f, *s, s->own, small, serial);
+    totals = {primitives, vertices};
+    if (ListShapes::held() > kMostKept) bound_kept_lists();
+    return true;
 }
 
 // (Timed by the decoder, a batch of commands at a time: two clock readings a
@@ -1654,9 +2482,61 @@ void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, u
     record_primitive_timed(r, opcode, data, count);
 }
 
-// A primitive that begins a draw of its own (the state built again first where it changed).
+// A primitive that begins a draw of its own.
 static void new_draw(const Registers& r, Frame& f, unsigned type, uint32_t first, uint32_t count, uint32_t has, uint8_t small) {
-    auto& ix = f.indices;
+    switch (type) {
+        // Lists and strips draw the vertices as they are, in order: no indices.
+        // Vulkan's strips wind alternate triangles as GX's do (each odd
+        // triangle's vertices are a rotation of GX's), and the shaders have no
+        // flat inputs, so the provoking vertex doesn't matter.
+        case 2: return begin_draw(r, f, type, 1, first, count / 3 * 3, has, small);             // triangles
+        case 3: return begin_draw(r, f, type, 2, first, count >= 3 ? count : 0, has, small);    // strip
+        case 5: return begin_draw(r, f, type, 1, first, count / 2 * 2, has, small);             // lines
+        case 6: return begin_draw(r, f, type, 2, first, count >= 2 ? count : 0, has, small);    // line strip
+        case 7: return begin_draw(r, f, type, 1, first, count, has, small);                     // points
+        default: {  // quads and fans
+            const uint32_t at = next_index(f);
+            add_triangles(f.indices, type, first, count);
+            return begin_draw(r, f, type, 0, at, next_index(f) - at, has, small);
+        }
+    }
+}
+// What of a draw comes from the blending, depth and line registers (all but its topology and vertices).
+static void draw_pipeline(const Registers& r, Draw& d, bool& alpha_target) {
+    d.pipeline = pipeline_key(r.bp, alpha_target);
+    d.pipeline.no_clip = uint8_t(r.xf[0x1005] & 1);  // GXSetClipMode(GX_CLIP_DISABLE)
+    d.line_width = uint8_t(r.bp[0x22] & 255);         // in sixths of a pixel
+    d.point_size = uint8_t((r.bp[0x22] >> 8) & 255);
+    const uint32_t z = r.bp[0x40];
+    d.depth_test = z & 1;
+    d.depth_func = uint8_t((z >> 1) & 7);  // GX's and Vulkan's compare ops number alike
+    d.depth_write = (z >> 4) & 1;
+    if ((r.bp[0x43] & 7) >= 3) d.depth_test = 0, d.depth_write = 0;  // no Z in this pixel format
+    // Z textures change the depth written only when Z is compared after texturing
+    // (BP 0x43 bit 6 clear); then the shader writes depth.
+    if (((r.bp[0xF5] >> 2) & 3) != 0 && d.depth_test && !((r.bp[0x43] >> 6) & 1)) d.pipeline.depth_out = 1;
+    // Z compared before texturing: the depth is written whatever the alpha test
+    // then says. Only a test that can fail needs the pipeline that orders it so.
+    else if (d.depth_test && d.depth_write && ((r.bp[0x43] >> 6) & 1) && !alpha_test_passes(r.bp[0xF3])) d.pipeline.depth_out = 2;
+}
+// MKDD_CHECK_DECODE: what a draw took from the one before is what the registers say.
+QILIN_RECORDER_OUT_OF_LINE static void check_draw(const Registers& r, const Draw& d) {
+    Draw whole{};
+    bool alpha_target;
+    draw_pipeline(r, whole, alpha_target);
+    viewport_and_scissor(r, whole);
+    bind_textures(r, whole);
+    whole.pipeline.topology = d.pipeline.topology, whole.pipeline.small_vertices = d.pipeline.small_vertices;
+    if (whole.pipeline != d.pipeline || alpha_target != g_last_alpha_target || whole.line_width != d.line_width || whole.point_size != d.point_size ||
+        whole.depth_test != d.depth_test || whole.depth_func != d.depth_func || whole.depth_write != d.depth_write ||
+        std::memcmp(whole.viewport, d.viewport, sizeof d.viewport) != 0 || std::memcmp(whole.scissor, d.scissor, sizeof d.scissor) != 0 ||
+        std::memcmp(whole.textures, d.textures, sizeof d.textures) != 0 || !std::equal(whole.samplers, whole.samplers + 8, d.samplers))
+        rt::fatal(nullptr, "MKDD_CHECK_DECODE: a draw made from the one before differs");
+}
+// A draw of its own (the state built again first where it changed): `direct`, `first_index` and
+// `index_count` as Draw has them.
+static void begin_draw(const Registers& r, Frame& f, unsigned type, uint8_t direct, uint32_t first_index, uint32_t index_count, uint32_t has,
+                       uint8_t small) {
     if (g_dirty) {
         // From the frame's last state where there is one, redoing what changed.
         // (Into the state last built, then into the frame: only the blocks that differ are copied.)
@@ -1683,55 +2563,29 @@ static void new_draw(const Registers& r, Frame& f, unsigned type, uint32_t first
             }
         }
     }
-    Draw d{};
-    d.state = g_state;
-    d.has = has;
-    d.first_index = uint32_t(f.indices.size());
-    switch (type) {
-        case 0: case 1: add_triangles(ix, type, first, count); break;  // quads
-        // Lists and strips draw the vertices as they are, in order: no indices.
-        // Vulkan's strips wind alternate triangles as GX's do (each odd
-        // triangle's vertices are a rotation of GX's), and the shaders have no
-        // flat inputs, so the provoking vertex doesn't matter.
-        case 2: d.direct = 1, d.first_index = first, d.index_count = count / 3 * 3; break;    // triangles
-        case 3: d.direct = 2, d.first_index = first, d.index_count = count >= 3 ? count : 0; break;  // strip
-        case 4: add_triangles(ix, type, first, count); break;  // fan
-        case 5: d.direct = 1, d.first_index = first, d.index_count = count / 2 * 2; break;            // lines
-        case 6: d.direct = 2, d.first_index = first, d.index_count = count >= 2 ? count : 0; break;  // line strip
-        default: d.direct = 1, d.first_index = first, d.index_count = count; break;                  // points
-    }
-    if (!d.direct) d.index_count = uint32_t(ix.size()) - d.first_index;
-    if (d.index_count == 0) {  // nothing to draw; but the state may be new (g_dirty, above), so nothing joins the draw before it
+    if (index_count == 0) {  // nothing to draw; but the state may be new (g_dirty, above), so nothing joins the draw before it
         g_join.valid = false;
         return;
     }
-    bool alpha_target;
-    d.pipeline = pipeline_key(r.bp, alpha_target);
+    Draw& d = g_last_draw;
+    if (g_draw_stale & kDrawPipeline) draw_pipeline(r, d, g_last_alpha_target);
+    if (g_draw_stale & kDrawView) viewport_and_scissor(r, d);
+    if ((g_draw_stale & kDrawTextures) || g_draw_textures != g_textures_serial) bind_textures(r, d), g_draw_textures = g_textures_serial;
+    g_draw_stale = 0;
+    if (g_check_decode) [[unlikely]] check_draw(r, d);
+    f.alpha_target = g_last_alpha_target;
+    d.state = g_state;
+    d.has = has;
+    d.direct = direct, d.first_index = first_index, d.index_count = index_count;
     d.pipeline.small_vertices = small;
-    d.pipeline.no_clip = uint8_t(r.xf[0x1005] & 1);  // GXSetClipMode(GX_CLIP_DISABLE)
-    if (g_draw_shape == kNoLoad) g_draw_shape = shape_id(r.bp);
+    d.pipeline.topology = type <= 4 ? 0 : type <= 6 ? 1 : 2;
+    static constexpr uint8_t kCull[4] = {0, 2, 1, 3};  // none, back, front, all as Vulkan's
+    d.cull = d.pipeline.topology == 0 ? kCull[(r.bp[0x00] >> 14) & 3] : 0;
+    if (g_draw_shape == kNoLoad) g_draw_shape = shape_id(r.bp), log_indirect(r);
     else if (g_check_decode && shape_id(r.bp) != g_draw_shape) [[unlikely]]
         rt::fatal(nullptr, "MKDD_CHECK_DECODE: the cached TEV shape differs from the BP registers");
     d.shape = g_draw_shape;
-    f.alpha_target = alpha_target;
-    d.pipeline.topology = type <= 4 ? 0 : type <= 6 ? 1 : 2;
-    d.line_width = uint8_t(r.bp[0x22] & 255);         // in sixths of a pixel
-    d.point_size = uint8_t((r.bp[0x22] >> 8) & 255);
-    static constexpr uint8_t kCull[4] = {0, 2, 1, 3};  // none, back, front, all as Vulkan's
-    d.cull = d.pipeline.topology == 0 ? kCull[(r.bp[0x00] >> 14) & 3] : 0;
-    const uint32_t z = r.bp[0x40];
-    d.depth_test = z & 1;
-    d.depth_func = uint8_t((z >> 1) & 7);  // GX's and Vulkan's compare ops number alike
-    d.depth_write = (z >> 4) & 1;
-    if ((r.bp[0x43] & 7) >= 3) d.depth_test = 0, d.depth_write = 0;  // no Z in this pixel format
-    // Z textures change the depth written only when Z is compared after texturing
-    // (BP 0x43 bit 6 clear); then the shader writes depth.
-    if (((r.bp[0xF5] >> 2) & 3) != 0 && d.depth_test && !((r.bp[0x43] >> 6) & 1)) d.pipeline.depth_out = 1;
-    // Z compared before texturing: the depth is written whatever the alpha test
-    // then says. Only a test that can fail needs the pipeline that orders it so.
-    else if (d.depth_test && d.depth_write && ((r.bp[0x43] >> 6) & 1) && !alpha_test_passes(r.bp[0xF3])) d.pipeline.depth_out = 2;
-    viewport_and_scissor(r, d);
-    bind_textures(r, d);
+    d.tag = 0, d.context = 0;
     d.primitive = g_primitive_serial;
     if (const uint32_t row = r.cp[0x30] & 63; row % 3 == 0 && row / 3 < kMatrixSlots && g_slot_load[row / 3] != kNoLoad)
         d.tag = f.loads[g_slot_load[row / 3]].tag, d.context = f.loads[g_slot_load[row / 3]].context;
@@ -1741,23 +2595,20 @@ static void new_draw(const Registers& r, Frame& f, unsigned type, uint32_t first
 }
 
 static void draw_done();
-static uint32_t g_bp_now[256] = {};  // the BP registers as written since the last copy to the frame buffer (draw_done foretells from them)
+static const uint32_t* g_bp_now = nullptr;  // the BP registers, from the first copy to the frame buffer on (draw_done foretells from them)
 void bp_written(uint32_t reg, uint32_t value, bool changed) {
-    g_bp_now[reg & 0xFF] = value;
     if (reg == 0x45) draw_done();  // (the early frame end, if asked for)
     if (reg == 0x66) textures_invalidated(), g_join.valid = false;  // (a texture may be new under the same registers)
-    if (!changed) return;  // the state is what it was (commands are acted on by gpu.cpp either way)
-    g_parts |= kPartBp;
-    g_bp_dirty[(reg & 0xFF) / 64] |= 1ull << (reg % 64);
-    if (reg >= 0xE0 && reg <= 0xE7) {  // TEV colour registers and konstants: 11-bit signed, the type bit says which
-        const unsigned i = (reg - 0xE0) / 2;
-        const bool konst = (value >> 23) & 1;
-        int32_t(&dst)[4] = konst ? g_konst[i] : g_tev_regs[i];
-        const auto s11 = [](uint32_t v) { return int32_t(v << 21) >> 21; };
-        if (((reg - 0xE0) & 1) == 0) dst[0] = s11(value), dst[3] = s11(value >> 12);  // red, alpha
-        else dst[2] = s11(value), dst[1] = s11(value >> 12);                       // blue, green
-    }
-    g_dirty = true;
+    if (changed) bp_changed(reg, value);  // (else the state is what it was; commands are acted on by gpu.cpp either way)
+}
+// TEV colour registers and konstants: 11-bit signed, the type bit says which.
+void tev_register_written(uint32_t reg, uint32_t value) {
+    const unsigned i = (reg - 0xE0) / 2;
+    const bool konst = (value >> 23) & 1;
+    int32_t(&dst)[4] = konst ? g_konst[i] : g_tev_regs[i];
+    const auto s11 = [](uint32_t v) { return int32_t(v << 21) >> 21; };
+    if (((reg - 0xE0) & 1) == 0) dst[0] = s11(value), dst[3] = s11(value >> 12);  // red, alpha
+    else dst[2] = s11(value), dst[1] = s11(value >> 12);                       // blue, green
 }
 
 // The TEV colour registers and konstants as the BP writes that would set them
@@ -1839,8 +2690,8 @@ void survey(const Frame& f, uint64_t frame_number) {
         const auto vertex = [&](uint32_t i) {
             const float* p;
             uint32_t row;
-            if (d.pipeline.small_vertices == kLayoutTiny) p = f.tiny[i].pos, row = f.tiny[i].matrices[0] & 0xFFu;
-            else if (d.pipeline.small_vertices) p = f.small[i].pos, row = f.small[i].matrices[0] & 0xFFu;
+            if (d.pipeline.small_vertices == kLayoutTiny) p = tiny_vertex(f, i).pos, row = tiny_vertex(f, i).matrices[0] & 0xFFu;
+            else if (d.pipeline.small_vertices) p = small_vertex(f, i).pos, row = small_vertex(f, i).matrices[0] & 0xFFu;
             else p = f.vertices[i].pos, row = f.vertices[i].matrices[0] & 0xFFu;
             if (row > 61) return;
             float v[3];
@@ -1855,7 +2706,7 @@ void survey(const Frame& f, uint64_t frame_number) {
         if (d.direct) {
             for (uint32_t i = 0; i < d.index_count; i += 4) vertex(d.first_index + i);
         } else {
-            for (uint32_t i = 0; i < d.index_count; i += 4) vertex(f.indices[d.first_index + i]);
+            for (uint32_t i = 0; i < d.index_count; i += 4) vertex(frame_index(f, d.first_index + i));
         }
         if (hi < 0) continue;
         ++s.draws;
@@ -1906,14 +2757,27 @@ static void end_frame(Frame& f) {
     g_stats.frames.fetch_add(1, std::memory_order_relaxed);
     static uint64_t passes = 0;  // (MKDD_LATENCY numbers the passes' frames: a confirming copy isn't one)
     const bool counted = !f.confirming;
+    g_stats.own_geometry.fetch_add(g_frame->vertices.size() * sizeof(Vertex) + g_frame->small.size() * sizeof(SmallVertex) + g_frame->tiny.size() * sizeof(TinyVertex) +
+                                       g_frame->indices.size() * sizeof(uint32_t), std::memory_order_relaxed);
+    g_stats.own_frames.fetch_add(1, std::memory_order_relaxed);
     submit(std::move(g_frame));
     if (counted) latency::frame_handed(++passes);
     g_frame = spare_frame();
+    ++g_frame_number;
+    next_watch_frame();
+    if (kept_geometry().take_full()) drop_old_shapes();
+    kept_geometry().begin_frame(*g_frame, g_frame_number);
+    if (g_frame_number % 64 == 0) {
+        RecorderStats& st = recorder_stats();
+        st.kept_room.store(kept_geometry().room_bytes(), std::memory_order_relaxed);
+        st.kept_used.store(kept_geometry().used_bytes(), std::memory_order_relaxed);
+        st.kept_beside.store(ListShapes::held(), std::memory_order_relaxed);
+    }
     g_held_format = 0xFFu;
     g_dirty = true;
     g_join.valid = false;
     std::fill(std::begin(g_slot_load), std::end(g_slot_load), kNoLoad);  // loads don't outlive their frame
-    g_view = kNoView;
+    g_view = kNoView, g_view_number = 0;
 }
 
 // The early frame end (docs/enhancements.md, "Latency"): the game's pass draws, ends its
@@ -1977,13 +2841,6 @@ std::string copy_difference(const Copy& real, const Copy& told) {
     return s;
 }
 
-bool same_copy(const Copy& a, const Copy& b) {
-    return std::memcmp(a.src, b.src, sizeof a.src) == 0 && a.dest == b.dest && a.dest_width == b.dest_width &&
-           a.dest_height == b.dest_height && a.half_scale == b.half_scale && a.from_depth == b.from_depth && a.efb_alpha == b.efb_alpha &&
-           a.clear == b.clear && a.clear_color == b.clear_color && a.clear_alpha == b.clear_alpha && a.clear_depth == b.clear_depth &&
-           std::memcmp(a.clear_rgba, b.clear_rgba, 4) == 0 && a.clear_z == b.clear_z && a.gamma == b.gamma &&
-           std::memcmp(a.filter, b.filter, 3) == 0 && a.clamp_top == b.clamp_top && a.clamp_bottom == b.clamp_bottom;
-}
 // The frame buffer the next copy goes to: the game's rotation of them (one, two or three).
 bool next_dest(uint32_t& dest) {
     if (g_xfb_seen < 4) return false;
@@ -2002,6 +2859,26 @@ RealCopy real_copy() {
     return g_real;
 }
 bool early_frame_end() { return g_early_on; }
+
+static CertainFrame g_certain;  // (under g_real_lock)
+CertainFrame certain_frame() {
+    std::lock_guard l(g_real_lock);
+    return g_certain;
+}
+bool copy_certain(uint32_t dest, uint64_t start_ns) {
+    if (!g_early_on || !g_foretold || !g_foretold_kept || !g_bp_now) return false;
+    if ((dest ^ g_foretold_copy.dest) & 0x1FFFFFFFu) return false;
+    if (!g_frame->packets.empty()) return false;  // drawn or copied since the frame's end
+    const uint32_t format = g_bp_now[0x43] & 7;   // (as copy_state: the one setting beginRender doesn't make itself)
+    if ((format == 3) != g_foretold_copy.from_depth || (format == 1) != g_foretold_copy.efb_alpha) return false;
+    {
+        std::lock_guard l(g_real_lock);
+        g_certain = {g_foretold_serial, start_ns};
+    }
+    g_certain_serial.store(g_foretold_serial, std::memory_order_release);
+    wake_frame_waiter();
+    return true;
+}
 void request_frame_end(int vfilter) {
     if (!g_early_on) return;
     g_next_filter.store(vfilter, std::memory_order_relaxed);
@@ -2073,10 +2950,10 @@ static bool early_copy_made(const Copy& c, Frame& f) {
     const bool right = same_copy(c, g_foretold_copy);
     if (!right && ++g_wrong <= 5)
         qilin::rt::log("render: the early frame end foretold the wrong copy to %08X (%s)%s", c.dest, copy_difference(c, g_foretold_copy).c_str(),
-                       g_foretold_kept ? ": the real one is shown" : "");
+                       !g_foretold_kept ? "" : same_picture(c, g_foretold_copy) ? ": the same picture, and cleared as the real one says" : ": the real one is shown");
     if (g_foretold_kept) {  // made, ending a frame of its own: the picture shown
         f.confirming = true;
-        f.as_foretold = right;
+        f.as_foretold = same_picture(c, g_foretold_copy);  // (what is cleared is the real one's either way)
         return false;
     }
     note_xfb_copy(c);
@@ -2171,7 +3048,7 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
     Copy c = copy_state(r.bp, command);
     if (c.to_xfb) {
         g_last_xfb_command = command;
-        std::memcpy(g_bp_now, r.bp, sizeof g_bp_now);  // (the state the next one is foretold from starts here)
+        g_bp_now = r.bp;
     } else {
         c.texture = texture_from_copy(c.dest, c.dest_width, c.dest_height, c.format, f);
         // A copy of one tile or less in the 32-bit layout (RGBA8, Z24X8) also

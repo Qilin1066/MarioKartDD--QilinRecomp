@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,39 @@ def sdl_source(build, settings):
         return Path(override)
     deps = settings.get("FETCHCONTENT_BASE_DIR") or build / "_deps"
     return Path(deps) / "sdl3-src"
+
+
+# The compiler's own headers for other processors than the phone's (vector intrinsics, megabytes of them),
+# and for languages the game's code isn't in: never read there, and unpacked onto every phone.
+OTHER_HEADERS = re.compile(
+    r"^(cuda|hlsl|llvm_offload|llvm_libc|openmp|ppc|zos)_?\w*/|"
+    r"^(altivec|hexagon|hvx|riscv|sifive|andes|velintrin|vecintrin|s390|msa|la?sxintrin|larch|wasm|spirv|opencl|nvptx|amdgpu|"
+    r"gpuintrin|__clang_cuda|__clang_hip|arm_sve|arm_sme|arm_mve|arm_cde|htm)")
+# Of the system's: what the prebuilt runtime was compiled with and the game's code never is, and libc++'s
+# second copy of itself for C++03 (a third of its files).
+OTHER_SYSTEM_HEADERS = {"EGL", "GLES", "GLES2", "GLES3", "KHR", "OMXAL", "SLES", "aaudio", "amidi", "camera", "drm", "media",
+                        "mtd", "rdma", "scsi", "sound", "unicode", "video", "vulkan"}
+X86_HEADERS = re.compile(r"^(?!arm|vec)\w*(intrin|intrin0|mm3dnow|cpuid|mm_malloc)\w*\.h$")
+
+
+def wanted_header(name, prefix, spec):
+    """Whether a header (its path under its folder) goes into the phone's compiler kit."""
+    if prefix == "clang/include":
+        return not OTHER_HEADERS.match(name) and (spec["clang_arch"] != "aarch64" or not X86_HEADERS.match(name))
+    if prefix == "sysroot/usr/include":  # each processor's own system headers are in a folder by its name
+        top = name.split("/")[0]
+        return top == spec["triple"] or not (re.fullmatch(r"\w+-linux-android(eabi)?", top) or top in OTHER_SYSTEM_HEADERS
+                                             or name.startswith("c++/v1/__cxx03/"))
+    return True
+
+
+def without_debug(ndk, path):
+    """The file less its debug information, its functions' names kept (a crash report's). The NDK's own CMake
+    files compile everything with -g, so the runtime and the tools carried several times their size of it."""
+    for strip in sorted((ndk / "toolchains/llvm/prebuilt").glob("*/bin/llvm-strip*")):
+        if strip.stem == "llvm-strip" and strip.stat().st_size:
+            subprocess.run([str(strip), "--strip-debug", str(path)], check=True)
+            return
 
 
 def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
@@ -78,18 +112,20 @@ def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
     shutil.copy2(compiler, native / "libqilin_clang.so")
     for source, bundled in tools:
         shutil.copy2(build / source, native / f"libqilin_{bundled}.so")
+        without_debug(ndk, native / f"libqilin_{bundled}.so")
     assets = builder / "assets"
     assets.mkdir()
+    without_debug(ndk, kit / "lib/libmkdd_android_kit.a")
     shutil.copytree(kit / "LICENSES", assets / "licenses")
     shutil.copy2(kit / "LICENSE.txt", assets / "licenses/Project.txt")
     shutil.copy2(compiler.with_name("LICENSE"), assets / "licenses/Zig.txt")
     shutil.copy2(ndk / "NOTICE.toolchain", assets / "licenses/NDK.txt")
-    with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for source, prefix in ((kit / "include", "include"),
                                (headers, "clang/include"),
                                (sysroot / "usr/include", "sysroot/usr/include")):
             for path in sorted(source.rglob("*")):
-                if path.is_file():
+                if path.is_file() and wanted_header(path.relative_to(source).as_posix(), prefix, spec):
                     archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
         archive.write(kit / "plan.tsv", "plan.tsv")
         for plan in sorted((kit / "plans").glob("*/plan.tsv")):
@@ -138,7 +174,6 @@ def main():
         if not (sdl_project / required).is_file():
             p.error(f"SDL3's Android project is missing {sdl_project / required}")
     root = Path(__file__).resolve().parents[2]
-    import re
     version = re.search(r"project\(MarioKartDDQilinRecomp VERSION ([0-9.]+)", (root / "CMakeLists.txt").read_text())[1]
     architecture = "arm64" if a.abi == "arm64-v8a" else a.abi
     with tempfile.TemporaryDirectory() as temporary:

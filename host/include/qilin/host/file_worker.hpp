@@ -29,6 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include "qilin/rt/flight.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/writes_under_way.hpp"
 
 namespace qilin::host {
@@ -98,6 +100,12 @@ public:
         return std::exchange(notes_, {});
     }
 
+    // How many jobs wait or run: on a disk that has stopped answering, what holds much memory isn't added to them.
+    std::size_t waiting() const {
+        const std::lock_guard hold(mutex_);
+        return jobs_.size() + (busy_ ? 1 : 0);
+    }
+
     bool idle() const {
         const std::lock_guard hold(mutex_);
         return jobs_.empty() && !busy_;
@@ -127,14 +135,18 @@ private:
     }
 
     void run() {
+        static constexpr rt::flight::Stage kWriting{"writing files", rt::flight::Kind::background}, kNone{"no files to write", rt::flight::Kind::idle};
+        rt::set_thread_role("a file writer");
         std::unique_lock hold(mutex_);
         for (;;) {
+            rt::flight::begin(kNone);
             wake_.wait(hold, [this] { return !jobs_.empty() || stop_; });
             if (jobs_.empty()) return;  // stopping, with nothing left to run
             Job job = std::move(jobs_.front().job);
             jobs_.pop_front();
             busy_ = true;
             hold.unlock();
+            rt::flight::begin(kWriting);
             std::string said;
             {
                 const rt::WriteRunning running;

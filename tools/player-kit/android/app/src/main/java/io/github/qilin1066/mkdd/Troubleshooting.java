@@ -188,12 +188,16 @@ final class Troubleshooting {
     // ---- messages for the player (the launcher's dialogs and status line)
 
     // An error's own words, never an empty dialog: its message, or its kind when it has none.
+    static boolean outOfSpace(String text) {
+        return text != null && (text.contains("ENOSPC") || text.contains("No space left on device"));
+    }
     static String errorText(Throwable error) {
         if (LostSource.is(error)) return LostSource.TEXT;
         String text = error.getMessage();
         if (text != null && !text.trim().isEmpty()) {
             // Android's file errors read "write failed: ENOSPC (No space left on device)".
-            if (text.contains("ENOSPC")) return "This phone ran out of storage space. Free some space, then try again.";
+            // (A tool's own: "No space left on device", LLVM's among them.)
+            if (outOfSpace(text)) return "This phone ran out of storage space. Free some space, then try again.";
             return text.trim();
         }
         return error.getClass().getSimpleName();
@@ -279,11 +283,28 @@ final class Troubleshooting {
             + megabytes(free) + " MB free. Free some space, then tap Build game again.";
     }
 
+    // #include "x.hpp" -> x.hpp; any other line, or a header outside the kit's folders: null.
+    static String includedHeader(String line) {
+        String text = line.trim();
+        if (!text.startsWith("#include \"") || !text.endsWith("\"") || text.length() < 12) return null;
+        String name = text.substring(10, text.length() - 1);
+        return name.indexOf('"') >= 0 || name.startsWith("/") || name.contains("..") ? null : name;
+    }
+
+    // The header most of the files begin with, where at least three do (one more compile must pay); else null.
+    static String sharedHeader(List<String> begins) {
+        java.util.Map<String, Integer> times = new java.util.TreeMap<>();
+        String most = null;
+        for (String name : begins)
+            if (name != null && times.merge(name, 1, Integer::sum) > (most == null ? 2 : times.get(most))) most = name;
+        return most;
+    }
+
     // The build's progress line while compiling: `reused` of them compiled by an earlier
     // build (kept, not compiled again).
     static String compileProgress(int done, int files, int reused, int workers) {
         String text = "Compiling the game: " + done + " of " + files + " files";
-        if (reused > 0) text += " (" + reused + " kept from an earlier build)";
+        if (reused > 0) text += " (" + reused + " kept from last time)";
         return text + (done < files && workers > 1 ? ", " + workers + " at a time…" : "…");
     }
 
@@ -339,5 +360,23 @@ final class Troubleshooting {
             && (head[0x1F] & 0xff) == 0x3D)
             return "GameCube ISO " + new String(head, 0, 6, StandardCharsets.US_ASCII) + " revision " + (head[7] & 0xff);
         return "not a GameCube disc image this app reads";
+    }
+
+    // Why the image that begins with `head` can't be this game (null: it can, or its first bytes don't tell): said
+    // before a gigabyte and a half is copied, not after.
+    static String wrongImage(byte[] head, int length) {
+        final String kAnother = "This is another game's image. Choose Mario Kart: Double Dash!!, USA or Europe.";
+        if (length < IMAGE_HEAD) return null;  // (the full check speaks for so small a file)
+        // A Wii disc as it is, too (0x5D1C9EA3 in its header).
+        if ((head[0x18] & 0xff) == 0x5D && (head[0x19] & 0xff) == 0x1C && (head[0x1A] & 0xff) == 0x9E && (head[0x1B] & 0xff) == 0xA3) return kAnother;
+        String kind = imageKind(head, length);
+        int id = kind.startsWith("GameCube ISO") ? 0 : kind.startsWith("CISO holding GameCube ISO") ? 0x8000
+            : kind.equals("RVZ") || kind.equals("WIA") ? 0x58 : -1;  // (WIA and RVZ keep the disc's own header in theirs)
+        if (id < 0)
+            return kind.startsWith("not a") ? "This file isn't a GameCube disc image. A zip or 7z must be unpacked first." : null;
+        String game = new String(head, id, 6, StandardCharsets.US_ASCII);
+        if (game.equals("GM4E01") || game.equals("GM4P01")) return null;
+        return game.startsWith("GM4") ? "This is another version of the game. Choose the USA (GM4E01) or European (GM4P01) one."
+            : kAnother;
     }
 }

@@ -105,7 +105,7 @@ mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component "$game" --prefix "$contents/Resources"
 python3 "$here/check-kit-includes.py" "$contents/Resources/kit/include"
 for f in qilin qilin-disc qilin-dsp "lib/lib${game}_kit.a" build-flags.txt plan.tsv \
-         plans/GM4E01/plan.tsv plans/GM4P01/plan.tsv include/dsp_core.hpp include/qilin/rt/system.hpp; do
+         plans/GM4E01/plan.tsv plans/GM4P01/plan.tsv sound/dsp_core.hpp include/qilin/rt/lifted.hpp; do
     [ -f "$kit/$f" ] || { echo "package-macos.sh: kit/$f is missing from the kit" >&2; exit 1; }
 done
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.

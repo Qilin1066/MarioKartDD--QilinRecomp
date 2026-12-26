@@ -10,14 +10,18 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "same_bytes.hpp"
 
 namespace mkdd::gx {
 
@@ -95,7 +99,7 @@ enum Has : uint32_t {
     kHasTexMatrix0 = 1u << 14,  // << i for texture matrix index i
 };
 
-// The GX state a draw reads, laid out as the shaders read it (std430, all
+// The GX state a draw reads, laid out as the shaders read it (std140, all
 // 16-byte vectors). Built from the XF and BP registers when they change.
 struct State {
     float posmtx[64][4];     // XF 0x000: position and texture matrices, by row
@@ -118,7 +122,7 @@ struct State {
     float fog[2][4];         // [0]: a, c (the fog's own terms), the range adjustment's centre in EFB pixels
     float fog_range[3][4];   // the range adjustment's ten factors (BP 0xE9-0xED over 256), four a vector
 };
-// Where state.glsl finds each member, in 16-byte vectors (its AT_ constants).
+// Where state.glsl finds each member, in 16-byte vectors.
 static_assert(sizeof(State) == 312 * 16 && offsetof(State, nrmmtx) == 64 * 16 && offsetof(State, postmtx) == 96 * 16 &&
               offsetof(State, lights) == 160 * 16 && offsetof(State, projection) == 200 * 16 && offsetof(State, pixel_center) == 204 * 16 &&
               offsetof(State, materials) == 205 * 16 && offsetof(State, xf) == 209 * 16 && offsetof(State, bp) == 217 * 16 &&
@@ -385,7 +389,9 @@ private:
 struct Texture {
     int32_t id;
     uint32_t width, height, levels;
-    std::vector<uint8_t, Unfilled<uint8_t>> rgba;  // RGBA8
+    std::vector<uint8_t, Unfilled<uint8_t>> rgba;  // RGBA8, as decoded (read with pixels())
+    std::shared_ptr<const std::vector<uint8_t>> replaced;  // a texture pack's in its place: up to 85 MB, never copied
+    std::span<const uint8_t> pixels() const { return replaced ? std::span<const uint8_t>(*replaced) : std::span<const uint8_t>(rgba); }
     int8_t lod_shift = 0;  // a texture pack's replacement: its levels above the original's (texture.hpp), which the LOD range moves by
 };
 
@@ -408,7 +414,7 @@ public:
     size_t size() const { return index_.size() / kBlocks; }
     bool empty() const { return index_.empty(); }
     size_t blocks() const { return blocks_.size(); }  // made this frame (each kBlock bytes)
-    void clear() { blocks_.clear(), index_.clear(); }
+    void clear() { blocks_.clear(), index_.clear(), changed_.clear(), made_.resize(kMade); }  // (moved from, it has none)
     void resolve(size_t i, State& out) const {
         auto* to = reinterpret_cast<uint8_t*>(&out);
         const uint32_t* at = index_.data() + i * kBlocks;
@@ -419,6 +425,22 @@ public:
         State s;
         resolve(i, s);
         return s;
+    }
+    // For a reader that takes states in parts (renderer.cpp's pack_states). Block b of state i:
+    const uint8_t* block(size_t i, size_t b) const { return blocks_[index_[i * kBlocks + b]].bytes; }
+    uint32_t block_number(size_t i, size_t b) const { return index_[i * kBlocks + b]; }  // (the same number, the same bytes)
+    // The bytes at `offset` of state i, as far as the end of their block:
+    const uint8_t* at(size_t i, size_t offset) const { return block(i, offset / kBlock) + offset % kBlock; }
+    // The blocks state i has other than the state before's, a bit each (the first has all).
+    uint32_t changed(size_t i) const { return changed_[i]; }
+    // Whether state i has the `n` blocks from `first` on that the state before has (one word looked at, not both states' places).
+    bool repeats(size_t i, size_t first, size_t n) const { return !(changed_[i] >> first & ((1u << n) - 1)); }
+    // Whether states i and j share `n` blocks from `first` on:
+    bool same(size_t i, size_t j, size_t first, size_t n) const {
+        const uint32_t *a = index_.data() + i * kBlocks + first, *b = index_.data() + j * kBlocks + first;
+        uint32_t differs = 0;
+        for (size_t k = 0; k < n; ++k) differs |= a[k] ^ b[k];  // (a handful, some thousand times a frame: no call)
+        return differs == 0;
     }
     void resolve_all(State* out) const {
         for (size_t i = 0, n = size(); i < n; ++i) resolve(i, out[i]);
@@ -433,6 +455,35 @@ public:
             to += n, offset += n, bytes -= n;
         }
     }
+    // Where a part of a state that lies inside one block is (until the next push).
+    const uint8_t* part(size_t i, size_t offset) const { return blocks_[index_[i * kBlocks + offset / kBlock]].bytes + offset % kBlock; }
+    // Whether that part (whole blocks of it) is shared with another state of the frame: then it is the same.
+    bool shares(size_t i, size_t j, size_t offset, size_t bytes) const {
+        const uint32_t *a = index_.data() + i * kBlocks, *b = index_.data() + j * kBlocks;
+        return std::equal(a + offset / kBlock, a + (offset + bytes - 1) / kBlock + 1, b + offset / kBlock);
+    }
+    // Whether state i of one frame and j of another have the same bytes there (whole words).
+    static bool same(const States& f, size_t i, const States& g, size_t j, size_t offset, size_t bytes) {
+        while (bytes) {
+            const size_t n = std::min(bytes, kBlock - offset % kBlock);
+            const uint8_t *a = f.part(i, offset), *b = g.part(j, offset);
+            size_t k = 0;
+            // (Mostly the same: sixty-four bytes at a time, which compilers make vectors of. MinGW's memcmp goes byte by byte.)
+            for (; k + 64 <= n; k += 64) {
+                uint64_t x[8], y[8], differs = 0;
+                std::memcpy(x, a + k, 64), std::memcpy(y, b + k, 64);
+                for (unsigned w = 0; w < 8; ++w) differs |= x[w] ^ y[w];
+                if (differs) return false;
+            }
+            for (; k + 4 <= n; k += 4) {
+                uint32_t x, y;
+                std::memcpy(&x, a + k, 4), std::memcpy(&y, b + k, 4);
+                if (x != y) return false;
+            }
+            offset += n, bytes -= n;
+        }
+        return true;
+    }
     // A new state, last. `changed`: a bit for each block that may differ from the state before's (the
     // others are taken as the same without looking); each of those is compared, and shared if it is.
     void push(const State& s, uint32_t changed = (1u << kBlocks) - 1) {
@@ -440,28 +491,54 @@ public:
         const size_t n = index_.size();
         const bool first = n == 0;
         index_.resize(n + kBlocks);
-        uint32_t* at = index_.data() + n;
-        const uint32_t* before = first ? nullptr : at - kBlocks;
-        for (size_t b = 0; b < kBlocks; ++b) {
-            const size_t bytes = b + 1 < kBlocks ? kBlock : sizeof(State) - b * kBlock;
-            if (!first) {
-                if (!((changed >> b) & 1) || std::memcmp(blocks_[before[b]].bytes, from + b * kBlock, bytes) == 0) {
-                    at[b] = before[b];
-                    continue;
+        uint32_t* const at = index_.data() + n;
+        constexpr uint32_t kAll = (1u << kBlocks) - 1;
+        if (first) changed = kAll;
+        else copy_block<kBlocks * sizeof *at>(at, at - kBlocks);
+        // (Each size its own, known to the compiler: no calls for 256 bytes.)
+        uint32_t own = 0;
+        const auto put = [&]<size_t Bytes>(size_t b, std::integral_constant<size_t, Bytes>) {
+            if (!first && same_bytes(blocks_[at[b]].bytes, from + b * kBlock, Bytes)) return;
+            own |= 1u << b;
+            // A material or a view's light and lens comes again and again, once a view and more: its block is the
+            // one made before. (The matrices, before kLookedUp, hardly ever do.)
+            if (b >= kLookedUp && Bytes == kBlock) {
+                const uint64_t sum = block_sum(from + b * kBlock);
+                Made& made = made_[sum % kMade];
+                // (Left from an earlier frame, it is no more than a wrong guess. Most of those have another sum,
+                // and are told by that: their block, long out of the cache, isn't fetched to see its first bytes differ.)
+                if (made.sum == uint32_t(sum >> 32) && made.at < blocks_.size() && same_bytes(blocks_[made.at].bytes, from + b * kBlock, Bytes)) {
+                    at[b] = made.at;
+                    return;
                 }
+                made = {uint32_t(sum >> 32), uint32_t(blocks_.size())};
             }
             at[b] = uint32_t(blocks_.size());
-            Block& k = blocks_.emplace_back();
-            std::memcpy(k.bytes, from + b * kBlock, bytes);
+            if constexpr (Bytes % 16 == 0) copy_block<Bytes>(blocks_.emplace_back().bytes, from + b * kBlock);
+            else std::memcpy(blocks_.emplace_back().bytes, from + b * kBlock, Bytes);
+        };
+        for (uint32_t m = changed & kAll; m; m &= m - 1) {
+            const size_t b = size_t(std::countr_zero(m));
+            if (b + 1 < kBlocks) put(b, std::integral_constant<size_t, kBlock>{});
+            else put(b, std::integral_constant<size_t, sizeof(State) - (kBlocks - 1) * kBlock>{});
         }
+        changed_.push_back(own);
     }
 
 private:
     struct Block {
         alignas(16) uint8_t bytes[kBlock];
     };
+    static constexpr size_t kLookedUp = offsetof(State, lights) / kBlock;
+    static constexpr size_t kMade = 2048;
+    // Blocks made, each where its block_sum says (a later one in its place, if two fall together).
+    struct Made {
+        uint32_t sum = 0, at = 0;
+    };
+    std::vector<Made> made_ = std::vector<Made>(kMade);
     PodBuffer<Block> blocks_;  // (each written as it is made)
     PodBuffer<uint32_t> index_;  // kBlocks a state, all assigned by push
+    PodBuffer<uint32_t> changed_;  // (changed) one a state
 };
 static_assert(States::kBlocks <= 32, "a block mask is 32 bits");
 
@@ -474,6 +551,9 @@ struct Frame {
     PodBuffer<SmallVertex> small;  // draws with PipelineKey::small_vertices kLayoutSmall index these
     PodBuffer<TinyVertex> tiny;     // ... kLayoutTiny
     PodBuffer<uint32_t> indices;
+    // Vertices and indices kept for all frames (kept_geometry.hpp), before the frame's own of each kind: vertex
+    // kept_tiny + i of the tiny ones is tiny[i], and so on. Draws and indices count from the first kept.
+    uint32_t kept_tiny = 0, kept_small = 0, kept_indices = 0;
     States states;
     std::vector<StateInfo> state_info;  // one for each state
     std::vector<Load> loads;
@@ -486,8 +566,8 @@ struct Frame {
     bool alpha_target = true;       // the EFB has alpha (RGBA6_Z24)
     bool captured = false;          // the frame MKDD_DFF captured (main.cpp saves our picture of it)
     bool foretold = false;          // ended early, its copy to the frame buffer foretold (recorder.hpp's request_frame_end)
-    uint32_t textures_age = 0;      // texture.hpp's textures_age as it was recorded: the textures it draws with
     uint64_t serial = 0;            // the recorder's count of frames ended before it (recorder.hpp's real_copy)
+    uint64_t ended_ns = 0;          // when it was handed to the renderer (now_ns): the beat of the pictures between (between_clock.hpp)
     bool confirming = false;        // only the real copy of the frame before, which was foretold
     bool as_foretold = false;       // ... and it is the one foretold, but for the clearing
     // Empty again, keeping the vectors' capacity (recycle_frame). A new
@@ -497,10 +577,11 @@ struct Frame {
         vertices.clear(), small.clear(), tiny.clear(), indices.clear(), states.clear(), draws.clear(), copies.clear(), packets.clear();
         state_info.clear(), loads.clear(), views.clear();
         textures.clear(), released.clear();
+        kept_tiny = kept_small = kept_indices = 0;
         alpha_target = true;
         captured = false;
         foretold = confirming = as_foretold = false;
-        serial = 0;
+        serial = ended_ns = 0;
     }
 };
 // For a fatal error met while decoding (a texture, array or list outside memory): where the

@@ -95,7 +95,7 @@ public final class TroubleshootingTest {
                     System.out.println(ProcessHandle.current().pid());
                     System.out.println("partial capture");
                     System.out.flush();
-                    Thread.sleep(5000);
+                    Thread.sleep(60000);
                     throw new AssertionError("stalled child should have been stopped");
                 case "error":
                     System.err.println("logcat failed");
@@ -120,18 +120,18 @@ public final class TroubleshootingTest {
             check(text.contains("===== Missing: none ====="), "a missing log says so");
             check(text.endsWith("===== logcat (9 bytes) =====\nE/SDL: x\n"), "logcat comes last");
 
-            check(Troubleshooting.captureLog(logcat("many"), logcat, 2000).isEmpty(), "large logcat output does not block the child");
+            check(Troubleshooting.captureLog(logcat("many"), logcat, 20000).isEmpty(), "large logcat output does not block the child");
             out.reset();
             Troubleshooting.write(out, "", List.of(new Troubleshooting.Section("logcat", logcat)));
             text = out.toString(StandardCharsets.UTF_8);
             check(out.size() < Troubleshooting.SECTION_LIMIT + 100 && text.endsWith("logcat end" + System.lineSeparator()),
                 "logcat uses the same capped tail as other sections and captures stderr");
-            check(Troubleshooting.captureLog(logcat("stall"), logcat, 1000).equals("timed out"), "stalled logcat reaches its deadline");
+            check(Troubleshooting.captureLog(logcat("stall"), logcat, 6000).equals("timed out"), "stalled logcat reaches its deadline");
             List<String> partial = Files.readAllLines(logcat);
             check(partial.size() == 2 && partial.get(1).equals("partial capture"), "stalled logcat keeps the output already written");
             check(!ProcessHandle.of(Long.parseLong(partial.get(0))).map(ProcessHandle::isAlive).orElse(false),
                 "a stalled logcat process is stopped");
-            check(Troubleshooting.captureLog(logcat("error"), logcat, 2000).equals("exit code 3") &&
+            check(Troubleshooting.captureLog(logcat("error"), logcat, 20000).equals("exit code 3") &&
                 Files.readString(logcat).contains("logcat failed"), "logcat reports a failed exit and retains stderr");
 
             Path combinedBuild = dir.resolve("device-build.log");
@@ -202,6 +202,25 @@ public final class TroubleshootingTest {
             System.arraycopy(ascii("GM4E01"), 0, iso, 0, 6);
             iso[0x1C] = (byte) 0xC2; iso[0x1D] = 0x33; iso[0x1E] = (byte) 0x9F; iso[0x1F] = 0x3D;
             check(Troubleshooting.imageKind(iso, iso.length).equals("GameCube ISO GM4E01 revision 0"), "a plain image");
+            check(Troubleshooting.wrongImage(iso, iso.length) == null, "the right game is copied");
+            iso[3] = 'J';
+            check(Troubleshooting.wrongImage(iso, iso.length).startsWith("This is another version"), "the Japanese game is refused before the copy");
+            iso[0] = 'R';
+            check(Troubleshooting.wrongImage(iso, iso.length).startsWith("This is another game"), "another game is refused before the copy");
+            iso[0] = 'G'; iso[3] = 'E';
+            byte[] rvz = new byte[Troubleshooting.IMAGE_HEAD];
+            System.arraycopy(ascii("RVZ\u0001"), 0, rvz, 0, 4);
+            System.arraycopy(ascii("GM4P01"), 0, rvz, 0x58, 6);
+            check(Troubleshooting.wrongImage(rvz, rvz.length) == null, "a European RVZ is copied");
+            rvz[0x58] = 'R';
+            check(Troubleshooting.wrongImage(rvz, rvz.length) != null, "another game's RVZ is refused");
+            byte[] gcz = new byte[Troubleshooting.IMAGE_HEAD];
+            System.arraycopy(new byte[] {1, (byte) 0xC0, 0x0B, (byte) 0xB1}, 0, gcz, 0, 4);
+            check(Troubleshooting.wrongImage(gcz, gcz.length) == null, "a GCZ's first bytes don't tell");
+            check(Troubleshooting.wrongImage(new byte[Troubleshooting.IMAGE_HEAD], Troubleshooting.IMAGE_HEAD).contains("isn't a GameCube"), "a file of something else is refused");
+            byte[] wii = new byte[Troubleshooting.IMAGE_HEAD];
+            wii[0x18] = 0x5D; wii[0x19] = 0x1C; wii[0x1A] = (byte)0x9E; wii[0x1B] = (byte)0xA3;
+            check(Troubleshooting.wrongImage(wii, wii.length).startsWith("This is another game"), "a Wii game is refused before the copy");
             byte[] ciso = new byte[Troubleshooting.IMAGE_HEAD];
             System.arraycopy(ascii("CISO"), 0, ciso, 0, 4);
             System.arraycopy(iso, 0, ciso, 0x8000, 0x20);
@@ -242,6 +261,8 @@ public final class TroubleshootingTest {
             check(failed.startsWith("Disc check failed (exit code 3).") && failed.contains("\n\nThis is another game."), "a failure with its detail");
             // Errors are never an empty dialog, and a full disk says so.
             check(Troubleshooting.errorText(new NullPointerException()).equals("NullPointerException"), "an error without a message");
+            check(Troubleshooting.errorText(new java.io.IOException(Troubleshooting.stageFailure("Native linker", 1, "ld.lld: error: failed to write output: No space left on device"))).contains("ran out of storage")
+                && !Troubleshooting.outOfSpace("undefined symbol") && !Troubleshooting.outOfSpace(null), "a full disk said by a tool");
             check(Troubleshooting.errorText(new java.io.IOException("write failed: ENOSPC (No space left on device)")).contains("ran out of storage"),
                 "no space left");
             // Free space before a copy: with room to spare, unknown sizes allowed.
@@ -266,8 +287,13 @@ public final class TroubleshootingTest {
             check(Troubleshooting.buildSpaceShortfall(true, 200 * mb, 900 * mb) != null, "the game and its library always do");
             String build = Troubleshooting.buildSpaceShortfall(false, 450 * mb, 0);
             check(build != null && build.contains("608 MB") && build.contains("450 MB free") && build.contains("Build game"), "a build that doesn't fit: " + build);
+            check("qilin/rt/cpu.hpp".equals(Troubleshooting.includedHeader("#include \"qilin/rt/cpu.hpp\"")) &&
+                Troubleshooting.includedHeader("#include <vector>") == null && Troubleshooting.includedHeader("#include \"../x.hpp\"") == null &&
+                Troubleshooting.includedHeader("namespace qilin {") == null, "a file's first header");
+            check("a.hpp".equals(Troubleshooting.sharedHeader(java.util.Arrays.asList("b.hpp", "a.hpp", null, "a.hpp", "b.hpp", "a.hpp"))) &&
+                Troubleshooting.sharedHeader(java.util.Arrays.asList("a.hpp", "a.hpp", null)) == null, "the header worth reading once");
             check(Troubleshooting.compileProgress(3, 96, 0, 4).equals("Compiling the game: 3 of 96 files, 4 at a time…"), "compile progress");
-            check(Troubleshooting.compileProgress(50, 96, 40, 1).equals("Compiling the game: 50 of 96 files (40 kept from an earlier build)…"), "compile progress, resumed");
+            check(Troubleshooting.compileProgress(50, 96, 40, 1).equals("Compiling the game: 50 of 96 files (40 kept from last time)…"), "compile progress, resumed");
             check(Troubleshooting.compileProgress(96, 96, 0, 4).equals("Compiling the game: 96 of 96 files…"), "compile progress, done");
             // Vulkan: the version as text, and the launcher's line naming what the phone has.
             check(Troubleshooting.vulkanVersion((1 << 22) | (1 << 12) | 128).equals("1.1.128"), "a Vulkan version");

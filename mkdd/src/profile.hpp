@@ -16,4 +16,11 @@ void start_profiler();
 uint64_t thread_cpu_ticks();
 const char* thread_cpu_unit();
 
+// The program's memory: what is in RAM (Windows; elsewhere the most there has been), and the page
+// faults so far (memory the system had to hand over or map again: each costs a microsecond or so).
+struct ProcessMemory {
+    uint64_t bytes = 0, faults = 0;
+};
+ProcessMemory process_memory();
+
 }  // namespace mkdd

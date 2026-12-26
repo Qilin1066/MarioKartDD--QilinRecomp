@@ -70,6 +70,7 @@ SHADERS = [
 HOST_SHADERS = [
     ("present.vert", "kPresentVert", []),
     ("plain.frag", "kPlainFrag", []),
+    ("flat.frag", "kFlatFrag", []),
     ("crt.frag", "kCrtFrag", []),
 ]
 # SMAA's three passes, each a vertex and a fragment shader from the one source; FSR's two.
@@ -79,10 +80,14 @@ POST_SHADERS = [
 ] + [
     ("fsr.comp", "kFsrEasu", ["-DEASU"]),
     ("fsr.comp", "kFsrRcas", ["-DRCAS"]),
+    ("fsr.comp", "kFsrRcasDraw", ["-DRCAS", "-DDRAW", "-S", "frag"]),
+    ("fsr.comp", "kFsrEasuHalf", ["-DEASU", "-DHALF"]),
+    ("fsr.comp", "kFsrRcasHalf", ["-DRCAS", "-DHALF"]),
+    ("fsr.comp", "kFsrRcasDrawHalf", ["-DRCAS", "-DHALF", "-DDRAW", "-S", "frag"]),
 ]
 # (sources, generated file, shaders)
 GROUPS = [
-    (ROOT / "mkdd/shaders", ROOT / "mkdd/src/shaders.inc", SHADERS),
+    (ROOT / "mkdd/shaders", ROOT / "mkdd/src/shaders.inc", SHADERS, False),
     (ROOT / "host/shaders", ROOT / "host/src/shaders.inc", HOST_SHADERS),
     (ROOT / "host/shaders/post", ROOT / "host/src/post_shaders.inc", POST_SHADERS),
 ]

@@ -2,6 +2,7 @@
 // Runtime code: no std::format (macOS 10.15, see CMakeLists.txt).
 #include "qilin/rt/system.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/flight.hpp"
 #include "qilin/rt/writes_under_way.hpp"
 
 #include <algorithm>
@@ -229,7 +230,7 @@ void flush_all() {
 constexpr uint32_t kMem1 = 0x80000000u, kMem1Size = 24u << 20;
 constexpr uint32_t kLockedCache = 0xE0000000u, kLockedCacheSize = 16u << 10;
 static_assert(kMem1Size == 0x01800000u && kLockedCache == 0xE0000000u && kLockedCacheSize == 0x4000u,
-              "cpu.hpp's plain_memory has the RAM size too, and its fast path takes the locked cache as plain memory");
+              "cpu.hpp's plain_memory has these places too");
 
 struct Registered {
     uint32_t address;
@@ -241,11 +242,19 @@ struct State {
     GuestMemory memory;
     Program program;
     std::vector<Registered> registered;  // sorted by address
+    // Where each is in it, by a hash of its address (index_of): a call into a replacement is made
+    // tens of thousands of times a frame, and each searched the sorted list by halves, eight or
+    // nine steps the processor can't foresee.
+    std::vector<uint64_t> registered_at;  // address << 32 | (index + 1); 0: empty
+    uint32_t registered_mask = 0;
     bool trace = false;  // MKDD_TRACE=1: log every call into a replacement
     MmioRead mmio_read = nullptr;
     MmioWrite mmio_write = nullptr;
 };
 State* g = nullptr;
+uint64_t* g_calls = nullptr;  // call(): the functions by address
+uint32_t g_call_mask = 0;
+void list_calls(std::span<const FunctionEntry> functions);
 
 void vreport(Cpu* c, const char* format, va_list args);
 
@@ -262,28 +271,35 @@ uint8_t* slow_ptr(Cpu& c, uint32_t a, unsigned size) {
 }
 bool is_hardware(uint32_t a) { return a >= 0xCC000000u && a < 0xCC009000u; }
 uint32_t on_read(Cpu& c, uint32_t a, unsigned size) {
+    if (is_hardware(a) && g->mmio_read) [[likely]] return g->mmio_read(c, a, size);  // (no memory lies there)
     if (const uint8_t* p = slow_ptr(c, a, size))
         return size == 1 ? p[0] : size == 2 ? uint32_t{p[0]} << 8 | p[1] : uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
-    if (is_hardware(a) && g->mmio_read) return g->mmio_read(c, a, size);
     fatal(&c, "load of %u bytes from %08X: nothing is there", size, a);
 }
 void on_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
+    if (is_hardware(a) && g->mmio_write) [[likely]] return g->mmio_write(c, a, v, size);
     if (uint8_t* p = slow_ptr(c, a, size)) {
         for (unsigned i = 0; i < size; ++i) p[i] = static_cast<uint8_t>(v >> (8 * (size - 1 - i)));
         return;
     }
-    if (is_hardware(a) && g->mmio_write) return g->mmio_write(c, a, v, size);
     fatal(&c, "store of %u bytes (%08X) to %08X: nothing is there", size, v, a);
 }
 void on_call(Cpu& c, uint32_t target) { call(c, target); }
 void on_trap(Cpu& c, uint32_t pc, const char* why) { fatal(&c, "guest trap at %08X: %s", pc, why); }
+uint32_t replaced_slot(uint32_t address) { return (address * 0x9E3779B1u) >> 16; }
+const Registered* registered_at(uint32_t address) {
+    if (g->registered_at.empty()) return nullptr;
+    for (uint32_t i = replaced_slot(address);; ++i) {  // (at most a quarter full: an empty place ends it)
+        const uint64_t e = g->registered_at[i & g->registered_mask];
+        if (uint32_t(e >> 32) == address) [[likely]] return &g->registered[uint32_t(e) - 1];
+        if (!e) return nullptr;
+    }
+}
 void on_replaced(Cpu& c, uint32_t f) {
-    const auto it = std::lower_bound(g->registered.begin(), g->registered.end(), f,
-                                     [](const Registered& r, uint32_t a) { return r.address < a; });
-    if (it != g->registered.end() && it->address == f) [[likely]] {
+    if (const Registered* const r = registered_at(f)) [[likely]] {
         if (g->trace) [[unlikely]]
-            emit("trace: %s (r3=%08X r4=%08X) from %08X\n", it->name, c.r[3], c.r[4], c.lr);
-        it->fn(c);
+            emit("trace: %s (r3=%08X r4=%08X) from %08X\n", r->name, c.r[3], c.r[4], c.lr);
+        r->fn(c);
         return;
     }
     const auto& rep = g->program.replaced;
@@ -328,6 +344,13 @@ void backtrace(const Cpu& c) {
 
 void vreport(Cpu* c, const char* format, va_list args) {
     std::string line = "mkdd: ";
+    // MKDD_LOG_TIMES=1 (development): each line with the ms since the program's start.
+    static const bool times = [] { const char* e = std::getenv("MKDD_LOG_TIMES"); return e && *e && *e != '0'; }();
+    if (times) {
+        char at[32];
+        std::snprintf(at, sizeof at, "[%9.1f] ", process_age_ms());
+        line += at;
+    }
     line += format;
     line += '\n';
     vemit(line.c_str(), args);
@@ -351,6 +374,7 @@ void init(const Program& program) {
     for (size_t i = 1; i < program.functions.size(); ++i)
         if (program.functions[i - 1].address >= program.functions[i].address) fatal(nullptr, "function table isn't sorted");
     detail::guest_memory_base = g->memory.base();
+    list_calls(program.functions);
 }
 
 void provide(std::span<const Provided> replacements) {
@@ -367,6 +391,15 @@ void provide(std::span<const Provided> replacements) {
     for (size_t i = 1; i < g->registered.size(); ++i)
         if (g->registered[i - 1].address == g->registered[i].address)
             fatal(nullptr, "%08X is replaced twice (%s, %s)", g->registered[i].address, g->registered[i - 1].name, g->registered[i].name);
+    size_t places = 64;
+    while (places < 4 * g->registered.size()) places *= 2;
+    g->registered_at.assign(places, 0);
+    g->registered_mask = static_cast<uint32_t>(places - 1);
+    for (size_t k = 0; k < g->registered.size(); ++k) {
+        uint32_t i = replaced_slot(g->registered[k].address);
+        while (g->registered_at[i & g->registered_mask]) ++i;
+        g->registered_at[i & g->registered_mask] = uint64_t{g->registered[k].address} << 32 | uint32_t(k + 1);
+    }
 }
 
 void set_idle(IdleHook hook) { g_idle = hook; }
@@ -385,26 +418,58 @@ Cpu new_cpu() {
 
 uint8_t* guest_base() { return detail::guest_memory_base; }
 
-// Indirect calls (virtual functions, callbacks) go through a direct-mapped
-// cache of recent targets in front of the binary search over every function:
-// one compare for a target called before. An entry is one 64-bit word (the
-// address, and the function's index in the table), read and written whole, so
-// it's never seen half-updated whichever thread calls.
+// Indirect calls (virtual functions, callbacks): every function in one table by a hash of its
+// address, made at the start and never written again. An entry is one 64-bit word: the address, and
+// how far the host's function lies from kAnchor (one program is less than 2 GB), so a call is one
+// load and one compare. (Before: a cache of 4096 recent targets by the address's low bits, where two
+// functions 16 KB apart that take turns each sent the other to the binary search over 14,000; and a
+// hit went through two more loads, the function list's.)
 namespace {
-std::atomic<uint64_t> g_call_cache[4096];  // address << 32 | (index + 1); 0: empty
+const char kAnchor = 0;
+uint32_t call_slot(uint32_t address) { return (address * 0x9E3779B1u) >> 17; }
+// The entries of what is called, close together: spread over that table's 256 KB each target was a line of memory
+// of its own, and waiting for it most of an indirect call. (Any thread may write one: whole words.)
+std::atomic<uint64_t> g_called[2048];
+void call_host(Cpu& c, uint64_t entry) {
+    reinterpret_cast<GuestFn>(reinterpret_cast<intptr_t>(&kAnchor) + static_cast<int32_t>(uint32_t(entry)))(c);
+}
 }  // namespace
 
 void call(Cpu& c, uint32_t address) {
+    std::atomic<uint64_t>& recent = g_called[(address * 0x9E3779B1u) >> 21];
+    if (const uint64_t e = recent.load(std::memory_order_relaxed); uint32_t(e >> 32) == address && e) [[likely]]
+        return call_host(c, e);
+    if (g_call_mask) [[likely]]
+        for (uint32_t i = call_slot(address);; ++i) {  // (at most half full: an empty place ends it)
+            const uint64_t e = g_calls[i & g_call_mask];
+            if (!e) break;  // (first: a null pointer called would match it)
+            if (uint32_t(e >> 32) == address) [[likely]] {
+                recent.store(e, std::memory_order_relaxed);
+                return call_host(c, e);
+            }
+        }
     const auto& f = g->program.functions;
-    std::atomic<uint64_t>& slot = g_call_cache[(address >> 2) & 4095];
-    const uint64_t e = slot.load(std::memory_order_relaxed);
-    if (uint32_t(e >> 32) == address && uint32_t(e) != 0) [[likely]] return f[uint32_t(e) - 1].fn(c);
     const auto it = std::lower_bound(f.begin(), f.end(), address, [](const FunctionEntry& x, uint32_t a) { return x.address < a; });
     if (it == f.end() || it->address != address) [[unlikely]]
         fatal(&c, "call to %08X, which isn't the start of a function (from %08X)", address, c.lr);
-    slot.store(uint64_t{address} << 32 | uint32_t(it - f.begin() + 1), std::memory_order_relaxed);
     it->fn(c);
 }
+
+namespace {
+void list_calls(std::span<const FunctionEntry> functions) {
+    size_t places = 32768;  // (call_slot's 15 bits)
+    while (places < 2 * functions.size()) places *= 2;
+    g_calls = new uint64_t[places]();  // for as long as the program runs
+    for (const FunctionEntry& f : functions) {
+        const intptr_t from = reinterpret_cast<intptr_t>(f.fn) - reinterpret_cast<intptr_t>(&kAnchor);
+        if (from != static_cast<int32_t>(from)) continue;  // (another module's: the search finds it)
+        uint32_t i = call_slot(f.address);
+        while (g_calls[i & (places - 1)]) ++i;
+        g_calls[i & (places - 1)] = uint64_t{f.address} << 32 | static_cast<uint32_t>(from);
+    }
+    g_call_mask = static_cast<uint32_t>(places - 1);
+}
+}  // namespace
 
 GuestFn wrapped(uint32_t address) {
     const auto& w = g->program.wrapped;
@@ -443,6 +508,7 @@ const char* build() { return g_build.load(std::memory_order_acquire); }
 
 void set_thread_role(const char* role) {
     tl_role = role;
+    flight::name_thread(role);
 #if defined(_WIN32)
     // Also the thread's description, which debuggers and MKDD_PROFILE's report show
     // (SetThreadDescription: Windows 10 1607 and newer).
@@ -536,6 +602,22 @@ void fatal(Cpu* c, const char* format, ...) {
     if (show) show(text);
     if (const auto finish = g_finish_fatal.load(std::memory_order_acquire)) finish();
     std::_Exit(70);  // EX_SOFTWARE; other guest threads may be parked: no static destructors
+}
+
+double process_age_ms() {
+#if defined(_WIN32)
+    static const double before = [] {  // (the program's loading, before any of its code ran)
+        FILETIME made{}, ended{}, kernel{}, user{}, now{};
+        if (!GetProcessTimes(GetCurrentProcess(), &made, &ended, &kernel, &user)) return 0.0;
+        GetSystemTimePreciseAsFileTime(&now);
+        const auto of = [](const FILETIME& t) { return uint64_t{t.dwHighDateTime} << 32 | t.dwLowDateTime; };
+        return double(of(now) - std::min(of(made), of(now))) / 1e4;
+    }();
+#else
+    static const double before = 0.0;
+#endif
+    static const auto first = std::chrono::steady_clock::now();
+    return before + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - first).count();
 }
 
 void log(const char* format, ...) {

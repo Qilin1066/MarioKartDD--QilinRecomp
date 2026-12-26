@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The phone's own game modes are the game's to act on (GameActivity.gameMode): saving battery, no pictures
+     between frames and the display at 60 Hz. The system then neither shrinks the picture nor holds the
+     frame rate down by itself. -->
+<game-mode-config xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsBatteryGameMode="true"
+    android:supportsPerformanceGameMode="true"
+    android:allowGameDownscaling="false"
+    android:allowGameFpsOverride="false" />

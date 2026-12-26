@@ -1,7 +1,7 @@
 // Stands in for the code qilin lift makes from main.dol (empty tables), so
 // the player kit can be linked without it: CI builds this to show that
 // libmkdd_kit.a and its system libraries are complete.
-#include "qilin/rt/system.hpp"
+#include "qilin/rt/lifted.hpp"
 
 namespace qilin::gen {
 extern const char kDolSha256[] = "";

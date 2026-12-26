@@ -111,6 +111,18 @@ def compile_words(compiler, src, out, extra=()):
     return checked_words(struct.unpack(f"<{len(binary) // 4}I", binary), src, shader_stage(src, extra))
 
 
+def without_names(words):
+    """SPIR-V without its debug names and sources, an eighth of a shader: drivers read over them."""
+    out = list(words[:5])
+    offset = 5
+    while offset < len(words):
+        count = words[offset] >> 16
+        if words[offset] & 0xFFFF not in (2, 3, 4, 5, 6, 7, 330):  # OpSourceContinued to OpString, OpModuleProcessed
+            out += words[offset:offset + count]
+        offset += count
+    return tuple(out)
+
+
 def validate_spirv(validator, binary, target_environment, label):
     try:
         result = subprocess.run([validator, "--target-env", target_environment, str(binary)],
@@ -283,7 +295,7 @@ def script_name(root):
         return script.name
 
 
-def run_group(root, compiler, src, target, shaders, checking, verify_output=False):
+def run_group(root, compiler, src, target, shaders, checking, verify_output=False, names=True):
     stamp = f"// Sources: {sources_hash(src, shaders)}"
     script = script_name(root)
     if checking:
@@ -301,6 +313,8 @@ def run_group(root, compiler, src, target, shaders, checking, verify_output=Fals
         include = third_party(root, src, scratch)
         for name, ident, extra in shaders:
             words = compile_words(compiler, src / name, scratch / "out.spv", [*include, *extra])
+            if not names:
+                words = without_names(words)
             if checking:
                 if verify_output and words != generated[ident]:
                     raise ValueError(f"{target.relative_to(root)}: {ident} differs from glslang output")
@@ -330,9 +344,9 @@ def main(root, groups) -> int:
     if not compiler and (args.verify_output or not args.check):
         parser.error("glslang not found: install it or set --compiler")
     failed = False
-    for src, target, shaders in groups:
+    for src, target, shaders, *names in groups:  # (a group's fourth: whether its SPIR-V keeps its names)
         try:
-            run_group(root, compiler, src, target, shaders, args.check or args.verify_output, args.verify_output)
+            run_group(root, compiler, src, target, shaders, args.check or args.verify_output, args.verify_output, *names)
         except (OSError, ValueError) as error:
             print(f"{pathlib.Path(sys.argv[0] or 'build_shaders').stem}: {error}", file=sys.stderr)
             failed = True

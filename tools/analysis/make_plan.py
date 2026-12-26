@@ -108,6 +108,8 @@ FUNCTIONS = {
     "drawPlayerMark__6Race2DFv": ("wrap", "game: Race2D::drawPlayerMark (marks that follow a kart)"),
     "drawAlarm__6Race2DFv": ("wrap", "game: Race2D::drawAlarm (marks that follow a kart)"),
     "drawBomb__6Race2DFv": ("wrap", "game: Race2D::drawBomb (marks that follow a kart)"),
+    # The start of a pass: whether the copy it will make after the retrace is certain (vi.cpp).
+    "beginRender__10JFWDisplayFv": ("wrap", "JSystem: JFWDisplay::beginRender (the copy certain ahead)"),
     # The end of a pass's drawing: the recorder's frame ends as it begins (vi.cpp's wrapper),
     # a tick before the copy to the frame buffer that the next pass makes.
     "endRender__10JFWDisplayFv": ("wrap", "JSystem: JFWDisplay::endRender (the early frame end)"),

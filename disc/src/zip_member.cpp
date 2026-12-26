@@ -6,11 +6,14 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include <miniz.h>  // its inflate and CRC-32
+#include <miniz.h>  // its inflate
+
+#include "checksums.hpp"
 
 namespace qilin::compressed {
 
@@ -80,7 +83,7 @@ struct ZipMember::Impl {
     std::array<Cursor, kCursors> cursors;
     uint64_t tick = 0;
     uint64_t crc_at = 0;  // unpacked bytes the CRC covers so far
-    mz_ulong crc = MZ_CRC32_INIT;
+    uint32_t crc = 0;
     std::string damaged;  // why nothing more can be read
 
     std::unexpected<std::string> broken(const std::string& why) {
@@ -113,9 +116,9 @@ struct ZipMember::Impl {
             s.next += in_size;
             if (s.at + out_size > entry.unpacked) return broken("unpacks to more than the archive's directory says");
             if (crc_at == s.at) {
-                crc = mz_crc32(crc, s.window.data() + place, out_size);
+                crc = disc::crc32_more(crc, std::span(s.window).subspan(place, out_size));
                 crc_at += out_size;
-                if (crc_at == entry.unpacked && static_cast<uint32_t>(crc) != entry.crc) return broken("is damaged (its CRC-32 doesn't match)");
+                if (crc_at == entry.unpacked && crc != entry.crc) return broken("is damaged (its CRC-32 doesn't match)");
             }
             s.at += out_size;
             if (status < TINFL_STATUS_DONE) return broken("is damaged (its compressed data doesn't decode)");

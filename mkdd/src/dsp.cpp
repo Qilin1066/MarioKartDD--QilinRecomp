@@ -47,20 +47,27 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <mutex>
 #include <numeric>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "audio.hpp"
+#include "dsp_compare.hpp"
 #include "dsp_core.hpp"
 #include "hw.hpp"
 #include "os.hpp"
 #include "priority.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/flight.hpp"
+#include "qilin/rt/pause.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/thread.hpp"
 
@@ -85,7 +92,10 @@ void* g_sink_user = nullptr;
 enum class Microcode { Rom, Init, Lifted };
 std::atomic<Microcode> g_ucode{Microcode::Rom};
 dsp::Core g_core;
-std::unique_ptr<uint8_t[]> g_aram;
+struct Free {
+    void operator()(uint8_t* p) const { std::free(p); }
+};
+std::unique_ptr<uint8_t[], Free> g_aram;
 uint16_t g_dsp_bits = kHalt | kInit;  // control as the DSP keeps it
 uint16_t g_cpu_mail_high = 0;        // the CPU's mailbox, high half as written
 
@@ -208,8 +218,55 @@ std::atomic<bool> g_dsp_irq{false};       // the microcode asked for the CPU's i
 std::atomic<uint64_t> g_dsp_ns{0}, g_dsp_runs{0}, g_dsp_mails_out{0};
 uint64_t g_settle_ns = 0, g_settle_worst_ns = 0, g_wakes = 0;  // (the game's thread's)
 
+// MKDD_DSP_COMPARE=1: every run of the DSP made twice, as lifted and with the native routines, the
+// two compared, and the game stopped at the first difference with what it was. MKDD_DSP_RECORD=<file>:
+// that, and what the game gives the DSP written down for mkdd_dsp_check --replay (game data: keep it
+// out of the repository). For development; both slow the sound's work to more than twice the lifted one's.
+struct Checked {
+    dsp::Comparison comparison;
+    dsp::Recorder recorder;
+};
+Checked* g_checked = nullptr;  // (never destroyed: the game's thread may still run at exit, when the C library closes the file)
+constexpr uint64_t kMostRecorded = 512u << 20;
+
+void start_comparison() {
+#if defined(_WIN32)
+    const wchar_t* const record = _wgetenv(L"MKDD_DSP_RECORD");
+#else
+    const char* const record = std::getenv("MKDD_DSP_RECORD");
+#endif
+    const char* const compare = std::getenv("MKDD_DSP_COMPARE");
+    if (!(record && *record) && !(compare && compare[0] == '1')) return;
+    if (g_threaded) {
+        rt::log("dsp: MKDD_DSP_COMPARE and MKDD_DSP_RECORD need the DSP on the game's thread: without MKDD_DSP_THREAD");
+        return;
+    }
+    g_checked = new Checked;
+    if (record && *record) {
+        const std::filesystem::path path(record);
+        if (g_checked->recorder.start(rt::open_file(path, "wb"), kMostRecorded)) {
+            g_checked->comparison.recorder = &g_checked->recorder;
+            g_aram_written = [](uint32_t at, const uint8_t* data, uint32_t bytes) { g_checked->recorder.aram(at, data, bytes); };
+        } else {
+            rt::log("dsp: MKDD_DSP_RECORD: can't write %s", qilin::utf8_path(path).c_str());
+        }
+    }
+    rt::log("dsp: every run compared with the lifted microcode%s", g_checked->recorder.on() ? ", and recorded" : "");
+}
+void run_compared() {
+    const bool recording = g_checked->recorder.on();
+    if (const std::string what = g_checked->comparison.run(g_core); !what.empty()) {
+        g_checked->recorder.close();
+        rt::fatal(nullptr, "MKDD_DSP_COMPARE: the native sound routines differ from the lifted microcode: %s", what.c_str());
+    }
+    if (recording && !g_checked->recorder.on()) rt::log("dsp: MKDD_DSP_RECORD: the recording ends here (the file is full, or can't be written)");
+    if (const uint64_t runs = g_checked->comparison.runs(); runs == 1000 || runs % 100000 == 0)
+        rt::log("dsp: %llu runs compared, native and lifted agree", static_cast<unsigned long long>(runs));
+}
+
 void run_core() {
     g_dsp_runs.fetch_add(1, std::memory_order_relaxed);
+    if (g_checked) [[unlikely]] return run_compared();
     if (g_trace) {
         const auto t0 = std::chrono::steady_clock::now();
         g_core.run();
@@ -224,8 +281,8 @@ void dsp_thread() {
     rt::prepare_crash_stack();  // (a crash here: a report, as on the game's threads)
     run_on_any_core();
     set_this_thread_priority(Priority::high);
-    join_performance_session();  // (the game's thread waits on its mails: Android 13 and up, priority.hpp)
     rt::set_thread_role("the DSP worker (the sound microcode)");
+    static constexpr rt::flight::Stage kSound{"the sound's microcode", rt::flight::Kind::work}, kAsleep{"no sound to make", rt::flight::Kind::idle};
     for (;;) {
         if (const uint64_t kicks = g_dsp_kicks.load(); kicks != g_dsp_done.load()) {
             run_core();
@@ -238,12 +295,14 @@ void dsp_thread() {
         while (std::chrono::steady_clock::now() < until) {
             for (int i = 0; i < 64 && !found; ++i) found = dsp_work();
             if (found) break;
-            std::this_thread::yield();
+            rt::cpu_pause();  // (a yield gave the core away for milliseconds on a busy computer, and the game then waited for the sound: pause.hpp)
         }
         if (found) continue;
         std::unique_lock lock(g_dsp_mutex);
         g_dsp_asleep = true;
+        rt::flight::begin(kAsleep);
         g_dsp_wake.wait(lock, [] { return dsp_work(); });
+        rt::flight::begin(kSound);
         g_dsp_asleep = false;
     }
 }
@@ -265,8 +324,19 @@ template <class Done>
 void settle_until(Done done) {
     if (!g_threaded || done() || !dsp_work()) return;
     const auto t0 = g_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    static constexpr rt::flight::Stage kSettle{"the sound's thread, to finish what the game asks about", rt::flight::Kind::wait};
     for (unsigned spins = 0; !done() && dsp_work(); ++spins)
-        if (spins > 200) std::this_thread::yield();
+        if (spins > 200) {
+            const rt::flight::Scope held(kSettle);
+            // The worker is of this thread's priority and takes a core of a lesser one's by itself: this one
+            // is kept for a while, then offered (one processor, or every one of them with such a thread).
+            const auto kept = std::chrono::steady_clock::now() + std::chrono::microseconds(500);
+            while (!done() && dsp_work()) {
+                if (std::chrono::steady_clock::now() < kept) rt::cpu_pause();
+                else std::this_thread::yield();
+            }
+            break;
+        }
     if (g_trace) {
         const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         g_settle_ns += ns;
@@ -301,6 +371,7 @@ void set_microcode(Microcode m) {
     g_core.dsp_mail = 0;
     g_loader = {};
     g_greeting = m == Microcode::Rom ? kRomGreeting : kInitGreeting;
+    if (g_checked) g_checked->comparison.resync();
 }
 
 const dsp::Program* find_program(Cpu* c, uint32_t address, uint32_t length, uint32_t* hash) {
@@ -361,6 +432,7 @@ void rom_mail(Cpu& c, uint32_t mail) {
     g_greeting = 0;
     g_core.boot(p, start);
     load_image(&c, p, image.image);  // (after boot, as a new program's memory)
+    if (g_checked) g_checked->comparison.resync();
     g_ucode = Microcode::Lifted;
     run_dsp();  // (now: the CPU waits for its first mail and for nothing before that)
 }
@@ -460,7 +532,7 @@ uint16_t microcode_control_write(uint16_t v) {
 // --- ARAM DMA ---
 
 void poll_aram_dma() {
-    if ((g_control & kAramBusy) && time_base() >= g_aram_end) {
+    if ((g_control & kAramBusy) && poll_now() >= g_aram_end) {
         g_control &= ~kAramBusy;
         raise_flag(kAram);
     }
@@ -581,7 +653,7 @@ void latch_ai_compare(uint64_t now) {
 
 void poll() {
     poll_aram_dma();
-    if (g_ai_compare_at != UINT64_MAX) latch_ai_compare(time_base());
+    if (g_ai_compare_at != UINT64_MAX) latch_ai_compare(poll_now());
     update_ai_line();
     if (g_dsp_irq.load(std::memory_order_relaxed) && g_dsp_irq.exchange(false)) raise_flag(kDspFlag);
     if (active() && !g_line_posted) {  // raised while the OS had it masked
@@ -592,7 +664,7 @@ void poll() {
                 break;
             }
     }
-    if (dma_on()) poll_aid(time_base());
+    if (dma_on()) poll_aid(poll_now());
 }
 uint64_t ai_counter_next_step(uint64_t now);
 bool ai_counter_watched(uint64_t now) {
@@ -884,7 +956,9 @@ Lateness take_lateness() {
 }  // namespace dsp::trace
 
 uint8_t* aram_base() {
-    if (!g_aram) g_aram = std::make_unique<uint8_t[]>(kAramSize);  // zeroed
+    // (calloc: so large a block comes from the system as zeros, and what the game never writes takes no memory.)
+    if (!g_aram) g_aram.reset(static_cast<uint8_t*>(std::calloc(kAramSize, 1)));
+    if (!g_aram) rt::fatal(nullptr, "no memory for the console's %zu MB of audio memory", size_t{kAramSize} >> 20);
     return g_aram.get();
 }
 
@@ -904,6 +978,7 @@ void init_audio() {
             } catch (const std::system_error&) {
                 g_threaded = false;  // (the game's thread runs it, as without the setting)
             }
+        start_comparison();
     }
     settle_stopped();
     if (g_threaded) {

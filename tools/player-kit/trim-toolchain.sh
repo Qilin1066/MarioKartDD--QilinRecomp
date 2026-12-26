@@ -89,6 +89,12 @@ mkdir -p "$dst/x86_64-w64-mingw32"
 cp -RLp "$target/lib" "$dst/x86_64-w64-mingw32/"
 mkdir -p "$dst/lib/clang/$version/lib/windows"
 cp -RLp "$resource/include" "$dst/lib/clang/$version/"
+# (Not the compiler's headers for processors and languages that aren't Windows x86-64's.)
+(cd "$dst/lib/clang/$version/include"
+ rm -rf cuda_wrappers hlsl openmp_wrappers ppc_wrappers llvm_libc_wrappers llvm_offload_wrappers zos_wrappers
+ rm -f altivec.h amo.h andes_vector.h arm_*.h arm64intr.h armintr.h hexagon_*.h hvx_*.h htmintrin.h htmxlintrin.h larchintrin.h lasxintrin.h \
+       lsxintrin.h msa.h opencl-c*.h riscv_*.h s390intrin.h sifive_vector.h spirvintrin.h __clang_spirv_builtins.h __clang_cuda_*.h __clang_hip_*.h \
+       vecintrin.h velintrin*.h wasm_simd128.h)
 cp -p "$resource/lib/windows/$builtins" "$dst/lib/clang/$version/lib/windows/"
 cp -p "$src/LICENSE.TXT" "$dst/licenses/LLVM-LICENSE.TXT"
 cp -p "$target"/share/mingw32/COPYING* "$dst/licenses/"

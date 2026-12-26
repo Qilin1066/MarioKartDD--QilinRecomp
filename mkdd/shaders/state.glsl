@@ -1,34 +1,63 @@
 // What the GX shaders (gx.vert, gx.frag) and FSR 3's motion pass (fsr3_object_motion.vert) share: a
-// draw's push constants, its state in the states' buffer, and the arithmetic of a vertex's position.
+// draw's push constants, its state's uniform blocks, and the arithmetic of a vertex's position.
 //
 // First the project's part, the layout: it is the C++'s (renderer.cpp's Push, and gx.hpp's State).
 // From "the position" on it is the console's arithmetic, and the same for any project.
 
-// A state is 312 vectors of 16 bytes, and a frame's states lie one after another. The vectors where
-// its members start:
-const uint STATE_VECTORS = 312u;
-const uint AT_MATRICES = 0u;          // 64 rows: positions and texture coordinates
-const uint AT_NORMAL_MATRICES = 64u;  // 32 rows
-const uint AT_DUAL_MATRICES = 96u;    // 64 rows
-const uint AT_LIGHTS = 160u;          // 8 lights of 5: colour, cosine and distance attenuation, position, direction
-const uint AT_PROJECTION = 200u;      // 4 rows
-const uint AT_CLIP = 204u;
-const uint AT_MATERIALS = 205u;       // ambient 0 and 1, material 0 and 1
-const uint AT_XF = 209u;              // 8 vectors of XF registers
-const uint AT_BP = 217u;              // the 256 BP registers, four to a vector
-const uint AT_SIZES = 281u;           // map i's size in xy, coordinate i's scale in zw
-const uint AT_TEV = 289u;             // PREV, C0, C1, C2
-const uint AT_KONST = 293u;
-const uint AT_INDIRECT = 297u;        // 3 matrices of 2 rows
-const uint AT_FOG_B = 303u;
-const uint AT_FOG_COLOR = 304u;
-const uint AT_FOG = 307u;
-const uint AT_FOG_RANGE = 309u;
-
-layout(set = 0, binding = 0, std430) readonly buffer States { uvec4 at[]; } states;
+// A draw's state comes in seven parts, each a uniform block at an offset of its own in the frame's buffer
+// (renderer.cpp's pack_states: a part that is the state before's isn't written again). A uniform block, not
+// a storage buffer indexed by the draw: what lies at a place known as the shader is compiled is then a
+// constant to the GPU, not a load from memory for every vertex and pixel.
+#ifdef PIXEL_STATE
+layout(set = 0, binding = 5, std140) uniform Pixel {
+    uvec4 last_bp[9];        // the BP registers from 0xDC on, four to a vector
+    ivec4 sizes[8];          // map i's size in xy, coordinate i's scale in zw
+    ivec4 tev[4];            // PREV, C0, C1, C2
+    ivec4 konst[4];
+    ivec4 indirect[6];       // 3 matrices of 2 rows
+    ivec4 fog_b;
+    uvec4 fog_color;
+    uvec4 unused[2];
+    vec4 fog;
+    vec4 unused_too;
+    vec4 fog_range[3];
+} registers;
+const uint FIRST_LAST_BP = 55u;
+layout(set = 0, binding = 6, std140) uniform Registers {
+    uvec4 other[9];          // (the transform's)
+    uvec4 bp[55];            // the BP registers before 0xDC
+} first_registers;
+uint first_bp(uint reg) { return first_registers.bp[reg >> 2u][reg & 3u]; }
+#ifdef STAGES
+// (All that is read where the draw's shape is known. The others aren't there for such a draw, but where the
+// shader adds the LOD bias: renderer.cpp's needs_registers.)
+uint bp(uint reg) { return registers.last_bp[(reg >> 2u) - FIRST_LAST_BP][reg & 3u]; }
+#else
+uvec4 bp_vector(uint i) { return i < FIRST_LAST_BP ? first_registers.bp[i] : registers.last_bp[i - FIRST_LAST_BP]; }
+// BP register `reg` of the draw.
+uint bp(uint reg) { return bp_vector(reg >> 2u)[reg & 3u]; }
+#endif
+#else
+layout(set = 0, binding = 0, std140) uniform Matrices {
+    vec4 rows[64];           // positions and texture coordinates
+} matrices;
+#ifndef LAST_FRAME
+layout(set = 0, binding = 2, std140) uniform Normals { vec4 rows[32]; } normals;
+layout(set = 0, binding = 3, std140) uniform DualMatrices { vec4 rows[64]; } dual_matrices;
+layout(set = 0, binding = 4, std140) uniform Lights {
+    vec4 vectors[40];        // 8 lights of 5: colour, cosine and distance attenuation, position, direction
+} lights;
+#endif
+layout(set = 0, binding = 1, std140) uniform Transform {
+    vec4 last_lights[8];     // (the lights')
+    vec4 projection[4];
+    vec4 clip;
+    ivec4 materials[4];      // ambient 0 and 1, material 0 and 1
+    uvec4 xf[8];             // XF registers
+} transform;
+#endif
 
 layout(push_constant) uniform Draw {
-    uint number;      // the state's, in the buffer
     uint has;         // the vertex's attributes (HAS_)
     uint flags;       // (FLAG_)
     float scale_y;    // target pixels a console pixel, down and across
@@ -37,27 +66,36 @@ layout(push_constant) uniform Draw {
 } draw;
 
 const uint HAS_NORMAL = 0x2u, HAS_TANGENT = 0x4u, HAS_BINORMAL = 0x8u, HAS_COLOR0 = 0x10u, HAS_TEXCOORD0 = 0x40u;
+// (The flags' third byte is gx.frag's OUT_ bits, the fourth the constant alpha.)
 const uint FLAG_BLENDS_BY_ALPHA = 0x1u, FLAG_TRUE_COLOR = 0x100u, FLAG_DUAL_SOURCE = 0x200u;
-const uint FLAG_LOD_BIAS = 0x400u, LOD_BIAS_AT = 11u;  // the samplers have no LOD bias (Metal): added here, with the player's
+const uint LOD_BIAS_AT = 11u;  // five bits: the player's LOD bias in quarters, 8 more (gx.frag's ADD_LOD_BIAS alone reads it)
 
+#ifndef PIXEL_STATE
 #ifdef LAST_FRAME
 // The motion pass alone: the same states once more, with last frame's matrices.
-layout(set = 1, binding = 0, std430) readonly buffer LastStates { uvec4 at[]; } last_states;
+layout(set = 1, binding = 0, std140) uniform LastMatrices { vec4 rows[64]; } last_matrices;
+layout(set = 1, binding = 1, std140) uniform LastTransform { vec4 last_lights[8]; vec4 projection[4]; vec4 clip; } last_transform;
 #endif
 
-// Vector v of the draw's state; `last`, a constant of the caller's, asks for last frame's (LAST_FRAME).
-uvec4 state_in(const bool last, uint v) {
+// `last`, a constant of the caller's, asks for last frame's (LAST_FRAME).
+vec4 matrix_row(const bool last, uint row) {
 #ifdef LAST_FRAME
-    if (last) return last_states.at[STATE_VECTORS * draw.number + v];
+    if (last) return last_matrices.rows[row & 63u];
 #endif
-    return states.at[STATE_VECTORS * draw.number + v];
+    return matrices.rows[row & 63u];
 }
-uvec4 state(uint v) { return state_in(false, v); }
-
-// BP register `reg` of the draw.
-uint bp(uint reg) { return state(AT_BP + (reg >> 2u))[reg & 3u]; }
-
-vec4 matrix_row(const bool last, uint row) { return uintBitsToFloat(state_in(last, AT_MATRICES + (row & 63u))); }
+vec4 projection_row(const bool last, uint row) {
+#ifdef LAST_FRAME
+    if (last) return last_transform.projection[row];
+#endif
+    return transform.projection[row];
+}
+vec4 clip_terms(const bool last) {
+#ifdef LAST_FRAME
+    if (last) return last_transform.clip;
+#endif
+    return transform.clip;
+}
 
 // ---- the position
 //
@@ -80,18 +118,18 @@ vec3 eye_position(const bool last, vec3 position, uint row) {
 }
 vec4 clip_position(const bool last, vec3 eye) {
     precise vec4 p;
-    p.x = times_point(uintBitsToFloat(state_in(last, AT_PROJECTION)), eye);
-    p.y = times_point(uintBitsToFloat(state_in(last, AT_PROJECTION + 1u)), eye);
-    vec4 depth_row = uintBitsToFloat(state_in(last, AT_PROJECTION + 2u));
+    p.x = times_point(projection_row(last, 0u), eye);
+    p.y = times_point(projection_row(last, 1u), eye);
+    vec4 depth_row = projection_row(last, 2u);
     p.z = times_point(depth_row, eye);
-    p.w = times_point(uintBitsToFloat(state_in(last, AT_PROJECTION + 3u)), eye);
+    p.w = times_point(projection_row(last, 3u), eye);
     // To Vulkan's clip space. GX's depth runs from -w (near) to 0 (far); z and w of `clip` turn that
     // into w to 0, or into a part of it where the viewport can't. The signs of its x and y are those of
     // the viewport's half sizes (Vulkan is given positive ones): a negative one mirrors the picture.
     // Their sizes then move it, right and down to left and up, to where the console samples a pixel.
     // That is a place on the screen, the same whichever way round the picture is: after the mirroring,
     // and never turned round with it. Vulkan's y points down, as the console's screen does.
-    vec4 clip = uintBitsToFloat(state_in(last, AT_CLIP));
+    vec4 clip = clip_terms(last);
     precise vec4 q;
     q.x = (clip.x < 0.0 ? -p.x : p.x) - p.w * abs(clip.x);
     q.y = (clip.y < 0.0 ? -p.y : p.y) - p.w * abs(clip.y);
@@ -111,3 +149,4 @@ vec4 clip_position(const bool last, vec3 eye) {
     }
     return q;
 }
+#endif

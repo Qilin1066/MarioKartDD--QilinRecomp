@@ -102,6 +102,7 @@ jobs:
           name: android-arm64-experimental
           path: ${{ env.ASSET }}
           retention-days: 14
+          compression-level: 0   # (compressed already)
   windows-builder:
     needs: android
     runs-on: windows-2022
@@ -161,3 +162,4 @@ jobs:
           name: android-windows-builder
           path: ${{ env.WINDOWS_ASSET }}
           retention-days: 14
+          compression-level: 0   # (compressed already)

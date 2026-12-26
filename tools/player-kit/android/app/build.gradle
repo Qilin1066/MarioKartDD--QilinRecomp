@@ -52,6 +52,8 @@ android {
         }
     }
     buildFeatures { buildConfig true }
+    // The compiler kit is a compressed zip already: compressed again it was only slower to unpack.
+    androidResources { noCompress 'zip' }
     // Keep each player's existing local key, so updates preserve their app
     // data. This is a non-debuggable personal build, never a shared APK/key.
     buildTypes {

@@ -33,6 +33,7 @@
 #include "qilin/host/capture.hpp"
 #include "qilin/host/display.hpp"
 #include "settings.hpp"
+#include "touch_layout.hpp"
 #include "card.hpp"
 #include "save_history.hpp"
 
@@ -43,14 +44,26 @@ public:
     // Without a window there is no menu (ok() is false); the game runs as before.
     Menu(qilin::host::Display& display, Settings& settings, std::filesystem::path folder);
     ~Menu();
+    // The display's graphics device is lost (device_loss.hpp): what the menu draws with is given back, before the
+    // device goes; and made again on the new one. The menu's place, open or not, stays.
+    void device_lost();
+    void device_renewed();
     Menu(const Menu&) = delete;
     Menu& operator=(const Menu&) = delete;
+
+    // A display scale instead of the window's own (0: that one): how a phone's or a 4K screen looks, for menu_view.
+    static inline float forced_scale = 0.0f;
 
     bool ok() const { return ok_; }
     // Open and showing: the main loop shows the paused picture under it
     // (present_again) and gives the game no input.
     bool is_open() const { return open_; }
     bool is_active() const { return open_ || opening_; }
+    // Open, with nothing new to show since the last present: tick() kept its drawing, as nobody has
+    // touched anything for a while. The main loop then waits for an event instead of presenting.
+    bool resting() const { return open_ && !built_; }
+    // Open and untouched for a good while: the sound device, playing silence, may stop until it is touched again.
+    bool left_alone() const;
     void request_toggle() { if (ok_) toggle(); }
     // Once per pass of the main loop, after the display's poll: opens once
     // the game has parked, builds the menu's (or the hint's) drawing.
@@ -72,10 +85,12 @@ public:
     // The render resolution the game is drawn at now (the main loop changes it to follow the settings).
     void set_running_scale(unsigned scale) { running_scale_ = scale; }
     // Lines under the frame-time graph (where the time goes), from the main loop.
-    void set_frame_details(std::vector<std::string> lines) { frame_details_ = std::move(lines); }
+    void set_frame_details(std::vector<std::string> lines) { frame_details_ = std::move(lines), built_ms_ = 0; }
     // What the GPU's load has given up for now (gpu_load.hpp), said beside the settings concerned.
     // `low_end`: from the start, for a low-end GPU (low_end_gpu), rather than for a GPU seen not keeping up.
-    void set_given_up(bool between, bool columns, bool low_end) { between_off_ = between, columns_off_ = columns, low_end_ = low_end; }
+    void set_given_up(bool between, bool columns, bool scale, bool low_end) {
+        between_off_ = between, columns_off_ = columns, scale_down_ = scale, low_end_ = low_end;
+    }
     // What low_end_gpu = auto makes of this device (main.cpp, phone.hpp).
     void set_low_end_auto(bool low_end) { low_end_auto_ = low_end; }
     bool frame_times_shown() const;
@@ -91,8 +106,19 @@ private:
     qilin::MenuPreviewInput preview_input_;
     bool handle(const void* sdl_event);
     void toggle();
+    // The menu is worked with fingers: a phone's or an iPad's, or wherever the touch controls are on.
+    bool fingers() const {
+#if defined(QILIN_ANDROID) || defined(QILIN_IOS)
+        return true;
+#else
+        return touch_shown_;
+#endif
+    }
+    friend struct MenuProbe;  // (mkdd/tests/menu_view.cpp)
+    int turn_to_ = -1;        // the page to show next (MenuProbe)
     void close();
     void save();
+    void speak_settings();
     void restart_game();
     void restart_when_saved();
     void restart_now();
@@ -104,6 +130,16 @@ private:
     void display_page();
     void game_page();
     void draw_hint();
+    // Touch controls over the game (touch_layout.hpp): the fingers' events, whether they are shown now, their
+    // drawing, and the page that moves them.
+    bool finger(const void* sdl_event);
+    void follow_touch();
+    void lay_out_touch();
+    void draw_touch(bool whole);
+    void draw_arranging();
+    void touch_section();
+    void scroll_by_finger();
+    void live_input();
     void draw_frame_times();
     void begin_capture(int control);
     void end_capture(uint32_t release_buttons);
@@ -118,14 +154,27 @@ private:
     qilin::host::Display& display_;
     Settings& s_;
     std::filesystem::path folder_;
+    bool start_vulkan();
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     uint64_t restart_by_ = 0;  // a restart waiting for the game's save, until these SDL ticks at the latest (0: none)
+    int page_ = 0;             // the page shown, for LB and RB
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool sdl_backend_ = false, vulkan_backend_ = false;
     unsigned zoom_ = 100;  // ... and the player's own size of it (Settings::menu_scale)
     float dpi_ = 1.0f;  // the display's scale the menu is drawn at
+    bool overlay_due(bool hint);
+    uint64_t active_ms_ = 0;   // the last input or window event, in SDL ticks (the open menu is built anew after one)
+    uint64_t built_ms_ = 0;    // when the drawing was last built,
+    bool built_ = false;       // and whether that was in this tick
+    bool built_hint_ = false;  // what the drawing over the game holds, and the window it is for
+    int built_w_ = 0, built_h_ = 0;
     bool drawn_ = false, peek_ = false, controls_changed_ = false, reload_textures_ = false;
     std::vector<std::string> frame_details_;
+    TouchLayout touch_;
+    bool touch_shown_ = false, touch_changed_ = false, arranging_ = false, scrolling_ = false;
+    unsigned moving_ = TouchLayout::kControls;  // the control being moved
+    float grab_x_ = 0, grab_y_ = 0;
+    std::string touch_as_;                      // what touch_ was laid out for
     uint64_t hint_until_ = 0;    // SDL ticks (ms)
     std::string banner_;         // said in the hint's place for a while (a capture's file)
     uint64_t banner_until_ = 0;
@@ -154,10 +203,11 @@ private:
     bool import_replace_ = false;
     std::vector<std::string> sound_devices_;
     std::vector<std::string> refused_pads_;                 // the controllers page: host::refused_pads(), and when read
+    std::vector<std::string> unknown_pads_;                 // ... and those whose layout isn't known
     std::chrono::steady_clock::time_point refused_read_{};
     bool sound_devices_loaded_ = false;
     unsigned running_scale_ = 1;
-    bool between_off_ = false, columns_off_ = false, low_end_ = false, low_end_auto_ = false;
+    bool between_off_ = false, columns_off_ = false, scale_down_ = false, low_end_ = false, low_end_auto_ = false;
     // F9: the frames still to take, and those taken (raw, made into PNGs on the file thread).
     unsigned frames_wanted_ = 0;
     qilin::host::CaptureFrames frames_;

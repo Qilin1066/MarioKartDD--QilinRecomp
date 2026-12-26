@@ -7,15 +7,22 @@
 #include "audio.hpp"
 #include "gpu.hpp"
 #include "os.hpp"
+#include "threads.hpp"
 
 namespace mkdd {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
 namespace {
-std::vector<MmioRange> g_ranges;  // sorted by begin; a handful, so a linear search
+std::vector<MmioRange> g_ranges;  // sorted by begin
+// The range each kilobyte of the registers begins with one of: the GPU's pipe, written word by word,
+// was found by going through the list for every store.
+constexpr uint32_t kFirst = 0xCC000000u, kBlock = 0x400u, kBlocks = 0x9000u / kBlock;
+const MmioRange* g_by_block[kBlocks] = {};
 
 const MmioRange* find(uint32_t a) {
+    if (const uint32_t block = (a - kFirst) / kBlock; block < kBlocks) [[likely]]
+        if (const MmioRange* const r = g_by_block[block]; r && a >= r->begin && a < r->end) [[likely]] return r;
     for (const MmioRange& r : g_ranges)
         if (a >= r.begin && a < r.end) return &r;
     return nullptr;
@@ -36,6 +43,11 @@ void map_mmio(const MmioRange& range) {
             rt::fatal(nullptr, "hardware ranges %s and %s overlap", r.name, range.name);
     g_ranges.push_back(range);
     std::sort(g_ranges.begin(), g_ranges.end(), [](const MmioRange& x, const MmioRange& y) { return x.begin < y.begin; });
+    for (uint32_t i = 0; i < kBlocks; ++i) {
+        const uint32_t begin = kFirst + i * kBlock;
+        const auto at = std::ranges::find_if(g_ranges, [&](const MmioRange& r) { return r.begin < begin + kBlock && r.end > begin; });
+        g_by_block[i] = at == g_ranges.end() ? nullptr : &*at;
+    }
 }
 
 // The memory interface (0xCC004000). Its protection is the OS's (replaced);
@@ -53,6 +65,7 @@ static void mi_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
 void init_hardware() {
     map_mmio({0xCC004000u, 0xCC004080u, "the memory interface", mi_read, mi_write});
     init_gpu();
+    g_drawing_context = set_matrix_context;
     init_audio();
     rt::set_mmio(read, write);
     rt::set_idle(poll_loop);

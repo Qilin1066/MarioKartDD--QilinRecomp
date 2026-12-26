@@ -12,8 +12,9 @@
 
 #include <LzmaDec.h>  // the LZMA SDK's decoder (libchdr's copy)
 #include <bzlib.h>
-#include <miniz.h>    // its CRC-32
 #include <zstd.h>
+
+#include "checksums.hpp"
 
 // (As in compressed_disc.cpp: exported by LzmaDec.c, not declared in its header.)
 extern "C" void LzmaDec_InitDicAndState(CLzmaDec* p, BoolInt initDic, BoolInt initState);
@@ -35,7 +36,7 @@ std::unexpected<std::string> fail(std::string message) { return std::unexpected(
 std::string num(uint64_t n) { return std::to_string(n); }
 
 uint32_t crc32_of(std::span<const uint8_t> bytes) {
-    return static_cast<uint32_t>(mz_crc32(MZ_CRC32_INIT, bytes.data(), bytes.size()));
+    return disc::crc32_more(0, bytes);
 }
 
 const std::string kCut = "its packed data is cut short (an unfinished download or copy?)";
@@ -530,8 +531,8 @@ public:
         if (!n) return n;
         if (!*n) return fail(kCut);
         left_ -= *n;
-        if (crc_) sum_ = mz_crc32(sum_, out.data(), *n);
-        if (crc_ && !left_ && static_cast<uint32_t>(sum_) != *crc_) return fail(kDamaged + " (its CRC-32 doesn't match)");
+        if (crc_) sum_ = disc::crc32_more(sum_, out.first(*n));
+        if (crc_ && !left_ && sum_ != *crc_) return fail(kDamaged + " (its CRC-32 doesn't match)");
         return n;
     }
 
@@ -539,7 +540,7 @@ private:
     UnpackerRef from_;
     uint64_t skip_, left_;
     std::optional<uint32_t> crc_;
-    mz_ulong sum_ = MZ_CRC32_INIT;
+    uint32_t sum_ = 0;
 };
 
 }  // namespace
@@ -1004,21 +1005,6 @@ uint64_t vli(Reader& in) {
     }
     return in.ok = false, 0;
 }
-uint64_t crc64(uint64_t crc, std::span<const uint8_t> bytes) {  // (ECMA-182, as .xz has it)
-    static const std::array<uint64_t, 256> table = [] {
-        std::array<uint64_t, 256> t{};
-        for (uint64_t i = 0; i < 256; ++i) {
-            uint64_t v = i;
-            for (int k = 0; k < 8; ++k) v = v & 1 ? 0xC96C5795D7870F42u ^ v >> 1 : v >> 1;
-            t[static_cast<size_t>(i)] = v;
-        }
-        return t;
-    }();
-    crc = ~crc;
-    for (const uint8_t b : bytes) crc = table[static_cast<size_t>((crc ^ b) & 0xFF)] ^ crc >> 8;
-    return ~crc;
-}
-
 class Xz final : public Unpacker {
 public:
     Xz(ReadFn read, std::vector<XzBlock> blocks) : read_(std::move(read)), blocks_(std::move(blocks)) {}
@@ -1035,15 +1021,15 @@ public:
             if (!n) return n;
             if (*n > b.size - got_) return fail(kDamaged);
             got_ += *n;
-            if (b.check == 1) crc32_ = mz_crc32(crc32_, out.data(), *n);
-            if (b.check == 4) crc64_ = crc64(crc64_, out.first(*n));
+            if (b.check == 1) crc32_ = disc::crc32_more(crc32_, out.first(*n));
+            if (b.check == 4) crc64_ = disc::crc64_more(crc64_, out.first(*n));
             if (*n) return n;
             if (got_ != b.size) return fail(kDamaged);
             uint8_t check[8] = {};
             if (b.check == 1 || b.check == 4) {
                 const size_t size = check_size(b.check);
                 if (!read_(b.at + (b.unpadded - size + 3) / 4 * 4, std::span(check).first(size))) return fail("the file can't be read (is the drive it is on still there?)");
-                if (b.check == 1 ? le32(check) != static_cast<uint32_t>(crc32_) : le64(check) != crc64_) return fail(kDamaged + " (its checksum doesn't match)");
+                if (b.check == 1 ? le32(check) != crc32_ : le64(check) != crc64_) return fail(kDamaged + " (its checksum doesn't match)");
             }
             block_.reset();
             ++at_;
@@ -1053,7 +1039,7 @@ public:
 private:
     Result<void> begin() {
         const XzBlock& b = blocks_[at_];
-        got_ = 0, crc32_ = MZ_CRC32_INIT, crc64_ = 0;
+        got_ = 0, crc32_ = 0, crc64_ = 0;
         std::vector<uint8_t> h(1);
         if (!read_(b.at, h)) return fail("the file can't be read (is the drive it is on still there?)");
         const size_t size = (size_t{h[0]} + 1) * 4;
@@ -1079,7 +1065,7 @@ private:
     size_t at_ = 0;
     UnpackerRef block_;
     uint64_t got_ = 0, crc64_ = 0;
-    mz_ulong crc32_ = MZ_CRC32_INIT;
+    uint32_t crc32_ = 0;
 };
 
 }  // namespace

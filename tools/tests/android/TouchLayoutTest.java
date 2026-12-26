@@ -84,6 +84,31 @@ public final class TouchLayoutTest {
                       && unusable.held == 0 && unusable.stickX == 0 && unusable.stickY == 0,
                   "temporary zero-area or invalid layouts expose no touch controls");
         }
+        // The player's own places: parts of the usable screen, kept inside it, and nothing else read as one.
+        l=new TouchLayout(1920,1080,3,40,0,0,24);
+        String places=l.placesWith(null,"Drift",500,300);
+        TouchLayout own=new TouchLayout(1920,1080,3,40,0,0,24,1,places);
+        TouchLayout.Button drift=button(own,0x20);
+        check(Math.abs(drift.x-500) < 1 && Math.abs(drift.y-300) < 1 && drift.radius == button(l,0x20).radius, "a control stays where it was put");
+        check(button(own,0x400).x == button(l,0x400).x && own.stick.x == l.stick.x, "the others stay where they were");
+        places=own.placesWith(places,"Steer",-500,99999);
+        own=new TouchLayout(1920,1080,3,40,0,0,24,1,places);
+        check(Math.abs(own.stick.x-own.stick.radius-40) < .1f && Math.abs(own.stick.y+own.stick.radius-1056) < .1f, "off the screen: at its edge");
+        places=own.placesWith(places,"Drift",900,500);
+        check(places.indexOf("Drift=") == places.lastIndexOf("Drift=") && places.contains("Steer="), "one place for each control");
+        TouchLayout other=new TouchLayout(1280,720,2,0,0,0,0,1,places);
+        for (TouchLayout.Button x : other.buttons)
+            check(x.x-x.radius >= 0 && x.x+x.radius <= 1280 && x.y-x.radius >= 0 && x.y+x.radius <= 720, "another screen has them inside too");
+        for (String bad : new String[] {"", ";;", "Drift", "Drift=", "Drift=a,b;", "Drift=2,0;", "Drift=NaN,0;", "Drift=.5", "=,", ",="}) {
+            TouchLayout.Button x=button(new TouchLayout(1920,1080,3,40,0,0,24,1,bad),0x20);
+            check(x.x == button(l,0x20).x && x.y == button(l,0x20).y, "a place that doesn't read is the usual one: " + bad);
+        }
+        check(l.at(l.stick.x,l.stick.y) == l.stick && l.at(l.confirm.x,l.confirm.y) == l.confirm && l.at(b.x,b.y).code == 0x200 && l.at(700,300) == null,
+            "the control under a finger");
+        l.mode(true,false);
+        for (int finger=0; finger<40; ++finger) l.down(finger,item.x,item.y);
+        for (int finger=0; finger<40; ++finger) l.up(finger);
+        check(!l.holding() && l.held == 0, "more fingers than there are hands for");
         // Half a screen and windows upright: every control a thumb wide (48 dp), apart, inside and clear of Settings.
         for (int[] window : new int[][] {{400,360},{360,800},{340,340},{420,700},{380,336},{500,420}}) for (float density : new float[] {1.5f,2,3.5f}) {
             l=new TouchLayout(window[0]*density,window[1]*density,density,0,0,0,0,1);
@@ -95,8 +120,8 @@ public final class TouchLayoutTest {
                 check(spot.radius*2 >= 47.4f*density,"a thumb wide in a narrow window: " + spot.label);
                 check(spot.x-spot.radius >= 0 && spot.x+spot.radius <= window[0]*density && spot.y-spot.radius >= 0 && spot.y+spot.radius <= window[1]*density,"inside a narrow window: " + spot.label);
                 check(spot.x+spot.radius < (window[0]-108)*density || spot.y-spot.radius > 56*density,"clear of Settings in a narrow window: " + spot.label);
-                for (TouchLayout.Button other : narrow) if (spot != other)
-                    check(Math.hypot(spot.x-other.x,spot.y-other.y) > spot.radius+other.radius,"apart in a narrow window: " + spot.label + " " + other.label);
+                for (TouchLayout.Button near : narrow) if (spot != near)
+                    check(Math.hypot(spot.x-near.x,spot.y-near.y) > spot.radius+near.radius,"apart in a narrow window: " + spot.label + " " + near.label);
             }
         }
         check(new TouchLayout(800,720,2,0,0,0,0,.6f).stick.radius < new TouchLayout(800,720,2,0,0,0,0,1).stick.radius,"the player's size counts in a narrow window too");
