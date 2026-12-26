@@ -145,8 +145,8 @@ struct Settings {
     unsigned window_width = 0, window_height = 0;
     int window_x = kWindowCentered, window_y = kWindowCentered;
     bool window_maximized = false;
-#if defined(__ANDROID__) || defined(QILIN_IOS)
-    bool pause_unfocused = true;      // the game paused while another app has the focus (split screen, a call)
+#if defined(__ANDROID__)
+    bool pause_unfocused = true;      // the game paused while another app has the focus (split screen, the notifications, a call's screen)
 #else
     bool pause_unfocused = false;     // the game paused while another window has the focus
 #endif
