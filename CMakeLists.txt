@@ -1061,6 +1061,9 @@ if(QILIN_PLAYER_KIT)
             # system's (8 MB by default), as the mkdd target's.
             set(kit_system_libraries -lm -ldl -lpthread -lrt)
             set(kit_ldflags "-O2")
+            # -g0: zig c++ writes debug information of its own accord. It took 27 to 35 % of a compile's
+            # time and made its object 7 to 14 times as large (measured on lifted code, zig 0.17.1).
+            string(PREPEND lifted_text "-g0 ")
             set(kit_objects "")
             # For the player's processor: x86-64's -march, ARM's -mcpu.
             if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
