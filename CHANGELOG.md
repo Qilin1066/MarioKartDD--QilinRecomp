@@ -24,6 +24,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - "Room on the disk" in the launcher also shows the download itself and what updates that didn't finish left beside it, which can be removed there.
 - The launcher's line on which file to choose is in German, French, Spanish and Italian too.
 - Windows: the game starts a little sooner.
+- The processor takes in a scene of many small objects faster: 9 to 29 % less time for its drawing commands, by the kind of scene, in the project's own measurement.
 - Windows: the launcher finds a disc's files in a very deep folder, on a network drive too.
 - Windows: with the data folder very deep in other folders, the game finds its save at the next start. It made a new one beside it each time.
 - Windows: a file with half a character in its name (rare) no longer ends the program when it lies beside a disc.

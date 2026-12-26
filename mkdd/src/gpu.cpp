@@ -344,6 +344,14 @@ void skipped(unsigned kind, const char* format, ...) {
     rt::log("gpu: %s: left out (said once)", text);
 }
 
+// The BP registers whose writes count though the value is there already: the copies, the draw done and its
+// tokens, the TMEM loads, the textures' invalidation, and the write mask.
+constexpr std::array<bool, 256> kBpActs = [] {
+    std::array<bool, 256> acts{};
+    for (unsigned reg = 0x43; reg < 0x70; ++reg) acts[reg] = true;
+    acts[0xFE] = true;
+    return acts;
+}();
 void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
     // A BP write is masked by the mask register (0xFE), which then resets.
     if (reg == 0xFE) {
@@ -930,9 +938,14 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
         case 0x60 >> 3:  // LOAD_BP_REG: register in the top byte, 24-bit value
             if (op != 0x61) bad_command(c, data, used, left, in_display_list);
             if (left < 5) return;
-            g_bp_from[p[1]] = in_display_list ? g_dl_address + uint32_t(used) : 0;
-            on_bp(c, p[1], be32(p + 1) & 0xFFFFFFu);
-            n = 5;
+            // (A material's registers come in runs, and most hold the value already: nothing to do for those.)
+            n = 0;
+            do {
+                const uint32_t reg = p[n + 1], value = be32(p + n + 1) & 0xFFFFFFu;
+                g_bp_from[reg] = in_display_list ? g_dl_address + uint32_t(used + n) : 0;
+                if (g_bp[reg] != value || g_bp_mask_pending || kBpActs[reg]) on_bp(c, reg, value);
+                n += 5;
+            } while (!g_dff && left - n >= 5 && p[n] == 0x61);
             break;
         case 0x80 >> 3: case 0x88 >> 3: case 0x90 >> 3: case 0x98 >> 3:
         case 0xA0 >> 3: case 0xA8 >> 3: case 0xB0 >> 3: case 0xB8 >> 3: {  // a primitive: count, then the vertices
