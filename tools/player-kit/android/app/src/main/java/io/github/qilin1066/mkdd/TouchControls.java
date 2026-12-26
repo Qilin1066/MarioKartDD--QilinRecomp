@@ -55,11 +55,15 @@ final class TouchControls extends View {
         confirmLabel = measure(layout.confirm);
     }
 
+    // The buttons' labels in the player's language, looked up once each.
+    private final java.util.Map<String, String> words = new java.util.HashMap<>();
+    private String word(String label) { return words.computeIfAbsent(label, text -> Say.it(getContext(), text)); }
     private Label measure(TouchLayout.Button button) {
         paint.setTextSize(button.radius * .55f);
-        float width = paint.measureText(button.label);
+        String label = word(button.label);
+        float width = paint.measureText(label);
         if (width > button.radius * 1.5f) paint.setTextSize(paint.getTextSize() * button.radius * 1.5f / width);
-        return new Label(button.label, paint.getTextSize(), -(paint.ascent() + paint.descent()) / 2);
+        return new Label(label, paint.getTextSize(), -(paint.ascent() + paint.descent()) / 2);
     }
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         Insets updated = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());

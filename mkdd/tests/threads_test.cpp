@@ -1262,6 +1262,7 @@ int main(int argc, char** argv) {
     rt::provide(mkdd::os_replacements());
     rt::set_poll(mkdd::poll_point);  // as the game's hardware layer does (hw.cpp)
     mkdd::start_poll_clock();
+    mkdd::set_between_polls([] {});  // (the timer sources asked only when due, as in the game: deliver_restored)
 
     static Cpu main_cpu = rt::new_cpu();
     main_cpu.r[1] = 0x80180000u;

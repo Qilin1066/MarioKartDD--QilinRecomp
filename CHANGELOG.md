@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- Android: the app speaks German, French, Spanish and Italian as well as English: your phone's language, or the one chosen for the app in Android's settings.
+
 - The European disc: a frame in a PAL picture size was taken one line too tall, which reached into the game's own memory.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
 - Android: a new installation pauses the game while another app is in front: in split screen, under the notifications, on a call's screen. It goes on when you are back. "Pause when another app is in front" in the menu turns this on or off.
@@ -42,6 +46,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: up to four of the game's files are compiled at once, as far as the phone's memory allows. Many phones compiled only one or two at a time.
 - Leftover files of up to 100 MB in the data folder, from a game that ended while it saved its compiled shaders, are removed.
 - The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
+- When the graphics driver stops or restarts while you play (a driver update, an overheating card, a PC woken from sleep), the game parks, lets a save finish, starts drawing again on the restarted driver and goes on where it was. Controllers keep their players. While no graphics card is there the window waits and can be closed. Before, the game ended there and the race was lost.
 
 ## [0.9.1] - 2026-12-25
 

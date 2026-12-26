@@ -30,6 +30,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -844,7 +845,11 @@ static int run(int argc, char** argv) {
                                     settings.texture_dump ? data / "textures" / "dump" : std::filesystem::path{});
     };
     unsigned renderer_scale = 1;
-    if (!headless) {
+    // What was compiled since the last save, kept for next time (before_exit, from any thread).
+    static std::atomic<mkdd::Renderer*> pipelines_of{nullptr};
+    // The window, the device and what draws with it: at the start, and again after the device was lost
+    // (draw_again, below), when `again`.
+    const auto start_drawing = [&](bool again) {
         qilin::host::Gpu::prefer(settings.gpu);
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
         // Other programs' Vulkan overlays (Steam's, OBS's, RivaTuner's...) load into the game unasked, and
@@ -852,7 +857,7 @@ static int run(int argc, char** argv) {
         // until its first picture: the start after one that never got there leaves them out, as
         // QILIN_VULKAN_LAYERS=off always does (=on: never). (From Ridge Racer 7 QilinRecomp.)
         std::string layers_note;
-        {
+        if (!again) {
             const char* asked = std::getenv("QILIN_VULKAN_LAYERS");
             if (asked && std::strcmp(asked, "on") != 0 && std::strcmp(asked, "off") != 0)
                 rt::fatal(nullptr, "QILIN_VULKAN_LAYERS is on or off, not \"%s\"", asked);
@@ -923,9 +928,10 @@ static int run(int argc, char** argv) {
         if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
         renderer = std::make_unique<mkdd::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
         if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
-        static mkdd::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
-        saving = renderer.get();
-        mkdd::g_before_exit = [] { saving->save_now(); };
+        pipelines_of = renderer.get();
+        mkdd::g_before_exit = [] {
+            if (mkdd::Renderer* r = pipelines_of) r->save_now();
+        };
         mkdd::gx::set_rendering(true);
 #if defined(QILIN_ANDROID)
         {
@@ -943,14 +949,15 @@ static int run(int argc, char** argv) {
             menu = std::make_unique<mkdd::Menu>(*display, settings, data);
             menu->set_running_scale(scale);
             menu->set_low_end_auto(g_low_end_auto);
-            if (!settings_problems.empty()) {
+            if (!again && !settings_problems.empty()) {
                 std::string text;
                 for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
                 menu->notify(text);
             }
         }
-        apply_texture_packs();
-    }
+        if (!again) apply_texture_packs();
+    };
+    if (!headless) start_drawing(false);
     std::unique_ptr<qilin::host::AudioOut> audio;
     // (MKDD_AUDIO=1: sound without a window too, to test its queue; SDL_AUDIO_DRIVER=dummy plays to nowhere.)
     if ((!headless && !offscreen) || std::getenv("MKDD_AUDIO")) {
@@ -1174,14 +1181,121 @@ static int run(int argc, char** argv) {
         away_frames.pop_front();
         return f;
     };
+    // The device lost while the game runs (the driver stopped or reset the GPU: a driver's fault or
+    // update, a graphics card overheating, the PC woken from sleep). Any call that draws throws
+    // host::DeviceLost on this thread, which ends the loop's pass; here the game is parked at its
+    // next retrace, a save under way let finish first, everything that drew made again on a new
+    // device, and the game goes on. Its textures are decoded again; pictures it had copied from the
+    // EFB before are gone until it copies them again. While no card is there, the window waits
+    // for one. Lost again and again (kLosses in two minutes): the player is told, and the program ends.
+    constexpr size_t kLosses = 3;
+    std::vector<std::chrono::steady_clock::time_point> losses;
+    uint32_t drawing_again_at = 0;  // the retrace it went on at
+    const bool windowed = display && display->sdl_window();
+    std::function<void()> live_step;        // the window held by the mouse (below)
+    std::function<void()> put_away_step;    // the app put away (below)
+    [[maybe_unused]] bool focus_paused = false;  // pause_unfocused: the game parked while the window hasn't the focus
+    const char* lost_while_held = nullptr;  // the device lost during it
+    const auto drop_frames = [] {
+        while (auto f = mkdd::gx::next_frame(0)) mkdd::gx::frame_dropped(*f), mkdd::gx::recycle_frame(std::move(f));
+    };
+    const auto draw_again = [&](const char* call) {
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(losses, [now](auto t) { return now - t > std::chrono::minutes(2); });
+        losses.push_back(now);
+        rt::log("%s: VK_ERROR_DEVICE_LOST: the graphics driver stopped or reset the GPU (%zu in the last two minutes)", call, losses.size());
+        main_doing("starting to draw again after the graphics device was lost");
+        qilin::host::throw_lost(false);   // (no second one is caught while what is left of the first is cleared)
+        mkdd::gx::set_rendering(false);  // the game's frames are dropped, so nothing of it waits here
+        waiting_frame.reset();
+        away_frames.clear();
+        if (display) display->rumble_off();
+        let_go_controls();
+        if (menu && menu->is_open()) menu->close_now();
+        const auto pass_until = [&](std::chrono::seconds most, const auto& done) {
+            const auto end = std::chrono::steady_clock::now() + most;
+            while (!done() && std::chrono::steady_clock::now() < end) {
+                drop_frames();
+                g_main_passes.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        };
+        pass_until(std::chrono::seconds(5), [] { return !mkdd::card_saving(mkdd::kCardQuietNs); });
+        mkdd::request_background_pause(true);
+        if (audio) audio->set_paused(true);
+        pass_until(std::chrono::seconds(2), [] { return mkdd::game_parked(); });
+        // (One that takes longer is made now: the program may end below. Its callback still comes in its time.)
+        if (mkdd::game_parked()) (void)mkdd::card_finish_now();
+        drop_frames();
+        pipelines_of = nullptr;
+        menu.reset();
+        renderer.reset();
+        // The driver may be away for a while (being updated): the window waits for it, and can be closed.
+        if (display && losses.size() < kLosses) {
+            main_doing("waiting for a graphics card after the device was lost");
+            unsigned told = 0;
+            const auto waited = display->wait_for_card([&](unsigned none_yet) {
+                drop_frames();
+                g_main_passes.fetch_add(1, std::memory_order_relaxed);
+                if (none_yet && !std::exchange(told, none_yet)) rt::log("no graphics card can be drawn with just now: the game waits until one can");
+                return g_host_quit.load(std::memory_order_relaxed) == 0;
+            });
+            if (waited == qilin::host::Display::CardWait::Closed) {
+                rt::log("closed, or asked to end, while waiting for the graphics driver");
+                for (;; SDL_Delay(20)) leave("the game ends here (saves are kept)");  // (doesn't return, once the memory card is quiet)
+            }
+            if (waited == qilin::host::Display::CardWait::None) rt::log("no graphics card in 90 seconds");
+        }
+        if (follow_window()) mkdd::save_settings_later(data, settings);  // (the window made again as large)
+        if (display) display->leave_pads();  // (the players keep their controllers and places)
+        display.reset();
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // (these show every fatal error already)
+        // No device, or one lost as it is made: the end, by rt::fatal; the player sees why.
+        if (windowed)
+            rt::on_fatal([](const char* message) {
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Mario Kart: Double Dash!!",
+                                         (std::string("The graphics driver stopped, and the game can't go on drawing. Your saves are safe: start the "
+                                                      "game again. If it keeps happening, update the graphics driver, or lower the render "
+                                                      "resolution in the settings.\n\n") + message).c_str(), nullptr);
+            });
+#endif
+        if (losses.size() >= kLosses) {
+            mkdd::before_exit();
+            rt::fatal(nullptr, "the graphics device was lost %zu times in two minutes: the game ends here (saves are kept)", losses.size());
+        }
+        start_drawing(true);
+        mkdd::gx::textures_lost();  // (after it, so that no frame bringing the textures anew is dropped before frames are taken again)
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        rt::on_fatal(nullptr);
+#endif
+        if (windowed) display->set_live_resize(live_step);
+        display->set_background_step(put_away_step);
+        lost_while_held = nullptr;
+        look_up_controls();
+        xfb_frame.clear();
+        newest_xfb = 0, newest_foretold = vi_pending = was_between = was_unlimited = false;
+        arrived_ns = next_present_ns = 0;
+        wait_control_release = true;
+        drawing_again_at = mkdd::frame_count();
+        if (audio && !focus_paused) audio->set_paused(false);
+        mkdd::request_background_pause(false);
+        if (menu) menu->notify("The graphics driver stopped and was started again. The game goes on where it was.");
+        rt::log("drawing again after the lost device, %.1f s later", std::chrono::duration<double>(std::chrono::steady_clock::now() - now).count());
+        qilin::host::throw_lost(true);
+    };
+    // MKDD_TEST_DEVICE_LOST=<seconds of game time> (tests): there, the driver's answer to a frame is taken for a lost device.
+    double lose_at = rt::env_finite_real("MKDD_TEST_DEVICE_LOST").value_or(-1.0);
+    if (display) qilin::host::throw_lost(true);
     // MKDD_EXIT_AFTER=<seconds> (test runs): the program ends itself that long after the game starts, as a
     // closed window does, so what went through C's streams (a Vulkan layer's messages among it) is flushed;
     // a run stopped from outside lost it.
     // While the window is moved or resized (Display::set_live_resize: Windows holds poll meanwhile), the
     // frames the game sends are drawn in order and what VI shows is presented, as a pass would: the game,
     // its pictures and its sound stood still for as long as the window was held.
-    if (display && renderer && display->sdl_window())
-        display->set_live_resize([&] {
+    // Run from inside SDL's event pump, which no exception may cross: a lost device waits for the poll's end.
+    live_step = [&] {
+        if (!display || !renderer || lost_while_held) return;
+        try {
             g_main_passes.fetch_add(1, std::memory_order_relaxed);
             if (quit_by || display->in_background()) return;
             if (menu && menu->is_open()) {
@@ -1192,6 +1306,11 @@ static int run(int argc, char** argv) {
             for (int i = 0; i < 2; ++i) {
                 std::unique_ptr<mkdd::gx::Frame> f = waiting_frame ? std::move(waiting_frame) : mkdd::gx::next_frame(0);
                 if (!f) break;
+                if (f->textures_age != mkdd::gx::textures_age()) {  // (recorded before the device was lost, with its textures)
+                    mkdd::gx::frame_dropped(*f);
+                    mkdd::gx::recycle_frame(std::move(f));
+                    continue;
+                }
                 came = true;
                 if (!f->confirming) ++taken;
                 for (const auto& c : f->copies)
@@ -1216,31 +1335,34 @@ static int run(int argc, char** argv) {
                 if (display->present_image(x->image, x->view, x->width, x->height, aspect_for(vi_xfb), vi_h ? vi_h : x->height / renderer_scale))
                     ++g_pictures_shown;
             }
-        });
+        } catch (const qilin::host::DeviceLost& lost) {
+            lost_while_held = lost.call;
+        }
+    };
+    if (display && renderer && display->sdl_window()) display->set_live_resize(live_step);
     // Put away, the app may be ended without another word (iPadOS, Android): the menu's changes and the log's last lines
     // are written before the system hears that it is ready for it, and iPadOS is asked for the time a save under way needs.
-    if (display)
-        display->set_background_step([&] {
+    put_away_step = [&] {
 #if defined(QILIN_IOS)
-            qilin::host::ios::background_time(true);
+        qilin::host::ios::background_time(true);
 #endif
-            if (menu) menu->save_now();
-            (void)qilin::host::file_writes().wait(std::chrono::seconds(1));
-            rt::flush_log();
-        });
+        if (menu) menu->save_now();
+        (void)qilin::host::file_writes().wait(std::chrono::seconds(1));
+        rt::flush_log();
+    };
+    if (display) display->set_background_step(put_away_step);
     [[maybe_unused]] double slept = mkdd::slept_seconds();
     if (menu) mkdd::watch_screen_dark();
     int joined_pads = 0;
-    [[maybe_unused]] bool focus_paused = false;  // pause_unfocused: the game parked while the window hasn't the focus
     const double exit_after = rt::env_finite_real("MKDD_EXIT_AFTER").value_or(0.0);
     const auto loop_start = std::chrono::steady_clock::now();
-    uint64_t main_pass = 0;
-    for (;;) {
-        g_main_passes.store(++main_pass, std::memory_order_relaxed);
+    for (;;) try {
+        g_main_passes.fetch_add(1, std::memory_order_relaxed);
         if (exit_after > 0 && std::chrono::steady_clock::now() - loop_start >= std::chrono::duration<double>(exit_after)) {
             if (!quit_by) leave("MKDD_EXIT_AFTER: the time is up, closing");
         }
         main_doing("the window's events, input and settings");
+        if (lose_at >= 0 && renderer && mkdd::frame_count() / 60.0 >= lose_at) lose_at = -1.0, renderer->lose_device();
         {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
             const auto take_change = [](std::atomic<int>& setting) {
                 if (setting.load(std::memory_order_relaxed) < 0) return -1;
@@ -1285,6 +1407,7 @@ static int run(int argc, char** argv) {
             window_closed = false;
             if (!quit_by) leave("window closed");
         }
+        if (lost_while_held) throw qilin::host::DeviceLost{lost_while_held};
         if (const int asked = g_host_quit.load(std::memory_order_relaxed)) {
             if (!quit_by) leave("asked to end (Ctrl+C, the console closed, the session ending)");
             else if (asked > 1) quit_by = std::min(*quit_by, std::chrono::steady_clock::now());  // (asked again: no more waiting)
@@ -1598,6 +1721,11 @@ static int run(int argc, char** argv) {
                     if (vi_pending) return confirm_by > now ? (confirm_by - now) / 1000 : 0;
                     return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
                 }() : 0, vi_ahead)) {
+                if (f->textures_age != mkdd::gx::textures_age()) {  // (recorded before the device was lost, with its textures)
+                    mkdd::gx::frame_dropped(*f);  // (else the game waits at each read of its copies, ever after)
+                    mkdd::gx::recycle_frame(std::move(f));
+                    continue;
+                }
                 if (!f->confirming) ++taken;  // (MKDD_LATENCY numbers the passes' frames)
                 for (const auto& c : f->copies)
                     if (c.to_xfb) {
@@ -1791,6 +1919,9 @@ static int run(int argc, char** argv) {
                 if (presented) steer_to_vblank();
                 if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
             } else {
+                // (Just after a lost device: this frame buffer's picture isn't drawn again yet, and
+                // memory has none of it.)
+                if (!losses.empty() && !cpu_wrote && mkdd::frame_count() - drawing_again_at < 60) continue;
                 uint64_t s2 = sequence - 1;
                 if (mkdd::take_frame(&s2, 0, rgba, w, h)) {
                     renderer->set_shown(nullptr);
@@ -1838,6 +1969,8 @@ static int run(int argc, char** argv) {
                 }
             }
         }
+    } catch (const qilin::host::DeviceLost& lost) {
+        draw_again(lost.call);
     }
 }
 

@@ -54,6 +54,16 @@ void cpu_copies_queued(const Frame& frame);
 void cpu_copy_submitted(uint32_t dest, uint64_t ticket, const uint8_t* rgba, uint32_t width, uint32_t height);
 // The renderer: the GPU has passed `ticket`: those copies go to guest memory now.
 void cpu_copies_reached(uint64_t ticket);
+// The main thread: a frame taken from the recorder goes back without being drawn (after a lost
+// device): its copies for the CPU won't come, and nothing waits for them.
+void frame_dropped(const Frame& frame);
+// Every texture the renderer had is gone (it was made again after its device was lost): from the
+// frame after the one being recorded, each is decoded and handed over again. What was only on the
+// GPU, the EFB's copies, stays lost until the game copies again. Frames recorded with the textures
+// of before (Frame::textures_age other than textures_age()) can't be drawn: main.cpp drops them.
+// Any thread.
+void textures_lost();
+uint32_t textures_age();
 // How a waiting thread waits for the GPU to pass a ticket (the renderer's timeline
 // semaphore; true if it did within the time). Passing null cancels pending reads
 // and waits for any active callback before the caller destroys its context.
