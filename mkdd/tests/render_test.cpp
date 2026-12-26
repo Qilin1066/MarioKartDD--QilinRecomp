@@ -4442,6 +4442,30 @@ bool wait(void*, uint64_t ticket, uint64_t timeout_ns) {
         else std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return true;
 }
+// As on a GPU without dual-source blending: the EFB's depth has a stencil beside it, for the constant
+// alpha's second pass. What reads the depth and what draws with that pass, once more, with the samples
+// MKDD_MSAA says (the test of its own that runs it says 4).
+int without_dual_source(const host::Gpu& gpu) {
+    host::Gpu without = gpu;
+    without.dual_src_blend = false;
+    Target t(without);
+    Gx g;
+    g.setup();
+    planned_passes(t, g);
+    depth_copy(t, g);
+    t.finish(g, false);
+    Stream st;
+    depth_copies(t, st);
+    z_on_time(t, st);
+    constant_alpha(t, st, "a second pass by stencil");
+    copy_depths(t, st);
+    pixel_formats(t, st);
+    stream_begin(st), st.end_frame(), st.send();
+    t.shown();
+    std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
+
 }  // namespace cpu_copy
 int cpu_copy_test() {
     constexpr uint32_t kTile = 0x00994000u;
@@ -4601,6 +4625,11 @@ int main(int argc, char** argv) {
         const int result = shader_journal_test(gpu);
         gpu.destroy();
         return result;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--no-dual-source-test") == 0) {
+        const int code = without_dual_source(gpu);
+        gpu.destroy();
+        return code;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--scaled-copy-test") == 0) {  // (a renderer at 2x of its own, in its own run)
         scaled_copy_filter(gpu);
