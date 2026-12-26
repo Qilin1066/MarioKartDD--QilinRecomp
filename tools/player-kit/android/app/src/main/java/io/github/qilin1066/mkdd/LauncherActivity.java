@@ -470,7 +470,8 @@ public final class LauncherActivity extends Activity {
                     if (size > 0) DeviceBuild.clearKept(app, folder, size + Troubleshooting.SPARE);
                     makeRoom(app, folder, size);
                     DeviceBuild.importImage(app, destination, "disc.importing", temporary -> {
-                        try (InputStream in = app.getContentResolver().openInputStream(uri);
+                        try (InputStream in = DiscStart.checked(app.getContentResolver().openInputStream(uri),
+                                 "Mario Kart: Double Dash!!", "GM4");
                              OutputStream out = new FileOutputStream(temporary)) {
                             if (in == null) throw new java.io.IOException("Cannot open the selected file.");
                             byte[] buffer = new byte[1024 * 1024];
