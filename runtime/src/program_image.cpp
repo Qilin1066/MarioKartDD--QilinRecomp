@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <link.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
@@ -182,7 +183,7 @@ public:
         std::array<iovec, kAtOnce> from{};
         for (size_t i = 0; i < n; ++i) from[i] = {const_cast<uint8_t*>(at[i]), 1};
         ssize_t in = 0, out = 0;
-        do in = writev(ends_[1], from.data(), static_cast<int>(n));
+        do in = write_from(from.data(), n);
         while (in < 0 && errno == EINTR);
         if (in <= 0) {  // (Linux refuses all that go into one page of the pipe for one that is bad: each by itself, up to that)
             size_t good = 0;
@@ -199,6 +200,16 @@ public:
     }
 
 private:
+    ssize_t write_from(const iovec* from, size_t n) {
+#if defined(__linux__)
+        // The system asked directly: AddressSanitizer looks at what writev() is given, and a page may begin in the gap
+        // it leaves between two variables.
+        return static_cast<ssize_t>(syscall(SYS_writev, ends_[1], from, n));
+#else
+        return writev(ends_[1], from, static_cast<int>(n));
+#endif
+    }
+
     int ends_[2] = {-1, -1};
 #endif
 };
