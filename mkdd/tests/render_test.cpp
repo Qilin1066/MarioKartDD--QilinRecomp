@@ -29,7 +29,7 @@
 #include <unordered_map>
 #include <vector>
 
-#if defined(_WIN32) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -3603,6 +3603,101 @@ void cover_many_stages(Target& t, Stream& st) {
     t.renderer.set_msaa(before);
 }
 
+// Register writes of what is there already (the decoder passes over them): a colour register and a konstant
+// share an address, a write under a mask touches only its bits, and the mask is gone after any write.
+void repeated_writes() {
+    Stream st;
+    stream_begin(st);
+    const auto draw = [&] { stream_quad(st, 0, 0, 8, 8, -0.5f, 0xFFFFFFFFu); };
+    const uint32_t konst = 0x800000u | 0x11u, color = 0x22u;
+    st.bp(0xE0, konst), st.bp(0xE0, color), draw();
+    st.bp(0xE0, color), st.bp(0xE0, konst + 1), st.bp(0xE0, konst + 1), draw();
+    st.bp(0xE0, color + 1), st.bp(0xE0, color + 1), draw();
+    st.bp(0xF4, 0x123456u), draw();
+    st.bp(0xFE, 0x0000FFu), st.bp(0xF4, 0xABCDEFu), draw();                       // one byte of it
+    st.bp(0xFE, 0x0000FFu), st.bp(0xF4, 0x1234EFu), st.bp(0xF4, 0x654321u), draw();  // nothing new, but the mask is used up
+    st.bp(0xFE, 0), st.bp(0xF4, 0x111111u), st.bp(0xE0, color + 2), draw();        // none of it (the colour: a draw of its own)
+    st.bp(0xFE, 0), st.bp(0xF4, 0x654321u), st.bp(0xF4, 0x222222u), draw();        // nor here, and used up as well
+    st.end_frame();
+    st.send();
+    const auto f = gx::next_frame(0);
+    if (!f || f->draws.size() != 8) return check(false, "repeated register writes: eight draws");
+    struct Want {
+        int32_t color, konst;
+        uint32_t z;
+    };
+    static constexpr Want wants[8] = {{0x22, 0x11, 0}, {0x22, 0x12, 0}, {0x23, 0x12, 0}, {0x23, 0x12, 0x123456}, {0x23, 0x12, 0x1234EF}, {0x23, 0x12, 0x654321},
+                                    {0x24, 0x12, 0x654321}, {0x24, 0x12, 0x222222}};
+    bool right = true;
+    for (size_t i = 0; i < 8; ++i) {
+        const gx::State s = f->states[f->draws[i].state];
+        right &= s.tev_regs[0][0] == wants[i].color && s.konst[0][0] == wants[i].konst && s.bp[0xF4 / 4][0xF4 % 4] == wants[i].z;
+    }
+    check(right, "register writes of what is there already change nothing, and masks and shared addresses hold");
+}
+
+// mkdd_render_test --bench-draws [draws] [frames]: what a frame of many small draws, each with a state of its own,
+// costs to decode and record (F-Zero GX's race: 1,080 draws of 25 vertices, 1,076 states, 3.3 blocks a state).
+// No GPU. Each draw is a display list of one strip with its matrices and its material before it, written as
+// a game's library does: whole, though most of it is what it was. A line for each kind of change alone, and all.
+int bench_draws(unsigned draws, unsigned frames) {
+    RaceFrame lists(5);
+    std::vector<RaceFrame::List> parts;
+    for (unsigned i = 0; i < 270; ++i) parts.push_back(lists.list(1, 25, 1000 + i));  // (each four times a frame)
+    Stream st;
+    enum : unsigned { kMatrix = 1, kNormal = 2, kColor = 4, kTexture = 8, kStages = 16 };
+    const float camera[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    const auto frame = [&](unsigned changes, unsigned n) {
+        st.bp(0x66, 0);
+        st.xff(0x1020, {0.03f, 0, -0.04f, 0, -1.0f / 99.0f, -100.0f / 99.0f}), st.xf(0x1026, {0});
+        st.cp(0xA0, RaceFrame::kPos), st.cp(0xB0, 12), st.cp(0xA1, RaceFrame::kNrm), st.cp(0xB1, 6), st.cp(0xA4, RaceFrame::kUv), st.cp(0xB4, 4);
+        for (unsigned d = 0; d < draws; ++d) {
+            const auto of = [&](unsigned kind, uint32_t every = 1) { return changes & kind ? d / every : 0; };
+            const float move = float(of(kMatrix) + (changes & kMatrix ? n % 4 : 0)), turn = float(of(kNormal) % 100) / 100.0f;
+            const float mv[12] = {1, 0, 0, move, 0, 1, 0, move / 2, 0, 0, 1, -10};
+            st.tagged(0x0000, mv, 0x80300000u + 64 * d, camera);
+            st.xff(0x0400, {1, turn, 0, -turn, 1, 0, 0, 0, 1});
+            // The material: colours by the channels and the TEV's registers, a texture, the first of two stages.
+            const uint32_t color = of(kColor), stages = of(kStages, 4) % 5;
+            st.xf(0x100A, {0x202020FFu, 0x202020FFu, 0x808080FFu + (color << 8), 0xFFFFFFFFu});
+            st.bp(0x00, 1u | (1u << 4) | (1u << 10)), st.bp(0x40, 1u | (3u << 1) | (1u << 4)), st.bp(0x41, 1u << 3), st.bp(0xF3, (7u << 16) | (7u << 19));
+            for (uint32_t c = 0; c < 4; ++c) st.bp(0xE0 + 2 * c, 0x800000u | ((color + c) & 0xFF)), st.bp(0xE1 + 2 * c, 0x800000u | (color * 3 & 0xFF));
+            st.texture(RaceFrame::kTex + (of(kTexture) % RaceFrame::kTextures) * 4096, 64, 64, 1);
+            st.bp(0xC1, (5u << 4) | (7u << 7) | (7u << 10) | (7u << 13) | (1u << 19));
+            st.bp(0xC2, 15u | (15u << 4) | (15u << 8) | (stages << 12) | (1u << 19)), st.bp(0xC3, (7u << 4) | (7u << 7) | (7u << 10) | (1u << 19));
+            for (uint32_t s = 0; s < 4; ++s) st.bp(0xF6 + 2 * s, 0 | (1u << 2)), st.bp(0xF7 + 2 * s, 2 | (3u << 2));
+            st.cp(0x50, (3u << 9) | (3u << 11)), st.cp(0x60, 3u);
+            st.cp(0x70, 1u | (4u << 1) | (3u << 10) | (1u << 13) | (5u << 14) | (1u << 21) | (3u << 22) | (8u << 25));
+            const RaceFrame::List& l = parts[d % parts.size()];
+            st.call(l.at, l.bytes);
+        }
+        st.end_frame(608, 448);
+    };
+    static constexpr struct {
+        const char* name;
+        unsigned changes;
+    } kKinds[] = {{"nothing changes", 0}, {"position matrix", kMatrix}, {"both matrices", kMatrix | kNormal}, {"colours", kColor},
+                  {"texture", kTexture}, {"stages", kStages}, {"matrices and texture", kMatrix | kNormal | kTexture}, {"all", 31}};
+    gx::set_rendering(true);
+    st.setup(), st.send();
+    for (const auto& kind : kKinds) {
+        std::vector<double> ms;
+        size_t made = 0, states = 0, blocks = 0;
+        for (unsigned n = 0; n < frames + 10; ++n) {
+            frame(kind.changes, n);
+            const uint64_t t0 = gx::now_ns();
+            st.send();
+            const uint64_t t1 = gx::now_ns();
+            while (auto f = gx::next_frame(0)) made = f->draws.size(), states = f->states.size(), blocks = f->states.blocks(), gx::recycle_frame(std::move(f));
+            if (n >= 10) ms.push_back(double(t1 - t0) / 1e6);
+        }
+        std::printf("%-22s %.3f ms a frame (median; fastest %.3f); %llu draws, %llu states of %.2f new blocks\n", kind.name, median(ms),
+                    *std::min_element(ms.begin(), ms.end()), static_cast<unsigned long long>(made), static_cast<unsigned long long>(states),
+                    double(blocks) / double(std::max<size_t>(1, states)));
+    }
+    return 0;
+}
+
 // mkdd_render_test --bench [players] [frames] [vertices a strip] [pictures between]: what such a frame costs to decode and record,
 // and to draw (the renderer's own time on the CPU, and the GPU's where it has timestamps).
 int bench(host::Gpu& gpu, unsigned players, unsigned frames, unsigned strip, unsigned pictures) {
@@ -3718,7 +3813,7 @@ int wheels() {
 // cost on a captured frame). With MKDD_PROFILE=1 on Windows, a sampler (another thread stopping this one
 // every few hundred microseconds) prints where the time goes, by function (inlined ones too) and by line;
 // it needs the build's program database (built with /Zi, linked with /DEBUG).
-#if defined(_WIN32) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
 struct Sampler {
     HANDLE target = nullptr;
     std::atomic<bool> stop{false};
@@ -3789,7 +3884,7 @@ struct Sampler {
 };
 #endif
 int bench_dff(const char* path, unsigned times) {
-#if defined(_WIN32) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
     std::unique_ptr<Sampler> sampler;
     if (const char* e = std::getenv("MKDD_PROFILE"); e && *e && *e != '0') sampler = std::make_unique<Sampler>(), sampler->start();
     const int code = mkdd::bench_recording(path, times);
@@ -4772,6 +4867,11 @@ int main(int argc, char** argv) {
         gpu.destroy();
         return code;
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--bench-draws") == 0) {
+        const int code = bench_draws(argc >= 3 ? unsigned(std::max(1, std::atoi(argv[2]))) : 1080, argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 300);
+        gpu.destroy();
+        return code;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
         const int code = bench(gpu, argc >= 3 ? unsigned(std::atoi(argv[2])) : 1, argc >= 4 ? unsigned(std::atoi(argv[3])) : 200,
                                argc >= 5 ? unsigned(std::atoi(argv[4])) : 5, argc >= 6 ? unsigned(std::atoi(argv[5])) : 0);
@@ -4801,6 +4901,7 @@ int main(int argc, char** argv) {
         planned_passes(t, g);
         t.finish(g, false);  // everything this renderer's textures are in, drawn by it
         Stream st;
+        repeated_writes();
         joined_primitives(t, st);
         degenerate_after_change(t, st);
         clear_by_z_texture(t, st);
