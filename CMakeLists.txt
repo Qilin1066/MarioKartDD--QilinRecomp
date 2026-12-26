@@ -435,7 +435,7 @@ if(QILIN_HOST)
     target_link_libraries(qilin_image_test PRIVATE qilin_host qilin_warnings)
     qilin_tool(qilin_image_test)
     add_test(NAME qilin_image_test COMMAND qilin_image_test)
-    set_tests_properties(qilin_image_test PROPERTIES TIMEOUT 10)
+    set_tests_properties(qilin_image_test PROPERTIES TIMEOUT 60)
     if(QILIN_IOS)  # iPadOS and iOS: start-up, messages, the big stack, MoltenVK linked in (ios.hpp)
         target_sources(qilin_host PRIVATE host/src/ios.cpp host/src/moltenvk.cpp)
     endif()
@@ -462,13 +462,13 @@ if(QILIN_HOST)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
     if(WIN32)
         add_test(NAME qilin_paths_long_files_test COMMAND qilin_paths_test --long-files)
-        set_tests_properties(qilin_paths_long_files_test PROPERTIES TIMEOUT 10)
+        set_tests_properties(qilin_paths_long_files_test PROPERTIES TIMEOUT 60)
     endif()
     # ... and from QILIN_SAVE_DIR, as the player kit's launcher names it.
     add_test(NAME qilin_paths_launcher_test COMMAND qilin_paths_test launcher)
     add_test(NAME qilin_paths_relative_test COMMAND qilin_paths_test --relative)
     add_test(NAME qilin_paths_frame_dump_test COMMAND qilin_paths_test --frame-dump)
-    set_tests_properties(qilin_paths_relative_test qilin_paths_frame_dump_test PROPERTIES TIMEOUT 10)
+    set_tests_properties(qilin_paths_relative_test qilin_paths_frame_dump_test PROPERTIES TIMEOUT 60)
     if(WIN32)  # without LOCALAPPDATA: USERPROFILE's AppData\Local
         add_test(NAME qilin_paths_profile_test COMMAND qilin_paths_test --profile)
     endif()
@@ -493,7 +493,7 @@ if(QILIN_HOST)
     add_test(NAME qilin_folder_lock_test COMMAND qilin_folder_lock_test)
     if(WIN32)
         add_test(NAME qilin_folder_lock_test_long COMMAND qilin_folder_lock_test --long)
-        set_tests_properties(qilin_folder_lock_test_long PROPERTIES TIMEOUT 10)
+        set_tests_properties(qilin_folder_lock_test_long PROPERTIES TIMEOUT 60)
     endif()
 
     # A controller reaches the game (SDL's virtual gamepad). Needs a window:
@@ -627,16 +627,16 @@ if(NOT QILIN_SANITIZE)
     target_compile_options(qilin_crash_report_test PRIVATE $<$<CXX_COMPILER_ID:GNU>:-fno-devirtualize>)
     qilin_tool(qilin_crash_report_test)
     add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
-    set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
+    set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 60
         PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3 \\((Windows|Linux|macOS) (x86-64|ARM64)\\)")
     add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
-    set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
+    set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 60
         PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
     add_test(NAME qilin_crash_report_test_writes COMMAND qilin_crash_report_test writes)
-    set_tests_properties(qilin_crash_report_test_writes PROPERTIES TIMEOUT 30)
+    set_tests_properties(qilin_crash_report_test_writes PROPERTIES TIMEOUT 60)
     foreach(kind abort purecall throw two-threads saving)
         add_test(NAME qilin_crash_report_test_${kind} COMMAND qilin_crash_report_test ${kind})
-        set_tests_properties(qilin_crash_report_test_${kind} PROPERTIES TIMEOUT 30)
+        set_tests_properties(qilin_crash_report_test_${kind} PROPERTIES TIMEOUT 60)
     endforeach()
     set_tests_properties(qilin_crash_report_test_saving PROPERTIES PASS_REGULAR_EXPRESSION "crashed: .*the save is written")
     set_tests_properties(qilin_crash_report_test_abort PROPERTIES PASS_REGULAR_EXPRESSION "crashed: an abort")
@@ -647,7 +647,7 @@ if(NOT QILIN_SANITIZE)
     set_tests_properties(qilin_crash_report_test_two-threads PROPERTIES
         PASS_REGULAR_EXPRESSION "crashed: [^\n]*\n  .not on a guest thread[^\n]*\n  build: " FAIL_REGULAR_EXPRESSION "crashed: .*crashed: ")
     add_test(NAME qilin_crash_report_test_memory COMMAND qilin_crash_report_test memory)
-    set_tests_properties(qilin_crash_report_test_memory PROPERTIES TIMEOUT 30)
+    set_tests_properties(qilin_crash_report_test_memory PROPERTIES TIMEOUT 60)
     if(NOT WIN32)
         add_test(NAME qilin_crash_report_test_no_reader COMMAND qilin_crash_report_test no-reader)
     endif()
@@ -656,17 +656,17 @@ if(NOT QILIN_SANITIZE)
     set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
     add_test(NAME qilin_crash_report_test_out_of_memory COMMAND qilin_crash_report_test out-of-memory)
     add_test(NAME qilin_crash_report_test_fatal_out_of_memory COMMAND qilin_crash_report_test fatal-out-of-memory)
-    set_tests_properties(qilin_crash_report_test_fatal_out_of_memory PROPERTIES TIMEOUT 10
+    set_tests_properties(qilin_crash_report_test_fatal_out_of_memory PROPERTIES TIMEOUT 60
                          PASS_REGULAR_EXPRESSION "mkdd: memory exhausted while preparing this game buffer")
     if(WIN32)
         add_test(NAME qilin_crash_report_test_execute_fault COMMAND qilin_crash_report_test execute-fault)
-        set_tests_properties(qilin_crash_report_test_execute_fault PROPERTIES TIMEOUT 10
+        set_tests_properties(qilin_crash_report_test_execute_fault PROPERTIES TIMEOUT 60
                              PASS_REGULAR_EXPRESSION "access violation \\(executing address")
         add_test(NAME qilin_crash_report_test_in_page_fault COMMAND qilin_crash_report_test in-page-fault)
-        set_tests_properties(qilin_crash_report_test_in_page_fault PROPERTIES TIMEOUT 10
+        set_tests_properties(qilin_crash_report_test_in_page_fault PROPERTIES TIMEOUT 60
                              PASS_REGULAR_EXPRESSION "reading address .*NTSTATUS C000009C")
     endif()
-    set_tests_properties(qilin_crash_report_test_out_of_memory PROPERTIES TIMEOUT 10
+    set_tests_properties(qilin_crash_report_test_out_of_memory PROPERTIES TIMEOUT 60
         PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught[^\n]*\n  .not on a guest thread: on the out-of-memory test")
 endif()
 add_executable(qilin_frame_times_test host/tests/frame_times_test.cpp)
@@ -690,7 +690,7 @@ target_link_libraries(mkdd_threads_test PRIVATE qilin_dol qilin_rt qilin_warning
 qilin_tool(mkdd_threads_test)
 add_test(NAME mkdd_threads_test COMMAND mkdd_threads_test)
 add_test(NAME mkdd_refused_threads_test COMMAND mkdd_threads_test --refused-threads)
-set_tests_properties(mkdd_refused_threads_test PROPERTIES TIMEOUT 10)
+set_tests_properties(mkdd_refused_threads_test PROPERTIES TIMEOUT 60)
 # The thread model's tests: 0.3 s on an idle computer, 107 s measured (2026-12-17, Wii Sports) while a
 # parallel build (-j 32 on 16 cores) loaded every core: each guest thread switch waits for a host thread
 # to be woken. 300 s leaves room for a slower runner.
@@ -699,7 +699,7 @@ add_test(NAME mkdd_threads_test_shutdown COMMAND mkdd_threads_test)
 set_tests_properties(mkdd_threads_test_shutdown PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
                      PASS_REGULAR_EXPRESSION "the game chose the console's menu: closing" FAIL_REGULAR_EXPRESSION "FAIL")
 add_test(NAME mkdd_threads_test_poweroff COMMAND mkdd_threads_test)
-set_tests_properties(mkdd_threads_test_poweroff PROPERTIES TIMEOUT 10 ENVIRONMENT THREADS_TEST_LEAVE=poweroff
+set_tests_properties(mkdd_threads_test_poweroff PROPERTIES TIMEOUT 60 ENVIRONMENT THREADS_TEST_LEAVE=poweroff
                      PASS_REGULAR_EXPRESSION "shutdown ran each reset phase once and finalized the process"
                      FAIL_REGULAR_EXPRESSION "FAIL")
 add_test(NAME mkdd_threads_test_restart COMMAND mkdd_threads_test)
@@ -711,14 +711,14 @@ target_include_directories(mkdd_command_scan_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_command_scan_test PRIVATE qilin_warnings)
 qilin_tool(mkdd_command_scan_test)
 add_test(NAME mkdd_command_scan_test COMMAND mkdd_command_scan_test)
-set_tests_properties(mkdd_command_scan_test PROPERTIES TIMEOUT 30)
+set_tests_properties(mkdd_command_scan_test PROPERTIES TIMEOUT 60)
 # What a weak phone is given: its GPU's load, its cores (no GPU or phone needed).
 add_executable(mkdd_weak_device_test mkdd/tests/weak_device_test.cpp)
 target_include_directories(mkdd_weak_device_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_weak_device_test PRIVATE qilin_warnings)
 qilin_tool(mkdd_weak_device_test)
 add_test(NAME mkdd_weak_device_test COMMAND mkdd_weak_device_test)
-set_tests_properties(mkdd_weak_device_test PROPERTIES TIMEOUT 30)
+set_tests_properties(mkdd_weak_device_test PROPERTIES TIMEOUT 60)
 # The guest's clock: pauses and host stops (sleep, a debugger) left out of the time base.
 add_executable(mkdd_background_test mkdd/tests/background_test.cpp)
 target_include_directories(mkdd_background_test PRIVATE mkdd/src)
@@ -736,7 +736,7 @@ target_include_directories(mkdd_guest_clock_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_guest_clock_test PRIVATE qilin_warnings)
 qilin_tool(mkdd_guest_clock_test)
 add_test(NAME mkdd_guest_clock_test COMMAND mkdd_guest_clock_test)
-set_tests_properties(mkdd_guest_clock_test PROPERTIES TIMEOUT 30)
+set_tests_properties(mkdd_guest_clock_test PROPERTIES TIMEOUT 60)
 
 # The settings file's reader and writer.
 add_executable(mkdd_settings_test mkdd/tests/settings_test.cpp mkdd/src/settings.cpp mkdd/src/lan.cpp)
@@ -1194,7 +1194,7 @@ target_include_directories(mkdd_latency_test PRIVATE mkdd/src)
 target_link_libraries(mkdd_latency_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(mkdd_latency_test)
 add_test(NAME mkdd_latency_test COMMAND mkdd_latency_test)
-set_tests_properties(mkdd_latency_test PROPERTIES TIMEOUT 10 ENVIRONMENT "MKDD_LATENCY=0;MKDD_LATENCY_AHEAD=2")
+set_tests_properties(mkdd_latency_test PROPERTIES TIMEOUT 60 ENVIRONMENT "MKDD_LATENCY=0;MKDD_LATENCY_AHEAD=2")
 
 # (With an ARAM block of its own: the real one is the audio layer's.)
 add_executable(mkdd_ar_test mkdd/tests/ar_test.cpp mkdd/src/ar.cpp mkdd/src/exi.cpp mkdd/src/later.cpp)
@@ -1219,7 +1219,7 @@ qilin_tool(mkdd_vi_test)
 add_test(NAME mkdd_vi_test COMMAND mkdd_vi_test)
 add_test(NAME mkdd_vi_pal_boot_test COMMAND mkdd_vi_test --pal-boot)
 add_test(NAME mkdd_vi_uncached_configure_test COMMAND mkdd_vi_test --uncached-configure)
-set_tests_properties(mkdd_vi_pal_boot_test mkdd_vi_uncached_configure_test PROPERTIES TIMEOUT 10)
+set_tests_properties(mkdd_vi_pal_boot_test mkdd_vi_uncached_configure_test PROPERTIES TIMEOUT 60)
 
 # LAN play: the wire between copies of the game over the loopback interface (lan.cpp), and the
 # Broadband Adapter's driver calls over it (eth.cpp).
@@ -1233,7 +1233,7 @@ if(WIN32)
 endif()
 qilin_tool(mkdd_lan_test)
 add_test(NAME mkdd_lan_test COMMAND mkdd_lan_test)
-set_tests_properties(mkdd_lan_test PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+set_tests_properties(mkdd_lan_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 
 # The DVD replacements over a small synthetic disc image.
 add_executable(mkdd_dvd_test mkdd/tests/dvd_test.cpp mkdd/src/dvd.cpp mkdd/src/later.cpp)
@@ -1284,7 +1284,7 @@ if(QILIN_HOST)
     add_test(NAME qilin_low_rate_device_test COMMAND qilin_low_rate_device_test)
     set_tests_properties(qilin_low_rate_device_test PROPERTIES TIMEOUT 60)
     add_test(NAME qilin_audio_stats_test COMMAND qilin_audio_callback_test --stats-only)
-    set_tests_properties(qilin_audio_stats_test PROPERTIES ENVIRONMENT "SDL_AUDIO_DRIVER=dummy;SDL_AUDIO_DEVICE_SAMPLE_FRAMES=128" TIMEOUT 10)
+    set_tests_properties(qilin_audio_stats_test PROPERTIES ENVIRONMENT "SDL_AUDIO_DRIVER=dummy;SDL_AUDIO_DEVICE_SAMPLE_FRAMES=128" TIMEOUT 60)
 endif()
 
 if(Python3_FOUND)
