@@ -67,8 +67,9 @@ inline FaultAccess fault_access(const void* context) {
 inline bool write_refused(int sig, const siginfo_t* info, const void* context) {
     if (!info) return false;
 #if defined(__APPLE__)
-    // (A bus error or a segmentation fault, by the system's version.)
-    if ((sig != SIGBUS && sig != SIGSEGV) || (sig == SIGBUS && info->si_code == BUS_ADRALN)) return false;
+    // (A bus error or a segmentation fault, by the system's version. The system says BUS_ADRALN for every bus error, a
+    // refused store too: only the processor's word tells a misaligned address.)
+    if (sig != SIGBUS && sig != SIGSEGV) return false;
     return fault_access(context) == FaultAccess::write;
 #else
     if (sig != SIGSEGV || info->si_code != SEGV_ACCERR) return false;

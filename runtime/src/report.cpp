@@ -258,6 +258,9 @@ const char* signal_detail(int sig, int code) {
         case SIGSEGV:
             return code == SEGV_MAPERR ? "nothing mapped there" : code == SEGV_ACCERR ? "the mapping refuses that access" : nullptr;
         case SIGBUS:
+#if defined(__APPLE__)
+            if (code == BUS_ADRALN) return nullptr;  // (what a Mac says of every bus error)
+#endif
             return code == BUS_ADRALN   ? "a misaligned address"
                    : code == BUS_ADRERR ? "no such physical address"
                    : code == BUS_OBJERR ? "the object behind the mapping failed (a mapped file cut short?)"

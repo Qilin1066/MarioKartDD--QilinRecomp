@@ -19,7 +19,15 @@ runs:
       shell: bash
       run: |
         command -v ccache > /dev/null || {
-          if [ "$RUNNER_OS" = macOS ]; then HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --quiet ccache
+          if [ "$RUNNER_OS" = macOS ] && [ "$(uname -m)" = x86_64 ]; then
+            # (Homebrew has no built packages for Intel Macs any more: it compiled ccache and all it needs, for longer
+            # than the job may take. ccache's own build, pinned and checked.)
+            v=4.14.4; d="$RUNNER_TEMP/ccache-bin"; mkdir -p "$d" &&
+              curl -fsSL --retry 3 -o "$d/ccache.tar.gz" "https://github.com/ccache/ccache/releases/download/v$v/ccache-$v-darwin.tar.gz" &&
+              echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  $d/ccache.tar.gz" | shasum -a 256 -c - &&
+              tar -xzf "$d/ccache.tar.gz" -C "$d" --strip-components 1 && "$d/ccache" --version | head -n 1 &&
+              echo "$d" >> "$GITHUB_PATH"
+          elif [ "$RUNNER_OS" = macOS ]; then HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --quiet ccache
           else sudo apt-get install -y -qq --no-install-recommends ccache; fi
         } || echo "::warning::ccache can't be installed: everything is compiled"
     - name: Files compiled in earlier runs
