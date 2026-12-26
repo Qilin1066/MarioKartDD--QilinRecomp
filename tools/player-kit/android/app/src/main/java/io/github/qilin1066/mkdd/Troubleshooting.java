@@ -11,8 +11,6 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -274,62 +272,18 @@ final class Troubleshooting {
     // where it stopped; the linked game), with room to spare. Null when `free` has it (or is
     // unknown, negative), else the message that says what is needed.
     static final long BUILD_KIT = 160L * 1024 * 1024, BUILD_JOB = 448L * 1024 * 1024;
-    static String buildSpaceShortfall(boolean kitUnpacked, long free) {
-        long needed = BUILD_JOB + (kitUnpacked ? 0 : BUILD_KIT);
+    static String buildSpaceShortfall(boolean kitUnpacked, long free, long compiled) {
+        long needed = Math.max(BUILD_JOB / 2, BUILD_JOB - compiled) + (kitUnpacked ? 0 : BUILD_KIT);
         if (free < 0 || needed <= free) return null;
         return "Building the game needs about " + megabytes(needed) + " MB of free storage; this phone has "
             + megabytes(free) + " MB free. Free some space, then tap Build game again.";
     }
 
-    // How many of the game's files the device build compiles at once: half the cores (the rest for
-    // the system), at most four, and only as many as fit in the memory free above the system's
-    // low-memory line with 512 MB to spare, 1.2 GB each; at least one, at most the files there are.
-    static int compileWorkers(long availableMemory, long lowMemoryLine, int cores, int files) {
-        long perCompile = 1200L << 20;
-        long byMemory = (availableMemory - lowMemoryLine - (512L << 20)) / perCompile;
-        long workers = Math.min(Math.min(byMemory, cores / 2), Math.min(4, files));
-        return (int) Math.max(1, workers);
-    }
-
-    // The name a compiled file is kept under by an interrupted build (DeviceBuild.compileAndLink):
-    // SHA-256 of its source, how it is compiled and the app that compiled it (another APK's kit,
-    // another name), so only the same compile of the same source is ever taken from it.
-    static final class ObjectNames {
-        private static final String HEX = "0123456789abcdef";
-        private final MessageDigest digest;
-        private final byte[] recipe;
-        private final byte[] buffer = new byte[64 * 1024];
-
-        ObjectNames(List<String> compile, String kit) {
-            try {
-                digest = MessageDigest.getInstance("SHA-256");
-            } catch (NoSuchAlgorithmException e) {
-                throw new IllegalStateException(e);
-            }
-            recipe = (String.join("\0", compile) + "\0" + kit).getBytes(StandardCharsets.UTF_8);
-        }
-
-        String name(Path source) throws IOException {
-            digest.reset();
-            try (InputStream in = Files.newInputStream(source)) {
-                for (int read; (read = in.read(buffer)) != -1;) digest.update(buffer, 0, read);
-            }
-            digest.update(recipe);
-            byte[] hash = digest.digest();
-            StringBuilder name = new StringBuilder(hash.length * 2 + 2);
-            for (byte b : hash) {
-                name.append(HEX.charAt((b & 0xff) >>> 4));
-                name.append(HEX.charAt(b & 15));
-            }
-            return name.append(".o").toString();
-        }
-    }
-
-    // The build's progress line while compiling: `reused` of them compiled by a build that was
-    // interrupted (kept, not compiled again).
+    // The build's progress line while compiling: `reused` of them compiled by an earlier
+    // build (kept, not compiled again).
     static String compileProgress(int done, int files, int reused, int workers) {
         String text = "Compiling the game: " + done + " of " + files + " files";
-        if (reused > 0) text += " (" + reused + " kept from the last try)";
+        if (reused > 0) text += " (" + reused + " kept from an earlier build)";
         return text + (done < files && workers > 1 ? ", " + workers + " at a time…" : "…");
     }
 

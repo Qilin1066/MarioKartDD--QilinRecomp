@@ -258,39 +258,16 @@ public final class TroubleshootingTest {
             check(Troubleshooting.copyProgress(700 * mb, 1400 * mb).equals("Copying your game image… 700 of 1400 MB (50%)"), "progress with a size");
             check(Troubleshooting.copyProgress(8 * mb, -1).equals("Copying your game image… 8 MB"), "progress without one");
             // Free space before a build: the kit's room only while it isn't unpacked.
-            check(Troubleshooting.buildSpaceShortfall(false, 1000 * mb) == null, "a build that fits");
-            check(Troubleshooting.buildSpaceShortfall(true, 450 * mb) == null, "a build with its kit unpacked already");
-            check(Troubleshooting.buildSpaceShortfall(true, -1) == null, "free space unknown");
-            String build = Troubleshooting.buildSpaceShortfall(false, 450 * mb);
+            check(Troubleshooting.buildSpaceShortfall(false, 1000 * mb, 0) == null, "a build that fits");
+            check(Troubleshooting.buildSpaceShortfall(true, 450 * mb, 0) == null, "a build with its kit unpacked already");
+            check(Troubleshooting.buildSpaceShortfall(true, -1, 0) == null, "free space unknown");
+            check(Troubleshooting.buildSpaceShortfall(true, 350 * mb, 0) != null && Troubleshooting.buildSpaceShortfall(true, 350 * mb, 150 * mb) == null,
+                "what is compiled already takes no more room");
+            check(Troubleshooting.buildSpaceShortfall(true, 200 * mb, 900 * mb) != null, "the game and its library always do");
+            String build = Troubleshooting.buildSpaceShortfall(false, 450 * mb, 0);
             check(build != null && build.contains("608 MB") && build.contains("450 MB free") && build.contains("Build game"), "a build that doesn't fit: " + build);
-            // Compiles at once: by the cores, the memory free and the files there are.
-            final long gb = 1L << 30;
-            check(Troubleshooting.compileWorkers(8 * gb, gb / 2, 8, 96) == 4, "8 cores, 8 GB free: four at once");
-            check(Troubleshooting.compileWorkers(3 * gb, gb / 2, 8, 96) == 1, "little memory: one");
-            check(Troubleshooting.compileWorkers(4 * gb, gb / 2, 8, 96) == 2, "some memory: two");
-            check(Troubleshooting.compileWorkers(16 * gb, gb / 2, 2, 96) == 1, "two cores: one");
-            check(Troubleshooting.compileWorkers(0, 0, 8, 96) == 1, "nothing known: one");
-            check(Troubleshooting.compileWorkers(16 * gb, gb / 2, 8, 2) == 2, "two files: two");
-            // A kept compiled file is taken only for the same source, compile and app.
-            Path source = dir.resolve("lifted.cpp");
-            Files.write(source, ascii("int f();"));
-            var names = new Troubleshooting.ObjectNames(List.of("clang", "-O2"), "apk:1");
-            String keptName = names.name(source);
-            check(keptName.equals("a87328202725e1784066d832cd70efab3867946cebb53e27cbeed6254cb1b8ca.o"), "existing builds keep the same cache key");
-            check(keptName.equals(names.name(source)), "the same compile, the same name");
-            check(!keptName.equals(new Troubleshooting.ObjectNames(List.of("clang", "-O1"), "apk:1").name(source)), "other flags");
-            check(!keptName.equals(new Troubleshooting.ObjectNames(List.of("clang", "-O2"), "apk:2").name(source)), "another app's kit");
-            check(!keptName.equals(new Troubleshooting.ObjectNames(List.of("clang", "-O", "2"), "apk:1").name(source)), "arguments split differently");
-            byte[] large = new byte[128 * 1024 + 17];
-            for (int j = 0; j < large.length; j += 256) large[j] = 0x53;
-            Files.write(source, large);
-            check(names.name(source).equals("a11c1272c0ac766a19ad2c48f66d30cb66b199a047464d6ef259d487c4d0bcf2.o"), "all buffer reads count, including the last short block");
-            Files.write(source, ascii("int g();"));
-            check(!keptName.equals(names.name(source)), "another source");
-            Files.write(source, ascii("int f();"));
-            check(keptName.equals(names.name(source)), "no previous source state is retained");
             check(Troubleshooting.compileProgress(3, 96, 0, 4).equals("Compiling the game: 3 of 96 files, 4 at a time…"), "compile progress");
-            check(Troubleshooting.compileProgress(50, 96, 40, 1).equals("Compiling the game: 50 of 96 files (40 kept from the last try)…"), "compile progress, resumed");
+            check(Troubleshooting.compileProgress(50, 96, 40, 1).equals("Compiling the game: 50 of 96 files (40 kept from an earlier build)…"), "compile progress, resumed");
             check(Troubleshooting.compileProgress(96, 96, 0, 4).equals("Compiling the game: 96 of 96 files…"), "compile progress, done");
             // Vulkan: the version as text, and the launcher's line naming what the phone has.
             check(Troubleshooting.vulkanVersion((1 << 22) | (1 << 12) | 128).equals("1.1.128"), "a Vulkan version");

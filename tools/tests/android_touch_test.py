@@ -48,3 +48,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/WorkNote.java'),
                     str(root/'tools/tests/android/DurableTest.java')],check=True)
     subprocess.run([a.java,'-Dqilin.pause=1','-cp',tmp,'io.github.qilin1066.mkdd.DurableTest'],check=True)
+    # What is compiled already and stays for the next update, and how many files are compiled at once.
+    names=('ObjectCache','ObjectKeys','CompileRoom')
+    subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
+                    *(str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd'/(n+'.java')) for n in names),
+                    *(str(root/'tools/tests/android'/(n+'Test.java')) for n in names)],check=True)
+    for n in names: subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.'+n+'Test'],check=True)

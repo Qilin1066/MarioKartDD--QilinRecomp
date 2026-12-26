@@ -467,6 +467,7 @@ public final class LauncherActivity extends Activity {
                     DeviceBuild.clearStaleImports(app, destination, "disc.importing");
                     // The whole image is copied before the old one goes: it must fit beside it.
                     File folder = destination.getParentFile();
+                    if (size > 0) DeviceBuild.clearKept(app, folder, size + Troubleshooting.SPARE);
                     makeRoom(app, folder, size);
                     DeviceBuild.importImage(app, destination, "disc.importing", temporary -> {
                         try (InputStream in = app.getContentResolver().openInputStream(uri);

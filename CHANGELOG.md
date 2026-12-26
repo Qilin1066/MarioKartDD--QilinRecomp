@@ -25,6 +25,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
 - Android: a saves file that was cut off while it was copied is refused, also when the cut lies exactly between two files, and nothing is changed. It was taken for a whole one, and only the saves before the cut came back. A file with a damaged name in it gets the same message.
 - Windows: a file whose name holds half a character (Windows allows it, other programs rarely make one) no longer ends the program when it lies beside a disc.
+- Android: after an update of the app, only the files the update changed are compiled again, from the first update after this one. Every update built all of the game anew, also when nothing in it had changed. The compiled files (hundreds of MB) stay in the app's own storage for this while the phone has 2 GB free after the build, and make way when a new copy of the game needs the room.
+- Android: building the game uses more of the phone's processor. The app counted 1.2 GB of memory for each compiler, where most of this game's files need a few hundred MB, so many phones compiled only one or two files at a time. Each file now counts by its own size, at most four are compiled at once, and the largest go first.
 
 ## [0.9.1] - 2026-12-25
 
