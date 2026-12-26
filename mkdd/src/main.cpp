@@ -1321,7 +1321,7 @@ static int run(int argc, char** argv) {
 #endif
             if (act.back) {
                 mkdd::request_background_pause(false);
-                if (audio) audio->set_paused(false);
+                if (audio && !focus_paused) audio->set_paused(false);
             }
             if (display->in_background()) {
                 // The save's frames are taken, as the game waits once two are queued, and drawn on the
@@ -1390,8 +1390,8 @@ static int run(int argc, char** argv) {
                 continue;
             }
         }
-#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
-        // [display] pause_unfocused: another window has the focus, the game parks (its time stopped, its
+#if !defined(QILIN_IOS)  // (iPadOS: out of the front is the background, above)
+        // [display] pause_unfocused: another window (Android: another app) has the focus, the game parks (its time stopped, its
         // sound paused) as for the menu, the last picture kept on screen; back when it has the focus again.
         if (display && display->sdl_window()) {
             const bool away = settings.pause_unfocused && !lan_on && !quit_by && !display->focused();

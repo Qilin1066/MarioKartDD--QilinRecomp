@@ -1549,6 +1549,8 @@ void Menu::game_page() {
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
     ImGui::Checkbox("Pause when another window has the focus", &s_.pause_unfocused);
     ImGui::Checkbox("Pause when the computer sleeps", &s_.pause_asleep);
+#elif defined(QILIN_ANDROID)  // (iPadOS holds an app out of the front by itself)
+    ImGui::Checkbox("Pause when another app is in front", &s_.pause_unfocused);  // (split screen, the notifications, a call's screen)
 #endif
     ImGui::Checkbox("Pause when a playing controller is disconnected", &s_.pause_on_disconnect);
     if (s_.lan) ImGui::TextDisabled("(none of these pauses while LAN play is on: the other players go on)");
