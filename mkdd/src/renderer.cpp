@@ -1582,7 +1582,7 @@ struct Renderer::Impl {
             }
         };
         const bool early = k.depth_out == 2;
-        const bool cover = n > 1 && k.depth_out != 1 && (!shape || !test_passes((*shape)[gx::kShapeWords - 1]));
+        const bool cover = n > 1 && k.depth_out != 1 && (k.depth_out == 0 || early_cover()) && (!shape || !test_passes((*shape)[gx::kShapeWords - 1]));
         if (cover) {
             values[kCount] = n;
             entries[kCount] = {73, uint32_t(kCount * sizeof(uint32_t)), sizeof(uint32_t)};
@@ -3734,6 +3734,14 @@ void Renderer::request_widening(float times) { impl_->widening = std::clamp(time
 unsigned Renderer::width_scale() const { return impl_->xscale; }
 void Renderer::set_true_color(bool on) { impl_->true_color = on; }
 void Renderer::set_msaa(unsigned samples) { impl_->wanted_samples = impl_->supported_samples(samples); }
+bool Renderer::early_cover() {
+#if defined(__APPLE__)
+    return false;
+#else
+    static const bool on = [] { const char* e = std::getenv("MKDD_EARLY_COVER"); return !e || std::strcmp(e, "0") != 0; }();
+    return on;
+#endif
+}
 unsigned Renderer::msaa() const { return impl_->wanted_samples; }
 unsigned Renderer::max_msaa() const { return impl_->max_samples; }
 void Renderer::save_now() {
