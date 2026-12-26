@@ -1,0 +1,84 @@
+# android_text_test.py: texts of the Android app that no player reads in the app: the logs' and reports', the self-test's,
+# names, and faults of the app's own kit.
+closed by an uncaught exception on thread \"
+none (
+ bytes, unreadable: 
+Double Dash troubleshooting log\nApp: 
+), ABIs 
+\nStorage free: 
+ MB (app data), 
+ MB (the image's folder)\nGame image: 
+\nGame built: 
+App events (app-events.log)
+Build on this device (device-build.log)
+The game (mkdd.log)
+The game, the start before (mkdd.old.log)
+couldn't capture: 
+The app's logcat (the last 4000 lines)
+couldn't remove the temporary logcat file: 
+Invalid path in the compiler kit
+Invalid imported game selection.
+Cannot read the imported game selection
+Cannot remove the compiled files
+Cannot remove the previous game copy
+native compiler
+native linker
+Self-test compiler version
+Self-test recompiler
+Preparing the game on this device\n
+Could not make the game runtime read-only.
+Cannot remove the kept compiled files
+Mario Kart: Double Dash!! (USA)
+ was ended by Android for want of memory: started again\n
+the display refreshes at 
+LAN: the Wi-Fi multicast lock can't be 
+the game's screen was created again in the same process: SDL closes the app (open it again)
+the game starts: 
+SDL couldn't start the game (its library didn't load, or the screen was re-created)
+the game closes
+Android closes the game's screen (not finishing)
+Android doesn't say how the game ended
+Android 13+ · ARM64 · Vulkan 1.3
+SELFTEST OK
+SELFTEST FAILED
+the game was removed by the player
+removing the game failed: 
+the build finished
+the build was stopped by the player
+the build failed: 
+no file screen: 
+Cannot ask what storage can be freed
+the game ended by itself (reason 
+, status 
+the game reset itself: opening it again
+Mario Kart: Double Dash!!
+a game image was copied (
+saves exported (
+yyyy-MM-dd HH-mm-ss
+saves imported (
+the image copy was stopped by the player
+the image copy failed: 
+exporting saves failed: 
+importing saves failed: 
+saving the log failed: 
+EIO (
+ENODEV (
+ENXIO (
+ENOTCONN (
+ did not write a nonempty output file: 
+The game hasn't saved anything yet.\n
+Unfinished build tool (
+yyyy-MM-dd HH:mm:ss.SSS
+timed out
+: none
+, the last 
+ kept from an earlier build)
+CISO, cut short
+CISO with an invalid block size
+CISO with no first block
+CISO with a missing boot header block
+CISO with an invalid block map
+CISO holding 
+GameCube ISO 
+not a GameCube disc image this app reads
+Cannot start the foreground service
