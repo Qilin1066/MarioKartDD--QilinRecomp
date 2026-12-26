@@ -184,7 +184,11 @@ public:
         ssize_t in = 0, out = 0;
         do in = writev(ends_[1], from.data(), static_cast<int>(n));
         while (in < 0 && errno == EINTR);
-        if (in <= 0) return 0;
+        if (in <= 0) {  // (Linux refuses all that go into one page of the pipe for one that is bad: each by itself, up to that)
+            size_t good = 0;
+            while (n > 1 && good < n && read({at[good]}, 1) == 1) ++good;
+            return good;
+        }
         std::array<uint8_t, kAtOnce> bytes;
         for (ssize_t left = in; left > 0; left -= out) {  // (emptied for the next)
             do out = ::read(ends_[0], bytes.data(), static_cast<size_t>(left));
