@@ -531,6 +531,10 @@ if(QILIN_HOST)
     # And with every renderer multisampled 4x (the menu's setting), as players may have it.
     add_test(NAME mkdd_render_test_msaa COMMAND mkdd_render_test)
     set_tests_properties(mkdd_render_test_msaa PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "MKDD_MSAA=4")
+    # What reads the depth and the constant alpha, as on a GPU without dual-source blending (many
+    # phones): the depth has a stencil beside it there.
+    add_test(NAME mkdd_no_dual_source_test COMMAND mkdd_render_test --no-dual-source-test)
+    set_tests_properties(mkdd_no_dual_source_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "MKDD_MSAA=4")
     # The write-gather pipe: stores of every size reach the FIFO as their bytes (cpu.hpp's inline gathering).
     add_test(NAME mkdd_pipe_test COMMAND mkdd_render_test --pipe)
     set_tests_properties(mkdd_pipe_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
@@ -556,7 +560,7 @@ if(QILIN_HOST)
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
         set_property(TEST qilin_vktest qilin_padtest mkdd_render_test mkdd_shader_journal_test mkdd_render_test_ubershader mkdd_render_test_specialized
-                     mkdd_render_test_full_vertices mkdd_render_test_msaa mkdd_pipe_test mkdd_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+                     mkdd_render_test_full_vertices mkdd_render_test_msaa mkdd_no_dual_source_test mkdd_pipe_test mkdd_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     # The downloads' launcher, `Play Double Dash` (Windows: .exe; macOS: the
