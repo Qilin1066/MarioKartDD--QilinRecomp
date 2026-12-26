@@ -172,7 +172,8 @@ build_apk() {
     apks=$project/app/build/outputs/apk
 }
 
-curl -sSfL --retry 3 --retry-all-errors -o "$stage/Gradle-LICENSE.txt" https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE
+bash "$here/fetch-pinned.sh" https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE "$stage/Gradle-LICENSE.txt" \
+  9536d88ea948603d18e232a13f5958d67807cd80828036b082bff171d2cf0703
 build_apk arm64-v8a "$DEVICE_ZIG" assembleRelease
 release=$apks/release/app-release.apk
 [ -f "$release" ] || release=$apks/release/app-release-unsigned.apk

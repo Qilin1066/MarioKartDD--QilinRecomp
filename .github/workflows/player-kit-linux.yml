@@ -59,7 +59,7 @@ jobs:
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
           # CMake 3.25 or later (22.04's own is 3.22), the same on both processors.
-          python3 -m pip install --user --quiet cmake==3.31.6
+          python3 -m pip install --retries 8 --user --quiet cmake==3.31.6
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Get zig (pinned, checked)
         env:
@@ -67,7 +67,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           name="zig-$ZIG_ARCH-linux-$ZIG_VERSION"
-          curl -sSfL --retry 3 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
           if [ "$ZIG_ARCH" = x86_64 ]; then sum=$ZIG_X86_64_SHA256; else sum=$ZIG_AARCH64_SHA256; fi
           echo "$sum  zig.tar.xz" | sha256sum -c
           tar xJf zig.tar.xz

@@ -194,10 +194,10 @@ enable_testing()
 # points nowhere) so its test programs stay out of the build; its CHD library
 # is never built (nothing links it). Runtime code: no std::format.
 include(FetchContent)
-# (Downloaded by qilin_download, which asks a server that refuses again; FetchContent's own tries end at the first refusal.)
+# (Downloaded by qilin_fetch_file, which asks a server that refuses again; FetchContent's own tries end at the first refusal.)
 set(libchdr_archive ${CMAKE_BINARY_DIR}/third_party/libchdr.tar.gz)
 if(NOT FETCHCONTENT_SOURCE_DIR_LIBCHDR)
-    qilin_download(https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
+    qilin_fetch_file(https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
                    ${libchdr_archive} f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657)
 endif()
 FetchContent_Declare(libchdr
@@ -215,7 +215,7 @@ set(BUILD_SHARED_LIBS ${qilin_saved_shared})
 # bzip2 is a separate dependency for WIA and RVZ. Build the library only.
 set(bzip2_archive ${CMAKE_BINARY_DIR}/third_party/bzip2-1.0.8.tar.gz)
 if(NOT FETCHCONTENT_SOURCE_DIR_BZIP2)
-    qilin_download(https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+    qilin_fetch_file(https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
                    ${bzip2_archive} ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269)
 endif()
 FetchContent_Declare(bzip2
@@ -255,7 +255,7 @@ set(QILIN_DISC_LIBRARIES qilin_compressed ${QILIN_DECOMPRESSORS})
 # miniz's notice at the top of miniz.c are in ${libchdr_SOURCE_DIR}).
 set(QILIN_ZSTD_LICENSE "${CMAKE_BINARY_DIR}/_deps/zstd-LICENSE.txt")
 if(NOT EXISTS "${QILIN_ZSTD_LICENSE}")
-    qilin_download(https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
+    qilin_fetch_file(https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
                    7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
 endif()
 
@@ -388,9 +388,8 @@ if(QILIN_HOST)
     # theirs: the same commit (v1.93.0), its core and its SDL3 and Vulkan
     # backends, fetched and pinned. Its Vulkan backend loads its functions
     # through volk (no prototypes).
-    FetchContent_Declare(imgui
-        URL https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
-        URL_HASH SHA256=b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
+    qilin_declare_archive(imgui https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
+        b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
     FetchContent_MakeAvailable(imgui)
     add_library(qilin_imgui STATIC
         ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
@@ -1256,9 +1255,6 @@ target_link_libraries(qilin_menu_shortcut_test PRIVATE qilin_warnings)
 qilin_tool(qilin_menu_shortcut_test)
 add_test(NAME qilin_menu_shortcut_test COMMAND qilin_menu_shortcut_test)
 # A download tried again, its SHA-256 checked, and a clear stop after the last try (local files only).
-add_test(NAME qilin_download_test COMMAND ${CMAKE_COMMAND} "-DFOLDER=${CMAKE_CURRENT_BINARY_DIR}/download-test"
-         -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/download_test.cmake")
-set_tests_properties(qilin_download_test PROPERTIES TIMEOUT 60)
 add_executable(qilin_audio_transition_test host/tests/audio_transition_test.cpp)
 target_include_directories(qilin_audio_transition_test PRIVATE host/include)
 target_link_libraries(qilin_audio_transition_test PRIVATE qilin_warnings)
@@ -1358,6 +1354,9 @@ if(Python3_Interpreter_FOUND)
                  $<TARGET_FILE:mkdd_runtime_check>)
         set_tests_properties(mkdd_game_cli_test PROPERTIES TIMEOUT 60)
     endif()
+    # The pinned files' downloads, against a server of the test's own: refused, wrong, gone.
+    add_test(NAME qilin_fetch_file_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/fetch_file_test.py --cmake ${CMAKE_COMMAND})
+    set_tests_properties(qilin_fetch_file_test PROPERTIES TIMEOUT 300)
     add_test(NAME mkdd_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(mkdd_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME mkdd_source_launcher_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/source_launcher_test.py)
