@@ -145,7 +145,11 @@ struct Settings {
     unsigned window_width = 0, window_height = 0;
     int window_x = kWindowCentered, window_y = kWindowCentered;
     bool window_maximized = false;
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    bool pause_unfocused = true;      // the game paused while another app has the focus (split screen, a call)
+#else
     bool pause_unfocused = false;     // the game paused while another window has the focus
+#endif
     bool pause_asleep = true;         // the settings menu opened over it when the computer has slept
     // [sound]
     unsigned volume = 100;            // 0-100

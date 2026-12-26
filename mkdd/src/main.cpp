@@ -69,6 +69,7 @@
 #include "build.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/host/player_language.hpp"
 #include "qilin/host/session_end.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/thread.hpp"
@@ -804,6 +805,15 @@ static int run(int argc, char** argv) {
     mkdd::g_before_exit_files = [] { (void)qilin::host::file_writes().wait(std::chrono::seconds(10)); };
     rt::on_fatal_exit([] { (void)qilin::host::file_writes().wait(std::chrono::seconds(5)); });
     mkdd::enhance::set_draw_distance(settings.draw_distance);
+    // No settings yet: the game in the computer's own language, if this disc has it.
+    if (settings.first_start && !headless && !offscreen) {
+        const int own = qilin::host::players_language({"en", "de", "fr", "es", "it"}, [](unsigned code) { return mkdd::build::current().offers_language(code); });
+        if (own >= 0 && unsigned(own) != settings.language) {
+            settings.language = unsigned(own);
+            mkdd::save_settings(data, settings);
+            rt::log("settings: the first start, in this computer's language (%d)", own);
+        }
+    }
     // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
     mkdd::set_console(settings.language, settings.sound != 0, settings.progressive, settings.eu_rgb60);
     mkdd::g_component_cable.store(settings.component_cable, std::memory_order_relaxed);
