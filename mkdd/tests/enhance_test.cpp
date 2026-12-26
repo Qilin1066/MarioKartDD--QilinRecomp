@@ -275,9 +275,9 @@ struct Gx {
         gx::record_copy(regs(), cmd);
     }
     // The copy to the XFB that ends the frame; the frame as the renderer would get it.
-    std::unique_ptr<gx::Frame> end() {
-        BP(0x49, 0), BP(0x4A, 607u | (447u << 10)), BP(0x4B, 0x00500000u >> 5), BP(0x4D, 608 / 16), BP(0x4E, 256);
-        const uint32_t cmd = 1u << 14;
+    std::unique_ptr<gx::Frame> end(uint32_t lines = 448, uint32_t step = 256) {
+        BP(0x49, 0), BP(0x4A, 607u | ((lines - 1) << 10)), BP(0x4B, 0x00500000u >> 5), BP(0x4D, 608 / 16), BP(0x4E, step);
+        const uint32_t cmd = 1u << 14 | (step != 256 ? 1u << 10 : 0);
         BP(0x52, cmd);
         gx::record_copy(regs(), cmd);
         std::unique_ptr<gx::Frame> f = gx::next_frame(0), more;
@@ -677,6 +677,25 @@ void test_partial_matrix() {
 
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
 
+// A frame buffer's lines, as the copy's vertical scale makes them: GXGetNumXfbLines' count, never one more (the
+// line after a frame buffer is the game's own memory).
+void test_frame_buffer_lines() {
+    struct Case {
+        uint32_t lines, step, made;
+    };
+    // PAL's 448 to 528 and to 573, a step that divides the height (one more: 512, not 511), a half-height EFB's 228 to
+    // 455, and no scaling.
+    for (const Case& k : {Case{448, 217, 528}, Case{448, 200, 573}, Case{480, 240, 512}, Case{228, 128, 455}, Case{448, 256, 448}}) {
+        Gx g;
+        g.setup(), g.view(0, 0, 640, 480), g.scissor(0, 0, 640, 480), g.perspective();
+        g.quad(-0.5f, -0.5f, 0.5f, 0.5f);
+        const auto f = g.end(k.lines, k.step);
+        const uint32_t made = f && !f->copies.empty() ? f->copies.back().dest_height : 0;
+        check(made == k.made, std::to_string(k.lines) + " lines at 256/" + std::to_string(k.step) + ": " + std::to_string(made) + " in the frame buffer, not " +
+                                  std::to_string(k.made));
+    }
+}
+
 void test_texture_expiry() {
     gx::Frame frame;
     uint32_t bp[256]{};
@@ -860,6 +879,7 @@ int main() {
     test_insets();
     test_confirming_shape();
     test_partial_matrix();
+    test_frame_buffer_lines();
     test_texture_expiry();
     if (g_failures) {
         std::printf("enhance_test: %d check(s) failed\n", g_failures);

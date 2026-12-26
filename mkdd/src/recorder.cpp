@@ -2140,11 +2140,23 @@ static Copy copy_state(const uint32_t* bp, uint32_t command) {
     if (!alpha_target) c.clear_rgba[3] = 255;
     c.clear_z = bp[0x51] & 0xFFFFFF;
     if (c.to_xfb) {
-        // The frame buffer's height after vertical scaling (BP 0x4E: 256 / scale).
-        const uint32_t yscale = bp[0x4E] & 0x1FF;
-        const float scale = ((command >> 10) & 1) && yscale ? 256.0f / float(yscale) : 1.0f;
+        // The frame buffer's height after vertical scaling (BP 0x4E: 256 / scale, in 1/256ths), as the game counts it
+        // (GXGetNumXfbLines): the first line, then one each `step` of the rest, and one more where a step between 1/2
+        // and 1 divides the height exactly. Rounding height times scale made one line too many of PAL's 448: 529, the
+        // last of them the game's own memory after its frame buffers.
+        const uint32_t step = bp[0x4E] & 0x1FF;
         c.dest_width = uint32_t(c.src[2]);
-        c.dest_height = uint32_t(std::lround(float(c.src[3]) * scale));
+        c.dest_height = uint32_t(c.src[3]);
+        if (((command >> 10) & 1) && step && step != 256) {
+            const uint32_t h = c.dest_height;
+            uint32_t lines = (h - 1) * 256 / step + 1;
+            if (step > 128 && step < 256) {
+                uint32_t odd = step;
+                while (!(odd & 1)) odd >>= 1;
+                if (h % odd == 0) ++lines;
+            }
+            c.dest_height = std::min(lines, 1024u);
+        }
         c.texture = -1;
     } else {
         c.format = ((command >> 3) & 15) / 2 + (((command >> 3) & 1) * 8) + (((command >> 15) & 1) ? 0x100 : 0);  // + intensity flag
