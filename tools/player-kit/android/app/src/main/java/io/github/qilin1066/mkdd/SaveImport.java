@@ -1,5 +1,6 @@
 package io.github.qilin1066.mkdd;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -10,7 +11,7 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
+import java.util.zip.ZipException;
 
 // "Import saves": the zip "Export saves" makes (SaveExport), read back into the game's data folder.
 // (As Punch-Out!! QilinRecomp's SaveArchive.) Plain Java: tools/tests/android/SaveImportTest.java runs
@@ -47,7 +48,7 @@ final class SaveImport {
         Set<Path> files = new LinkedHashSet<>();  // (a name twice: the last one)
         try {
             Path base = root.toAbsolutePath().normalize();
-            try (ZipInputStream zip = new ZipInputStream(in)) {
+            try (WholeZip zip = new WholeZip(in)) {
                 byte[] buffer = new byte[65536];
                 for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
                     if (entry.isDirectory()) continue;
@@ -61,6 +62,9 @@ final class SaveImport {
                     }
                     files.add(relative);
                 }
+                zip.check();
+            } catch (EOFException | IllegalArgumentException | ZipException e) {  // (the second: a name in no encoding it knows)
+                throw new IOException("The saves file can't be read: it is damaged, or wasn't copied whole.", e);
             }
             if (files.isEmpty()) throw new IOException("This saves file holds no saves.");
             for (Path relative : files)

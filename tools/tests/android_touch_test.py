@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/SaveExport.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/SaveImport.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/mkdd/WholeZip.java'),
                     str(root/'tools/tests/android/SaveExportTest.java'),
                     str(root/'tools/tests/android/SaveImportTest.java')],check=True)
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.mkdd.SaveExportTest'],check=True)

@@ -170,6 +170,10 @@ int main(int argc, char** argv) {
     check(caught && std::distance(fs::directory_iterator(want), fs::directory_iterator{}) == 1 &&
               qilin::rt::read_file(file, contents) && contents == "saved",
           "a throwing streaming writer leaves no temporary and preserves the previous file");
+#if defined(_WIN32)
+    check(qilin::utf8_path(fs::path(L"odd\xD83D.sav")) == "odd\xEF\xBF\xBD.sav", "half a UTF-16 pair in a name (Windows allows it) is shown, not an exception");
+    check(qilin::utf8_path(fs::path(L"\xD83D\xDE00 \x4FDD")) == "\xF0\x9F\x98\x80 \xE4\xBF\x9D", "and every other name as it is");
+#endif
     std::printf("data folder: %s\n", qilin::utf8_path(got).c_str());
     fs::remove_all(want, ec);
     return failures ? 1 : 0;

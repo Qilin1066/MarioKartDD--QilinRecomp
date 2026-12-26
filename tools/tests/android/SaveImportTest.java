@@ -79,6 +79,14 @@ public final class SaveImportTest {
                   && read(to.resolve("card-a/kart.gci")).equals("gold") && read(to.resolve("card-b/keep.gci")).equals("kept"),
                   "a folder in a save's place is left alone, and nothing else changed");
             check(refused("not a zip".getBytes(StandardCharsets.UTF_8), other), "a file that isn't a zip is refused");
+            // Cut off anywhere before its list of files: also exactly between two files, where no file is cut (WholeZip).
+            byte[] whole = zip(PREFIX + "card-a/kart.gci", "new", PREFIX + "card-a/b.gci", "new b");
+            int list = new String(whole, StandardCharsets.ISO_8859_1).indexOf("PK\1\2"), taken = 0;
+            for (int size = 1; size <= list; ++size) if (!refused(java.util.Arrays.copyOf(whole, size), other)) ++taken;
+            check(taken == 0 && read(to.resolve("card-a/kart.gci")).equals("gold"), "a zip cut off anywhere is refused, and nothing changed (" + taken + " taken)");
+            byte[] odd = zip(PREFIX + "\u00e9.gci", "x");
+            for (int i = 0; i < odd.length; ++i) if (odd[i] == (byte) 0xC3 || odd[i] == (byte) 0xA9) odd[i] = (byte) 0xFF;
+            check(refused(odd, other), "a name in no encoding it knows is refused, not an unexpected error");
             check(restore(zip(PREFIX + "card-a/b.gci", "s", PREFIX + "x.log", "l"), other) == 1 && !Files.exists(to.resolve("x.log")),
                   "a zip with a log restores the rest");
         } finally {
