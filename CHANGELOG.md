@@ -29,6 +29,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: after later updates of the app only what they changed is compiled again, not all of the game. The compiled files (hundreds of MB) stay on the phone for this while it has 2 GB free, and go when a new copy of the game needs the room.
 - Android: up to four of the game's files are compiled at once, as far as the phone's memory allows. Many phones compiled only one or two at a time.
 - Leftover files of up to 100 MB in the data folder, from a game that ended while it saved its compiled shaders, are removed.
+- The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
 
 ## [0.9.1] - 2026-12-25
 
