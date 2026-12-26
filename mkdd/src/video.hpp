@@ -49,5 +49,7 @@ void set_retrace_rate(uint32_t num, uint32_t den);
 void set_retrace_speed(double speed);
 // When the next retrace comes, on the steady clock (ns since its epoch); 0 before VIInit.
 uint64_t next_retrace_ns();
+// The time between two retraces now (ns).
+uint64_t retrace_period_ns();
 
 }  // namespace mkdd

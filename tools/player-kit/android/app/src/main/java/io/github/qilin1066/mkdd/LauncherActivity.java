@@ -43,7 +43,7 @@ public final class LauncherActivity extends Activity {
     private static void progress(String text) {
         main.post(() -> {
             busyStatus = text;
-            if (current != null && current.foreground() && busy) current.status.setText(text);
+            if (current != null && current.foreground() && busy) current.status.setText(Say.text(text));
             if (busy) WorkService.progress(text);
         });
     }
@@ -57,11 +57,11 @@ public final class LauncherActivity extends Activity {
                 WorkNote.end(noted);
                 // How it ended, for a player who is in another app: the message waits until they come back.
                 if (app != null && !stopped && (current == null || !current.foreground()))
-                    WorkService.done(app, title != null ? title : "Double Dash", title != null ? text
-                        : doing.equals(WorkNote.BUILD) ? "The game is built: ready to play." : "The game image is copied. The game can be built now.");
+                    WorkService.done(app, title != null ? Say.text(title) : "Double Dash", title != null ? Say.text(text)
+                        : doing.equals(WorkNote.BUILD) ? Say.text("The game is built: ready to play.") : Say.text("The game image is copied. The game can be built now."));
                 noted = null;
             }
-            presentation.remember(title, text);
+            presentation.remember(Say.text(title), Say.text(text));
             if (current != null) current.refreshPresentation();
         });
     }
@@ -113,7 +113,7 @@ public final class LauncherActivity extends Activity {
         app = getApplicationContext();
         // A copy or a build that the app was ended in the middle of.
         String[] left = busy ? null : WorkNote.left(getFilesDir());
-        if (left != null) presentation.remember(left[0], left[1]);
+        if (left != null) presentation.remember(Say.text(left[0]), Say.text(left[1]));
         LinearLayout view = new LinearLayout(this);
         view.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
@@ -122,28 +122,29 @@ public final class LauncherActivity extends Activity {
         title.setText("Double Dash"); title.setTextSize(28);
         title.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(title);
         TextView notice = new TextView(this);
-        notice.setText("Experimental Android build\nAndroid 13+ · ARM64 · Vulkan 1.3");
+        notice.setText(Say.text("Experimental Android build\nAndroid 13+ · ARM64 · Vulkan 1.3"));
         notice.setTextSize(14); notice.setPadding(0, 8, 0, pad); view.addView(notice);
         status = new TextView(this); status.setTextSize(18);
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
         instruction.setText(DeviceBuild.installed(this)
-            ? "Choose your own USA game image. The app will copy it and build the game on this device."
-            : "Choose the same USA game image you used on your PC. It is saved on this phone, so allow space for a full copy.");
+            ? Say.text("Choose your own USA game image. The app will copy it and build the game on this device.")
+            : Say.text("Choose the same USA game image you used on your PC. It is saved on this phone, so allow space for a full copy."));
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> {
+            if (gameOpen()) return;  // (it reads its image as it plays)
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
             pick(i, IMPORT);
         });
-        play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
+        play = new Button(this); play.setText(Say.text("Play")); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
             if (!foreground() || busy || !presentation.canLaunch()) return;
             if (!hasVulkan13() || !discFile(this).isFile()) { update(); return; }
             if (DeviceBuild.ready(this)) launchGame();
             else buildGame();
         });
-        stop = new Button(this); stop.setText("Stop"); stop.setAllCaps(false); view.addView(stop);
+        stop = new Button(this); stop.setText(Say.text("Stop")); stop.setAllCaps(false); view.addView(stop);
         stop.setOnClickListener(v -> {
             if (work == null) return;
             stopped = true;
@@ -151,23 +152,28 @@ public final class LauncherActivity extends Activity {
             stop.setEnabled(false);
         });
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
-        CheckBox touch = new CheckBox(this); touch.setText("Use touch controls");
+        CheckBox touch = new CheckBox(this); touch.setText(Say.text("Use touch controls"));
         touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
-        slider(view, preferences, "Touch controls' size", "touch-size", GameActivity.LEAST_SIZE, GameActivity.MOST_SIZE);
-        slider(view, preferences, "Touch controls' strength", "touch-opacity", GameActivity.LEAST_OPACITY, 100);
-        remove = new Button(this); remove.setText("Remove the game from this device…"); remove.setAllCaps(false); view.addView(remove);
+        slider(view, preferences, Say.text("Touch controls' size"), "touch-size", GameActivity.LEAST_SIZE, GameActivity.MOST_SIZE);
+        slider(view, preferences, Say.text("Touch controls' strength"), "touch-opacity", GameActivity.LEAST_OPACITY, 100);
+        CheckBox buzz = new CheckBox(this); buzz.setText(Say.text("Feel each press"));
+        buzz.setChecked(preferences.getBoolean("touch-buzz", false)); view.addView(buzz);
+        buzz.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch-buzz", checked).apply());
+        Button arrange = new Button(this); arrange.setText(Say.text("Arrange the touch controls…")); arrange.setAllCaps(false); view.addView(arrange);
+        arrange.setOnClickListener(v -> { if (foreground()) startActivity(new Intent(this, ArrangeActivity.class)); });
+        remove = new Button(this); remove.setText(Say.text("Remove the game from this device…")); remove.setAllCaps(false); view.addView(remove);
         remove.setOnClickListener(v -> confirmRemove());
-        Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
-        help.setOnClickListener(v -> message("Playing Double Dash",
+        Button help = new Button(this); help.setText(Say.text("Controls & setup help")); help.setAllCaps(false); view.addView(help);
+        help.setOnClickListener(v -> message(Say.text("Playing Double Dash"),
             (DeviceBuild.installed(this)
-              ? "Choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; the European GM4P01 revision 0 is taken too, experimental) and tap Build game. The app copies it, so it needs that much free space. The build takes a while; it goes on if you switch to another app (its notification shows how far it is), and if it is interrupted, Build game goes on from where it stopped.\n\n"
-              : "Game image: choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; or the European GM4P01 revision 0, experimental), the same one used to create this app.\n\n")
-            + "Touch driving accelerates automatically. Hold B during the countdown to release the accelerator, then let go at your boost timing. B also brakes. Drift handles drifting; Item uses an item; Swap switches characters.\n\n"
-            + "In game menus, steer to choose and tap Confirm; B goes back. Tap Settings in-game for the touch-operated settings menu.\n\n"
-            + "With a controller in use the touch controls step aside until you touch the screen again; they can also be switched off altogether. Settings stays available either way.\n\n"
-            + "Back opens the settings menu (Quit the game is there). The game's reset and restoring a save close the game for a moment and open it again. Device testing is still needed."));
-        log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
+              ? Say.text("Choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; the European GM4P01 revision 0 is taken too, experimental) and tap Build game. The app copies it, so it needs that much free space. The build takes a while; it goes on if you switch to another app (its notification shows how far it is), and if it is interrupted, Build game goes on from where it stopped.")
+              : Say.text("Game image: choose your own USA GM4E01 revision 0 image (ISO, GCM, CISO, GCZ, RVZ or WIA; or the European GM4P01 revision 0, experimental), the same one used to create this app."))
+            + "\n\n" + Say.text("Touch driving accelerates automatically. Hold B during the countdown to release the accelerator, then let go at your boost timing. B also brakes. Drift handles drifting; Item uses an item; Swap switches characters.")
+            + "\n\n" + Say.text("In game menus, steer to choose and tap Confirm; B goes back. Tap Settings in-game for the touch-operated settings menu.")
+            + "\n\n" + Say.text("With a controller in use the touch controls step aside until you touch the screen again; they can also be switched off altogether. Settings stays available either way.")
+            + "\n\n" + Say.text("Back opens the settings menu (Quit the game is there). The game's reset and restoring a save close the game for a moment and open it again.")));
+        log = new Button(this); log.setText(Say.text("Save troubleshooting log")); log.setAllCaps(false); view.addView(log);
         // Everything in one file (AppLog.save): this phone, the app's events, the build's and the
         // game's logs, and the app's logcat. Always there, even before a build.
         log.setOnClickListener(v -> pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
@@ -175,22 +181,22 @@ public final class LauncherActivity extends Activity {
         // The saves (the memory cards' .gci files, which Dolphin reads too, the previous saves and
         // mkdd.ini) in one zip kept where the player likes: the app's own folder goes with the app
         // when it is uninstalled (SaveExport).
-        saves = new Button(this); saves.setText("Export saves"); saves.setAllCaps(false); view.addView(saves);
+        saves = new Button(this); saves.setText(Say.text("Export saves")); saves.setAllCaps(false); view.addView(saves);
         saves.setOnClickListener(v -> pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
             .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "double-dash-saves.zip"), EXPORT_SAVES));
         // And that zip read back, on this phone or another (SaveImport). Not under a running game,
         // which would write its own saves over them.
-        restore = new Button(this); restore.setText("Import saves"); restore.setAllCaps(false); view.addView(restore);
+        restore = new Button(this); restore.setText(Say.text("Import saves")); restore.setAllCaps(false); view.addView(restore);
         restore.setOnClickListener(v -> {
             if (gameRunning()) {
-                message("Close the game first", "The game is still open. Quit it from its settings menu, then import the saves.");
+                message(Say.text("Close the game first"), Say.text("The game is still open. Quit it from its settings menu, then import the saves."));
                 return;
             }
-            new AlertDialog.Builder(this).setTitle("Import saves")
-                .setMessage("Choose a zip made by Export saves. Its saves and settings replace the ones here; the replaced files are kept in the app's before-restore folder.")
-                .setPositiveButton("Choose the zip", (dialog, which) -> pick(
+            new AlertDialog.Builder(this).setTitle(Say.text("Import saves"))
+                .setMessage(Say.text("Choose a zip made by Export saves. Its saves and settings replace the ones here; the replaced files are kept in the app's before-restore folder."))
+                .setPositiveButton(Say.text("Choose the zip"), (dialog, which) -> pick(
                     new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
-                .setNegativeButton("Cancel", null).show();
+                .setNegativeButton(Say.text("Cancel"), null).show();
         });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
@@ -259,25 +265,32 @@ public final class LauncherActivity extends Activity {
         remove.setEnabled(!busy && discFile(this).isFile());
         stop.setVisibility(busy && work != null ? android.view.View.VISIBLE : android.view.View.GONE);
         stop.setEnabled(!stopped);
-        if (busy) { play.setEnabled(false); status.setText(busyStatus); return; }
+        if (busy) { play.setEnabled(false); status.setText(Say.text(busyStatus)); return; }
         boolean supported = hasVulkan13();
         boolean imported = discFile(this).isFile();
         boolean ready = imported && DeviceBuild.ready(this), away = !imported && storageAway();
         if (away) choose.setEnabled(false);
-        status.setText(!supported ? Troubleshooting.vulkanMissing(vulkan)
-            : ready ? "Ready to play" : imported ? "Ready to build your game" : away ? STORAGE_AWAY : "Choose your game to get started");
-        choose.setText(imported ? "Change game image" : "Choose game image");
-        play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
+        status.setText(Say.text(!supported ? Troubleshooting.vulkanMissing(vulkan)
+            : ready ? "Ready to play" : imported ? (DeviceBuild.halfBuilt(this) ? "The build was interrupted: Build game goes on from there" : "Ready to build your game")
+            : away ? STORAGE_AWAY : "Choose your game to get started"));
+        choose.setText(Say.text(imported ? "Change game image" : "Choose game image"));
+        play.setText(Say.text(DeviceBuild.installed(this) && !ready ? "Build game" : "Play"));
         play.setEnabled(supported && imported && presentation.canLaunch());
     }
     // The image's copy and the build take gigabytes, and only removing the app, with its saves, freed them.
+    // The game still running: said, and true.
+    private boolean gameOpen() {
+        if (!gameRunning()) return false;
+        message(Say.text("Close the game first"), Say.text("The game is still open. Quit it from its settings menu first."));
+        return true;
+    }
     private void confirmRemove() {
-        if (busy) return;
+        if (busy || gameOpen()) return;
         long mb = (discFile(this).length() + DeviceBuild.library(this).length()) / (1024 * 1024);
-        new AlertDialog.Builder(this).setTitle("Remove the game?")
-            .setMessage("The app's copy of the game image and the build are taken off this device (about " + mb + " MB). Your saves and "
-                + "settings are kept: choose the game image again to play on.")
-            .setPositiveButton("Remove", (d, which) -> removeGame()).setNegativeButton("Cancel", null).show();
+        new AlertDialog.Builder(this).setTitle(Say.text("Remove the game?"))
+            .setMessage(Say.text("The app's copy of the game image and the build are taken off this device (about " + mb + " MB). Your saves and "
+                + "settings are kept: choose the game image again to play on."))
+            .setPositiveButton(Say.text("Remove"), (d, which) -> removeGame()).setNegativeButton(Say.text("Cancel"), null).show();
     }
     private void removeGame() {
         if (busy) return;
@@ -326,7 +339,9 @@ public final class LauncherActivity extends Activity {
         return new Intent(this, GameActivity.class)
             .putExtra(GameActivity.TOUCH, controls.getBoolean("touch", true))
             .putExtra(GameActivity.TOUCH_SIZE, controls.getInt("touch-size", 100))
-            .putExtra(GameActivity.TOUCH_OPACITY, controls.getInt("touch-opacity", 100));
+            .putExtra(GameActivity.TOUCH_OPACITY, controls.getInt("touch-opacity", 100))
+            .putExtra(GameActivity.TOUCH_PLACES, controls.getString("touch-places", null))
+            .putExtra(GameActivity.TOUCH_BUZZ, controls.getBoolean("touch-buzz", false));
     }
     // Android's own file screen. (A few devices have none: that closed the app.)
     private void pick(Intent intent, int request) {
@@ -334,7 +349,7 @@ public final class LauncherActivity extends Activity {
             startActivityForResult(intent, request);
         } catch (android.content.ActivityNotFoundException e) {
             AppLog.event(this, "no file screen: " + e.getMessage());
-            message("No file screen", "This device has no app to choose or save files with. Turn on or install Android's Files app, then try again.");
+            message(Say.text("No file screen"), Say.text("This device has no app to choose or save files with. Turn on or install Android's Files app, then try again."));
         }
     }
     // Room for the copy, before it starts. Android counts the space its cached data holds (other
@@ -384,7 +399,7 @@ public final class LauncherActivity extends Activity {
         if (busy) { presentation.resume(); return; }
         play.setEnabled(false);
         if (looks > 0 && gameRunning()) {
-            status.setText("The last game is still ending…");
+            status.setText(Say.text("The last game is still ending…"));
             waiting = () -> startGame(looks - 1);
             play.postDelayed(waiting, 100);
             return;
@@ -415,7 +430,7 @@ public final class LauncherActivity extends Activity {
         String text = GameExit.text(run.getReason(), run.getStatus(), run.getImportance());
         if (text.isEmpty() || System.currentTimeMillis() - run.getTimestamp() >= 10 * 60 * 1000) return;
         AppLog.event(this, "the game ended by itself (reason " + run.getReason() + ", status " + run.getStatus() + ")");
-        message("The game stopped", text);
+        message(Say.text("The game stopped"), Say.text(text));
     }
     private void refreshPresentation() {
         if (!foreground()) return;
@@ -449,7 +464,7 @@ public final class LauncherActivity extends Activity {
         // A build or copy can end after Android has closed this screen (the app left during a long
         // build): a dialog on a closed screen would crash the app.
         if (isFinishing() || isDestroyed()) return;
-        new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
+        new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton(Say.text("OK"), null).show();
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
@@ -470,13 +485,16 @@ public final class LauncherActivity extends Activity {
                     if (size > 0) DeviceBuild.clearKept(app, folder, size + Troubleshooting.SPARE);
                     makeRoom(app, folder, size);
                     DeviceBuild.importImage(app, destination, "disc.importing", temporary -> {
-                        try (InputStream in = DiscStart.checked(app.getContentResolver().openInputStream(uri),
-                                 "Mario Kart: Double Dash!!", "GM4");
+                        try (InputStream in = app.getContentResolver().openInputStream(uri);
                              OutputStream out = new FileOutputStream(temporary)) {
                             if (in == null) throw new java.io.IOException("Cannot open the selected file.");
                             byte[] buffer = new byte[1024 * 1024];
-                            int n;
-                            long copied = 0, shown = -1, lastUpdate = 0;
+                            int n, first = 0;
+                            while (first < Troubleshooting.IMAGE_HEAD && (n = in.read(buffer, first, buffer.length - first)) > 0) first += n;
+                            String wrong = Troubleshooting.wrongImage(buffer, first);
+                            if (wrong != null) throw new java.io.IOException(wrong);
+                            out.write(buffer, 0, first);
+                            long copied = first, shown = -1, lastUpdate = 0;
                             while ((n = in.read(buffer)) != -1) {
                                 if (stopped) throw new InterruptedException("The copy was stopped.");
                                 out.write(buffer, 0, n);
@@ -503,7 +521,7 @@ public final class LauncherActivity extends Activity {
                     AppLog.event(app, "a game image was copied (" + size + " bytes)");
                 } else if (request == EXPORT_SAVES) {
                     int files;
-                    try (OutputStream out = app.getContentResolver().openOutputStream(uri)) {
+                    try (OutputStream out = app.getContentResolver().openOutputStream(uri, "wt")) {
                         if (out == null) throw new java.io.IOException("Cannot write the saves' file.");
                         files = SaveExport.write(new File(app.getFilesDir(), "qilin/mkdd"), "qilin/mkdd/", out);
                     }
@@ -522,7 +540,7 @@ public final class LauncherActivity extends Activity {
                     finished("Saves imported", files + " files restored. The game uses them the next time you play.");
                     return;
                 } else {
-                    try (OutputStream out = app.getContentResolver().openOutputStream(uri)) {
+                    try (OutputStream out = app.getContentResolver().openOutputStream(uri, "wt")) {
                         if (out == null) throw new java.io.IOException("Cannot write the log.");
                         AppLog.save(app, out);
                     }

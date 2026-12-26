@@ -21,6 +21,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,7 +32,10 @@
 #include "later.hpp"
 #include "build.hpp"
 #include "qilin/disc/disc.hpp"
+#include "qilin/rt/fine_condition.hpp"
+#include "qilin/rt/flight.hpp"
 #include "qilin/rt/options.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/thread.hpp"
 #include "os.hpp"
 #include "priority.hpp"
@@ -107,18 +111,34 @@ constexpr uint32_t kSyncQueue = 0x00000200u;  // threads in DVDReadPrio (a key o
 struct Fetch {
     uint64_t offset = 0;
     uint32_t length = 0;
-    std::vector<uint8_t> data;
+    std::unique_ptr<uint8_t[]> data;  // (not zeroed first: a course's files are megabytes)
     std::string error;  // empty: read
+    bool reopen = false;   // the image is opened again first: its drive may have come back
+    bool another = false;  // and holds another game's disc now
     uint64_t host_ns = 0;
     std::atomic<bool> dropped{false};  // cancelled meanwhile: not read, if not started
     std::mutex lock;
-    std::condition_variable ready;
+    rt::FineCondition ready;  // (the game's thread waits a millisecond on it: std's could take a tick of the system's clock, 16)
     bool done = false;  // under lock
 };
 void read_into(Fetch& f) {
     const auto began = std::chrono::steady_clock::now();
-    f.data.resize(f.length);
-    if (auto read = game_disc().read(f.offset, std::span(f.data)); !read) f.error = read.error();
+    // (Memory refused, here or in a compressed image's reader, ended the program from the reader's thread:
+    // a failed read is tried again on the drive's clock, and the system often has some again by then.)
+    try {
+        if (f.reopen) {
+            if (!reopen_game_disc(&f.error, &f.another)) {
+                if (f.error.empty()) f.error = "it can't be opened again";
+                return;
+            }
+            rt::log("DVD: the disc image was opened again");
+            f.error.clear();
+        }
+        f.data = std::make_unique_for_overwrite<uint8_t[]>(f.length);
+        if (auto read = game_disc().read(f.offset, std::span(f.data.get(), f.length)); !read) f.error = read.error();
+    } catch (const std::bad_alloc&) {
+        f.error = "the system has no memory for it";
+    }
     f.host_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
 }
 // One reader thread, one fetch at a time, in the order the drive starts them. MKDD_DVD_READER=0:
@@ -130,9 +150,8 @@ bool reader_on() {
 }
 struct Reader {
     std::mutex lock;
-    std::condition_variable wake, idle;
+    std::condition_variable wake;
     std::deque<std::shared_ptr<Fetch>> queue;  // under lock
-    bool reading = false;                      // under lock
 };
 // Never destroyed: the thread is detached and may be waiting at exit.
 Reader& reader() {
@@ -140,26 +159,24 @@ Reader& reader() {
         Reader& made = *new Reader;
         try { rt::start_thread([&made] {
             run_on_any_core();
+            rt::set_thread_role("the disc reader");
+            static constexpr rt::flight::Stage kReading{"reading the disc image", rt::flight::Kind::background}, kNone{"nothing to read", rt::flight::Kind::idle};
             for (;;) {
                 std::shared_ptr<Fetch> f;
+                rt::flight::begin(kNone);
                 {
                     std::unique_lock l(made.lock);
                     made.wake.wait(l, [&] { return !made.queue.empty(); });
                     f = std::move(made.queue.front());
                     made.queue.pop_front();
-                    made.reading = true;
                 }
+                rt::flight::begin(kReading);
                 if (!f->dropped.load(std::memory_order_relaxed)) read_into(*f);
                 {
                     std::lock_guard l(f->lock);
                     f->done = true;
                 }
                 f->ready.notify_all();
-                {
-                    std::lock_guard l(made.lock);
-                    made.reading = false;
-                }
-                made.idle.notify_all();
                 wake_idle();  // (a guest thread idling until the completion's time looks again)
             }
         }).detach();
@@ -170,9 +187,10 @@ Reader& reader() {
     }();
     return r;
 }
-std::shared_ptr<Fetch> fetch(uint64_t offset, uint32_t length) {
+// `ahead`: for a command still waiting its turn, after what is wanted sooner.
+std::shared_ptr<Fetch> fetch(uint64_t offset, uint32_t length, bool ahead = false, bool reopen = false) {
     auto f = std::make_shared<Fetch>();
-    f->offset = offset, f->length = length;
+    f->offset = offset, f->length = length, f->reopen = reopen;
     if (reader_on()) reader();  // (started now, if it can be)
     if (!reader_on()) {
         read_into(*f);
@@ -182,17 +200,11 @@ std::shared_ptr<Fetch> fetch(uint64_t offset, uint32_t length) {
     Reader& r = reader();
     {
         std::lock_guard l(r.lock);
-        r.queue.push_back(f);
+        if (ahead) r.queue.push_back(f);
+        else r.queue.push_front(f);
     }
     r.wake.notify_one();
     return f;
-}
-// Before the disc is opened again (reopen_game_disc replaces the one the reader reads from).
-void wait_reader_idle() {
-    if (!reader_on()) return;
-    Reader& r = reader();
-    std::unique_lock l(r.lock);
-    r.idle.wait(l, [&] { return r.queue.empty() && !r.reading; });
 }
 void drop(std::shared_ptr<Fetch>& f) {
     if (f) f->dropped.store(true, std::memory_order_relaxed);  // its bytes never reach the guest
@@ -203,10 +215,12 @@ struct Command {
     uint32_t block;
     uint32_t callback;  // guest (result, block), or 0
     int32_t priority;
+    std::shared_ptr<Fetch> ahead = {};  // its bytes, being read while it waits (queue_read)
 };
 std::deque<Command> g_waiting;
 Command g_executing{};
 std::shared_ptr<Fetch> g_fetch;  // the executing command's bytes
+uint64_t g_started_at = 0;      // when the drive began the running read (time base)
 uint64_t g_due_at = 0;          // the drive's own time for the running read, before any wait for the host
 uint64_t g_read_waited_ns = 0;  // what the game's thread has waited for the running read's bytes
 bool g_read_looked = false;     // its completion has found them not there yet: looked at again without waiting
@@ -236,8 +250,19 @@ bool g_cover_seen_open = false;  // the guest's side of the flag, as last looked
 bool g_wrong_disk = false;
 uint64_t g_wrong_check_at = 0;  // when the image is looked at again for the right disc
 constexpr double kSpinUpSeconds = 0.8;
-bool drive_stopped() { return g_cover_seen_open || g_wrong_disk; }
-uint32_t stopped_state() { return g_cover_seen_open ? kCoverOpen : kWrongDisk; }
+// The image being opened again after the cover closed, or while the wrong disc is in: on the reader's
+// thread, as its reads are (an image on a drive asleep or a slow network took the game's thread, its
+// picture and its sound with it), inside the time the drive takes to spin up.
+std::shared_ptr<Fetch> g_look;
+uint64_t g_look_from = 0;  // the cover closed then: the spin-up counts from there
+uint64_t g_look_at = 0;    // when to see whether it is done
+bool drive_stopped() { return g_cover_seen_open || g_wrong_disk || g_look; }
+uint32_t stopped_state() { return g_cover_seen_open ? kCoverOpen : g_wrong_disk ? kWrongDisk : kBusy; }
+// MKDD_DVD_HOST_WAIT=1: the host's reads are waited for however long (tests whose clock is their own).
+bool host_wait() {
+    static const bool on = [] { const char* e = std::getenv("MKDD_DVD_HOST_WAIT"); return e && *e == '1'; }();
+    return on;
+}
 
 // How long a read takes. The drive turns at a constant rate, so data passes
 // faster towards the outer edge: 2 MiB/s at the start of the disc to 3.125
@@ -246,11 +271,11 @@ uint32_t stopped_state() { return g_cover_seen_open ? kCoverOpen : kWrongDisk; }
 // up to 100 ms more with the distance. MKDD_DVD_SPEED=<n> divides both (for
 // tests; 0: no time at all).
 double drive_speed() {
-    static const double speed = [] {
+    static const double asked = [] {
         const auto value = rt::env_finite_real("MKDD_DVD_SPEED");
-        return value && *value >= 0.0 ? *value : 1.0;
+        return value && *value >= 0.0 ? *value : -1.0;
     }();
-    return speed;
+    return asked >= 0.0 ? asked : std::max(0.0, double(g_disc_speed.load(std::memory_order_relaxed)));
 }
 uint64_t read_deadline(uint64_t now, uint64_t offset, uint32_t length) {
     const double speed = drive_speed();
@@ -279,9 +304,13 @@ void start_next() {
     ++g_serial;
     const uint32_t b = g_executing.block;
     rt::poke32(b + kState, drive_stopped() ? stopped_state() : kBusy);
-    g_fetch = fetch(rt::peek32(b + kOffset), rt::peek32(b + kLength));
+    // Read while it waited, unless its block says otherwise by now.
+    g_fetch = std::move(g_executing.ahead);
+    if (g_fetch && (g_fetch->offset != rt::peek32(b + kOffset) || g_fetch->length != rt::peek32(b + kLength))) drop(g_fetch);
+    if (!g_fetch) g_fetch = fetch(rt::peek32(b + kOffset), rt::peek32(b + kLength));
     g_read_waited_ns = 0, g_read_looked = false;
-    g_done_at = g_due_at = read_deadline(time_base(), rt::peek32(b + kOffset), rt::peek32(b + kLength));
+    g_started_at = time_base();
+    g_done_at = g_due_at = read_deadline(g_started_at, rt::peek32(b + kOffset), rt::peek32(b + kLength));
     note_deadline(g_done_at);  // the poll clock
     wake_idle();
 }
@@ -341,13 +370,16 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
     // later, as a slow drive's: the game's threads run on meanwhile, rather than all standing still
     // for the read. Waited for a millisecond at most, the first time; then looked at every half
     // millisecond (and when the reader is done) without waiting.
-    if (!g_fetch) g_fetch = fetch(offset, length);  // (a retry, at its time)
+    // (A retry, at its time. Every third opens the image again first, for a drive that came back, on the
+    // reader's thread too: a network folder that is gone takes the system many seconds to say so, and the
+    // game, its error screen and its sound with it, stood still for them each time.)
+    if (!g_fetch) g_fetch = fetch(offset, length, false, g_failures > 0 && g_failures % 3 == 0);
     {
+        static constexpr rt::flight::Stage kBytes{"the disc reader, for the bytes of a read whose time is up", rt::flight::Kind::wait};
+        const rt::flight::Scope held(kBytes);
         const auto began = std::chrono::steady_clock::now();
         std::unique_lock l(g_fetch->lock);
-        // MKDD_DVD_HOST_WAIT=1: waited for however long (tests whose clock is their own).
-        static const bool host_wait = [] { const char* e = std::getenv("MKDD_DVD_HOST_WAIT"); return e && *e == '1'; }();
-        if (host_wait) g_fetch->ready.wait(l, [&] { return g_fetch->done; });
+        if (host_wait()) g_fetch->ready.wait(l, [&] { return g_fetch->done; });
         const bool done = g_fetch->ready.wait_for(l, std::chrono::milliseconds(g_read_looked ? 0 : 1), [&] { return g_fetch->done; });
         g_read_waited_ns += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
@@ -364,36 +396,29 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
                   static_cast<unsigned long long>(f->offset), length, offset);
     {
         const uint64_t now = time_base();
-        note_host_read(*f, reader_on() ? g_read_waited_ns : f->host_ns, now > g_due_at ? now - g_due_at : 0);
+        const uint64_t late = now > g_due_at ? now - g_due_at : 0;
+        note_host_read(*f, reader_on() ? g_read_waited_ns : f->host_ns, late);
+        g_drive_ticks.fetch_add(g_due_at - std::min(g_due_at, g_started_at), std::memory_order_relaxed);
+        g_drive_late_ticks.fetch_add(late, std::memory_order_relaxed);
         g_read_waited_ns = 0, g_read_looked = false;
     }
     qilin::disc::Result<void> read;
     if (!f->error.empty()) read = std::unexpected(f->error);
-    else if (length) std::memcpy(rt::guest_ptr(addr), f->data.data(), length);  // (a read of nothing has no bytes: no null source)
+    else if (length) std::memcpy(rt::guest_ptr(addr), f->data.get(), length);  // (a read of nothing has no bytes: no null source)
     // A read that fails is tried again: a disc image on a network or USB drive can stop answering
     // for a moment (a drive spinning up, a network hiccup), or go away and come back. Each try is a
     // timer of the drive's, so the game (its sound, the error screen) carries on meanwhile.
-    if (!read && g_failures > 0 && g_failures % 3 == 0) {  // a drive that came back: its file must be opened again
-        std::string why;
-        bool another = false;
-        wait_reader_idle();  // (a cancelled read's fetch may still be reading the disc being replaced)
-        if (reopen_game_disc(&why, &another)) {
-            rt::log("DVD: the disc image was opened again");
-            read = game_disc().read(offset, std::span(rt::guest_ptr(addr), length));
-        } else if (another) {
-            // Another game's image in its place: the wrong disc, as the drive would say, rather
-            // than a missing one, until the right one is back.
-            g_wrong_disk = true;
-            g_wrong_check_at = time_base() + 2 * kTimerHz;
-            note_deadline(g_wrong_check_at);
-            g_failures = 0;
-            g_no_disk = false;
-            rt::poke32(b + kState, kWrongDisk);
-            rt::log("DVD: the disc image is now another disc (%s): the game is told it's the wrong disc", why.c_str());
-            return;
-        } else {
-            rt::log("DVD: the disc image can't be opened again yet: %s", why.c_str());
-        }
+    if (!read && f->another) {
+        // Another game's image in its place: the wrong disc, as the drive would say, rather
+        // than a missing one, until the right one is back.
+        g_wrong_disk = true;
+        g_wrong_check_at = time_base() + 2 * kTimerHz;
+        note_deadline(g_wrong_check_at);
+        g_failures = 0;
+        g_no_disk = false;
+        rt::poke32(b + kState, kWrongDisk);
+        rt::log("DVD: the disc image is now another disc (%s): the game is told it's the wrong disc", f->error.c_str());
+        return;
     }
     if (!read) {
         ++g_failures;
@@ -422,28 +447,43 @@ void complete(Cpu& c, uint64_t serial) {  // as an interrupt
 }
 
 // What is in the drive once its cover closes, or while it holds the wrong disc: the image opened
-// again. The guest's thread.
+// again (g_look), and what it turned out to be, once known. The guest's thread.
 void look_at_disc() {
-    std::string why;
-    bool another = false;
-    wait_reader_idle();  // (the reader reads from the disc being replaced)
-    const bool same = reopen_game_disc(&why, &another);
+    drop(g_fetch);
+    for (Command& waiting : g_waiting) drop(waiting.ahead);  // (read again from the disc now in the drive)
+    g_look = fetch(0, 0, false, true);
+    g_look_from = g_look_at = time_base();
+    note_deadline(g_look_at);
+}
+bool looked_at_disc() {  // true once it is known
+    {
+        std::unique_lock l(g_look->lock);
+        if (host_wait()) g_look->ready.wait(l, [] { return g_look->done; });
+        if (!g_look->done) {
+            g_look_at = time_base() + kTimerHz / 2000;
+            note_deadline(g_look_at);
+            return false;
+        }
+    }
+    const std::shared_ptr<Fetch> look = std::move(g_look);
+    const bool same = look->error.empty();
     const bool was_wrong = g_wrong_disk;
-    g_wrong_disk = !same && another;
+    g_wrong_disk = !same && look->another;
     if (g_wrong_disk) {
-        if (!was_wrong) rt::log("DVD: the drive holds another disc (%s): the game is told it's the wrong disc", why.c_str());
+        if (!was_wrong) rt::log("DVD: the drive holds another disc (%s): the game is told it's the wrong disc", look->error.c_str());
         g_wrong_check_at = time_base() + 2 * kTimerHz;
         note_deadline(g_wrong_check_at);
     } else {
         if (was_wrong) rt::log("DVD: the game's disc is back in the drive");
         if (same) g_failures = 0, g_no_disk = false;
     }
+    return true;
 }
 void restart_command() {  // the drive reads again: the command it holds goes on after the spin-up
     if (!g_busy) return;
     rt::poke32(g_executing.block + kState, drive_stopped() ? stopped_state() : kBusy);
     if (drive_stopped()) return;
-    g_done_at = time_base() + static_cast<uint64_t>(kSpinUpSeconds / std::max(drive_speed(), 1e-9) * double(kTimerHz));
+    g_done_at = std::max(time_base(), g_look_from + static_cast<uint64_t>(kSpinUpSeconds / std::max(drive_speed(), 1e-9) * double(kTimerHz)));
     if (drive_speed() == 0.0) g_done_at = time_base();
     g_due_at = g_done_at, g_read_looked = false;
     // Read again from the disc now in the drive (look_at_disc may have opened it afresh).
@@ -458,22 +498,23 @@ void watch_cover() {
         g_cover_seen_open = open;
         if (open) {
             rt::log("DVD: the disc cover is open: the drive stops");
+            drop(g_look);
             if (g_busy) rt::poke32(g_executing.block + kState, kCoverOpen);
         } else {
             rt::log("DVD: the disc cover is closed: the drive reads the disc again");
             look_at_disc();
-            restart_command();
+            if (g_busy) rt::poke32(g_executing.block + kState, stopped_state());
         }
-    } else if (g_wrong_disk && !open && time_base() >= g_wrong_check_at) {
+    } else if (!g_look && g_wrong_disk && !open && poll_now() >= g_wrong_check_at) {
         look_at_disc();
-        if (!g_wrong_disk) restart_command();
     }
+    if (g_look && looked_at_disc()) restart_command();
 }
 
 void poll_drive() {
     watch_cover();
     if (drive_stopped()) return;
-    if (g_busy && !g_completion_posted && time_base() >= g_done_at) {
+    if (g_busy && !g_completion_posted && poll_now() >= g_done_at) {
         g_completion_posted = true;
         post_interrupt([serial = g_serial](Cpu& c) { complete(c, serial); });
     }
@@ -495,7 +536,15 @@ void queue_read(uint32_t block, uint32_t addr, uint32_t length, uint32_t offset,
     rt::poke32(block + kState, kWaiting);
     auto at = g_waiting.begin();
     while (at != g_waiting.end() && at->priority <= priority) ++at;  // first come first served within a priority
-    g_waiting.insert(at, {block, callback, priority});
+    const auto queued = g_waiting.insert(at, {block, callback, priority});
+    // Behind another command, its bytes are read from now on, while the drive is busy with that one: a
+    // host slower than the drive (a hard disk not yet spun up, a network folder) has caught up by its turn.
+    // Up to 4 MB so, the guest's own memory being 24.
+    if (g_busy && reader_on() && !drive_stopped()) {
+        uint64_t held = length;
+        for (const Command& c : g_waiting) held += c.ahead ? c.ahead->length : 0;
+        if (held <= (4u << 20)) queued->ahead = fetch(offset, length, true);
+    }
     start_next();
 }
 
@@ -544,6 +593,7 @@ void DVDInit(Cpu&) {  // OSInit calls it, and the game again
     done = true;
     schedule_cover();
     add_timer_source(poll_drive, [] {
+        if (g_look) return g_look_at;
         if (g_wrong_disk && !g_cover_seen_open) return g_wrong_check_at;  // (looked at again for the right disc)
         return g_busy && !g_completion_posted && !drive_stopped() ? g_done_at : UINT64_MAX;
     });
@@ -607,8 +657,9 @@ void cancel(Cpu& c, uint32_t block) {
     if (state == kWaiting) {
         for (auto it = g_waiting.begin(); it != g_waiting.end(); ++it)
             if (it->block == block) {
-                const Command cmd = *it;
+                Command cmd = *it;
                 g_waiting.erase(it);
+                drop(cmd.ahead);
                 finish(c, cmd, kCancelled, -3, false);
                 return;
             }
@@ -674,13 +725,13 @@ void DVDGetCommandBlockStatus(Cpu& c) {
 void DVDGetDriveStatus(Cpu& c) {
     deliver_interrupts(c);
     watch_cover();
-    c.r[3] = g_cover_seen_open ? kCoverOpen : g_wrong_disk ? kWrongDisk : g_no_disk ? kNoDisk : (g_busy || g_finishing) ? kBusy : kEnd;
+    c.r[3] = g_cover_seen_open ? kCoverOpen : g_wrong_disk ? kWrongDisk : g_no_disk ? kNoDisk : (g_busy || g_finishing || g_look) ? kBusy : kEnd;
 }
 // The game's disc is in the drive, unless its image can't be read, the cover is open or it holds
 // another disc. (ResetAgent::calc asks it before a reset: without the disc, the console's menu.)
 void DVDCheckDisk(Cpu& c) {
     watch_cover();
-    c.r[3] = g_no_disk || g_cover_seen_open || g_wrong_disk ? 0 : 1;
+    c.r[3] = g_no_disk || drive_stopped() ? 0 : 1;
 }
 void DVDGetCurrentDiskID(Cpu& c) { c.r[3] = 0x80000000u; }  // where the boot ROM read it to
 

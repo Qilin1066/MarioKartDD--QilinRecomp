@@ -53,7 +53,13 @@ inline uint32x2_t veor_u32(uint32x2_t a, uint32x2_t b) { return each_u32(a, b, [
 inline uint32x2_t vbic_u32(uint32x2_t a, uint32x2_t b) { return each_u32(a, b, [](uint32_t x, uint32_t y) { return x & ~y; }); }
 inline uint32x2_t vcle_u32(uint32x2_t a, uint32x2_t b) { return each_u32(a, b, [](uint32_t x, uint32_t y) { return x <= y ? ~0u : 0u; }); }
 inline uint32x2_t vceq_u32(uint32x2_t a, uint32x2_t b) { return each_u32(a, b, [](uint32_t x, uint32_t y) { return x == y ? ~0u : 0u; }); }
+inline uint32x2_t vcgt_u32(uint32x2_t a, uint32x2_t b) { return each_u32(a, b, [](uint32_t x, uint32_t y) { return x > y ? ~0u : 0u; }); }
+// (FNEG and FABS: the sign bit alone, whatever the rest is.)
+inline float32x2_t vneg_f32(float32x2_t a) { return vreinterpret_f32_u32(veor_u32(vreinterpret_u32_f32(a), vdup_n_u32(0x80000000u))); }
+inline float32x2_t vabs_f32(float32x2_t a) { return vreinterpret_f32_u32(vbic_u32(vreinterpret_u32_f32(a), vdup_n_u32(0x80000000u))); }
+inline uint32x2_t vcgez_f32(float32x2_t a) { return {{a.v[0] >= 0.0f ? ~0u : 0u, a.v[1] >= 0.0f ? ~0u : 0u}}; }
 inline uint32x2_t vmvn_u32(uint32x2_t a) { return {{~a.v[0], ~a.v[1]}}; }
+inline uint32x2_t vshr_n_u32(uint32x2_t a, int n) { return {{a.v[0] >> n, a.v[1] >> n}}; }
 inline uint32x2_t vshl_n_u32(uint32x2_t a, int n) { return {{a.v[0] << n, a.v[1] << n}}; }
 template <typename F>
 inline float32x2_t each_f32(float32x2_t a, float32x2_t b, F f) { return {{f(a.v[0], b.v[0]), f(a.v[1], b.v[1])}}; }

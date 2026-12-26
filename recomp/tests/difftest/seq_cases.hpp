@@ -7,9 +7,10 @@
 
 namespace qilin::seqtest {
 
-// Case k's caller is at kSeqBase + kCaseStride * k, its callee (if any) kCalleeOffset above.
-constexpr uint32_t kSeqBase = 0x81000000u, kCaseStride = 0x200u, kCalleeOffset = 0x100u;
-constexpr unsigned kMaxWords = 48;
+// Case k's caller is at kSeqBase + kCaseStride * k, its callee (if any) kCalleeOffset above,
+// and the function that one calls (if any) kLastOffset.
+constexpr uint32_t kSeqBase = 0x81000000u, kCaseStride = 0x200u, kCalleeOffset = 0x100u, kLastOffset = 0x1C0u;
+constexpr unsigned kMaxWords = 48, kMaxLastWords = 16;
 // r2 and r13: memory bases the programs never write, in the run's window. Half the programs that
 // don't write XER are lifted as a game is where that holds of the whole program
 // (LiftInput::xer_sticky_zero, small_data_fixed): the run starts those with SO and OV clear.
@@ -21,8 +22,13 @@ struct Case {
     uint32_t words[kMaxWords];
     unsigned callee_count;          // the callee's words (0: none)
     uint32_t callee_words[kMaxWords];
+    unsigned last_count;            // the words of the function the callee calls (0: none)
+    uint32_t last_words[kMaxLastWords];
     ::qilin::rt::GuestFn fn;        // the caller, lifted
+    ::qilin::rt::GuestFn callee;    // the callee, lifted (null: none), for calls that go through hooks->call
+    ::qilin::rt::GuestFn last;      // likewise
     bool constants;                 // lifted with SO, OV, r2 and r13 known (above)
+    uint64_t read_g, read_f;        // the registers compared (lift.hpp, Regs): with the program's liveness, what its caller reads
 };
 extern const Case kCases[];
 extern const unsigned kCaseCount;

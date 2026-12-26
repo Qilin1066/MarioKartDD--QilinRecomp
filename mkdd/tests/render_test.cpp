@@ -10,6 +10,7 @@
 // by case, against values worked out by hand from its documentation. Exit 77 (skipped) without a Vulkan 1.3
 // device.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <clocale>
@@ -29,7 +30,7 @@
 #include <unordered_map>
 #include <vector>
 
-#if defined(_WIN32) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -43,7 +44,10 @@
 #include "fsr3/compute_rules.hpp"
 #include "fsr3/fsr3_inputs.hpp"
 #include "qilin/rt/options.hpp"
+#include "device_loss.hpp"
 #include "gpu.hpp"
+#include "kept_geometry.hpp"
+#include "memory_keeper.hpp"
 #include "gx.hpp"
 #include "hud.hpp"
 #include "hw.hpp"
@@ -52,6 +56,7 @@
 #include "renderer.hpp"
 #include "shaders.inc"
 #include "pack_names.hpp"
+#include "profile.hpp"
 #include "texture.hpp"
 #include "video.hpp"
 #include "qilin/host/display.hpp"
@@ -222,6 +227,14 @@ void quad(Gx& g, float x0, float y0, float x1, float y1, float z, uint8_t r, uin
                    {x0, y1, z, r, gr, b, 255, 0, 1}},
          tex);
 }
+
+// Where a pattern whose copies are compared value by value has its edges: this much right of and below the pixels' own,
+// which the shift of the console's sample (recorder.cpp's kLate: 7/12 into a pixel, not 6/12) then takes back. Only with
+// more than 4 samples: one of the standard 8 is 1/16 from the pixel's right edge and one from its lower edge, inside that
+// twelfth, so a pixel drawn on whole numbers has an eighth of each of the two next ones in it (pixel_alone). The nearest
+// of 2 and of 4 are 1/4 and 1/8 away.
+constexpr float kShift = 1.0f / 12.0f;
+float pattern_edge(const mkdd::Renderer& renderer) { return renderer.msaa() > 4 ? kShift : 0.0f; }
 
 // The Vulkan side: render each frame the recorder hands over, read the XFB back.
 struct Target {
@@ -517,59 +530,6 @@ void range_fog(Target& t, Gx& g) {
 
 // The scale changed between two frames (Renderer::request_scale): the next frame is drawn at
 // the new size, over the picture the EFB held; and back.
-// The phase of each picture presented between two frames (interp::phase), as main.cpp's loop
-// asks for it: the newest frame came at 0, pictures are seen at the display's vblanks (the
-// first 3 ms later, as vblank steering leaves it; 5 ms for a display the game's clock can't
-// follow). On a display at a whole multiple n of the game's rate: n even steps, the frame
-// itself last; elsewhere, the share of the tick gone by.
-void presented_phases() {
-    using mkdd::FrameRate;
-    namespace interp = mkdd::interp;
-    constexpr double ntsc = 60000.0 / 1001.0, tick = 1e9 / ntsc;
-    const uint64_t came = 5'000'000'000ull;
-    // The phases of the pictures seen during one tick on a display at `hz`, the first `first_ms` after the frame came.
-    const auto shown = [&](FrameRate rate, double hz, double first_ms) {
-        interp::set_frame_rate(rate, hz);
-        std::vector<double> out;
-        for (double at = first_ms * 1e6; at < tick; at += 1e9 / hz) out.push_back(interp::phase(came, came + uint64_t(at), ntsc));
-        return out;
-    };
-    const auto is = [](const std::vector<double>& got, std::initializer_list<double> want) {
-        if (got.size() != want.size()) return false;
-        size_t i = 0;
-        for (double w : want)
-            if (std::fabs(got[i++] - w) > 1e-3) return false;
-        return true;
-    };
-    const double least = 1.0 / 64.0;  // "the frame before": never quite 0
-    check(is(shown(FrameRate::display, 120.0, 3.0), {least, 0.5}), "120 Hz: the frame before and the half-way picture, each tick");
-    check(is(shown(FrameRate::display, 120000.0 / 1001.0, 3.0), {least, 0.5}), "119.88 Hz: the same");
-    check(is(shown(FrameRate::display, 180.0, 2.0), {least, 1.0 / 3, 2.0 / 3}), "180 Hz: thirds");
-    check(is(shown(FrameRate::display, 240.0, 3.0), {0.25, 0.5, 0.75, 1.0}), "240 Hz: quarters (first seen more than half a step after the frame came: a step on, as even)");
-    check(is(shown(FrameRate::display, 240.0, 1.0), {least, 0.25, 0.5, 0.75}) && is(shown(FrameRate::display, 240.0, 2.0), {least, 0.25, 0.5, 0.75}),
-          "240 Hz: the same steps wherever in the first half-step the frame came (jitter doesn't show)");
-    check(is(shown(FrameRate::display, 360.0, 1.0), {least, 1.0 / 6, 2.0 / 6, 3.0 / 6, 4.0 / 6, 5.0 / 6}), "360 Hz: sixths");
-    {
-        // 144 and 165 Hz aren't multiples: each picture is where the tick has got to when it is seen.
-        const auto p144 = shown(FrameRate::display, 144.0, 5.0);
-        check(is(p144, {5.0 / 16.6833, (5.0 + 6.9444) / 16.6833}), "144 Hz: the share of the tick gone by");
-        const auto p165 = shown(FrameRate::display, 165.0, 5.0);
-        check(p165.size() == 2 && std::fabs(p165[1] - p165[0] - 6.0606 / 16.6833) < 1e-3 && p165[1] < 1.0, "165 Hz: evenly spaced in time");
-        const auto free_run = shown(FrameRate::unlimited, 0.0 + 1000.0, 0.5);  // (a picture every millisecond)
-        bool rising = free_run.size() == 17;
-        for (size_t i = 1; i < free_run.size(); ++i) rising = rising && free_run[i] > free_run[i - 1];
-        check(rising && free_run.back() < 1.0, "unlimited: every picture further on than the last");
-    }
-    interp::set_frame_rate(FrameRate::display, 120.0);
-    check(interp::phase(came, came + uint64_t(tick) + 3'000'000, ntsc) == 1.0 && interp::phase(came, came + 10 * uint64_t(tick), ntsc) == 1.0,
-          "a tick after it came, and for as long as nothing newer comes (a load, a stall), the frame itself");
-    check(interp::phase(came, came - 1'000'000, ntsc) == least, "a picture timed before the frame came is the frame before");
-    interp::set_frame_rate(FrameRate::display, 0.0);
-    check(std::fabs(interp::phase(came, came + uint64_t(tick / 4), ntsc) - 0.25) < 1e-3, "a display whose rate isn't known: the share of the tick");
-    interp::set_frame_rate(FrameRate::original, 120.0);
-    check(!interp::between_frames(ntsc), "original: no pictures between");
-}
-
 void scale_change(Target& t, Gx& g) {
     quad(g, 0, 0, 640, 528, -0.5f, 200, 40, 90);
     const auto one = t.finish(g, false);  // (not cleared: the next frame draws over it)
@@ -655,7 +615,7 @@ void indirect(Target& t, Gx& g) {
 // the last white line (16*255 + 32*255) / 64 = 191, the first black one
 // 16*255 / 64 = 63; lines further away are unchanged.
 void copy_filter(Target& t, Gx& g) {
-    quad(g, 0, 0, 640, 264, -0.5f, 255, 255, 255);
+    quad(g, 0, 0, 640, 264 + pattern_edge(t.renderer), -0.5f, 255, 255, 255);
     g.BP(0x53, 8u | (8u << 6) | (10u << 12) | (12u << 18));
     g.BP(0x54, 10u | (8u << 6) | (8u << 12));
     const auto px = t.finish(g);
@@ -1492,15 +1452,16 @@ void z_before_alpha_test(Target& t, Stream& st) {
 // A texture's LOD bias (a fifth of this game's course textures have one): drawn one texel a
 // pixel, a bias of +1 takes the second level (black here; the first is white), not the third
 // (grey): the game's bias counted once, though both the sampler and the shader could give it.
-void lod_bias(Target& t, Stream& st) {
+void lod_bias(Target& t, Stream& st, const char* how) {
     constexpr uint32_t kMip = 0x00960000u;
     std::memset(guest(kMip), 0xFF, 256), std::memset(guest(kMip + 256), 0x00, 64);  // I8 16x16, then 8x8
     std::memset(guest(kMip + 320), 0x80, 32);                                        // and 4x4 (one 8x4 tile)
-    int got[2] = {};
-    for (int biased = 0; biased < 2; ++biased) {
+    int got[3] = {};
+    for (int biased = 0; biased < 3; ++biased) {
+        t.renderer.set_lod_bias(biased == 2 ? 1.0f : 0.0f);  // (the player's)
         stream_begin(st);
         st.texture(kMip, 16, 16, 1);
-        st.bp(0x80, 1u | (1u << 2) | (1u << 5) | (biased ? 32u << 9 : 0u));  // repeat; the nearest level, nearest texel
+        st.bp(0x80, 1u | (1u << 2) | (1u << 5) | (biased == 1 ? 32u << 9 : 0u));  // repeat; the nearest level, nearest texel
         st.bp(0x84, 32u << 8);                                            // levels 0 to 2
         st.bp(0xC0, 8u | (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19));
         stream_quad(st, 0, 0, 320, 320, -0.5f, 0xFFFFFFFFu, true, 20.0f, 20.0f);
@@ -1511,8 +1472,9 @@ void lod_bias(Target& t, Stream& st) {
         // level of detail there; one texel a pixel is just where a slip picks the next level.)
         got[biased] = at(t.shown(), 80, 240)[0];
     }
-    check(got[0] == 255 && got[1] == 0, "a LOD bias of +1 samples the next mip level (once): " + std::to_string(got[0]) + " without, " +
-                                            std::to_string(got[1]) + " with");
+    t.renderer.set_lod_bias(0.0f);
+    check(got[0] == 255 && got[1] == 0 && got[2] == 0, std::string("a LOD bias of +1 samples the next mip level (once), ") + how + ": " + std::to_string(got[0]) +
+                                                           " without, " + std::to_string(got[1]) + " with the game's, " + std::to_string(got[2]) + " with the player's");
 }
 
 // ---- pictures between frames (interp.hpp)
@@ -1544,13 +1506,14 @@ void object(Stream& st, const Mat& view, const Mat& model, uint32_t tag, float w
 struct Blob {
     double x = 0, y = 0;
     int n = 0, w = 0, h = 0;
+    double light = 0;  // all of the box's, in white pixels: with multisampling an edge's pixels count for what is covered
 };
 Blob blob(const std::vector<uint8_t>& px, int x0, int y0, int x1, int y1) {
     Blob b;
     int lx = 1 << 20, hx = -1, ly = 1 << 20, hy = -1;
     for (int y = y0; y < y1; ++y)
         for (int x = x0; x < x1; ++x)
-            if (at(px, x, y)[0] > 128) b.x += x + 0.5, b.y += y + 0.5, ++b.n, lx = std::min(lx, x), hx = std::max(hx, x), ly = std::min(ly, y), hy = std::max(hy, y);
+            if (b.light += at(px, x, y)[0] / 255.0; at(px, x, y)[0] > 128) b.x += x + 0.5, b.y += y + 0.5, ++b.n, lx = std::min(lx, x), hx = std::max(hx, x), ly = std::min(ly, y), hy = std::max(hy, y);
     if (b.n) b.x /= b.n, b.y /= b.n, b.w = hx - lx + 1, b.h = hy - ly + 1;
     return b;
 }
@@ -1588,8 +1551,7 @@ void between_frames(Target& t, Stream& st) {
     if (half.empty()) return check(false, "no picture between the two frames");
     // At 0.5 the camera is at 0.2. The mover is at -1.5: x = 320 + 64 * -1.7 = 211.2 (the frames: 192 and 230.4).
     const Blob mover = blob(half, 100, 20, 300, 130);
-    // (Over 800 pixels as drawn without multisampling; with 2x those half covered at its edges are half white, not lit.)
-    check(std::abs(mover.x - 211.2) < 1.0 && mover.n > 700, "half way, a moving object is half way: x " + num(mover.x) + " (211.2)");
+    check(std::abs(mover.x - 211.2) < 1.0 && mover.light > 800, "half way, a moving object is half way: x " + num(mover.x) + " (211.2)");
     // The bar is 64 pixels long: at 85 degrees it stands (blending the matrices' entries would leave a speck).
     const Blob bar = blob(half, 380, 20, 520, 150);
     check(bar.h > 45 && bar.w < 20 && std::abs(bar.x - (320 + 64 * 1.8)) < 1.5, "half way through a half turn, a bar stands on end: " +
@@ -1616,6 +1578,11 @@ void between_frames(Target& t, Stream& st) {
     const auto a2 = pair(0);
     pair(1);
     check(t.between(0.0f) == a2, "the picture at phase 0 is the frame before, pixel for pixel");
+    // The pictures after a pair's first are its commands sent again with other states, the copy to the screen alone new.
+    const auto half1 = t.between(0.5f), quarter = t.between(0.25f), half2 = t.between(0.5f), last = t.between(1.0f), first = t.between(0.0f);
+    check(!half1.empty() && half1 == half2 && half1 != quarter && half1 != a2, "a picture of the same pair again is the same, and another phase another");
+    check(first == a2 && last != a2, "and at phase 0 still the frame before");
+    check(!t.renderer.before_held() || t.renderer.before_held() != t.renderer.xfb(t.renderer.held()->copies.back().dest), "the frame before's own picture is never the newer one's");
     (void)a, (void)zero;
     // A cut: the camera 30 units away in a tick. No picture between; the caller shows the frame.
     stream_begin(st);
@@ -1682,6 +1649,36 @@ void replay_changes(Target& t, Stream& st, bool anisotropy) {
     }
 }
 
+// What FSR 3 and the pictures between frames hold of the graphics memory goes once they have been off for ten
+// seconds, and both go on as before when they are wanted again.
+void images_given_back(Target& t, Stream& st) {
+    const auto frame = [&](float x, bool held) {
+        stream_begin(st);
+        perspective(st);
+        object(st, camera_at(0), model_at(x, 0), 0x80100000u);
+        st.end_frame();
+        st.send();
+        return t.shown(held);
+    };
+    const auto half = [&] {
+        frame(0, true), frame(0.2f, true);
+        return t.between(0.5f);
+    };
+    const auto before = half();
+    const auto plain = frame(0, false);
+    t.renderer.set_fsr3(1.5f, false, 0.0f);
+    for (int i = 0; i < 3; ++i) frame(0, false);
+    t.renderer.set_fsr3(0.0f, false, 0.0f);
+    for (int i = 0; i < 620; ++i) frame(0, false);
+    check(frame(0, false) == plain, "a frame after FSR 3's and the between pictures' images went is the same");
+    const auto after = half();
+    check(!before.empty() && after == before, "a picture between frames is the same after its images went and came back");
+    t.renderer.set_fsr3(1.5f, false, 0.0f);
+    for (int i = 0; i < 3; ++i) frame(0, false);
+    t.renderer.set_fsr3(0.0f, false, 0.0f);
+    check(frame(0, false) == plain, "FSR 3 goes on and off again after its images went");
+}
+
 // Four views of one model (one tag, drawn four times): each view's camera is
 // blended by itself, and the one that cuts shows the newer frame's view.
 void between_four_views(Target& t, Stream& st) {
@@ -1722,7 +1719,7 @@ void between_real_copy(Target& t, Stream& st) {
     gx::set_copy_kept(false);  // (as main.cpp has it between frames)
     const auto scene = [&](float camera) {
         stream_begin(st);
-        stream_quad(st, 0, 0, 640, 264, -0.5f, 0xFFFFFFFFu);
+        stream_quad(st, 0, 0, 640, 264 + pattern_edge(t.renderer), -0.5f, 0xFFFFFFFFu);
         perspective(st);
         object(st, camera_at(camera), model_at(-4.0f, -3.0f), 0x80400000u);  // something that pairs
     };
@@ -1791,6 +1788,63 @@ void planned_passes(Target& t, Gx& g) {
     px = t.shown();
     check(near(at(px, 160, 264), 0, 0, 0) && near(at(px, 480, 264), 0, 255, 0),
           "a clear of the colour alone keeps the depth for the next pass: behind " + rgb(at(px, 160, 264)) + ", in front " + rgb(at(px, 480, 264)));
+    g.clear();
+    // With multisampling a pass resolves only what it covers and what the copy after it reads; and samples a copy
+    // clears aren't written back. What is read must be right all the same, with no pass more than without.
+    const unsigned before = t.renderer.msaa();
+    const char* const passes_env = std::getenv("MKDD_EFB_PASSES");
+    const bool planned = !passes_env || std::strcmp(passes_env, "whole") != 0;
+    const uint32_t format = g.bp[0x43];
+    const auto depth_copy = [&] {
+        g.BP(0x43, 3);
+        copy(g.scratch, 528, kTexture);
+        g.BP(0x43, format);
+    };
+    for (const unsigned n : {1u, 2u, 4u, 8u}) {
+        t.renderer.set_msaa(n);
+        if (t.renderer.msaa() != n) continue;  // (the device hasn't it)
+        const std::string with = " (" + std::to_string(n) + "x)";
+        quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 0);
+        copy(kXfb, 528, kToXfb | kClears);
+        t.shown();
+        // A band, a copy of the depth (its colour isn't resolved), a small square elsewhere, and the picture.
+        uint64_t passes = t.renderer.efb_passes();
+        quad(g, 0, 120, 640, 180, -0.5f, 255, 0, 255);
+        depth_copy();
+        scissor(440, 380, 500, 420);
+        quad(g, 0, 0, 640, 528, -0.4f, 0, 255, 0);
+        scissor(0, 0, 640, 528);
+        copy(kXfb, 528, kToXfb | kClears);
+        px = t.shown();
+        passes = t.renderer.efb_passes() - passes;
+        check(near(at(px, 30, 150), 255, 0, 255) && near(at(px, 470, 400), 0, 255, 0) && near(at(px, 470, 300), 0, 0, 0),
+              "a copy reads what each of two passes drew" + with + ": " + rgb(at(px, 30, 150)) + ", " + rgb(at(px, 470, 400)) + ", " + rgb(at(px, 470, 300)));
+        if (planned) check(passes == 2, "... in two passes" + with + ": " + std::to_string(passes));
+        // Blue all over; then green in the left part alone, which its copy clears, colour and depth: neither is
+        // written back there. A copy of the depth, and red behind the blue: seen where the depth was cleared.
+        copy(kXfb, 528, kToXfb | kClears);
+        t.shown();
+        passes = t.renderer.efb_passes();
+        quad(g, 0, 0, 640, 528, -0.5f, 0, 0, 255);
+        depth_copy();
+        scissor(0, 0, 320, 256);
+        quad(g, 0, 0, 640, 528, -0.4f, 0, 255, 0);
+        scissor(0, 0, 640, 528);
+        g.BP(0x4A, 319u | (255u << 10)), g.BP(0x4B, g.scratch >> 5), g.BP(0x4D, 320 / 16), g.BP(0x52, kTexture | kClears);
+        gx::record_copy(g.regs(), kTexture | kClears);
+        depth_copy();
+        scissor(0, 0, 640, 200);
+        quad(g, 0, 0, 640, 528, -0.8f, 255, 0, 0);
+        scissor(0, 0, 640, 528);
+        copy(kXfb, 528, kToXfb | kClears);
+        px = t.shown();
+        passes = t.renderer.efb_passes() - passes;
+        check(near(at(px, 160, 100), 255, 0, 0) && near(at(px, 160, 230), 0, 0, 0) && near(at(px, 480, 100), 0, 0, 255) && near(at(px, 160, 400), 0, 0, 255),
+              "a part a copy cleared is as cleared, colour and depth" + with + ": " + rgb(at(px, 160, 100)) + ", " + rgb(at(px, 160, 230)) + ", around it " +
+                  rgb(at(px, 480, 100)) + ", " + rgb(at(px, 160, 400)));
+        if (planned) check(passes == 4, "... in four passes" + with + ": " + std::to_string(passes));
+    }
+    t.renderer.set_msaa(before);
     g.clear();
 }
 
@@ -1870,6 +1924,90 @@ void between_textures(Target& t, Stream& st) {
               std::to_string(edge(newer)) + ")");
 }
 
+// A frame held for pictures between whose own picture nobody has asked for yet: only what its copies read is drawn
+// (Renderer's can_leave), and its picture when it is asked for. Against the same frames drawn whole by another renderer: the
+// depths the game reads, a copy its later draws show, the pictures, asked for at once, a frame late or never.
+void left_out(Target& t, Stream& st) {
+    constexpr uint32_t kZTile = 0x00994000u;
+    Target whole(t.gpu);
+    whole.renderer.after_device_loss();  // (textures the tests before made are let go by these frames too)
+    const auto frame = [&](float x, uint8_t* depths, std::vector<uint8_t>* drawn) {
+        stream_begin(st);
+        // An EFB with alpha from the frame's start on (a change of format part way ends the pictures between): the copy at the end clears all of it.
+        for (size_t i = 0; i + 4 < st.b.size(); ++i)
+            if (st.b[i] == 0x61 && st.b[i + 1] == 0x43 && st.b[i + 4] == 0) st.b[i + 4] = 1;
+        st.bp(0x41, (1u << 3) | (1u << 4));
+        stream_quad(st, 0, 0, 640, 528, -0.99f, 0x203040FFu);  // (behind the objects: they are at 0.978)
+        perspective(st);
+        object(st, camera_at(0), model_at(x, 1), 0x80600000u, 2.0f, 1.0f);
+        const auto depth_at = [&](uint32_t px, uint32_t py, uint32_t to) {
+            st.bp(0x43, 3);
+            st.bp(0x49, px | (py << 10)), st.bp(0x4A, 1u | (1u << 10)), st.bp(0x4B, to >> 5), st.bp(0x4D, 1), st.bp(0x52, 12u << 3);
+            st.bp(0x43, 1);
+        };
+        depth_at(320, 200, kZTile), depth_at(20, 20, kZTile + 64);
+        object(st, camera_at(0), model_at(x + 1, 0), 0x80600040u, 1.0f, 1.0f);
+        st.bp(0x49, 100u | (100u << 10)), st.bp(0x4A, 255u | (255u << 10)), st.bp(0x4B, kCopyTex >> 5), st.bp(0x4D, 256 / 16);
+        st.bp(0x52, 8u << 3);                                             // RGB565, 256x256
+        st.port(0, 0, 640, 528), st.xff(0x0000, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});
+        st.texture(kCopyTex, 256, 256, 4);
+        st.bp(0xC0, 8u | (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19));
+        stream_quad(st, 350, 250, 606, 506, -0.05f, 0xFFFFFFFFu, true);  // what was copied, shown again
+        st.xf(0x103F, {0}), st.bp(0x28, 0);
+        st.bp(0xC0, 10u | (15u << 4) | (15u << 8) | (15u << 12) | (1u << 19));
+        stream_quad(st, 10, 10, 60, 60, -0.01f, 0xFFFF00FFu);            // and what only the picture has
+        depth_at(20, 20, kZTile + 128);
+        st.end_frame();
+        st.send();
+        while (auto f = gx::next_frame(0)) {
+            std::memset(guest(kZTile), 0xEE, 192);
+            whole.renderer.render(*f);
+            whole.renderer.finish_copies();
+            std::memcpy(depths, guest(kZTile), 192);
+            std::memset(guest(kZTile), 0xEE, 192);
+            t.renderer.render_held(std::move(f));
+            t.renderer.finish_copies();
+            std::memcpy(depths + 192, guest(kZTile), 192);
+        }
+        *drawn = whole.read(whole.renderer.xfb(kXfb));
+    };
+    uint8_t depths[384];
+    bool depths_same = true, own_same = true, between_there = true, again_same = true;
+    std::vector<uint8_t> drawn;
+    std::string wrong;  // which frames' pictures, and where
+    const auto as_drawn = [&](const char* what, unsigned n, const std::vector<uint8_t>& picture) {
+        if (picture == drawn) return true;
+        size_t differ = 0, first = SIZE_MAX, last = 0;
+        for (size_t i = 0; i < std::min(picture.size(), drawn.size()); ++i)
+            if (picture[i] != drawn[i]) ++differ, first = std::min(first, i), last = i;
+        char text[200];
+        std::snprintf(text, sizeof text, " [frame %u, %s: %zu bytes of %zu and %zu, from %zu (%u for %u) to %zu]", n, what, differ, picture.size(), drawn.size(), first,
+                      first < picture.size() ? picture[first] : 0u, first < drawn.size() ? drawn[first] : 0u, last);
+        wrong += text;
+        return false;
+    };
+    for (unsigned n = 0; n < 8; ++n) {
+        frame(0.1f * float(n), depths, &drawn);
+        depths_same = depths_same && std::memcmp(depths, depths + 192, 192) == 0 && depths[0] != 0xEE;
+        if (n > 1) {
+            const auto half = t.between(0.5f);
+            between_there = between_there && !half.empty();
+            again_same = again_same && t.between(0.25f) != half && t.between(0.5f) == half;
+        }
+        if (n == 0 || n == 3 || n == 4 || n == 7) own_same = as_drawn("its own", n, t.read(t.renderer.xfb(kXfb))) && own_same;  // (the others': never asked for)
+        if (n > 1) between_there = as_drawn("the last between", n, t.between(1.0f)) && between_there;
+    }
+    check(depths_same, "a held frame's depths reach the game as a whole frame's do");
+    check(own_same, "a held frame's own picture, drawn when it is asked for, is the whole frame's, byte for byte" + wrong);
+    check(between_there, "... and so are its pictures between, at their end");
+    check(again_same, "a held frame's draws run again give the picture they gave when they were recorded");
+    frame(1.0f, depths, &drawn);
+    t.renderer.discard_held();
+    check(t.read(t.renderer.xfb(kXfb)) == drawn, "... and it is there when the pictures between end");
+    st.bp(0x43, 0), st.bp(0x41, 1u << 3);
+    st.send();
+}
+
 // A picture shown wider than drawn for (16:9 and 21:9 on the game's 4:3) gets more columns
 // than lines: enough whole ones for the stretch (Renderer::request_widening). The console's
 // pixel positions must hold in them: a copy's rectangle, the Z the CPU reads, the dither's
@@ -1909,8 +2047,7 @@ void widened(Target& t, Stream& st, bool wide_lines) {
                          std::to_string(ys) + " lines (" + std::to_string(px.size() / 4 / (528 * ys)) + " wide)");
         if (!sized) continue;
         const auto at2 = [&](unsigned x, unsigned y, unsigned sub = 0) { return px.data() + (size_t(y * ys + ys / 2) * w + x * xs + sub) * 4; };
-        // (What it covers in all: with multisampling its edges may each take part of a column.)
-        int line = 0;
+        int line = 0;  // (what it covers in all: with multisampling its two edges may each take part of a column)
         for (unsigned c = 495 * xs; c < 506 * xs; ++c) line += px[(size_t(100 * ys) * w + c) * 4 + 1];
         line = (line + 127) / 255;
         check(line == (wide_lines ? int(ys) : 1), std::string(k.name) + ": a one-pixel line is " + std::to_string(line) + " columns wide (" + std::to_string(ys) + ")");
@@ -1918,7 +2055,7 @@ void widened(Target& t, Stream& st, bool wide_lines) {
         // Multisampled, the last column before the edge may hold up to half blue: GX's pixel centre
         // (7/12 of a pixel: recorder.cpp's pixel_center) moves the edge a twelfth of a console pixel
         // left, past a sample or two of that column where the columns are a half or a third as wide.
-        // (Red and blue are five bits each in the copy: half and half, with 2x, is 123 and 123.)
+        // (Each has five bits in the copy, half a step of 8.2 off at most: half and half is 123 and 123.)
         const auto edge_mix = [&](const uint8_t* p) { return p[1] <= 8 && std::abs(p[0] + p[2] - 255) <= 10 && p[2] <= 136; };
         bool edge = true;
         for (unsigned sub = 0; sub < xs; ++sub)
@@ -2793,20 +2930,24 @@ void early_edge(Target& t, Gx& g) {
 void motion_pass(host::Gpu& gpu) {
     constexpr uint32_t kSize = 512;
     const VkDevice dev = gpu.device;
-    // (renderer.cpp's Push, and the motion pass's half size after it. The second of two states.)
+    // (renderer.cpp's Push, and the motion pass's half size after it.)
     struct Push {
-        uint32_t state = 1, has = 0, flags = 0;
+        uint32_t has = 0, flags = 0;
         float scale_y = 1, point_size = 1, scale_x = 1;
+        uint32_t unused = 0;
         float half[2] = {kSize / 2.0f, kSize / 2.0f};
     } push;
     static_assert(sizeof(Push) == 32);
-    host::Buffer states[2];  // this frame's, last frame's
+    // This frame's, last frame's: the second of two states, its parts bound where they lie in it (state.glsl).
+    host::Buffer states[2];
+    constexpr VkDeviceSize kState = 5120;  // (a state in whole blocks of 256, as a uniform buffer's offset may have to be)
+    static_assert(kState >= sizeof(gx::State));
     for (host::Buffer& s : states) {
-        s = host::Buffer::host_visible(gpu, 2 * sizeof(gx::State), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        std::memset(s.mapped, 0, 2 * sizeof(gx::State));
+        s = host::Buffer::host_visible(gpu, 2 * kState, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        std::memset(s.mapped, 0, 2 * kState);
     }
     const auto put = [&](uint32_t vector, std::initializer_list<float> v, uint32_t from = 0) {
-        for (uint32_t i = from; i < 2; ++i) std::memcpy(static_cast<uint8_t*>(states[i].mapped) + sizeof(gx::State) + vector * 16, v.begin(), v.size() * 4);
+        for (uint32_t i = from; i < 2; ++i) std::memcpy(static_cast<uint8_t*>(states[i].mapped) + kState + vector * 16, v.begin(), v.size() * 4);
     };
     put(14, {0.8137f, -0.5711f, 0.1093f, 0.3171f}), put(15, {0.5533f, 0.8019f, 0.2251f, -0.2113f});  // the position matrix
     put(16, {-0.2163f, -0.1229f, 0.9687f, -7.3177f});
@@ -2828,9 +2969,10 @@ void motion_pass(host::Gpu& gpu) {
     host::Image depth = host::Image::create(gpu, kSize, kSize, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
 
     const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr};
+    VkDescriptorSetLayoutBinding bindings[5];  // (matrices, transform; and what gx.vert alone has: normals, dual matrices, lights)
+    for (uint32_t i = 0; i < 5; ++i) bindings[i] = {i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, stages, nullptr};
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dl.bindingCount = 1, dl.pBindings = &binding;
+    dl.bindingCount = 5, dl.pBindings = bindings;
     VkDescriptorSetLayout set_layout;
     vkCreateDescriptorSetLayout(dev, &dl, nullptr, &set_layout);
     const VkPushConstantRange range{stages, 0, sizeof(Push)};
@@ -2839,7 +2981,7 @@ void motion_pass(host::Gpu& gpu) {
     pl.setLayoutCount = 2, pl.pSetLayouts = set_layouts, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &range;
     VkPipelineLayout layout;
     vkCreatePipelineLayout(dev, &pl, nullptr, &layout);
-    const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+    const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 10};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.maxSets = 2, dp.poolSizeCount = 1, dp.pPoolSizes = &pool_size;
     VkDescriptorPool sets;
@@ -2849,9 +2991,11 @@ void motion_pass(host::Gpu& gpu) {
     VkDescriptorSet set[2];
     vkAllocateDescriptorSets(dev, &da, set);
     for (int i = 0; i < 2; ++i) {
-        const VkDescriptorBufferInfo info{states[i].buffer, 0, VK_WHOLE_SIZE};
+        const VkBuffer b = states[i].buffer;
+        const VkDescriptorBufferInfo infos[5] = {
+            {b, kState, 64 * 16}, {b, kState + 192 * 16, 32 * 16}, {b, kState + 64 * 16, 32 * 16}, {b, kState + 96 * 16, 64 * 16}, {b, kState + 160 * 16, 48 * 16}};
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = set[i], write.descriptorCount = 1, write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, write.pBufferInfo = &info;
+        write.dstSet = set[i], write.descriptorCount = 5, write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, write.pBufferInfo = infos;
         vkUpdateDescriptorSets(dev, 1, &write, 0, nullptr);
     }
 
@@ -3009,7 +3153,7 @@ struct CopyCases {
     uint32_t left() const { return (patches - 1) % 16 * kPatch + 4; }
     uint32_t top() const { return (patches - 1) / 16 * kPatch + 4; }
     void paint(int dx, int dy, int w, int h, uint32_t rgba, float z = -0.5f) {
-        const float x0 = float(int(left()) + dx), y0 = float(int(top()) + dy);
+        const float edge = pattern_edge(t.renderer), x0 = float(int(left()) + dx) + edge, y0 = float(int(top()) + dy) + edge;
         stream_quad(st, x0, y0, x0 + float(w), y0 + float(h), z, rgba);
     }
     void patch(uint32_t rgba, float z = -0.5f) { ++patches, paint(-4, -4, int(kPatch), int(kPatch), rgba, z); }
@@ -3107,6 +3251,7 @@ void copies_as_textures(Target& t, Stream& st) {
     struct Case { const char* what; uint32_t format, pixels; };  // (pixels: the EFB's format, 0 RGB8, 1 RGBA6)
     static constexpr Case kCases[] = {{"RGB565", 4, 0}, {"RGB5A3, opaque", 5, 0}, {"RGB5A3, seen through", 5, 1}};
     const auto top = [](uint32_t value, uint32_t bits) { return value << (8 - bits); };
+    const float edge = pattern_edge(t.renderer);
     uint32_t number = 0;
     for (const Case& k : kCases) {
         const uint32_t copied = kCopies + 0x1000 * number, own = kOwn + 0x1000 * number;
@@ -3126,7 +3271,7 @@ void copies_as_textures(Target& t, Stream& st) {
                     const uint32_t r = x % 16, g = y % 16, b = 15 - r, a = (x / 16 + 2 * (y / 16) + y) % 7;  // (an alpha of 7 is opaque)
                     rgba = top(r, 4) << 24 | top(g, 4) << 16 | top(b, 4) << 8 | top(a, 3), bits = a << 12 | r << 8 | g << 4 | b;
                 }
-                stream_quad(st, float(x), float(y), float(x + 1), float(y + 1), -0.5f, rgba);
+                stream_quad(st, float(x) + edge, float(y) + edge, float(x + 1) + edge, float(y + 1) + edge, -0.5f, rgba);
                 uint8_t* const p = guest(own + 32 * (y / 4 * (kSide / 4) + x / 4)) + 2 * (y % 4 * 4 + x % 4);  // tiles of 4 x 4
                 p[0] = uint8_t(bits >> 8), p[1] = uint8_t(bits);
             }
@@ -3321,6 +3466,22 @@ void copy_gamma(Target& t, Stream& st) {
     stream_begin(st);
 }
 
+// An image drawn into has memory of its own even where it is said it may share (host::Image::make: in a block one now
+// and then kept nothing written to it); a texture still shares.
+void drawn_into_alone(host::Gpu& gpu) {
+    const auto shares = [&gpu](VkFormat format, VkImageUsageFlags usage) {
+        host::Image im = host::Image::create(gpu, 304, 224, format, usage, 1, VK_SAMPLE_COUNT_1_BIT, true);
+        const bool in_block = im.pool_block != nullptr;
+        im.destroy(gpu);
+        return in_block;
+    };
+    const char* const off = std::getenv("QILIN_NO_IMAGE_POOL");
+    check(!shares(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+              !shares(VK_FORMAT_D16_UNORM, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT),
+          "images drawn into don't share memory");
+    check(shares(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) || (off && *off), "and textures do");
+}
+
 // True colour (Renderer::set_true_color): RGBA6 keeps eight bits, and the copies in 16 bits aren't narrowed.
 void copy_true_color(Target& t, Stream& st) {
     t.renderer.set_true_color(true);
@@ -3417,6 +3578,58 @@ void pixel_centre(Target& t, Stream& st) {
     for (int m = 0; m < 3; ++m)
         check(corner(10, 100 * m + 10, true) && corner(60, 100 * m + 10, false) && corner(10, 100 * m + 60, true),
               std::string("... and in one with a negative ") + mirrored[m]);
+}
+
+// What the shift of the console's sample (kShift, in its pixels: `scale` twelfths of one here) makes of a pixel drawn on
+// whole numbers: samples nearer to a pixel's right or lower edge than that are the next one's. Every pixel in and around
+// it is reckoned from Vulkan's standard sample positions. A texture shown texel for pixel stays unmixed all the same but
+// for the quad's own edges: a pixel is shaded once (where the two triangles meet, once for each).
+void pixel_alone(Target& t, Stream& st) {
+    static constexpr float k1[][2] = {{0.5f, 0.5f}}, k2[][2] = {{0.75f, 0.75f}, {0.25f, 0.25f}},
+                           k4[][2] = {{0.375f, 0.125f}, {0.875f, 0.375f}, {0.125f, 0.625f}, {0.625f, 0.875f}},
+                           k8[][2] = {{0.5625f, 0.3125f}, {0.4375f, 0.6875f}, {0.8125f, 0.5625f}, {0.3125f, 0.1875f},
+                                      {0.1875f, 0.8125f}, {0.0625f, 0.4375f}, {0.6875f, 0.9375f}, {0.9375f, 0.0625f}};
+    const int n = int(t.renderer.msaa());
+    const auto* const places = n == 8 ? k8 : n == 4 ? k4 : n == 2 ? k2 : k1;
+    for (const int s : {1, 2, 3}) {
+        t.renderer.request_scale(unsigned(s));
+        const float shift = kShift * float(s);
+        const std::string where = std::to_string(s) + "x with " + std::to_string(n) + (n == 1 ? " sample" : " samples");
+        stream_begin(st);
+        stream_quad(st, 100, 100, 101, 101, -0.5f, 0xFFFFFFFFu);
+        numbered_texture(st);
+        stream_quad(st, 200, 100, 216, 116, -0.5f, 0xFFFFFFFFu, true);
+        st.end_frame(), st.send();
+        const auto px = t.shown();
+        if (px.size() != size_t(640 * s) * size_t(528 * s) * 4) {
+            check(false, "a pixel drawn alone, " + where + ": no picture");
+            continue;
+        }
+        const auto red = [&](int x, int y) { return int(px[(size_t(y) * size_t(640 * s) + size_t(x)) * 4]); };
+        int wrong = 0;
+        bool tie = false;  // (a sample on the edge itself is either pixel's: nothing to reckon)
+        std::string line;  // the first line in it, from the pixel before
+        for (int y = 100 * s - 1; y <= 101 * s; ++y)
+            for (int x = 100 * s - 1; x <= 101 * s; ++x) {
+                int in = 0;
+                for (int i = 0; i < n; ++i) {
+                    const float across = float(x - 100 * s) + places[i][0] + shift, down = float(y - 100 * s) + places[i][1] + shift;
+                    in += across > 0.0f && across < float(s) && down > 0.0f && down < float(s);
+                    for (const float edge : {0.0f, float(s)}) tie |= std::fabs(across - edge) < 0.01f || std::fabs(down - edge) < 0.01f;
+                }
+                wrong += std::abs(red(x, y) * n - in * 255) > n;  // (to the nearest, or down)
+                if (y == 100 * s) line += " " + std::to_string(red(x, y));
+            }
+        check(tie || wrong == 0, "a pixel drawn on whole numbers has the samples past a twelfth, " + where + ": " + std::to_string(wrong) + " of the pixels in and around it wrong (" +
+                                     (tie ? "a sample on the edge, not looked at;" : "its line") + line + ")");
+        int inside = 0, meeting = 0;
+        for (int y = 0; y < 16 * s - 1; ++y)
+            for (int x = 0; x < 16 * s - 1; ++x) (std::abs(x - y) <= 1 ? meeting : inside) += red(200 * s + x, 100 * s + y) != 16 * (y / s) + x / s;
+        check(inside == 0 && (n > 1 || meeting == 0), "a texture shown texel for pixel is unmixed, " + where + " (" + std::to_string(inside) + " pixels aren't, and " +
+                                                          std::to_string(meeting) + " where its triangles meet)");
+    }
+    t.renderer.request_scale(1);
+    stream_begin(st);
 }
 
 // Clipping at the planes themselves (state.glsl's clip_position): a depth past one by no more than
@@ -3626,7 +3839,7 @@ int wheels() {
 // cost on a captured frame). With MKDD_PROFILE=1 on Windows, a sampler (another thread stopping this one
 // every few hundred microseconds) prints where the time goes, by function (inlined ones too) and by line;
 // it needs the build's program database (built with /Zi, linked with /DEBUG).
-#if defined(_WIN32) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
 struct Sampler {
     HANDLE target = nullptr;
     std::atomic<bool> stop{false};
@@ -3681,6 +3894,10 @@ struct Sampler {
             if (SymGetLineFromInlineContext(p, pc, context, 0, &ldisp, &line) || SymGetLineFromAddr64(p, pc, &ldisp, &line)) {
                 const char* file = std::strrchr(line.FileName, '\\');
                 where = std::string(file ? file + 1 : line.FileName) + ":" + std::to_string(line.LineNumber);
+            } else {  // (code without lines, the C library's: which part of it, in 256ths of a function)
+                char at[24];
+                std::snprintf(at, sizeof at, "%llX", static_cast<unsigned long long>((pc - reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr))) & ~0xFull));
+                where = at;
             }
             by_line[where + " " + name] += n;
         }
@@ -3696,15 +3913,16 @@ struct Sampler {
     }
 };
 #endif
-int bench_dff(const char* path, unsigned times) {
-#if defined(_WIN32) && defined(_M_X64)
+// (`bench`: bench_recording; bench_handover, for what the guest's thread spends on the pipe.)
+int bench_dff(int (*bench)(const char*, unsigned), const char* path, unsigned times) {
+#if defined(_MSC_VER) && defined(_M_X64)
     std::unique_ptr<Sampler> sampler;
     if (const char* e = std::getenv("MKDD_PROFILE"); e && *e && *e != '0') sampler = std::make_unique<Sampler>(), sampler->start();
-    const int code = mkdd::bench_recording(path, times);
+    const int code = bench(path, times);
     if (sampler) sampler->report();
     return code;
 #else
-    return mkdd::bench_recording(path, times);
+    return bench(path, times);
 #endif
 }
 
@@ -3749,18 +3967,43 @@ int zwait_dff(host::Gpu& gpu, const char* path, unsigned loops) {
 // mkdd_render_test --picture-dff <file.dff> <out.ppm> [loops] [scale] [widening]: the frame's picture as our renderer
 // draws it (the last loop's copy to the frame buffer, at the EFB's scale, as it stands), for
 // comparing two builds byte for byte.
+bool fsr3_if_asked(Target& t) {  // MKDD_FSR3=1: with FSR 3's upscaling, two thirds the size each way
+    const char* e = std::getenv("MKDD_FSR3");
+    const bool on = e && *e && *e != '0';
+    if (on) t.renderer.set_fsr3(1.5f, false, 0.0f);
+    return on;
+}
+// For FSR 3's motion pass: a capture knows neither its cameras nor whose matrices it loads, so one camera is made
+// up, and the frame kept as the last one has it a little to the side.
+void name_loads(gx::Frame& f) {
+    if (!f.views.empty()) return;
+    gx::View v{};
+    v.m[0] = v.m[5] = v.m[10] = 1.0f;
+    f.views.push_back(v);
+    for (gx::StateInfo& info : f.state_info) info.view = 0;
+    for (size_t i = 0; i < f.loads.size(); ++i) f.loads[i].view = 0, f.loads[i].tag = uint32_t(i + 1);
+}
+void keep_moved(Target& t, const gx::Frame& f) {
+    auto last = std::make_unique<gx::Frame>(f);
+    for (gx::View& v : last->views) v.m[3] += 2.0f;
+    t.renderer.keep_for_motion(std::move(last));
+}
 int picture_dff(host::Gpu& gpu, const char* path, const char* out, unsigned loops, unsigned scale, float widening) {
     Target t(gpu);
     t.renderer.request_scale(scale), t.renderer.request_widening(widening);
+    t.renderer.set_true_color(std::getenv("MKDD_TRUE_COLOR") != nullptr);
+    const bool fsr3 = fsr3_if_asked(t);
     static float shown_wider = 1.0f;  // (the HUD's placing on a widened picture, as in the game: hud.hpp)
     shown_wider = widening;
     mkdd::hud::set_widening_source([]() -> float { return shown_wider; });
     uint32_t xfb = 0;
     mkdd::replay_dff(path, loops, [&](gx::Frame& f) {
         f.captured = std::getenv("MKDD_PROBE") != nullptr;  // (MKDD_PROBE follows a pixel through it)
+        if (fsr3) name_loads(f);
         t.renderer.render(f);
         for (const gx::Copy& c : f.copies)
             if (c.to_xfb) xfb = c.dest;
+        if (fsr3) keep_moved(t, f);
     });
     const host::Image* x = t.renderer.xfb(xfb);
     if (!x) return std::puts("no picture"), 1;
@@ -3770,6 +4013,204 @@ int picture_dff(host::Gpu& gpu, const char* path, const char* out, unsigned loop
     std::fprintf(fp, "P6\n%u %u\n255\n", x->width, x->height);
     for (size_t k = 0; k + 3 < px.size(); k += 4) std::fwrite(&px[k], 1, 3, fp);
     std::fclose(fp);
+    return 0;
+}
+
+// A capture's frame as the game's own code would have sent it for pictures between frames: each matrix with a tag, all
+// under one view, which moves from frame to frame.
+void tag_loads(gx::Frame& f, unsigned n) {
+    gx::View view{};
+    view.m[0] = view.m[5] = view.m[10] = 1.0f;
+    view.m[3] = 0.05f * float(n % 7);  // (enough that a quarter and a half of a step differ at 1x)
+    f.views.assign(1, view);
+    for (size_t i = 0; i < f.loads.size(); ++i) f.loads[i].tag = uint32_t(i + 1), f.loads[i].id = 0, f.loads[i].view = 0;
+    for (gx::StateInfo& info : f.state_info) info.view = 0;
+}
+
+// mkdd_render_test --held-dff <file.dff> [scale]: a captured frame's own picture and what the game reads of it, held for
+// pictures between (and so drawn only when asked for), against the same frame drawn whole.
+int held_dff(host::Gpu& gpu, const char* path, unsigned scale) {
+    Target whole(gpu, scale), held(gpu, scale);
+    unsigned n = 0, wrong = 0;
+    mkdd::replay_dff(path, 8, [&](gx::Frame& f) {
+        if (n++ == 0) return whole.renderer.render(f), held.renderer.render(f);
+        tag_loads(f, n);
+        uint32_t xfb = 0;
+        for (const gx::Copy& c : f.copies)
+            if (c.to_xfb) xfb = c.dest;
+        std::vector<uint8_t> reads[2];
+        const auto take = [&](std::vector<uint8_t>& to) {
+            for (const gx::Copy& c : f.copies)
+                if (c.to_memory && !c.to_xfb) to.insert(to.end(), guest(c.dest & 0x01FFFFFFu), guest(c.dest & 0x01FFFFFFu) + 64), std::memset(guest(c.dest & 0x01FFFFFFu), 0xEE, 64);
+        };
+        take(reads[0]), reads[0].clear();  // (what a copy doesn't write is 0xEE for both)
+        whole.renderer.render(f);
+        whole.renderer.finish_copies();
+        take(reads[0]);
+        const std::vector<gx::Copy> copies = f.copies;
+        held.renderer.render_held(std::make_unique<gx::Frame>(std::move(f)));
+        held.renderer.finish_copies();
+        f.copies = copies;
+        take(reads[1]);
+        if (n > 3 && n % 2) {
+            const auto half = held.between(0.5f), quarter = held.between(0.25f), again = held.between(0.5f);
+            std::printf("frame %u: its picture half way %s the second time\n", n, half == again && !half.empty() && quarter != half ? "the same" : "DIFFERENT");
+            wrong += half != again || half.empty() || quarter == half;
+        }
+        const auto a = whole.read(whole.renderer.xfb(xfb)), b = held.read(held.renderer.xfb(xfb));
+        size_t differ = 0;
+        for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) differ += a[i] != b[i];
+        std::printf("frame %u: %zu bytes of the picture differ of %zu, the game's %zu bytes %s\n", n, differ, a.size(), reads[0].size(), reads[0] == reads[1] ? "the same" : "DIFFER");
+        wrong += differ != 0 || a.size() != b.size() || reads[0] != reads[1];
+    });
+    return wrong ? 1 : 0;
+}
+
+// mkdd_render_test --costs <file.dff> [scale]: what a captured frame costs a GPU, in counts that are the same at
+// any clock (with QILIN_COUNTERS=1): for each stretch of draws between copies, then for the costliest TEV shapes,
+// the pixels shaded and kept, the texture reads and the shaders' instructions.
+int costs(host::Gpu& gpu, const char* path, unsigned scale) {
+    if (!gpu.counters) return std::puts("no counters: QILIN_COUNTERS=1, and a driver with VK_KHR_pipeline_executable_properties"), 1;
+    Target t(gpu, scale);
+    t.renderer.set_true_color(std::getenv("MKDD_TRUE_COLOR") != nullptr);  // (as in bench_draw)
+    std::vector<mkdd::DrawCost> all;
+    std::vector<std::pair<uint32_t, std::string>> copies;
+    std::map<uint32_t, std::string> how;  // each draw's blend and registers, by its packet
+    mkdd::replay_dff(path, 4, [&](gx::Frame& f) {
+        all = t.renderer.draw_costs(f);
+        how.clear();
+        for (const mkdd::DrawCost& c : all) {
+            const gx::Draw& d = f.draws[f.packets[c.packet].index];
+            const gx::PipelineKey& k = d.pipeline;
+            const gx::State s = f.states[d.state];
+            const uint32_t* const bp = &s.bp[0][0];
+            char text[400];
+            std::snprintf(text, sizeof text,
+                          "blend %u %u/%u alpha %u/%u op %u mask %x, depth test %u func %u write %u out %u, scissor %d,%d %dx%d, 40 %06x 41 %06x 42 %06x 43 %06x F1 %06x F3 %06x F4 %06x F5 %06x, "
+                          "C0 %d %d %d %d, %s", k.blend, k.src, k.dst, k.src_alpha, k.dst_alpha, k.op, k.write_mask, d.depth_test, d.depth_func, d.depth_write, k.depth_out,
+                          d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3], bp[0x40], bp[0x41], bp[0x42], bp[0x43], bp[0xF1], bp[0xF3], bp[0xF4], bp[0xF5],
+                          s.tev_regs[1][0], s.tev_regs[1][1], s.tev_regs[1][2], s.tev_regs[1][3], d.direct ? "direct" : "indexed");
+            how[c.packet] = text;
+        }
+        copies.clear();
+        for (uint32_t i = 0; i < f.packets.size(); ++i) {
+            if (f.packets[i].kind != gx::Packet::kCopy) continue;
+            const gx::Copy& c = f.copies[f.packets[i].index];
+            char text[96];
+            std::snprintf(text, sizeof text, "%s%ux%u format %x%s", c.to_xfb ? "to the screen " : c.from_depth ? "depth " : "", c.dest_width, c.dest_height, c.format,
+                          c.clear ? ", clears" : "");
+            copies.emplace_back(i, text);
+        }
+    });
+    struct Sum {
+        unsigned draws = 0, stages = 0, textures = 0;
+        double vertices = 0, vertex_work = 0, shaded = 0, kept = 0, blended = 0, reads = 0, work = 0, each = 0;
+        void add(const mkdd::DrawCost& c) {
+            ++draws, stages = c.stages, textures = c.textures, each = c.pixel_instructions;
+            vertices += double(c.vertices), vertex_work += double(c.vertices) * c.vertex_instructions;
+            shaded += double(c.shaded), kept += double(c.kept), blended += c.blended ? double(c.kept) : 0.0;
+            reads += double(c.shaded) * c.textures, work += double(c.shaded) * c.pixel_instructions;
+        }
+    };
+    const double screen = 640.0 * 448.0 * scale * scale;
+    const auto line = [&](const std::string& name, const Sum& s) {
+        std::printf("  %-34s %4u draws  %7.0f vertices (%6.2f M instructions)  shaded %5.2f  kept %5.2f  blended %5.2f  reads %5.2f  pixels %8.2f M instructions\n",
+                    name.c_str(), s.draws, s.vertices, s.vertex_work / 1e6, s.shaded / screen, s.kept / screen, s.blended / screen, s.reads / screen, s.work / 1e6);
+    };
+    std::printf("%s at %ux (shaded, kept, blended and reads in pictures of 640x448):\n", path, scale);
+    Sum total, part;
+    std::map<uint32_t, Sum> shapes;
+    size_t next = 0;
+    for (const mkdd::DrawCost& c : all) {
+        for (; next < copies.size() && copies[next].first < c.packet; ++next) {
+            if (part.draws) line("until " + copies[next].second, part);
+            part = Sum{};
+        }
+        part.add(c), total.add(c), shapes[c.shape].add(c);
+    }
+    if (part.draws) line("the rest", part);
+    for (const mkdd::DrawCost& c : all)
+        if (double(c.shaded) > 0.3 * screen) std::printf("  large: draw %u, shape %u, kept %.2f: %s\n", c.packet, c.shape, double(c.kept) / screen, how[c.packet].c_str());
+    line("the frame", total);
+    std::vector<std::pair<uint32_t, Sum>> order(shapes.begin(), shapes.end());
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second.work > b.second.work; });
+    for (size_t i = 0; i < std::min<size_t>(order.size(), 16); ++i) {
+        const auto& [shape, s] = order[i];
+        char name[64];
+        std::snprintf(name, sizeof name, "%u stages, %u reads, %.0f instr.", s.stages, s.textures, s.each);
+        line(name, s);
+        const gx::ShapeWords w = gx::shape_words(shape);
+        std::printf("     ");
+        for (unsigned n = 0; n < s.stages; ++n) std::printf(" %06x/%06x", w[28 + 2 * n] & 0xFFFFFFu, w[29 + 2 * n] & 0xFFFFFFu);
+        std::printf(" test %02x\n", w[69]);
+    }
+    return 0;
+}
+
+// mkdd_render_test --bench-draw <file.dff> [loops] [scale] [pictures]: what drawing a captured frame costs: the
+// drawing thread's CPU time (another program's load moves it much less than the clock's) and the GPU's, the
+// lower quarter and the median of the loops. With `pictures`, the frame is held and that many pictures between it and
+// the frame before are drawn, all matrices moving (a capture has no tags to pair them by: each gets one here); and the
+// sum of all is what a frame costs on a display that many times faster than the game.
+// MKDD_BENCH_PACE=<ms>: with so long a pause before each, as in the game, where a frame's drawing begins with
+// cold caches and a processor that had been idle; the clock's time is given as well then.
+int bench_draw(host::Gpu& gpu, const char* path, unsigned loops, unsigned scale, unsigned pictures) {
+    Target t(gpu, scale);
+    t.renderer.set_true_color(std::getenv("MKDD_TRUE_COLOR") != nullptr);  // (the game's default; here the console's 18 bits unless asked)
+    const bool fsr3 = fsr3_if_asked(t);
+    std::vector<double> pictures_cpu, pictures_gpu;
+#if defined(_MSC_VER) && defined(_M_X64)
+    std::unique_ptr<Sampler> sampler;  // MKDD_PROFILE=1: where the time goes
+    if (const char* e = std::getenv("MKDD_PROFILE"); e && *e && *e != '0') sampler = std::make_unique<Sampler>();
+#endif
+    auto& stats = gx::recorder_stats();
+    std::vector<double> cpu, gpu_ms, clock_ms;
+    static const double pace = [] { const char* e = std::getenv("MKDD_BENCH_PACE"); return e ? std::atof(e) : 0.0; }();
+    uint64_t gpu_before = 0, timed_before = 0;
+    unsigned n = 0;
+    mkdd::replay_dff(path, loops + 20, [&](gx::Frame& f) {
+        if (n++ == 0) return t.renderer.render(f);  // (the replay's own start: a clear)
+        const uint64_t between_before = t.renderer.between_gpu_ns();
+        if (pictures) tag_loads(f, n);
+#if defined(_MSC_VER) && defined(_M_X64)
+        if (n == 20 && sampler) sampler->start();
+#endif
+        if (fsr3) name_loads(f);
+        if (pace > 0) std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(pace));
+        const auto w0 = std::chrono::steady_clock::now();
+        const uint64_t c0 = mkdd::thread_cpu_ticks();
+        if (pictures) t.renderer.render_held(std::make_unique<gx::Frame>(std::move(f)));
+        else t.renderer.render(f);
+        const uint64_t c1 = mkdd::thread_cpu_ticks();
+        if (n > 20 && pace > 0) clock_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count());
+        for (unsigned k = 1; k <= pictures; ++k)
+            if (!t.renderer.render_between(float(k) / float(pictures + 1)) && n > 20) rt::fatal(nullptr, "--bench-draw: no picture between");
+        if (pictures && n > 20) {
+            pictures_cpu.push_back(double(mkdd::thread_cpu_ticks() - c1) / 1e6);
+            pictures_gpu.push_back(double(t.renderer.between_gpu_ns() - between_before) / 1e6);
+        }
+        if (n > 20) cpu.push_back(double(c1 - c0) / 1e6);
+        if (fsr3) keep_moved(t, f);
+        const uint64_t g = stats.gpu_ns.load(), timed = stats.gpu_timed.load();
+        if (n > 20 && timed > timed_before) gpu_ms.push_back(double(g - gpu_before) / 1e6 / double(timed - timed_before));
+        gpu_before = g, timed_before = timed;
+    });
+#if defined(_MSC_VER) && defined(_M_X64)
+    if (sampler) sampler->report();
+#endif
+    vkDeviceWaitIdle(gpu.device);
+    const auto line = [](const char* what, std::vector<double>& v, const char* unit) {
+        if (v.empty()) return;
+        std::sort(v.begin(), v.end());
+        std::printf("  %-28s lower quarter %.3f %s, median %.3f, fastest %.3f\n", what, v[v.size() / 4], unit, v[v.size() / 2], v.front());
+    };
+    std::printf("drawing %s, %u times at %ux:\n", path, loops, scale);
+    const std::string unit = std::string("M") + mkdd::thread_cpu_unit();
+    line("a frame, the thread's CPU", cpu, unit.c_str());
+    line("a frame, the clock", clock_ms, "ms");
+    line("a frame, the GPU", gpu_ms, "ms");
+    line("its pictures, the CPU", pictures_cpu, unit.c_str());
+    line("its pictures, the GPU", pictures_gpu, "ms");
     return 0;
 }
 
@@ -3799,6 +4240,43 @@ int pipe_bytes(bool bench) {
     }
     const bool same = std::memcmp(rt::guest_ptr(0x80000000u + kFifo), want.data(), want.size()) == 0;
     check(same, "pipe: " + std::to_string(want.size()) + " bytes of byte, half-word and word stores reach the FIFO in order");
+    // Linked to the GPU, where the stores gather many bursts before they are sent on, with bytes of 0x40 among
+    // them (a display list's call, for all the pipe knows) and register reads at any place: every whole burst
+    // in memory after a read, and all of it in order.
+    {
+        constexpr uint32_t kSecond = 0x00720000u;
+        reg(0xCC00300Cu, kSecond), reg(0xCC003010u, kSecond + 0xFFE0u), reg(0xCC003014u, kSecond);
+        const auto half = [&](uint32_t address, uint32_t value, bool write) {
+            for (const mkdd::MmioRange& r : mkdd::g_mapped)
+                if (address >= r.begin && address < r.end) return write ? r.write(c, address, value, 2) : void(r.read(c, address, 2));
+        };
+        half(0xCC000002u, 0x10, true);
+        want.clear();
+        bool early = true;
+        for (int i = 0; i < 6000 || want.size() % 32 != 0; ++i) {
+            const uint32_t r = next(), v = i >= 6000 ? 0 : 0x20000000u | (next() & 0xFFFFFFu);
+            if (i >= 6000 || r % 5 == 0) {  // a NOP
+                rt::write8(c, 0xCC008000u, 0), want.push_back(0);
+            } else {  // a write of a BP register nothing reads (0x20 is the scissor's; no draws here)
+                rt::write8(c, 0xCC008000u, 0x61), want.push_back(0x61);
+                const uint32_t w = r % 5 == 1 ? (v & 0xFF00FFFFu) | 0x400000u : v;
+                if (r % 5 < 3) {
+                    for (int k = 3; k >= 0; --k) rt::write8(c, 0xCC008000u, w >> (8 * k) & 0xFF);
+                } else {
+                    rt::write32(c, 0xCC008000u, w);
+                }
+                for (int k = 3; k >= 0; --k) want.push_back(uint8_t(w >> (8 * k)));
+            }
+            if ((r >> 8) % 97 == 0) {
+                half(0xCC000000u, 0, false);
+                early &= std::memcmp(rt::guest_ptr(0x80000000u + kSecond), want.data(), want.size() / 32 * 32) == 0;
+            }
+        }
+        mkdd::sync_decoder();
+        check(early && std::memcmp(rt::guest_ptr(0x80000000u + kSecond), want.data(), want.size()) == 0,
+              "pipe: " + std::to_string(want.size()) + " bytes of commands reach the GPU's FIFO in order, and by every register read");
+        half(0xCC000002u, 0, true);
+    }
     if (bench) {  // as lifted code stores, and the slow branch called directly
         constexpr uint32_t kStores = 20'000'000;
         for (int round = 0; round < 3; ++round) {
@@ -3828,6 +4306,7 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     host::Display display(o);
     unsigned scale = 1;
     if (const char* e = std::getenv("MKDD_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+    if (std::getenv("MKDD_NO_SAMPLER_LOD_BIAS")) display.gpu().sampler_lod_bias = false;  // (the shader's, as on a Mac)
     mkdd::Renderer renderer(display.gpu(), scale, 1, env_msaa());
     renderer.set_true_color(std::getenv("MKDD_TRUE_COLOR") != nullptr);
     uint32_t shown_w = 0, shown_h = 0;
@@ -3852,6 +4331,107 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     std::fflush(nullptr);
     qilin::rt::flush_log();
     std::_Exit(0);  // (as main.cpp: the renderer's threads aren't waited for)
+}
+
+// mkdd_render_test --lost-device [file.dff]: the graphics device lost (made up) while frames are drawn, and everything
+// made again on a new one as main.cpp does it (device_loss.hpp): the picture after is the one before, its textures sent
+// again. Without a file, a frame of the test's own: a textured square and a plain one.
+int lost_device(const char* path) {
+    using namespace std::chrono_literals;
+    {
+        mkdd::DeviceLosses losses;
+        const auto t = std::chrono::steady_clock::now();
+        const bool twice = losses.another(t) == 500ms && losses.another(t + 1s) == 1000ms && !losses.another(t + 2s);
+        check(twice && losses.another(t + 10min) == 500ms, "a lost device: the third in two minutes is the end, and long after one counts anew");
+    }
+    constexpr uint32_t kW = 640, kH = 528;
+    host::Display::Options o;
+    o.title = "mkdd_render_test";
+    o.headless = true;
+    o.width = kW, o.height = kH;
+    o.picture.scaling = host::Scaling::integer;
+    o.picture.smooth = false;
+    host::Display display(o);
+    {   // Found out by the thread that makes memory ahead: it goes on, and leaves the rest to the one that draws.
+        const host::Gpu& gpu = display.gpu();
+        unsigned asked = 0;
+        const int place = 0;
+        mkdd::MemoryKeeper keeper(gpu);
+        keeper.start([&](VkDeviceSize size, VkBufferUsageFlags usage) {
+            if (++asked == 1) host::check(VK_ERROR_DEVICE_LOST, "a call of the keeper's (a test)");
+            return host::Buffer::try_make(gpu, size, usage, false);
+        });
+        keeper.prepare(&place, 65536, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        keeper.finish();
+        const bool none = !keeper.take(&place, 1).buffer;
+        keeper.prepare(&place, 65536, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        keeper.finish();
+        host::Buffer made = keeper.take(&place, 1);
+        check(none && made.buffer, "a lost device: the thread that makes memory ahead doesn't end the program");
+        made.destroy(gpu);
+    }
+    auto renderer = std::make_unique<mkdd::Renderer>(display.gpu(), 1, 1, env_msaa());
+    std::vector<uint8_t> before, after;
+    unsigned frames = 0, lost = 0, drawn_since = 0;
+    double let_go = 0, device = 0, took = 0;
+    const auto show = [&](gx::Frame& f) {
+        host::throw_lost(true);
+        try {
+            if (++frames == 4) host::lose_submit_for_test();
+            renderer->render(f);
+            for (const auto& c : f.copies)
+                if (const host::Image* x = c.to_xfb ? renderer->xfb(c.dest) : nullptr)
+                    display.present_image(x->image, x->view, x->width, x->height, float(x->width) / float(x->height), x->height);
+            if (!lost) before = display.read_back();
+            else if (f.serial >= gx::textures_whole_from() && ++drawn_since == 3) after = display.read_back();
+        } catch (const host::DeviceLost&) {
+            host::throw_lost(false);
+            const auto t0 = std::chrono::steady_clock::now();
+            ++lost;
+            renderer.reset();
+            const auto since = [t0] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+            let_go = since();
+            gx::send_textures_again();
+            display.renew_device();
+            device = since() - let_go;
+            renderer = std::make_unique<mkdd::Renderer>(display.gpu(), 1, 1, env_msaa());
+            renderer->after_device_loss();
+            took = since();
+        }
+        host::throw_lost(false);
+    };
+    if (path) {
+        mkdd::replay_dff(path, 12, show);
+    } else {
+        gx::set_rendering(true);
+        for (uint32_t i = 0; i < 32 * 32; ++i) rt::guest_ptr(0x80000000u | kTexI8)[i] = uint8_t(i * 5);
+        Gx g;
+        g.setup();
+        for (int i = 0; i < 12; ++i) {
+            quad(g, 20, 20, 120, 120, -0.5f, 200, 40, 10);
+            g.texture(kTexI8, 32, 32, 1), g.color_from(8, 4);
+            quad(g, 200, 100, 500, 400, -0.5f, 255, 255, 255, true);
+            g.no_texture(), g.color_from(10, 5);
+            g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
+            g.BP(0x4B, kXfb >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256);
+            g.BP(0x52, 1u << 14);
+            gx::record_copy(g.regs(), 1u << 14);
+            while (auto f = gx::next_frame(0)) show(*f), gx::recycle_frame(std::move(f));
+            g.clear();
+        }
+    }
+    size_t shades = 0;
+    {
+        std::array<bool, 256> seen{};
+        for (size_t i = 0; i < before.size(); i += 4) seen[before[i]] = true;
+        for (const bool s : seen) shades += s;
+    }
+    check(lost == 1 && !before.empty() && shades > 8, "a lost device: found out once, by the submission");
+    check(before == after, "a lost device: the picture is the same on the new one (made again in " + std::to_string(int(took)) + " ms: the old renderer gone after " +
+                               std::to_string(int(let_go)) + ", the device " + std::to_string(int(device)) + ")");
+    std::fflush(nullptr);
+    qilin::rt::flush_log();
+    std::_Exit(g_failures ? 1 : 0);  // (as main.cpp: the renderer's threads aren't waited for)
 }
 
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};
@@ -4152,7 +4732,7 @@ int pack_test() {
                     gx::load_tlut(kPal, kTmem, 512);
                     last = gx::texture_for(bp, 0, frame, w, h);
                 }
-                for (const gx::Texture& x : frame.textures) live[x.id] = x.rgba.size();
+                for (const gx::Texture& x : frame.textures) live[x.id] = x.pixels().size();
                 for (int32_t id : frame.released) live.erase(id);
                 frame.clear();
                 gx::textures_end_frame(frame);
@@ -4358,6 +4938,229 @@ int vertex_array_test() {
     check(frame->states[draw.state].posmtx[0][0] == 2, "indexed XF loads use only the low byte of the CP array stride");
     gx::recycle_frame(std::move(frame));
 
+    // Matrices tagged with a view each: more views at a time than the ring of them holds go untagged, the others
+    // keep their own, and once those are read there is room again.
+    for (unsigned round = 0; round < 3; ++round) {
+        const float mv[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        const auto view_of = [round](unsigned i) { return float(1000 * round + i / 7); };  // (seven loads under each)
+        for (unsigned i = 0; i < 2100; ++i) {
+            float view[12] = {};
+            view[5] = view_of(i);
+            stream.tagged(12 * (i % 4), mv, i + 1, view);
+        }
+        stream.end_frame();
+        stream.send();
+        frame = gx::next_frame(0);
+        size_t tagged = 0, wrong = 0;
+        if (frame)
+            for (size_t i = 0; i < frame->loads.size(); ++i) {
+                const gx::Load& l = frame->loads[i];
+                if (!l.tag) continue;
+                ++tagged;
+                if (l.tag != i + 1 || (i < 7 * 64 && (l.view >= frame->views.size() || frame->views[l.view].m[5] != view_of(unsigned(i))))) ++wrong;
+            }
+        check(tagged == 7 * 256 && !wrong, "matrices tagged with 300 views in a row: the first 256 views' (" + std::to_string(tagged) + " tagged, " + std::to_string(wrong) + " wrong)");
+        if (frame) gx::recycle_frame(std::move(frame));
+    }
+
+    // Two strips that share an edge, drawn frame after frame: kept in the end with the shared corners once, and
+    // the same corners in the same order in every frame. (Before any
+    // tangent is sent: with one, vertices have room for them and lists aren't kept.)
+    constexpr uint32_t kStrips = 0x00744100;
+    Stream strips;
+    const auto corner = [](unsigned i) { return std::array<float, 3>{float(i / 2), i % 2 ? 1.0f : -1.0f, float(i) / 4}; };
+    std::vector<unsigned> wanted;
+    for (unsigned from : {0u, 2u}) {
+        strips.u8(0x98), strips.u16(4);
+        for (unsigned i = from; i < from + 4; ++i)
+            for (float v : corner(i)) strips.u32(f2u(v));
+        for (unsigned i : {0u, 1u, 2u, 2u, 1u, 3u}) wanted.push_back(from + i);
+    }
+    strips.b.resize(128);
+    std::ranges::copy(strips.b, guest(kStrips));
+    size_t distinct = 0;
+    bool same = true;
+    for (unsigned n = 0; n < 16; ++n) {
+        stream.cp(0x50, 1u << 9), stream.cp(0x60, 0), stream.cp(0x70, 1u | (4u << 1));
+        stream.xff(0, {float(n)});
+        stream.call(kStrips, 128);
+        stream.end_frame();
+        stream.send();
+        frame = gx::next_frame(0);
+        if (!frame || frame->draws.size() != 1 || frame->draws[0].direct || frame->draws[0].index_count != wanted.size() ||
+            frame->draws[0].pipeline.small_vertices != gx::kLayoutTiny) {
+            same = false;
+            break;
+        }
+        std::vector<uint32_t> used;
+        for (uint32_t i = 0; i < wanted.size(); ++i) {
+            used.push_back(gx::frame_index(*frame, frame->draws[0].first_index + i));
+            const std::array<float, 3> want = corner(wanted[i]);
+            same = same && std::memcmp(gx::tiny_vertex(*frame, used.back()).pos, want.data(), 12) == 0;
+        }
+        std::ranges::sort(used);
+        distinct = size_t(std::ranges::unique(used).begin() - used.begin());
+        gx::recycle_frame(std::move(frame));
+    }
+    check(same, "a list of two strips has the same corners in every frame, kept or not");
+    check(distinct == 6, "corners two strips of a kept list share are one vertex");
+
+    // The same under a light: the format has no normals, so its vertices have the last one sent, which is one of two in
+    // turn (both kept in the end: the frame has no copies of its own), and later another in every frame.
+    size_t copied = 0;
+    bool lit = true;
+    constexpr uint32_t kShines = 2u | 1u << 2 | 2u << 7;  // light 0, by the angle to the normal
+    stream.xf(0x1009, {1}), stream.xf(0x100E, {kShines});
+    for (unsigned n = 0; n < 60; ++n) {
+        for (unsigned k = 0; k < 2; ++k) {
+            const float normal = n >= 50 && k ? float(n) : float(k + 1);
+            stream.cp(0x50, 1u << 9 | 1u << 11), stream.cp(0x70, 1u | (4u << 1) | (4u << 10));  // a point with the normal
+            stream.u8(0xB8), stream.u16(1);
+            for (float v : {0.0f, 0.0f, 0.0f, normal, 0.0f, 0.0f}) stream.u32(f2u(v));
+            stream.cp(0x50, 1u << 9), stream.cp(0x70, 1u | (4u << 1));
+            stream.xff(0, {float(100 * n + k)});
+            stream.call(kStrips, 128);
+        }
+        stream.end_frame();
+        stream.send();
+        frame = gx::next_frame(0);
+        if (!frame || frame->draws.size() != 4) {
+            lit = false;
+            break;
+        }
+        for (unsigned k = 0; k < 2; ++k) {
+            const gx::Draw& d = frame->draws[2 * k + 1];
+            lit = lit && !d.direct && d.index_count == wanted.size();
+            for (uint32_t i = 0; lit && i < wanted.size(); ++i) {
+                const gx::TinyVertex& v = gx::tiny_vertex(*frame, gx::frame_index(*frame, d.first_index + i));
+                const std::array<float, 3> want = corner(wanted[i]);
+                lit = std::memcmp(v.pos, want.data(), 12) == 0 && v.normal[0] == (n >= 50 && k ? float(n) : float(k + 1));
+            }
+        }
+        if (n == 49) copied = frame->tiny.size();
+        gx::recycle_frame(std::move(frame));
+    }
+    check(lit, "a kept list without normals has the last one sent in every frame");
+    check(copied == 2, "... and is kept with each of two that come in turn (" + std::to_string(copied) + " vertices of the frame's own)");
+    // Another normal in every frame again: the list is copied into the frame where a light would show it, and only there.
+    stream.xf(0x100E, {0});
+    const struct {
+        const char* what;
+        uint32_t colours, control, value, coordinate;
+        bool shows;
+    } kLights[] = {
+        {"a lit colour", 1, 0x100E, kShines, 0, true},
+        {"a lit alpha", 1, 0x1010, kShines, 0, true},
+        {"a second colour lit and not asked for", 1, 0x100F, kShines, 0, false},
+        {"a second alpha lit and not asked for", 1, 0x1011, kShines, 0, false},
+        {"a second colour lit and asked for", 2, 0x100F, kShines, 0, true},
+        {"a second colour lit, a texture coordinate made from a colour", 1, 0x100F, kShines, 0x20, true},
+        {"no colour asked for", 0, 0x100E, kShines, 0, false},
+        {"no colour asked for, but a texture coordinate made from one", 0, 0x100E, kShines, 0x20, true},
+        {"lighting without a light", 1, 0x100E, 2u | 2u << 7, 0, false},
+        {"a spot light alone", 1, 0x100E, 2u | 1u << 2 | 0x600u, 0, false},
+        {"a specular light alone", 1, 0x100E, 2u | 1u << 2 | 0x200u, 0, true},
+    };
+    float turning = 1000;
+    for (const auto& l : kLights) {
+        stream.xf(0x1009, {l.colours}), stream.xf(l.control, {l.value}), stream.xf(0x1040, {l.coordinate});
+        size_t own = 0;
+        for (unsigned n = 0; n < 6; ++n) {
+            stream.cp(0x50, 1u << 9 | 1u << 11), stream.cp(0x70, 1u | (4u << 1) | (4u << 10));
+            stream.u8(0xB8), stream.u16(1);
+            for (float v : {0.0f, 0.0f, 0.0f, ++turning, 0.0f, 0.0f}) stream.u32(f2u(v));
+            stream.cp(0x50, 1u << 9), stream.cp(0x70, 1u | (4u << 1));
+            stream.xff(0, {turning});
+            stream.call(kStrips, 128);
+            stream.end_frame();
+            stream.send();
+            frame = gx::next_frame(0);
+            if (!frame) break;
+            own = frame->tiny.size();
+            gx::recycle_frame(std::move(frame));
+        }
+        check(own == (l.shows ? 7u : 1u), std::string("a kept list without normals after others each frame, ") + l.what + ": " + std::to_string(own) + " vertices of the frame's own");
+        stream.xf(l.control, {0}), stream.xf(0x1040, {0});
+    }
+    stream.xf(0x1009, {0});
+
+    // A model the game bends itself: one list with other positions at every call, from two places in turn, drawn twice
+    // with each. In the end its corners are read once for both draws, those that differ in the normal alone as one
+    // where the draw doesn't read it; they are what the arrays hold at that call; and the last normal sent is the one
+    // the list ends with. Then the arrays stay as they are: it is kept again.
+    constexpr uint32_t kBent = 0x00746000, kPlaces = 0x00747000, kNormals = 0x00748000;
+    Stream bent;
+    std::vector<unsigned> turned;  // the wanted corners' normals
+    wanted.clear();
+    static constexpr unsigned kFaces[3][4] = {{0, 1, 2, 3}, {0, 1, 2, 3}, {5, 4, 2, 3}};
+    for (unsigned n = 0; n < 3; ++n) {
+        const unsigned normals_from = n == 2 ? 8 : 0;
+        bent.u8(0x98), bent.u16(4);
+        for (unsigned i : kFaces[n]) bent.u16(i), bent.u8(uint8_t(i + normals_from));
+        for (unsigned i : {0u, 1u, 2u, 2u, 1u, 3u}) wanted.push_back(kFaces[n][i]), turned.push_back(kFaces[n][i] + normals_from);
+    }
+    bent.b.resize(64);
+    std::ranges::copy(bent.b, guest(kBent));
+    for (unsigned i = 0; i < 16; ++i)
+        for (unsigned k = 0; k < 3; ++k) rt::poke32(0x80000000u + kNormals + 12 * i + 4 * k, f2u(float(10 * i + k)));
+    float turn = 0;
+    const auto bend = [&](uint32_t place) {
+        for (unsigned i = 0; i < 8; ++i) rt::poke32(0x80000000u + place + 12 * i, f2u(100 * turn + float(i))), rt::poke32(0x80000000u + place + 12 * i + 4, f2u(float(i)));
+    };
+    const auto draw_bent = [&](uint32_t place, float matrix) {
+        stream.cp(0x50, 3u << 9 | 2u << 11), stream.cp(0x70, 1u | (4u << 1) | (4u << 10));
+        stream.cp(0xA0, place), stream.cp(0xB0, 12), stream.cp(0xA1, kNormals), stream.cp(0xB1, 12);
+        stream.xff(0, {matrix});
+        stream.call(kBent, 64);
+    };
+    // `frames` of them, the arrays written before each and between its second and third draw if it `moves`: the fewest
+    // vertices a frame had, 0 where one was wrong.
+    const auto draw_frames = [&](unsigned frames, bool moves, bool shown) {
+        size_t fewest = ~size_t{0};
+        for (unsigned n = 0; n < frames; ++n) {
+            const uint32_t place = kPlaces + (n % 2) * 0x100;
+            float at[3] = {};
+            for (unsigned k = 0; k < 3; ++k) {
+                if (moves && k != 1) ++turn, bend(place);
+                at[k] = turn;
+                draw_bent(place, float(3 * n + k));
+                if (k) stream.send();
+            }
+            stream.cp(0x50, 1u << 9), stream.cp(0x70, 1u | (4u << 1));  // a point without a normal: it has the last one sent
+            stream.xff(0, {-1.0f - float(n)});
+            stream.u8(0xB8), stream.u16(1), stream.u32(f2u(0)), stream.u32(f2u(0)), stream.u32(f2u(0));
+            stream.end_frame();
+            stream.send();
+            frame = gx::next_frame(0);
+            if (!frame || frame->draws.size() != 4) return size_t{0};
+            bool right = gx::tiny_vertex(*frame, frame->draws[3].first_index).normal[0] == 10.0f * float(turned.back());
+            for (unsigned k = 0; k < 3; ++k)
+                for (uint32_t i = 0; right && i < wanted.size(); ++i) {
+                    const gx::TinyVertex& v = gx::tiny_vertex(*frame, gx::frame_index(*frame, frame->draws[k].first_index + i));
+                    right = frame->draws[k].index_count == wanted.size() && v.pos[0] == 100 * at[k] + float(wanted[i]) && v.pos[1] == float(wanted[i]) &&
+                            (!shown || v.normal[1] == float(10 * turned[i] + 1));
+                }
+            fewest = std::min(fewest, frame->tiny.size());
+            gx::recycle_frame(std::move(frame));
+            if (!right) return size_t{0};
+        }
+        return fewest;
+    };
+    const struct {
+        const char* what;
+        uint32_t colours, coordinates;
+        size_t corners;
+    } kReads[] = {{"unlit", 0, 0, 6}, {"lit", 1, 0, 8}, {"with a texture coordinate made from the normal", 0, 1, 8}, {"unlit again", 0, 0, 6}};
+    for (const auto& c : kReads) {
+        stream.xf(0x1009, {c.colours}), stream.xf(0x100E, {c.colours ? kShines : 0u}), stream.xf(0x103F, {c.coordinates}), stream.xf(0x1040, {c.coordinates << 7});
+        const size_t fewest = draw_frames(40, true, c.corners == 8);
+        check(fewest == 2 * c.corners + 1, std::string("a list whose arrays change at every call, ") + c.what + ": " + std::to_string(fewest) + " vertices with the point (0: wrong ones)");
+    }
+    stream.xf(0x1009, {0}), stream.xf(0x100E, {0}), stream.xf(0x103F, {0}), stream.xf(0x1040, {0});
+    bend(kPlaces), bend(kPlaces + 0x100);
+    const size_t still = draw_frames(140, false, false);
+    check(still == 1, "... and is kept once they no longer change (" + std::to_string(still) + " vertices of the frame's own)");
+
     constexpr uint32_t normals = gx::kMem1Size - 30;  // index 3's normal is the final three bytes of MEM1
     rt::poke8(0x80000000u + normals + 27, 64);         // N[3].x
     rt::poke8(0x80000000u + normals + 13, 32);         // T[1].y
@@ -4381,6 +5184,32 @@ int vertex_array_test() {
     };
     check(frame && frame->vertices.size() == 2 && std::ranges::all_of(frame->vertices, correct_vectors),
           "8- and 16-bit NBT indices read individual vectors at the MEM1 boundary");
+
+    // A list of state alone, kept and run again: one that points a matrix array at two places in turn,
+    // with a load from each, and one that writes the matrix index through XF and then the CP.
+    constexpr uint32_t lists = 0x00744000;
+    Stream turns, index;
+    turns.cp(0xAC, matrices), turns.u8(0x20), turns.u32(1u << 16);           // XF 0 from the first (2)
+    turns.cp(0xAC, matrices + 0x100), turns.u8(0x20), turns.u32(1u << 16 | 4);  // XF 4 from the second
+    index.xf(0x1018, {3u | 30u << 6}), index.cp(0x30, 30u << 6);
+    rt::poke32(0x80000000u + matrices + 0x104, f2u(5));
+    turns.b.resize(32), index.b.resize(32);
+    std::ranges::copy(turns.b, guest(lists)), std::ranges::copy(index.b, guest(lists + 32));
+    stream.cp(0xBC, 4), stream.cp(0x50, 1u << 9), stream.cp(0x70, 1u | (4u << 1));
+    constexpr unsigned kTimes = 5;
+    for (unsigned n = 0; n < kTimes; ++n) {
+        stream.xff(0, {float(10 + n)}), stream.xff(4, {float(20 + n)});
+        stream.call(lists, 32);  // (nothing else writes a CP register between two calls)
+        stream.u8(0xB8), stream.u16(1), stream.u32(f2u(0)), stream.u32(f2u(0)), stream.u32(f2u(0));
+    }
+    for (unsigned n = 0; n < kTimes; ++n) stream.call(lists + 32, 32);  // (what MKDD_CHECK_DECODE compares)
+    stream.end_frame();
+    stream.send();
+    frame = gx::next_frame(0);
+    check(frame && !frame->draws.empty() && std::ranges::all_of(frame->draws, [&](const gx::Draw& d) {
+              const auto& s = frame->states[d.state];
+              return s.posmtx[0][0] == 2 && s.posmtx[1][0] == 5;
+          }), "a kept list that loads matrices from an array moved on the way loads each from its own place every time");
     gx::set_rendering(false);
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
@@ -4418,8 +5247,19 @@ int shader_journal_test(host::Gpu& gpu) {
         mkdd::Renderer renderer(gpu, 1, 1);
         check(fs::is_directory(path), "warmup leaves a non-file shader journal path alone");
     }
+    // The saved pipelines are this version's by their last eight bytes: another's aren't carried on in the file.
+    std::string ours, after;
+    const auto saved = directory / "pipelines.bin";
+    check(rt::read_file(saved, ours) && host::cache_file::unsealed(ours).has_value(), "the pipelines are saved, sealed");
+    std::string other(host::cache_file::unsealed(ours).value_or(std::string_view{}));
+    if (other.size() > 8) {
+        other.insert(other.size() - 8, 1 << 20, '\x5A'), other.back() = char(other.back() ^ 1);  // (a megabyte more, and another version's stamp)
+        check(host::cache_file::write_sealed(saved, other), "save them as another version's");
+        { mkdd::Renderer renderer(gpu, 1, 1); }
+        check(rt::read_file(saved, after) && after.size() < other.size() - (1 << 19), "another version's saved pipelines are left behind");
+    }
     fs::remove(path, ec);
-    fs::remove(directory / "pipelines.bin", ec);
+    fs::remove(saved, ec);
     fs::remove(directory, ec);
     return g_failures ? 1 : 0;
 }
@@ -4486,6 +5326,16 @@ int cpu_copy_test() {
     read("a renderer taking frames for 1.8 s before the copy's is waited for", true, 1500, 4000);
     busy.join();
     gx::cpu_copies_queued(frame);
+    std::thread starved([&] {  // (one step in 1.6 s: a machine with no time for it)
+        const gx::CpuCopiesDrawing drawing;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+        gx::cpu_copy_submitted(kTile, 3, pixel, 1, 1);
+        cpu_copy::g_reached.store(3);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    read("a renderer 1.6 s in one frame is waited for", true, 1000, 4000);
+    starved.join();
+    gx::cpu_copies_queued(frame);
     read("a renderer that stands still is given up on after a second", false, 900, 2500);
     gx::set_ticket_wait(nullptr, nullptr);  // (and what it never drew forgotten)
     read("... and with no renderer, a read doesn't wait", true, 0, 50);
@@ -4494,7 +5344,7 @@ int cpu_copy_test() {
     auto entered = wait.entered.get_future();
     gx::set_ticket_wait(cpu_copy::BlockingWait::run, &wait);
     gx::cpu_copies_queued(frame);
-    gx::cpu_copy_submitted(kTile, 3, pixel, 1, 1);
+    gx::cpu_copy_submitted(kTile, 4, pixel, 1, 1);
     bool read_completed = true;
     std::thread reader([&] { read_completed = gx::await_cpu_copy(kTile); });
     if (entered.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
@@ -4597,6 +5447,10 @@ int main(int argc, char** argv) {
         rt::init({kNoFunctions, {}});
         return wheels();
     }
+#if !defined(_MSC_VER)
+    if (argc >= 2 && (std::strcmp(argv[1], "--bench-dff") == 0 || std::strcmp(argv[1], "--bench-draw") == 0))
+        mkdd::start_profiler();  // (MKDD_PROFILE=<file>, for tools/analysis/profile_report.py; MSVC's has a sampler of its own)
+#endif
     if (argc >= 2 && std::strcmp(argv[1], "--bench-dff") == 0) {
         const auto times = argc == 4 ? rt::parse_integer<unsigned>(argv[3]) : std::optional<unsigned>(200);
         if (argc < 3 || argc > 4 || !times || !*times || *times > UINT32_MAX - 5) {
@@ -4604,7 +5458,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         rt::init({kNoFunctions, {}});
-        return bench_dff(argv[2], *times);
+        return bench_dff(mkdd::bench_recording, argv[2], *times);
     }
     if (!vulkan_13_device()) {
         std::puts("render_test: no Vulkan 1.3 device here: skipped");
@@ -4614,13 +5468,17 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--pipe") == 0) return pipe_bytes(argc >= 3 && std::strcmp(argv[2], "bench") == 0);
     if (argc >= 3 && std::strcmp(argv[1], "--bench-pipe") == 0) {  // gpu.hpp's bench_handover, the GPU thread running
         mkdd::init_gpu();
-        const int code = mkdd::bench_handover(argv[2], argc >= 4 ? unsigned(std::atoi(argv[3])) : 200);
+#if !defined(_MSC_VER)
+        mkdd::start_profiler();  // (MKDD_PROFILE=<file>, for tools/analysis/profile_report.py; MSVC's has a sampler of its own)
+#endif
+        const int code = bench_dff(mkdd::bench_handover, argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200);
         std::fflush(nullptr);
         qilin::rt::flush_log();
         std::_Exit(code);  // (the GPU thread is detached and waiting)
     }
     if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0)
         return render_dff(argv[2], argv[3], argc >= 5 ? unsigned(std::max(1, std::atoi(argv[4]))) : 1);
+    if (argc >= 2 && std::strcmp(argv[1], "--lost-device") == 0) return lost_device(argc >= 3 ? argv[2] : nullptr);
     host::Gpu gpu = host::Gpu::create({}, false);
     std::printf("device: %s (logic ops %s, wide lines %s, large points %s)\n", gpu.name.c_str(), gpu.logic_op ? "yes" : "no",
                 gpu.wide_lines ? "yes" : "no", gpu.large_points ? "yes" : "no");
@@ -4680,11 +5538,37 @@ int main(int argc, char** argv) {
         gpu.destroy();
         return code;
     }
+    if (argc >= 3 && std::strcmp(argv[1], "--held-dff") == 0) {
+        const int code = held_dff(gpu, argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 1);
+        gpu.destroy();
+        return code;
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--costs") == 0) {
+        const int code = costs(gpu, argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 1);
+        gpu.destroy();
+        return code;
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--bench-draw") == 0) {
+        const auto number = [&](int i, int otherwise) { return unsigned(std::max(0, argc > i ? std::atoi(argv[i]) : otherwise)); };
+        const int code = bench_draw(gpu, argv[2], std::max(1u, number(3, 200)), std::max(1u, number(4, 1)), number(5, 0));
+        gpu.destroy();
+        return code;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
         const int code = bench(gpu, argc >= 3 ? unsigned(std::atoi(argv[2])) : 1, argc >= 4 ? unsigned(std::atoi(argv[3])) : 200,
                                argc >= 5 ? unsigned(std::atoi(argv[4])) : 5, argc >= 6 ? unsigned(std::atoi(argv[5])) : 0);
         gpu.destroy();
         return code;
+    }
+    bool no_eight = false;
+    if (env_msaa() == 8) {
+        const Target t(gpu);
+        if (t.renderer.msaa() < 8) no_eight = true;
+    }
+    if (no_eight) {
+        std::puts("render_test: no 8 samples a pixel here: skipped");
+        gpu.destroy();
+        return 77;
     }
     {
         Target t(gpu);
@@ -4693,7 +5577,6 @@ int main(int argc, char** argv) {
         sanity(t, g);
         scale_change(t, g);
         multisampling(t, g);
-        presented_phases();
         copy_filter(t, g);
         if (gpu.logic_op) logic_ops(t, g, false, "the GPU's");
         lines_and_points(t, g, gpu.wide_lines, gpu.large_points, "the GPU's");
@@ -4721,15 +5604,17 @@ int main(int argc, char** argv) {
         wild_viewports(t, st);
         undefined_color_formats(t, st);
         indexed_matrices(t, st);
-        lod_bias(t, st);
+        lod_bias(t, st, gpu.sampler_lod_bias ? "the sampler's" : "the shader's");
         z_before_alpha_test(t, st);
         address_bits(t, st);
         between_frames(t, st);
         between_perspective_ui(t, st);
         replay_changes(t, st, gpu.max_anisotropy >= 2.0f);
+        images_given_back(t, st);
         between_four_views(t, st);
         between_textures(t, st);
         between_real_copy(t, st);
+        left_out(t, st);
         if (env_msaa() == 1) confirmed_copy(t, st);
         widened(t, st, gpu.wide_lines);
         marks_follow(t, st);
@@ -4755,9 +5640,11 @@ int main(int argc, char** argv) {
         copy_filters(t, st);
         copy_gamma(t, st);
         copy_true_color(t, st);
+        drawn_into_alone(gpu);
         pixel_formats(t, st);
         depth_ranges(t, st);
         pixel_centre(t, st);
+        pixel_alone(t, st);
         clip_rounding(t, st);
         cover_counts(t, g);
         steep_cutout(t, g);
@@ -4779,6 +5666,16 @@ int main(int argc, char** argv) {
         logic_ops(t, g, true, "approximated");
         lines_and_points(t, g, false, false, "fallback");
         t.finish(g, false);
+    }
+    {
+        // As on a GPU whose samplers have no LOD bias (Apple's, through MoltenVK): the shader's own.
+        host::Gpu without = gpu;
+        without.sampler_lod_bias = false;
+        Target t(without);
+        Stream st;
+        lod_bias(t, st, "the shader's");
+        stream_begin(st), st.end_frame(), st.send();
+        t.shown();
     }
     {
         // As on a GPU without dual-source blending (a Pi 4's).

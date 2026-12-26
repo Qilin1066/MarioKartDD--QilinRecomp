@@ -44,11 +44,13 @@ function(qilin_player_kit_macos)
     # Apple silicon, -march=native on Intel), and for the macOS it runs
     # (clang's default, the SDK's). The main thread's stack is the system's
     # (8 MB), as the mkdd target's.
+    # -fvisibility=hidden: the runtime's variables (the poll flag every loop reads) are addressed directly, not
+    # through the table a dynamic library could change.
     file(WRITE "${CMAKE_BINARY_DIR}/kit/build-flags.txt"
         "# Written by CMake for the player kit (QILIN_PLAYER_KIT), macOS: universal.\n"
-        "cxxflags = -O2 -DNDEBUG -std=c++23 -w ${lifted_text} -I$kit/include\n"
+        "cxxflags = -O2 -DNDEBUG -std=c++23 -w ${lifted_text} -fvisibility=hidden -I$kit/include -I$kit/sound\n"
         "native.arm64 = -arch arm64 -mcpu=native\n"
-        "native.x86_64 = -arch x86_64 -march=native\n"
+        "native.x86_64 = -arch x86_64 -march=native -fomit-frame-pointer\n"
         "ldflags = -O2\n"
         "ldflags.arm64 = -arch arm64\n"
         "ldflags.x86_64 = -arch x86_64\n"

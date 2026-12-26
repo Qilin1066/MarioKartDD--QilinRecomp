@@ -81,6 +81,61 @@ class QilinCliTest(unittest.TestCase):
         self.assertIn("up to 8 hex digits", run.stderr)
         self.assertFalse((self.root / "invalid").exists())
 
+    def dol_of(self, functions):
+        """A main.dol whose entry point calls each of `functions` (lists of words), one after another."""
+        at = 0x80003100
+        starts, here = [], at + 4 * (len(functions) + 1)
+        for words in functions:
+            starts.append(here)
+            here += 4 * len(words)
+        entry = [0x48000001 | (to - (at + 4 * i)) for i, to in enumerate(starts)] + [0x4E800020]
+        text = struct.pack(f">{len(entry)}I", *entry) + b"".join(struct.pack(f">{len(w)}I", *w) for w in functions)
+        header = bytearray(256)
+        for where, value in ((0, 256), (0x48, at), (0x90, len(text)), (0xE0, at)):
+            struct.pack_into(">I", header, where, value)
+        path = self.root / "several.dol"
+        path.write_bytes(header + text)
+        return path, starts
+
+    def test_lifted_files_are_even_and_only_a_changed_function_changes_its_file(self):
+        # One function of 600 instructions among 60 of 20: by number they would all share a file with others.
+        # (Not of a dozen or fewer: those that call nothing stand in place in their callers' files as well.)
+        functions = [[0x38630001] * (599 if i == 7 else 19) + [0x4E800020] for i in range(61)]
+        dol, starts = self.dol_of(functions)
+        out = self.root / "generated"
+        run = self.run_cli("lift", dol, "-o", out, "--files", "4")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("62 functions: 62 lifted", run.stdout)
+        files = sorted(out.glob("lifted_*.cpp"))
+        self.assertEqual([f.name for f in files], [f"lifted_{i:03}.cpp" for i in range(4)])
+        text = {f: f.read_text(encoding="utf-8") for f in files}
+        for start in starts:  # every function is defined once, and in the table once
+            self.assertEqual(sum(t.count(f"void fn_{start:08X}(Cpu& c) {{") for t in text.values()), 1)
+            self.assertEqual((out / "table.cpp").read_text(encoding="utf-8").count(f"{{0x{start:08X}u, fn_{start:08X}}}"), 1)
+        # No file depends on the others' functions: what it calls is declared in it, and nothing else is.
+        self.assertNotIn("void fn_", (out / "functions.hpp").read_text(encoding="utf-8"))
+        self.assertTrue(all('#include "functions.hpp"' not in t for t in text.values()))
+        first, last = text[files[0]], text[files[3]]
+        # (The entry point calls the last one, by the entry that takes its arguments: DirectEntry, lift.hpp.)
+        self.assertRegex(first, rf"(?m)^\w+ fn_{starts[-1]:08X}(_r)?\([^;\n]*Cpu& c[^;\n]*\);$")
+        self.assertEqual(last.count("(Cpu& c);"), last.count("(Cpu& c) {"))  # (these call nothing: only their own)
+        # Lifted again: not a file is written again. One function changed: its file alone.
+        before = {f.name: f.stat().st_mtime_ns for f in out.iterdir()}
+        sleep(.05)
+        self.assertEqual(self.run_cli("lift", dol, "-o", out, "--files", "4").returncode, 0)
+        self.assertEqual({f.name: f.stat().st_mtime_ns for f in out.iterdir()}, before)
+        functions[-1][0] = 0x38630002
+        self.dol_of(functions)
+        self.assertEqual(self.run_cli("lift", dol, "-o", out, "--files", "4").returncode, 0)
+        changed = {f.name for f in out.iterdir() if f.stat().st_mtime_ns != before[f.name]}
+        self.assertEqual(changed, {"lifted_003.cpp", "table.cpp"})  # (the table names the main.dol)
+        # Fewer files: the old ones go. More files than functions: empty ones, as many as the build names.
+        self.assertEqual(self.run_cli("lift", dol, "-o", out, "--files", "2").returncode, 0)
+        self.assertEqual(len(list(out.glob("lifted_*.cpp"))), 2)
+        self.assertEqual(self.run_cli("lift", dol, "-o", out, "--files", "100").returncode, 0)
+        self.assertEqual(len(list(out.glob("lifted_*.cpp"))), 100)
+        self.assertFalse(list(out.glob("*.new")))
+
     def test_input_cut_short_during_disassembly_preserves_complete_listing(self):
         source = self.root / "large.bin"
         with source.open("wb") as stream:

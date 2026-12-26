@@ -178,7 +178,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix=".qilin-generated-", dir=work) as temporary:
             stage = Path(temporary)
             # The plan of main.dol's own build (GM4E01's, or the European GM4P01's): plans/<ID>/plan.tsv.
-            run([executables[0], "lift", dol, "-o", stage, "--plans", work / "plans", "--files", "32"])
+            run([executables[0], "lift", dol, "-o", stage, "--plans", work / "plans", "--files", "64"])
             run([executables[2], "lift", dol, "-o", stage / "dsp_ucode.cpp"])
             if not (stage / "dsp_ucode.cpp").is_file() or not list(stage.glob("*.hpp")):
                 raise RuntimeError("The game could not be prepared. Click Create Android app to retry.")

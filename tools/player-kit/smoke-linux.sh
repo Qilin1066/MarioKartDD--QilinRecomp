@@ -57,8 +57,8 @@ case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
 grep -qx 'input=either' "$kit/game.txt" || fail "game.txt doesn't accept both images and folders"
 grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia' "$kit/game.txt" || fail "game.txt's input_extensions aren't the disc images'"
-for f in "Play $title" README.txt recomplauncher.json kit/qilin kit/qilin-disc kit/qilin-dsp kit/include/dsp_core.hpp kit/plan.tsv kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
-         kit/include/qilin/rt/system.hpp; do
+for f in "Play $title" README.txt recomplauncher.json kit/qilin kit/qilin-disc kit/qilin-dsp kit/sound/dsp_core.hpp kit/plan.tsv kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
+         kit/include/qilin/rt/lifted.hpp; do
     [ -f "$top/$f" ] && [ -s "$top/$f" ] || fail "missing or empty: $f"
 done
 if [ -n "$expected_version" ]; then
@@ -130,6 +130,7 @@ int main() {
     std::atomic<int> sum{0};
     for (int i = 0; i < 4; ++i) pool.emplace_back([&sum, i] { sum += i; });
     for (auto& t : pool) t.join();
+    try { throw std::string("caught"); } catch (const std::string& what) { if (what != "caught") return 1; }
     const auto h = half(84);
     std::printf("hello %d %s\n", h ? *h + sum.load() : -1, half(3) ? "?" : half(3).error().c_str());
     return 0;

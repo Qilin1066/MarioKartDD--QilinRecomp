@@ -15,6 +15,7 @@ on:
   push:
     branches: ['**']
     tags: ['v*']
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**']   # (text; a tag runs whatever changed)
   workflow_dispatch:
 
 permissions:
@@ -75,6 +76,10 @@ jobs:
           rm MoltenVK-ios.tar MoltenVK-all.tar
           echo "MOLTENVK_IOS_LIB=$PWD/moltenvk-ios/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a" >> "$GITHUB_ENV"
           echo "MOLTENVK_SIMULATOR_LIB=$PWD/moltenvk-all/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/ccache
+        with:
+          name: ios-kit
+          size: 500M
       - name: Build the iOS kit (device and Simulator)
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
@@ -125,6 +130,10 @@ jobs:
         with:
           name: ${{ env.PACKAGE }}-ios-kit
           path: ${{ runner.temp }}/ios-kit
+      - uses: ./.github/actions/ccache
+        with:
+          name: macos-kit
+          size: 500M
       - name: Package
         run: |
           export IOS_KIT="$RUNNER_TEMP/ios-kit"
@@ -147,6 +156,7 @@ jobs:
             ${{ env.PACKAGE }}-${{ env.VERSION }}-macos.dmg
             ${{ env.PACKAGE }}-${{ env.VERSION }}-macos-universal.zip
           retention-days: 14
+          compression-level: 0   # (compressed already)
 
   # The same download on an Intel Mac: the x86_64 half, and Apple clang's
   # -march=native there.

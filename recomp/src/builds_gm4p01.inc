@@ -226,6 +226,7 @@ constexpr Place kGm4p01Places[] = {
     {"drawParentDirectional__14stParticleDrawFR29JSUListIterator<10stParticle>", 0x802001F8u, true},  // GM4E01 -0x30, its neighbours' shift
     {"simpleDraw__7ExModelFUlPA4_fUl", 0x80182194u, true},  // symbols.yml (-0x115C, as its neighbours)
     {"draw__10TFlareLineFv", 0x8026F550u, true},  // GM4E01 -0x60, its neighbours' shift
+    {"beginRender__10JFWDisplayFv", 0x8007A984u, true},  // symbols.yml (+0x0, as its neighbours)
     {"endRender__10JFWDisplayFv", 0x8007AE78u, true},  // symbols.yml (+0x0, as its neighbours)
     {"calc__7LogoAppFv", 0x801CFA5Cu, true},  // symbols.yml (-0xC8, as its neighbours)
     {"drawPlayerMark__6Race2DFv", 0x8014576Cu, true},  // GM4E01 +0x30, its neighbours' shift
@@ -246,6 +247,7 @@ constexpr Place kGm4p01Places[] = {
     {"mCtrl__8KartCtrl", 0x803D63C8u, false, "makeKartCtrl__8KartCtrlFv"},  // symbols.yml (+0x9E40; neighbours +0x9E40 / +0x9E20)
     {"createManager__8JUTVideoFPC16_GXRenderModeObj", 0x8002392Cu, true},  // symbols.yml (+0x0, as its neighbours)
     {"sManager__8JUTVideo", 0x803D4B78u, false, "createManager__8JUTVideoFPC16_GXRenderModeObj"},  // symbols.yml (+0x9E38, as its neighbours)
+    {"sManager__6JUTXfb", 0x803D4B90u, false, "beginRender__10JFWDisplayFv"},  // symbols.yml (+0x9E38, as its neighbours)
     {"gGamePad1P", 0x803BE230u, false, "calc__7LogoAppFv"},  // symbols.yml (+0x9E20; neighbours +0x9E40 / +0x9E20)
     {"tstPause__12PauseManagerFv", 0x8012717Cu, true},  // symbols.yml (+0x24, as its neighbours)
     {"mIsPause__12PauseManager", 0x803D551Cu, false, "tstPause__12PauseManagerFv"},  // GM4E01 +0x9E40, its neighbours' shift

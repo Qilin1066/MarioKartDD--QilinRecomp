@@ -30,7 +30,7 @@ VERSION                  The release this kit is from.
 Building and installing
 -----------------------
 1. Compile each lifted .cpp (the three steps' output, as for the Mac: the
-   32 files qilin lift writes, and qilin-dsp's dsp_ucode.cpp):
+   64 files qilin lift writes, and qilin-dsp's dsp_ucode.cpp):
      xcrun --sdk iphoneos clang++ <cxxflags, $kit replaced> -c <file>.cpp -o <file>.o
 2. Put them in one static library:
      xcrun --sdk iphoneos libtool -static -o <work>/liblifted.a <the .o files>
@@ -55,7 +55,7 @@ Building and installing
    CURRENT_PROJECT_VERSION (default this kit's version).
 4. Install it: xcrun devicectl device install app --device <device> <the .app>
 5. Copy one disc image or one extracted disc folder containing sys/ and
-   files/ into the app?s Documents folder. Use the Mac app?s Play on iPad,
+   files/ into the app's Documents folder. Use the Mac app's Play on iPad,
    xcrun devicectl device copy to, or Files under On My iPad, @TITLE@.
    Keep the disc there while playing.
 
@@ -65,7 +65,9 @@ Documents/qilin/@GAME@ is the game's data folder (mkdd.ini, the settings; the
 memory cards; the saves' history; the pipeline cache) and mkdd.log, the log
 of the last start (mkdd.old.log the one before; the launch environment's
 QILIN_LOG=console keeps it on stderr instead).
-The game is played with a controller (MFi, Xbox, PlayStation); Back and
+The game is played with a controller (MFi, Xbox, PlayStation), or by touch
+while none is connected (the Menu control, top right, opens the settings;
+Controls there has the touch controls' size and places); Back and
 Start together (or Esc on a keyboard) open the settings, which a touch works
 too. It pauses when the app goes to the background. The game's own reset, and
 a save restored from the settings, close the app (an app can't start itself

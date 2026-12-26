@@ -1,6 +1,7 @@
 // qilin_difftest: every generated case, run lifted and on the reference
 // interpreter from the same random states; registers, CR, XER, LR, CTR,
-// GQRs, the reservation, traps, indirect calls and memory must all agree.
+// GQRs, the reservation, traps, indirect calls and memory must all agree. The
+// same through the runtime's interpreter for double versions (cpu.hpp, run_double).
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -47,6 +48,12 @@ void on_replaced(rt::Cpu&, uint32_t f) {
     std::abort();
 }
 const rt::CpuHooks kHooks{slow_read, slow_write, on_call, on_trap, on_replaced, [](rt::Cpu&) {}, [](rt::Cpu&) {}};
+
+bool same_registers(const rt::Cpu& x, const rt::Cpu& y) {
+    return !std::memcmp(x.r, y.r, sizeof x.r) && x.cr == y.cr && x.lr == y.lr && x.ctr == y.ctr && x.xer() == y.xer() &&
+           !std::memcmp(x.gqr, y.gqr, sizeof x.gqr) && !std::memcmp(x.ps0, y.ps0, sizeof x.ps0) && !std::memcmp(x.ps1, y.ps1, sizeof x.ps1) &&
+           x.reserve == y.reserve && x.reserved == y.reserved;
+}
 
 bool memory_op(ppc::Op op) {
     const auto f = ppc::spec(op).flags;
@@ -197,6 +204,7 @@ int main() {
             std::memcpy(win, init.data(), kWinSize);
             c.mem = memory.base();
             c.hooks = &kHooks;
+            rt::Cpu stepped = c;
             g_did_call = false;
             bool trapped = false;
             try {
@@ -207,6 +215,19 @@ int main() {
             const bool did_call = g_did_call;
             const uint32_t called = g_called;
             std::memcpy(after.data(), win, kWinSize);
+
+            // Interpreted. (A case has room for four words; the longest has a blr after them.)
+            const uint32_t code[] = {t.words[0], t.words[1], t.words[2], t.words[3], 0x4E800020u};
+            std::memcpy(win, init.data(), kWinSize);
+            g_did_call = false;
+            bool stepped_trapped = false;
+            try {
+                rt::run_double(stepped, code, std::size(code), pc, 0);
+            } catch (const Trapped&) {
+                stepped_trapped = true;
+            }
+            const bool stepped_same = same_registers(stepped, c) && stepped_trapped == trapped && g_did_call == did_call &&
+                                      (!did_call || (g_called & ~3u) == (called & ~3u)) && !std::memcmp(after.data(), win, kWinSize);
 
             // Reference.
             std::memcpy(win, init.data(), kWinSize);
@@ -234,6 +255,7 @@ int main() {
 
             // Compare.
             std::vector<std::string> diffs;
+            if (!stepped_same) diffs.push_back("run_double differs from the lifted function");
             for (unsigned r = 0; r < 32; ++r)
                 if (c.r[r] != s.gpr[r]) diffs.push_back(std::format("r{} {:08X} vs {:08X}", r, c.r[r], s.gpr[r]));
             if (c.cr != s.cr) diffs.push_back(std::format("cr {:08X} vs {:08X}", c.cr, s.cr));

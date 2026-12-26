@@ -5,6 +5,7 @@
 #include <system_error>
 #include <iterator>
 
+#include "builds.hpp"
 #include "sha1.hpp"
 #include "sha256.hpp"
 #include "qilin/rt/file.hpp"
@@ -127,7 +128,7 @@ std::expected<Dol, std::string> Dol::parse(std::span<const uint8_t> file) {
         std::copy_n(file.begin() + s.offset, s.size, dol.image_.begin() + (s.address - lo));
 
     dol.sha256 = sha256_hex(file);
-    dol.sha1 = sha1_hex(file);
+    if (!build_for(dol.sha256, {})) dol.sha1 = sha1_hex(file);  // (a build known by the first needs no second pass over 3.7 MB)
     return dol;
 }
 

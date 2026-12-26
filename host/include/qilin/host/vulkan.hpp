@@ -13,6 +13,7 @@
 #include <vulkan/vulkan_beta.h>  // VK_KHR_portability_subset
 #endif
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -24,6 +25,15 @@ namespace qilin::host {
 
 [[noreturn]] void die(const char* format, ...);
 void check(VkResult r, const char* what);  // dies with the call's name and the error, by name
+// The graphics device is gone (the driver stopped or reset the GPU, or was updated). check() throws it on a thread that
+// asked for it (throw_lost), and dies as ever on the others: the thread that draws makes everything again on a new
+// device (Display::renew_device; mkdd/src/device_loss.hpp).
+struct DeviceLost {
+    const char* call;  // the Vulkan call that said so
+};
+bool throw_lost(bool on);  // for the calling thread; what it was before
+// (Tests.) The queue_submit `after` others answers as a driver that lost the device does, without submitting.
+void lose_submit_for_test(unsigned after = 0);
 const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unknown result"
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
@@ -81,12 +91,22 @@ struct Gpu {
     bool dual_src_blend = false;
     // Storage images read and written without a format in the shader (FSR 3's passes need both).
     bool storage_without_format = false;
+    // 16-bit floats and integers in shaders (FSR 1's lighter versions). Only with QILIN_HALF=1 until they
+    // have been seen on a GPU that has them.
+    bool half_floats = false;
+    // Only with QILIN_COUNTERS=1, for measuring: queries that count pixels, and the drivers' figures of a pipeline
+    // (VK_KHR_pipeline_executable_properties).
+    bool counters = false;
     float max_line_width = 1.0f, max_point_size = 1.0f;
     // VK_KHR_present_id + VK_KHR_present_wait: the display can wait until a
     // frame is on screen, to keep at most one queued behind it (latency).
     bool present_wait = false;
-    // VK_EXT_swapchain_maintenance1: a fence for each present, signalled once the presentation
-    // engine is done with what it waits on (the display destroys those only then).
+    // VK_GOOGLE_display_timing (Android's drivers, MoltenVK): when each picture reached the screen, asked for
+    // afterwards without waiting. QILIN_NO_DISPLAY_TIMING=1: off.
+    bool display_timing = false;
+    // VK_KHR_swapchain_maintenance1 (or the EXT one it came from): a fence for each present, signalled
+    // once the presentation engine is done with what it waits on (the display destroys those only
+    // then), and another present mode without another swapchain.
     bool present_fences = false;
     // VK_EXT_extended_dynamic_state3's blend enable, equation and write mask:
     // one pipeline serves every blend state, set per draw instead of compiled
@@ -115,6 +135,13 @@ struct Gpu {
                       VkSurfaceKHR (*make_surface)(VkInstance, void*) = nullptr, void* surface_arg = nullptr,
                       VkSurfaceKHR* surface_out = nullptr);
     void destroy();
+    // The part of a windowed create that needs no window, begun on a thread of its own: finding the driver, reading
+    // it in and making the instance, which takes a good part of a second and can go on while the window
+    // system and the controllers are started. After leave_out_overlays; create waits for it.
+    static void start_early();
+    // Whether the loader and a driver with Vulkan 1.3 answer, asked every fifth of a second for up to `wait_ms`: after
+    // a lost device the driver itself may still be starting again. (Nothing of ours may be in use meanwhile.)
+    static bool wait_for_driver(unsigned wait_ms);
 
     // The device to use when it's there (by its name, or its label where two have the same; empty: the best one).
     // Set before create.
@@ -164,11 +191,25 @@ struct Buffer {
     static Buffer host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
     // The same for what the CPU reads back: from cached memory where the device has it.
     static Buffer readback(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
+    // In the GPU's own memory (not mapped: written by copies), or where there is none left, as host_visible.
+    static Buffer on_device(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
+    // Either, or nothing (`buffer` null) where there is no memory for it, for what the game goes on without.
+    static Buffer try_make(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, bool read);
     void destroy(const Gpu& gpu);
 
 private:
-    static Buffer make(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, bool read);
+    static Buffer make(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, bool read, VkResult& result);
 };
+// What images hold of the device's memory: in blocks they share (and how much of those is taken), and alone.
+struct ImageMemory {
+    VkDeviceSize blocks = 0, taken = 0, alone = 0;
+};
+ImageMemory image_memory(const Gpu& gpu);
+// Another block for them where those there are have less room left than a scene may need (10 MB), so that no picture waits for the
+// driver to give it. For a thread that has time: it can take milliseconds.
+void reserve_image_memory(const Gpu& gpu);
+// (tests) What this thread makes is made ahead, for nobody yet: Image::refuse_for_test isn't meant for it.
+void making_ahead_on_this_thread();
 struct Image {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -189,7 +230,7 @@ struct Image {
     // of the program: for what the game can do without, or at a smaller size.
     static Image try_create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
                             uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool shared = false);
-    static std::atomic<int> refuse_for_test;  // tests: how many try_creates from now on are refused
+    static std::atomic<int> refuse_for_test;  // tests: how many try_creates (and try_makes) from now on are refused
     void destroy(const Gpu& gpu);
 
 private:
@@ -204,6 +245,18 @@ VkImageMemoryBarrier2 image_barrier(VkImage image, VkImageLayout from, VkImageLa
 // (and an execution and memory dependency on all earlier work on the queue).
 void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
                 VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
+// Layout changes gathered and made in one command. Each barrier command is a stop of its own for the
+// GPU, and `transition` waits for all earlier work and holds back all later work; here each image names
+// the stages that touched it last (NONE: nothing in flight does) and those that use it next.
+class ImageBarriers {
+public:
+    void add(VkImage image, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 after, VkPipelineStageFlags2 before);
+    void flush(VkCommandBuffer cmd);  // (nothing gathered: no command)
+
+private:
+    std::array<VkImageMemoryBarrier2, 6> barriers_;
+    uint32_t count_ = 0;
+};
 bool is_depth(VkFormat format);
 
 }  // namespace qilin::host

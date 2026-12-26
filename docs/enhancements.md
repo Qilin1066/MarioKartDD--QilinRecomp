@@ -98,14 +98,14 @@ Both functions are leaves that write opcode 0x10, `(11 << 16) | id × 4` and twe
 
 The menu's three settings, for this game:
 
-- **original**: as the console. Logic and pictures at the VI's 59.94, shown as they come. No interpolation, no added latency. (A fourth, "60", was to draw every tick with LAN's skip off; with no Broadband Adapter there is no LAN play and so no skip, and it was the same as original. It was removed in 0.1.5; `frame_rate = 60` in an older file reads as original.)
+- **original**: as the console. Logic and pictures at the VI's 59.94, shown as they come. No interpolation, no added latency: about 30 ms from a press to the picture off-screen (`runtime.md`, "Response time"). (A fourth, "60", was to draw every tick with LAN's skip off; with no Broadband Adapter there is no LAN play and so no skip, and it was the same as original. It was removed in 0.1.5; `frame_rate = 60` in an older file reads as original.)
 - **display**: one picture per refresh, interpolated when the refresh is above 60.
 - **unlimited**: interpolated pictures as fast as they render, without vsync.
 
 Hooks, in the order to build them:
 
 1. `draw_every_tick()` once per pass (from the retrace wait's replacement, or wherever the os/threads side sees the game's thread enter `beginRender`), when the setting isn't original. Done in `enhance.cpp`.
-2. Early frame end: the recorder closes the frame at `JFWDisplay::endRender`'s draw done rather than at the XFB copy, with the copy foretold. Done (2026-11-26): `wrap` in the plan, `vi.cpp`'s wrapper, `recorder.cpp`; measured in `runtime.md`, "Response time".
+2. Early frame end: the recorder closes the frame at `JFWDisplay::endRender`'s draw done rather than at the XFB copy, with the copy foretold. Done (2026-11-26): `wrap` in the plan, `vi.cpp`'s wrapper, `recorder.cpp`; measured in `runtime.md`, "Response time". And (2026-12-25) the frame shown before the retrace, at the game's own rate, as soon as its copy is certain: `beginRender` is wrapped too, `early_show.hpp`.
 3. Tags: native `J3DFifoLoadPosMtxImm` (`80067A64`) and `GXLoadPosMtxImm` (`800C20D8`), each writing the original's bytes to the FIFO and calling `gx::tag_matrix(slot, identity, view matrix)`; the recorder stores the tag and the view with the draw's state. The decoder tags indexed loads with the source address itself.
 4. Renderer: keep frames N−1 and N; `render(frame, previous, alpha)` blends as above; the presenter picks alpha from the clock (fixed k/n steps when the refresh is a multiple of the tick rate).
 5. Guards: cuts, teleports, persistent copies.

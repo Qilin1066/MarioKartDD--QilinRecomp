@@ -64,18 +64,18 @@ fill() (
 # run time too; `build` is recomp/src/dol.cpp's known build's title, which
 # `qilin identify --build` checks), how it is recompiled (three steps, as
 # CMakeLists.txt's mkdd target: qilin-disc takes main.dol from the disc,
-# qilin lifts it with its build's library plan into 32 files, and qilin-dsp lifts
+# qilin lifts it with its build's library plan into 64 files, and qilin-dsp lifts
 # the sound processor's microcode in it), what a compile needs, how the game
 # starts (mkdd <disc>), and where releases are published (tags vX.Y.Z).
 #
-# compile_memory_mb: measured, not guessed. The four largest of the 32
-# files qilin lift writes from the supported main.dol (lifted_014, 015, 030
-# and 031.cpp, 3.8 to 4.4 MB of C++ each) peaked at 1080 to 1460 MB of
-# working set (lifted_030.cpp the most) compiled with the kit's cxxflags and
-# -march=native by zig 0.17.1's clang 22 on Windows x86-64 (2026-11-28); the
-# others, 2 MB or less, at 700 MB or less. 2400 leaves about 60% for the
-# other compilers (llvm-mingw's, Apple's), ARM64 and a larger file after a
-# lifter change. The whole output of the three steps (gen/) is 56 MB.
+# compile_memory_mb: measured, not guessed. The largest of the 64 files qilin
+# lift writes from the supported main.dol (1.0 to 1.4 MB of C++) peak at 340 MB
+# for x86-64 and 410 MB for ARM64, all processes together, compiled with the
+# kit's cxxflags by zig 0.17.1's clang 22 (2026-12-25). (Of 32 files shared out
+# by the number of functions, with debug information, the largest took 1460 MB:
+# a computer with 4 GB free began with one compiler.) 900 leaves room for the
+# other compilers (llvm-mingw's, Apple's) and for a larger file after a lifter
+# change. The whole output of the three steps (gen/) is 56 MB.
 write_game_txt() {
     {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
@@ -85,9 +85,9 @@ write_game_txt() {
         printf 'input_hint=Choose your GameCube disc image, its extracted folder, or sys/main.dol inside that folder.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={tool:qilin-disc} dol {input} main.dol\n'
-        printf 'step.2={qilin} lift main.dol -o {gen} --plans {kit}/plans --files 32\n'
+        printf 'step.2={qilin} lift main.dol -o {gen} --plans {kit}/plans --files 64\n'
         printf 'step.3={tool:qilin-dsp} lift main.dol -o {gen}/dsp_ucode.cpp\n'
-        printf 'compile_memory_mb=2400\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
+        printf 'compile_memory_mb=900\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
         # "Save crash report" once the game stopped with an error, with its newest F9 capture (its data folder's).
         printf 'crash_report=1\ncrash_captures=captures\n'
         # The Windows download's second program (package.sh's mkdd_arcade); elsewhere the file isn't there, nor the button.

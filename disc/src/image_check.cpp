@@ -7,6 +7,7 @@
 #include <optional>
 #include <utility>
 
+#include "checksums.hpp"
 #include "compressed_disc.hpp"
 #include "container.hpp"
 #include "file.hpp"
@@ -37,22 +38,6 @@ uint32_t adler32(std::span<const uint8_t> bytes) {
     return b << 16 | a;
 }
 
-struct Crc32 {
-    uint32_t value = 0xFFFFFFFFu;
-    void add(std::span<const uint8_t> bytes) {
-        static const std::array<uint32_t, 256> table = [] {
-            std::array<uint32_t, 256> t{};
-            for (uint32_t i = 0; i < 256; ++i) {
-                t[i] = i;
-                for (int k = 0; k < 8; ++k) t[i] = t[i] & 1 ? 0xEDB88320u ^ t[i] >> 1 : t[i] >> 1;
-            }
-            return t;
-        }();
-        for (const uint8_t c : bytes) value = table[(value ^ c) & 0xFF] ^ value >> 8;
-    }
-    uint32_t get() const { return ~value; }
-};
-
 struct Checker {
     const ImageFile& image;
     const Progress& progress;
@@ -66,7 +51,7 @@ struct Checker {
 
     // The whole image file's CRC-32; nothing if it can't all be read (which is said).
     std::optional<uint32_t> crc() {
-        Crc32 sum;
+        uint32_t sum = 0;
         std::vector<uint8_t> buffer(kStep);
         const uint64_t size = image.size();
         for (uint64_t at = 0; at < size;) {
@@ -76,11 +61,11 @@ struct Checker {
                 advance(size - at);
                 return std::nullopt;
             }
-            sum.add(part);
+            sum = crc32_more(sum, part);
             at += part.size();
             advance(part.size());
         }
-        return sum.get();
+        return sum;
     }
 
     // GCZ: 32 bytes of header, a pointer per block, an Adler-32 per block of its stored bytes, the blocks.

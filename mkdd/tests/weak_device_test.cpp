@@ -5,7 +5,9 @@
 #include "phone.hpp"
 #include "priority.hpp"
 
+#include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <vector>
 
 namespace {
@@ -54,9 +56,98 @@ int main() {
         g.reset();
         check(!g.between_off() && !g.columns_off(), "a setting chosen starts afresh");
     }
+    {   // Pictures between by their cost: a frame of 8 ms and pictures of 4 ms on a 240 Hz display (20 ms for a tick of 16.7).
+        GpuLoad g;
+        double own = 8;
+        const auto play = [&](unsigned n, unsigned* took = nullptr) {
+            for (unsigned i = 1; i <= n; ++i) {
+                GpuLoad::Second s;
+                const double asked = 240.0 / g.share() / 60 - 1, fit = std::min(asked, (16.6 - own) / 4);
+                s.frames = 60, s.picture_hz = 240, s.between = !g.between_off(), s.picture_ms = 4;
+                s.gpu_ms = s.between ? own + fit * 4 : own, s.pictures = s.between ? unsigned(60 * (1 + fit)) : 60;
+                if (const Change c = g.second(s); c != Change::none) {
+                    if (took) *took = i;
+                    return c;
+                }
+            }
+            return Change::none;
+        };
+        unsigned took = 0;
+        check(play(60, &took) == Change::fewer_between && took == GpuLoad::kRaggedSeconds && g.share() == 2, "pictures that come when they are done: every second refresh, evenly");
+        check(play(600) == Change::none && !g.between_off(), "which fits, and stays");
+        own = 1;
+        check(play(60) == Change::none, "all of them are not tried where they wouldn't fit with room to spare");
+        own = 0.3;
+        check(play(60, &took) == Change::more_between && took == 30 && g.share() == 1, "with that room, all again");
+        own = 8;
+        check(play(60) == Change::fewer_between && g.share() == 2, "too much again");
+        own = 0.3;
+        check(play(600) == Change::none, "it stays so");
+        own = 14;
+        check(play(60) == Change::drop_between && g.between_off(), "a frame that leaves no room for any: none");
+        g.reset();
+        check(g.share() == 1, "a setting chosen starts afresh here too");
+    }
     {
         GpuLoad g;
         check(run(g, 60, 35, 25.0, false, false) == Change::none, "a 4:3 picture at the game's rate has nothing to give up");
+    }
+    {   // The resolution, on auto: a GPU that takes 30 ms for 4x.
+        GpuLoad g;
+        const auto play = [&g](unsigned n, double at_4x, unsigned* took = nullptr) {
+            for (unsigned i = 1; i <= n; ++i) {
+                const unsigned k = g.scale_for(4);
+                GpuLoad::Second s;
+                s.gpu_ms = at_4x * k * k / 16, s.scale = 4;
+                s.frames = s.gpu_ms > 16.6 ? unsigned(1000 / s.gpu_ms) : 60;
+                if (const Change c = g.second(s); c != Change::none) {
+                    if (took) *took = i;
+                    return c;
+                }
+            }
+            return Change::none;
+        };
+        unsigned took = 0;
+        check(play(60, 30, &took) == Change::lower_scale && took == 10 && g.scale_for(4) == 2 && g.scale_for(1) == 1, "too much at 4x: at once the size that fits (2x), not a step at a time");
+        check(play(600, 30) == Change::none, "and it stays: 3x would only just fit");
+        check(play(60, 12) == Change::raise_scale && g.scale_for(4) == 3 && play(60, 12) == Change::raise_scale && g.scale_for(4) == 4, "a lighter load: back up, a step at a time");
+        check(play(60, 24) == Change::lower_scale && g.scale_for(4) == 2, "too much again");
+        check(play(600, 12) == Change::raise_scale && g.scale_for(4) == 3 && play(600, 12) == Change::none, "a size that was too much twice stays given up");
+        g.reset();
+        g.start_at(1);
+        check(g.scale_for(4) == 1 && play(60, 30) == Change::raise_scale && g.scale_for(4) == 2 && play(600, 30) == Change::none, "a small device starts low, and is raised to what fits and no further");
+    }
+    {   // Early, asked for: before frames are late, and in three seconds once they are.
+        const auto play = [](GpuLoad& g, unsigned n, double at_3x, bool early, unsigned& took) {
+            for (unsigned i = 1; i <= n; ++i) {
+                const unsigned k = g.scale_for(3);
+                GpuLoad::Second s;
+                s.gpu_ms = at_3x * k * k / 9, s.scale = 3, s.early = early;
+                s.frames = s.gpu_ms > 16.6 ? unsigned(1000 / s.gpu_ms) : 60;
+                if (const Change c = g.second(s); c != Change::none) return took = i, c;
+            }
+            return Change::none;
+        };
+        GpuLoad g, h, full, late;
+        unsigned took = 0;
+        check(play(full, 600, 16.0, false, took) == Change::none, "a GPU full but in time: left alone by default");
+        check(play(g, 60, 16.0, true, took) == Change::lower_scale && took == 3 && g.scale_for(3) == 2, "early: lowered before a frame is late");
+        check(play(h, 60, 14.0, true, took) == Change::none, "early: a GPU with a tenth to spare keeps its resolution");
+        check(play(late, 60, 25.0, true, took) == Change::lower_scale && took == 3, "early: three seconds of late frames, not ten");
+        check(play(g, 600, 16.0, true, took) == Change::none, "early: and not raised again to what was too much");
+    }
+    {   // Shaders that only save the GPU work: compiled where it has much to do, once, and not for one busy second.
+        const auto after = [](std::initializer_list<unsigned> ms, unsigned& told) {  // the GPU's ms in each second, sixty frames
+            mkdd::GpuBusy b;
+            uint64_t gpu = 5'000'000, now = 1'000'000;
+            for (const unsigned m : ms)
+                for (unsigned i = 0; i < 60; ++i) told += b.add(gpu += m * 1'000'000ull / 60, now += 16'700'000);
+            return b.busy();
+        };
+        unsigned told = 0;
+        check(!after({50, 60, 400, 450, 400, 50, 60, 70}, told) && !told, "a GPU with room: no shorter shaders");
+        check(!after({50, 950, 50, 50, 950, 50, 50}, told) && !told, "nor for a busy second here and there");
+        check(after({50, 700, 700, 700, 700, 50, 50}, told) && told == 1, "a GPU with much to do: asked for, once");
     }
     {
         GpuLoad g;
@@ -81,9 +172,7 @@ int main() {
     static_assert(mkdd::low_end_gpu("Adreno (TM) 740", 4 * kGiB) && !mkdd::low_end_gpu("Adreno (TM) 740", 6 * kGiB), "a phone with 4 GB of memory");
     static_assert(!mkdd::low_end_gpu("NVIDIA GeForce RTX 4070", 0) && !mkdd::low_end_gpu("AMD Radeon RX 6600", 0) &&
                   !mkdd::low_end_gpu("Intel(R) UHD Graphics 620", 0) && !mkdd::low_end_gpu("Samsung Xclipse 940", 0), "no desktop GPU, nor Samsung's");
-    static_assert(mkdd::display_rate_to_ask(false, 0, 59.94) == 59.94f && mkdd::display_rate_to_ask(false, 90, 50) == 50.0f, "the game's own rate: its field rate");
-    static_assert(mkdd::display_rate_to_ask(true, 0, 59.94) == 0.0f && mkdd::display_rate_to_ask(true, 90, 59.94) == 90.0f, "between frames: the rate chosen, or no wish");
-    check(true, "low-end GPUs and the refresh asked (checked as the test compiled)");
+    check(true, "low-end GPUs (checked as the test compiled)");
     const std::vector<unsigned long> redmi{1700000, 1700000, 1700000, 1700000, 1700000, 1700000, 2000000, 2000000};
     check(mkdd::faster_cores(redmi) == 0xC0 && mkdd::slower_cores(redmi) == 0x3F, "six slow cores and two fast (Helio G81)");
     const std::vector<unsigned long> three{1800000, 1800000, 1800000, 1800000, 2400000, 2400000, 2400000, 3000000};

@@ -13,8 +13,16 @@ namespace mkdd {
 // them the card's own).
 inline constexpr uint32_t kCardMegabits = 16, kCardSectorSize = 8192, kCardBlocks = 251;
 
+// Set as the program starts (main.cpp): the changes to a card's files are made on a thread of their
+// own, the call ending once they are (a millisecond later at most); and a card's folder is looked for
+// a few times a second, not at each of the game's probes. Off (the tests, whose clock is their own):
+// both where they are asked for.
+inline bool g_card_off_thread = false;
 // Whether slot 0 (A) or 1 (B) holds a card.
 bool card_present(uint32_t slot);
+// The same for the game's thread, which mustn't wait for a disk: the answer of a look made on another
+// thread, up to a quarter of a second old (card.cpp; with g_card_off_thread off, a look now).
+bool card_in(uint32_t slot);
 // Makes the changes of the card calls still under way now, whole, rather than when the card's time is
 // up: before the program ends or starts again, or an app that may be ended rests. Only with the game
 // parked (game_parked): the cards are its threads'. How many it made.

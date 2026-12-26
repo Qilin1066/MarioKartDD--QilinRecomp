@@ -5,8 +5,11 @@
 #include "boot.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "build.hpp"
@@ -77,37 +80,46 @@ void write_boot_info(std::span<const uint8_t> header, std::span<const uint8_t> b
     rt::poke16(0x800030E4u, 0);  // controller 4's buttons at boot (__check_pad3): none held
 }
 
-std::optional<qilin::disc::Disc> g_disc;
-// Discs replaced by reopen_game_disc: kept, since another thread (the watchdog's report) may
-// still hold one of their entries' names.
-std::vector<qilin::disc::Disc> g_retired_discs;
+// The disc in the drive, replaced whole by reopen_game_disc (the reader's thread or the game's, never
+// both at once) while other threads look into it.
+std::atomic<const qilin::disc::Disc*> g_disc{nullptr};
+// Every disc opened, the first few replaced ones too: another thread (the watchdog's report, the game
+// looking a file up) may still hold one of their entries' names.
+std::vector<std::unique_ptr<const qilin::disc::Disc>> g_discs;
+constexpr size_t kDiscsKept = 8;
+void put_in_drive(qilin::disc::Disc disc) {
+    g_discs.push_back(std::make_unique<const qilin::disc::Disc>(std::move(disc)));
+    g_disc.store(g_discs.back().get(), std::memory_order_release);
+    if (g_discs.size() > kDiscsKept + 1) g_discs.erase(g_discs.begin());
+}
 
 }  // namespace
 
 const qilin::disc::Disc& game_disc() {
-    if (!g_disc) rt::fatal(nullptr, "the disc is read before it's opened");
-    return *g_disc;
+    const auto* const disc = g_disc.load(std::memory_order_acquire);
+    if (!disc) rt::fatal(nullptr, "the disc is read before it's opened");
+    return *disc;
 }
 
 bool reopen_game_disc(std::string* why, bool* another) {
     if (another) *another = false;
-    if (!g_disc) return false;
-    auto disc = qilin::disc::Disc::open(g_disc->path());
+    const auto* const old = g_disc.load(std::memory_order_acquire);
+    if (!old) return false;
+    auto disc = qilin::disc::Disc::open(old->path());
     if (!disc) {
         if (why) *why = disc.error();
         return false;
     }
     // The same game, revision and file table: a disc whose files moved would have the game read
     // the wrong bytes at the offsets it already holds.
-    const qilin::disc::Header &was = g_disc->header(), &now = disc->header();
-    if (now.game_id != was.game_id || now.revision != was.revision || disc->fst().size() != g_disc->fst().size() ||
-        !std::equal(disc->fst().begin(), disc->fst().end(), g_disc->fst().begin())) {
+    const qilin::disc::Header &was = old->header(), &now = disc->header();
+    if (now.game_id != was.game_id || now.revision != was.revision || disc->fst().size() != old->fst().size() ||
+        !std::equal(disc->fst().begin(), disc->fst().end(), old->fst().begin())) {
         if (why) *why = "it is now another disc, or another revision of it";
         if (another) *another = true;
         return false;
     }
-    if (g_retired_discs.size() < 8) g_retired_discs.push_back(std::move(*g_disc));
-    g_disc.emplace(std::move(*disc));
+    put_in_drive(std::move(*disc));
     return true;
 }
 
@@ -117,11 +129,12 @@ void load_game(const std::filesystem::path& path) {
         const int tenth = all ? static_cast<int>(done * 10 / all) : 0;
         if (tenth != last) rt::log("disc: the image is unpacked from its archive, this once: %d%%", 10 * (last = tenth));
     };
-    auto disc = qilin::disc::Disc::open(path, options);
-    if (!disc) rt::fatal(nullptr, "%s", disc.error().c_str());
-    g_disc.emplace(std::move(*disc));
-    const qilin::disc::Header& header = g_disc->header();
-    const auto file = g_disc->dol();
+    auto opened = qilin::disc::Disc::open(path, options);
+    if (!opened) rt::fatal(nullptr, "%s", opened.error().c_str());
+    put_in_drive(std::move(*opened));
+    const qilin::disc::Disc& disc = game_disc();
+    const qilin::disc::Header& header = disc.header();
+    const auto file = disc.dol();
     if (!file) rt::fatal(nullptr, "%s", file.error().c_str());
     auto dol = qilin::Dol::parse(*file);
     if (!dol) rt::fatal(nullptr, "%s: main.dol: %s", qilin::utf8_path(path).c_str(), dol.error().c_str());
@@ -150,7 +163,7 @@ void load_game(const std::filesystem::path& path) {
     qilin::set_running_build(*chosen);
     // The image covers every section and the BSS; bytes outside the sections are zero.
     std::memcpy(rt::guest_ptr(dol->base()), dol->image().data(), dol->image().size());
-    write_boot_info(g_disc->boot_bin(), g_disc->bi2_bin(), g_disc->fst());
+    write_boot_info(disc.boot_bin(), disc.bi2_bin(), disc.fst());
 }
 
 [[noreturn]] void start_game() {

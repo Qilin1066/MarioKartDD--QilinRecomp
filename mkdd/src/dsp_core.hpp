@@ -25,6 +25,7 @@
 // calls run().
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -271,6 +272,8 @@ struct Core {
     uint16_t dram[0x1000] = {};
     uint16_t iram[0x1000] = {};
     const Program* program = nullptr;
+    // The routines dsp_fast.cpp has natively run so; false: everything as lifted (to compare the two).
+    bool fast = true;
 
     uint64_t back_jumps = 0;  // (statistics) backward jumps taken
     uint64_t dma_bytes = 0, aram_reads = 0, aram_writes = 0;
@@ -304,6 +307,12 @@ struct Core {
         progress = true;
         if (a < 0x1000) [[likely]] dram[a] = v;
         else wr_slow(a, v);
+    }
+    // n words from a set to v (a + n at most 0x1000).
+    MKDD_DSP_INLINE void fill(uint16_t a, uint16_t v, uint32_t n) {
+        if (!n) return;
+        progress = true;
+        std::fill_n(dram + a, n, v);
     }
     uint16_t rd_slow(uint16_t a);
     void wr_slow(uint16_t a, uint16_t v);
@@ -374,8 +383,43 @@ struct Core {
     bool idle_slow();  // true: provably waiting for the CPU
 
     void dma();                  // DSBL was written
+    // A DMA whose place in the DSP is set already: DSCR, main memory's address, the bytes (DSBL).
+    void start_dma(uint16_t control, uint16_t high, uint16_t low, uint16_t bytes);
     uint16_t accelerator_read();  // ACDRAW
     void accelerator_write(uint16_t v);
 };
+
+// The microcode's hot loops, native (dsp_fast.cpp). The generated code calls them where the lifted
+// routine starts; false: not a case it covers, nothing has changed, the lifted routine runs.
+namespace fast {
+bool mix_ramp(Core& s, uint16_t from, uint16_t bus, int64_t& volume, int64_t step);
+bool mix_gain(Core& s, uint16_t from, uint16_t to, uint16_t gain, uint32_t samples);
+bool copy_gain(Core& s, uint16_t from, uint16_t to, uint16_t gain, uint32_t samples);
+bool master_level(Core& s, uint16_t at, uint16_t level);
+bool copy_words(Core& s, uint16_t from, uint16_t to, uint32_t words);
+bool filter8(Core& s, uint16_t taps, uint16_t at);
+bool waver(Core& s, uint16_t& ring, uint16_t to, uint32_t step, uint16_t& fraction);
+void resample(Core& s);
+bool adpcm(Core& s, uint16_t to, uint16_t frames);
+bool pcm(Core& s, uint16_t to, uint16_t samples, bool wide);
+// The released channels mixed: all there are (`done`), all released so far (`waits` for more), or up
+// to one that only the lifted code can do, which is to do it now.
+enum class Voices { done, waits, lifted };
+Voices voices(Core& s);
+// A sub-frame up to its voices and from them on.
+bool begin_subframe(Core& s);
+bool end_subframe(Core& s);
+}  // namespace fast
+
+// The registers a native routine leaves as they were although the lifted one changes them, because
+// nothing reads them before they are set again. A check's build (mkdd_dsp_check) spoils them, so
+// that a wrong claim shows.
+#ifdef MKDD_DSP_SPOIL_DEAD
+#define MKDD_DSP_DEAD(reg) r.reg = static_cast<decltype(r.reg)>(0x5A5A5A5A5A5Aull)
+#define MKDD_DSP_DEAD_RAM(from, words) s.fill(from, 0x5A5A, words)
+#else
+#define MKDD_DSP_DEAD(reg) static_cast<void>(0)
+#define MKDD_DSP_DEAD_RAM(from, words) static_cast<void>(0)
+#endif
 
 }  // namespace mkdd::dsp

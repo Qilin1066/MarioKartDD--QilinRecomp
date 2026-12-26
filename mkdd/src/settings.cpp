@@ -1,5 +1,7 @@
 #include "settings.hpp"
 #include "lan.hpp"
+#include "menu_text.hpp"
+#include "touch_layout.hpp"
 #include "qilin/host/settings_storage.hpp"
 
 #include <map>
@@ -188,6 +190,7 @@ bool lod_quarters(const std::string& v, int& out) {
     return true;
 }
 constexpr const char* kFrameRates[] = {"original", "display", "unlimited"};
+constexpr const char* kColourAids[] = {"off", "protan", "deutan", "tritan"};
 constexpr const char* kFsr3Modes[] = {"off", "native", "quality", "balanced", "performance"};
 constexpr const char* kHuds[] = {"edges", "middle", "stretched"};
 constexpr const char* kHudPlacements[] = {"original", "custom"};
@@ -220,13 +223,40 @@ std::string binding_text(const Binding& b) {
     return "?";
 }
 
+const char* pad_label(uint32_t bit, PadStyle style) {
+    struct Printed {
+        uint32_t bit;
+        const char* playstation;
+        const char* nintendo;
+        const char* gamecube;
+    };
+    static constexpr Printed kPrinted[] = {
+        {host::kPadA, "Cross", "A", "A"},           {host::kPadB, "Circle", "X", "X"},
+        {host::kPadX, "Square", "B", "B"},          {host::kPadY, "Triangle", "Y", "Y"},
+        {host::kPadLB, "L1", "L", nullptr},         {host::kPadRB, "R1", "R", "Z"},
+        {host::kPadLT, "L2", "ZL", "L"},            {host::kPadRT, "R2", "ZR", "R"},
+        {host::kPadStart, "Options", "+", "Start"}, {host::kPadBack, "Create / Share", "-", nullptr},
+        {host::kPadGuide, "PS", "Home", nullptr},   {host::kPadMisc, "Mute", "Capture", nullptr},
+        {host::kPadLSUp, nullptr, nullptr, "Stick up"},     {host::kPadLSDown, nullptr, nullptr, "Stick down"},
+        {host::kPadLSLeft, nullptr, nullptr, "Stick left"}, {host::kPadLSRight, nullptr, nullptr, "Stick right"},
+        {host::kPadRSUp, nullptr, nullptr, "C-stick up"},     {host::kPadRSDown, nullptr, nullptr, "C-stick down"},
+        {host::kPadRSLeft, nullptr, nullptr, "C-stick left"}, {host::kPadRSRight, nullptr, nullptr, "C-stick right"},
+    };
+    for (const Printed& p : kPrinted)
+        if (p.bit == bit)
+            if (const char* own = style == PadStyle::playstation ? p.playstation : style == PadStyle::nintendo ? p.nintendo : style == PadStyle::gamecube ? p.gamecube : nullptr)
+                return own;
+    for (const PadName& p : kPadNames)
+        if (p.bit == bit) return p.label;
+    return "?";
+}
+
 std::string binding_label(const Binding& b) {
     switch (b.kind) {
         case Binding::kMouse: return "Mouse";
         case Binding::kKey: return b.key;
         case Binding::kPad:
-            for (const PadName& p : kPadNames)
-                if (p.bit == b.pad) return p.label;
+            return pad_label(b.pad, PadStyle::xbox);
     }
     return "?";
 }
@@ -297,6 +327,7 @@ void set_original_display(Settings& s, bool original) {
         s.aspect_w = 4;
         s.aspect_h = 3;
         s.hud_placement = Settings{}.hud_placement;
+        s.brightness = s.contrast = s.gamma = s.saturation = 100;  // (the colour aid stays: a player who needs it can't compare without)
         return;
     }
     const auto enhanced = std::move(s.enhanced_display);
@@ -317,6 +348,7 @@ void set_original_display(Settings& s, bool original) {
     s.aspect_w = enhanced->aspect_w;
     s.aspect_h = enhanced->aspect_h;
     s.hud_placement = enhanced->hud_placement;
+    s.brightness = enhanced->brightness, s.contrast = enhanced->contrast, s.gamma = enhanced->gamma, s.saturation = enhanced->saturation;
 }
 
 // Expand preset keys from older settings files.
@@ -340,16 +372,42 @@ void apply_preset(Settings& s, bool low_end) {
     s.frame_rate = low_end ? FrameRate::original : FrameRate::display;
 }
 
+void least_delay(Settings& s) {
+    // (The frame rate stays. Measured, docs/runtime.md: a press shows after 30 ms both with a picture for each refresh
+    // of a 120 Hz display and in the game's own mode, whose frames no longer wait for the retrace.)
+    s.fsr3_frame_generation = false;     // (likewise)
+    s.vsync = false;
+    s.low_latency = true;                // (for when vsync is put back)
+}
+
 void picture_defaults(Settings& s) {
     const Settings d = default_settings();
     s.aspect_w = d.aspect_w, s.aspect_h = d.aspect_h;
     s.hud = d.hud, s.hud_placement = d.hud_placement, s.hud_inset_x = d.hud_inset_x, s.hud_inset_y = d.hud_inset_y;
     s.scaling = d.scaling, s.smooth = d.smooth, s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness;
     s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
+    s.brightness = d.brightness, s.contrast = d.contrast, s.gamma = d.gamma, s.saturation = d.saturation;
+    s.colour_aid = d.colour_aid, s.colour_aid_strength = d.colour_aid_strength;
     s.scale = d.scale, s.anisotropy = d.anisotropy, s.msaa = d.msaa, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
     s.draw_distance = d.draw_distance, s.lod_bias = d.lod_bias, s.true_color = d.true_color, s.low_end_gpu = d.low_end_gpu;
     s.vsync = d.vsync, s.low_latency = d.low_latency, s.frame_rate = d.frame_rate, s.frame_rate_hz = d.frame_rate_hz;
 }
+
+// (By the fields themselves: a display without them builds, and the menu leaves the controls out.)
+template <class P>
+constexpr bool kHasColours = requires(P p) { p.brightness, p.contrast, p.gamma, p.saturation, p.colour_aid, p.colour_aid_strength; };
+template <class P>
+static void give_colours(P& p, const Settings& s) {
+    if constexpr (kHasColours<P>) {
+        p.brightness = static_cast<decltype(p.brightness)>(s.brightness), p.contrast = static_cast<decltype(p.contrast)>(s.contrast);
+        p.gamma = static_cast<decltype(p.gamma)>(s.gamma), p.saturation = static_cast<decltype(p.saturation)>(s.saturation);
+        p.colour_aid = static_cast<decltype(p.colour_aid)>(s.colour_aid);
+        p.colour_aid_strength = static_cast<decltype(p.colour_aid_strength)>(s.colour_aid_strength);
+    } else {
+        (void)p, (void)s;
+    }
+}
+bool picture_has_colours() { return kHasColours<host::Picture>; }
 
 host::Picture picture_of(const Settings& s) {
     host::Picture p;
@@ -365,6 +423,7 @@ host::Picture picture_of(const Settings& s) {
     p.low_latency = s.low_latency;
     p.match_refresh = s.match_refresh;
     p.variable_refresh = s.variable_refresh;
+    give_colours(p, s);
     return p;
 }
 
@@ -467,6 +526,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
     std::string line, section;
     std::set<std::string> seen;
     for (int n = 1; std::getline(in, line); ++n) {
+        if (errors.size() >= 1000) break;  // (something else than a settings file: a megabyte of it took seconds of the start)
         if (section == "?" && !trim(line).starts_with('[')) continue;
         auto new_key = seen.end();
       const auto one = [&]() -> bool {
@@ -609,6 +669,18 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!number(s.scanlines, 0, 100, "%")) return false;
             } else if (name == "mask") {
                 if (!number(s.mask, 0, 100, "%")) return false;
+            } else if (name == "brightness") {
+                if (!number(s.brightness, 50, 150, "%")) return false;
+            } else if (name == "contrast") {
+                if (!number(s.contrast, 50, 150, "%")) return false;
+            } else if (name == "gamma") {
+                if (!number(s.gamma, 50, 200, "%")) return false;
+            } else if (name == "saturation") {
+                if (!number(s.saturation, 0, 200, "%")) return false;
+            } else if (name == "colour_aid") {
+                if (!choice(kColourAids, s.colour_aid)) return false;
+            } else if (name == "colour_aid_strength") {
+                if (!number(s.colour_aid_strength, 0, 100, "%")) return false;
             } else if (name == "render_resolution") {
                 // (Said here, not by number(): the message names auto, the default this file is written with.)
                 // ("4x", as the menu shows it, reads as 4.)
@@ -664,6 +736,11 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 }
             } else if (name == "menu_scale") {
                 if (!number(s.menu_scale, kMenuScaleLeast, kMenuScaleMost, "%")) return false;
+            } else if (name == "menu_language") {
+                const std::string wanted = lower(value);
+                if (wanted != "auto" && std::find(std::begin(kMenuLanguages), std::end(kMenuLanguages), wanted) == std::end(kMenuLanguages))
+                    return fail("menu_language is auto, en, de, fr, es, it, nl or pt");
+                s.menu_language = wanted;
             } else if (name == "low_latency") {
                 if (!boolean(s.low_latency)) return false;
             } else if (name == "gpu") {
@@ -706,8 +783,8 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             } else {
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
-                            "fsr3_frame_generation look scanlines mask "
-                            "render_resolution anisotropy msaa draw_distance low_end_gpu texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay menu_scale "
+                            "fsr3_frame_generation look scanlines mask brightness contrast gamma saturation colour_aid colour_aid_strength "
+                            "render_resolution anisotropy msaa draw_distance low_end_gpu texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay menu_scale menu_language "
                             "match_refresh variable_refresh texture_dump texture_load window_width window_height window_x window_y "
                             "window_maximized pause_unfocused pause_asleep)");
             }
@@ -749,8 +826,15 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!boolean(s.component_cable)) return false;
             } else if (name == "pal60") {
                 if (!boolean(s.eu_rgb60)) return false;
+            } else if (name == "disc_speed") {
+                if (v == "console" || v == "1x" || v == "1") s.disc_speed = 1;
+                else if (v == "2x" || v == "2") s.disc_speed = 2;
+                else if (v == "4x" || v == "4") s.disc_speed = 4;
+                else if (v == "8x" || v == "8") s.disc_speed = 8;
+                else if (v == "instant" || v == "0") s.disc_speed = 0;
+                else return fail("disc_speed is console, 2x, 4x, 8x or instant");
             } else {
-                return fail("[console] has no '" + name + "' (language sound progressive component_cable pal60)");
+                return fail("[console] has no '" + name + "' (language sound progressive component_cable pal60 disc_speed)");
             }
             return true;
         }
@@ -789,9 +873,20 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!parse_bindings(value, s.reset, why)) return fail(why);
             } else if (name == "pause_on_disconnect") {
                 if (!boolean(s.pause_on_disconnect)) return false;
+            } else if (name == "touch") {
+                const std::string when = lower(value);
+                if (when != "auto" && when != "on" && when != "off") return fail("touch is auto, on or off");
+                s.touch = when == "on" ? TouchControls::on : when == "off" ? TouchControls::off : TouchControls::automatic;
+            } else if (name == "touch_size") {
+                if (!number(s.touch_size, kTouchSizeLeast, kTouchSizeMost, "%")) return false;
+            } else if (name == "touch_opacity") {
+                if (!number(s.touch_opacity, 20, 100, "%")) return false;
+            } else if (name == "touch_places") {
+                if (!TouchLayout::good_places(value)) return fail("touch_places is name=across,down; for each control moved, from 0 to 1");
+                s.touch_places = value;
             } else {
                 return fail("[controls] has no '" + name +
-                            "' (stick_deadzone stick_threshold trigger_threshold rumble_strength reset pause_on_disconnect; a player's controls are in "
+                            "' (stick_deadzone stick_threshold trigger_threshold rumble_strength reset pause_on_disconnect touch touch_size touch_opacity touch_places; a player's controls are in "
                             "[player1] to [player4])");
             }
             return true;
@@ -812,11 +907,12 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             else return fail("device is controller or wheel");
             return true;
         }
+        if (name == "dpad_steers") return boolean(p.dpad_steers);
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
             return fail("'" + name + "' isn't one of a GameCube controller's controls (a b x y z l r start up down left right "
-                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right), controller, rumble or device");
+                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right), controller, rumble, device or dpad_steers");
         std::string why;
         if (!parse_bindings(value, p.controls[c], why)) return fail(why);
         return true;
@@ -924,6 +1020,16 @@ std::string settings_text(const Settings& s) {
         "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"
         "scanlines = " + std::to_string(s.scanlines) + "\n"
         "mask = " + std::to_string(s.mask) + "\n"
+        "# The picture's colours, in percent, 100 the game's own: brightness and contrast 50 to 150, gamma 50 to 200\n"
+        "# (higher: lighter middle tones), saturation 0 to 200. colour_aid: off, or protan, deutan or tritan for\n"
+        "# players who see reds, greens or blues weakly (what they lose is moved into colours they tell apart), at\n"
+        "# colour_aid_strength, 0 to 100.\n"
+        "brightness = " + std::to_string(s.brightness) + "\n"
+        "contrast = " + std::to_string(s.contrast) + "\n"
+        "gamma = " + std::to_string(s.gamma) + "\n"
+        "saturation = " + std::to_string(s.saturation) + "\n"
+        "colour_aid = " + kColourAids[std::min(s.colour_aid, 3u)] + "\n"
+        "colour_aid_strength = " + std::to_string(s.colour_aid_strength) + "\n"
         "# Internal resolution as a multiple of the GameCube's 640x480: 1 to 8, or auto. Auto uses 1x on\n"
         "# Android (with half the columns of a wide picture while the GPU can't keep up; the log and the menu\n"
         "# say when) and follows the window's height elsewhere. Higher is sharper and needs a faster GPU:\n"
@@ -963,6 +1069,8 @@ std::string settings_text(const Settings& s) {
         "performance_overlay = " + b(s.performance_overlay) + "\n"
         "# The settings menu's and the frame times' size, 75 to 200 percent of the usual.\n"
         "menu_scale = " + std::to_string(s.menu_scale) + "\n"
+        "# The menu's language: auto (the system's, where it is one of these), en, de, fr, es, it, nl or pt.\n"
+        "menu_language = " + s.menu_language + "\n"
         "# Fullscreen on a display whose refresh isn't a multiple of 60 Hz (75, 144, 165 Hz): switch to the\n"
         "# highest refresh at the same resolution that is (120 Hz on a 144 Hz monitor), so frames are even.\n"
         "match_refresh = " + b(s.match_refresh) + "\n"
@@ -1022,6 +1130,13 @@ std::string settings_text(const Settings& s) {
         "# pause_on_disconnect: open the settings menu over the paused game when a controller being played with\n"
         "# goes (its battery, a cable). Not while LAN play is on.\n"
         "pause_on_disconnect = " + b(s.pause_on_disconnect) + "\n"
+        "# touch: controls drawn over the game for a touch screen, which play the first port: auto (on an iPad or iPhone\n"
+        "# while no controller is connected), on or off. touch_size: 60-160 percent. touch_opacity: 20-100. touch_places:\n"
+        "# those moved in the menu, each control's centre as a part of the screen. (The Android app has its own.)\n"
+        "touch = " + (s.touch == TouchControls::on ? "on" : s.touch == TouchControls::off ? "off" : "auto") + "\n"
+        "touch_size = " + std::to_string(s.touch_size) + "\n"
+        "touch_opacity = " + std::to_string(s.touch_opacity) + "\n"
+        "touch_places = " + q(s.touch_places) + "\n"
         "\n"
         "# The four controller ports. controller: which controller plays the port: empty, automatic (the\n"
         "# controllers take the ports in the order each first has a button pressed); a device's identity, as\n"
@@ -1048,6 +1163,7 @@ std::string settings_text(const Settings& s) {
         t += "controller = " + q(pl.controller) + "\n";
         t += std::string("rumble = ") + b(pl.rumble) + "\n";
         t += std::string("device = ") + (pl.wheel ? "wheel" : "controller") + "\n";
+        t += std::string("dpad_steers = ") + b(pl.dpad_steers) + "\n";
         for (unsigned c = 0; c < kControlCount; ++c) {
             std::string list;
             for (size_t i = 0; i < pl.controls[c].size(); ++i) list += (i ? ", " : "") + binding_text(pl.controls[c][i]);
@@ -1074,6 +1190,9 @@ std::string settings_text(const Settings& s) {
          "# pal60: the European disc only: true, 60 Hz (EuRGB60), set at start-up without the game's question\n"
          "# (hold B then to be asked); false, 50 Hz, as a PAL television shows. The game saves the answer here.\n"
          "pal60 = " + b(s.eu_rgb60) + "\n"
+         "# disc_speed: how fast the disc drive reads: console (its loading times), 2x, 4x, 8x, or instant (as\n"
+         "# fast as this computer reads the image). Takes effect at once; how the game plays doesn't change.\n"
+         "disc_speed = " + (s.disc_speed == 1 ? std::string("console") : s.disc_speed == 0 ? std::string("instant") : std::to_string(s.disc_speed) + "x") + "\n"
          "\n"
          "[network]\n"
          "# LAN play, from the next start. lan: true fits the Broadband Adapter, and the game offers LAN play;\n"
@@ -1198,16 +1317,56 @@ bool save_settings_after_others(const std::filesystem::path& folder, const Setti
     return save_settings(folder, s, why);
 }
 
+namespace {
+std::filesystem::path good_copy(const std::filesystem::path& file) {
+    std::filesystem::path copy = file;
+    copy += ".good";
+    return copy;
+}
+// What a power cut or a full disk leaves of a file: nothing, blanks, or zeros. (Lines that merely don't read
+// are the player's, and are told of one by one.)
+bool emptied(const std::string& raw) {
+    return raw.find_first_not_of(std::string_view("\0 \t\r\n", 5)) == std::string::npos;
+}
+// A part of the file lost that way: zeros in it (text has none, but for a file kept as UTF-16, which begins with
+// its mark), or the last good copy cut short within a line.
+bool torn(const std::string& raw, const std::string& good) {
+    const bool wide = raw.starts_with("\xFF\xFE") || raw.starts_with("\xFE\xFF");
+    if (!wide && raw.contains('\0')) return true;
+    return good.size() > raw.size() && !raw.ends_with('\n') && good.starts_with(raw);
+}
+}  // namespace
+
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
     std::string text;
     bool missing = false;
     if (qilin::settings_io::read_text(file, text, missing)) {
-        if (std::string raw; qilin::rt::read_file(file, raw)) seen(file, raw);
+        std::string raw;
+        const bool have_raw = qilin::rt::read_file(file, raw);
+        if (have_raw) seen(file, raw);
+        // An emptied file read as "every setting at its default", and the next save made that last. The copy of
+        // the last file that read whole is taken instead.
+        if (std::string last; have_raw && (emptied(raw) || raw.contains('\0') || !raw.ends_with('\n'))) {
+            Settings s;
+            std::string error;
+            bool none = false;
+            if (qilin::settings_io::read_text(good_copy(file), last, none) && !emptied(last) && (emptied(raw) || torn(raw, last)) && parse_settings(last, s, error)) {
+                const bool kept = save_settings(folder, s);
+                qilin::rt::log("settings: %s was empty or cut short: the last good copy is used%s", qilin::utf8_path(file).c_str(), kept ? " and written back" : "");
+                if (problems) problems->push_back("mkdd.ini was damaged (a power cut or a full disk): the settings are those of its last good copy.");
+                return s;
+            }
+        }
         Settings s;
         std::string error;
         if (parse_settings(text, s, error)) {
             qilin::rt::log("settings: read %s", qilin::utf8_path(file).c_str());
+            if (have_raw && !emptied(raw))  // (on the file thread: the start doesn't wait for a disk's sync)
+                qilin::host::file_writes().post([copy = good_copy(file), raw = std::move(raw)]() -> std::string {
+                    if (std::string there; !qilin::rt::read_file(copy, there) || there != raw) (void)qilin::rt::write_file_atomically(copy, raw);
+                    return {};
+                });
             return s;
         }
         // A mistake in the file (an edit, a setting from another version) needn't stop the game: the
@@ -1217,7 +1376,9 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         s = parse_settings_keeping_going(text, errors);
         const auto bad = qilin::settings_io::keep_bad_copy(file, text);
         const bool backed_up = !bad.empty();
-        for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), e.c_str());
+        // (A file that is something else altogether can have half a million such lines.)
+        for (size_t i = 0; i < errors.size() && i < 50; ++i)
+            qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), errors[i].c_str());
         s.save_allowed = backed_up;
         const bool kept = save_settings(folder, s);
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", qilin::utf8_path(file).c_str(),

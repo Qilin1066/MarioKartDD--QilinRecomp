@@ -1,0 +1,328 @@
+// The settings menu, its hint, the F3 readout and the touch controls as they look, without a window or a
+// graphics device: the menu itself (menu.cpp) over a stand-in display, ImGui's triangles drawn in memory.
+//
+//   mkdd_menu_view                    every language on many screens: nothing cut off, no control too small
+//   mkdd_menu_view <folder> [name]    the same as pictures (PNG), those whose name holds `name` only
+//   mkdd_menu_view --bench            what one frame of each costs: time and allocations
+#include <SDL3/SDL.h>
+#include <imgui.h>
+#include <imgui_impl_vulkan.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <new>
+#include <string>
+#include <vector>
+
+#include "menu.hpp"
+#include "menu_text.hpp"
+#include "qilin/host/display.hpp"
+#include "qilin/host/file_worker.hpp"
+#include "qilin/host/image.hpp"
+#include "qilin/host/vulkan.hpp"
+#include "qilin/path.hpp"
+
+namespace {
+std::atomic<uint64_t> g_allocations{0};
+void* counted(size_t n) {
+    g_allocations.fetch_add(1, std::memory_order_relaxed);
+    void* p = std::malloc(n ? n : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+}  // namespace
+void* operator new(size_t n) { return counted(n); }
+void* operator new[](size_t n) { return counted(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+void operator delete[](void* p, size_t) noexcept { std::free(p); }
+
+// ---- The stand-in display: a window of SDL's dummy driver, and controllers of its own.
+namespace qilin::host {
+std::vector<std::string> refused_pads() { return {}; }
+struct Display::Impl {
+    SDL_Window* window = nullptr;
+    Gpu gpu;
+    FrameTimes times;
+    Picture picture;
+    std::string note, device = "NVIDIA GeForce RTX 4070 Laptop GPU";
+    std::vector<Controller> pads;
+};
+Display::Display(const Options& o) : impl_(std::make_unique<Impl>()) {
+    impl_->window = SDL_CreateWindow("menu", int(o.width), int(o.height), 0);
+    impl_->gpu.name = impl_->device;
+    impl_->gpu.usable = {impl_->device, "AMD Radeon(TM) 780M Graphics"};
+    impl_->gpu.max_anisotropy = 16;
+    for (int i = 0; i < 1200; ++i) impl_->times.add(i % 97 ? 16.6 + (i % 5) * 0.1 : 24.0);
+    impl_->pads = {{"guid:a:1:0", "DualSense Wireless Controller", 1}, {"guid:b:2:0", "Xbox Wireless Controller", 2},
+                   {"guid:c:3:0", "Nintendo Switch Pro Controller", 3}, {"guid:d:4:0", "Logitech G29 Driving Force Racing Wheel", 4}};
+}
+Display::~Display() { SDL_DestroyWindow(impl_->window); }
+uint32_t Display::buttons_for_menu() const { return 0; }
+std::vector<Display::Controller> Display::controllers() const { return impl_->pads; }
+void Display::set_player_controllers(const std::array<std::string, kPlayerPlaces>&) {}
+void Display::reset_player_order() {}
+int Display::joined_pads() const { return int(impl_->pads.size()); }
+bool Display::pad_connected(int place) const { return size_t(place) < impl_->pads.size(); }
+std::string Display::player_controller_name(int place) const { return pad_connected(place) ? impl_->pads[size_t(place)].name : ""; }
+PadState Display::pad_state(int place) const {
+    PadState p;
+    p.connected = pad_connected(place), p.lx = 0.4f, p.ry = -0.7f, p.lt = 0.5f, p.rt = 1.0f;
+    return p;
+}
+uint32_t Display::pad_buttons_for_menu(int) const { return kPadA | kPadLB; }
+bool Display::focused() const { return true; }
+bool Display::cursor_hidden() const { return false; }
+void Display::set_input_thresholds(unsigned, unsigned) {}
+void Display::try_rumble(unsigned) {}
+const FrameTimes& Display::frame_times() const { return impl_->times; }
+const std::string& Display::mode_note() const { return impl_->note; }
+Gpu& Display::gpu() { return impl_->gpu; }
+std::vector<uint8_t> Display::capture(uint32_t&, uint32_t&) { return {}; }
+const std::string& Display::device_name() const { return impl_->device; }
+bool Display::fsr_available() const { return true; }
+void Display::set_picture(const Picture& p) { impl_->picture = p; }
+bool Display::fullscreen() const { return false; }
+void Display::set_fullscreen(bool) {}
+std::vector<std::string> Display::monitors() const { return {"DELL U2720Q", "LG TV SSCR2"}; }
+void Display::move_to(const std::string&) {}
+void* Display::sdl_window() const { return impl_->window; }
+VkFormat Display::swap_format() const { return VK_FORMAT_B8G8R8A8_UNORM; }
+uint32_t Display::swap_image_count() const { return 3; }
+void Display::set_event_hook(std::function<bool(const void*)>) {}
+void Display::set_overlay(std::function<void(VkCommandBuffer)>) {}
+}  // namespace qilin::host
+
+// ---- ImGui's Vulkan side: its textures are taken as made.
+bool ImGui_ImplVulkan_LoadFunctions(uint32_t, PFN_vkVoidFunction (*)(const char*, void*), void*) { return true; }
+bool ImGui_ImplVulkan_Init(ImGui_ImplVulkan_InitInfo*) {
+    ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset;
+    return true;
+}
+void ImGui_ImplVulkan_Shutdown() {
+    for (ImTextureData* t : ImGui::GetPlatformIO().Textures) t->SetTexID(ImTextureID_Invalid), t->SetStatus(ImTextureStatus_Destroyed);
+    ImGui::GetIO().BackendFlags &= ~(ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset);
+}
+void ImGui_ImplVulkan_NewFrame() {}
+void ImGui_ImplVulkan_RenderDrawData(ImDrawData*, VkCommandBuffer, VkPipeline) {}
+void ImGui_ImplVulkan_CreateMainPipeline(const ImGui_ImplVulkan_PipelineInfo*) {}
+
+namespace mkdd {
+struct MenuProbe {
+    static void open(Menu& m) { m.open_ = true, m.opening_ = false, m.focus_next_ = true; }
+    static void arrange(Menu& m) { m.arranging_ = true; }
+    static void hint(Menu& m, bool on) { m.hint_until_ = on ? SDL_GetTicks() + 100000 : 0, m.built_ms_ = 0; }
+    static void again(Menu& m) { m.active_ms_ = SDL_GetTicks(), m.built_ms_ = 0; }
+    static void given_up(Menu& m) { m.between_off_ = m.columns_off_ = m.scale_down_ = true; }
+    static void turn(Menu& m, int page) { m.turn_to_ = page; }
+    static int page(const Menu& m) { return m.page_; }
+    static const TouchLayout& touch(const Menu& m) { return m.touch_; }
+};
+}  // namespace mkdd
+
+namespace {
+int g_wrong = 0;
+
+struct Screen {
+    const char* name;
+    int w, h;
+    float scale;       // the display's (a phone's 3 pixels to a point)
+    unsigned zoom;     // the player's own size of the menu
+    float inches;      // the diagonal, for a finger's reach
+};
+constexpr Screen kScreens[] = {
+    {"720p", 1280, 720, 1.0f, 100, 0},        {"deck", 1280, 800, 1.0f, 125, 7},       {"vga", 640, 480, 1.0f, 100, 0},
+    {"phone", 3200, 1440, 3.5f, 100, 6.8f},   {"smallphone", 1600, 720, 2.0f, 100, 6.5f}, {"ipad", 1080, 810, 1.0f, 100, 10.2f},
+    {"ultrawide", 3440, 1440, 1.0f, 100, 0},  {"4k", 3840, 2160, 2.0f, 100, 0},
+};
+
+void textures_made() {
+    for (ImTextureData* t : ImGui::GetPlatformIO().Textures) {
+        if (t->Status == ImTextureStatus_WantCreate || t->Status == ImTextureStatus_WantUpdates) t->SetTexID(ImTextureID(1)), t->SetStatus(ImTextureStatus_OK);
+        if (t->Status == ImTextureStatus_WantDestroy) t->SetTexID(ImTextureID_Invalid), t->SetStatus(ImTextureStatus_Destroyed);
+    }
+}
+
+const ImTextureData* font_texture() {
+    for (const ImTextureData* t : ImGui::GetPlatformIO().Textures)
+        if (t->Status == ImTextureStatus_OK && t->Pixels) return t;
+    return nullptr;
+}
+
+std::vector<uint8_t> paint(int w, int h) {
+    std::vector<uint8_t> out(size_t(w) * size_t(h) * 4);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = &out[(size_t(y) * size_t(w) + size_t(x)) * 4];
+            p[0] = uint8_t(60 + 60 * y / h), p[1] = uint8_t(120 + 60 * x / w), p[2] = 170, p[3] = 255;
+        }
+    const ImDrawData* data = ImGui::GetDrawData();
+    for (const ImDrawList* list : data->CmdLists)
+        for (const ImDrawCmd& cmd : list->CmdBuffer) {
+            if (cmd.UserCallback) continue;
+            const ImTextureData* tex = cmd.TexRef._TexData ? cmd.TexRef._TexData : font_texture();
+            const float cx0 = std::max(0.0f, cmd.ClipRect.x), cy0 = std::max(0.0f, cmd.ClipRect.y);
+            const float cx1 = std::min(float(w), cmd.ClipRect.z), cy1 = std::min(float(h), cmd.ClipRect.w);
+            for (unsigned i = 0; i + 2 < cmd.ElemCount; i += 3) {
+                const ImDrawVert* v[3];
+                for (unsigned k = 0; k < 3; ++k) v[k] = &list->VtxBuffer[int(cmd.VtxOffset + list->IdxBuffer[int(cmd.IdxOffset + i + k)])];
+                const float ax = v[0]->pos.x, ay = v[0]->pos.y, bx = v[1]->pos.x - ax, by = v[1]->pos.y - ay, dx = v[2]->pos.x - ax, dy = v[2]->pos.y - ay;
+                const float area = bx * dy - by * dx;
+                if (std::fabs(area) < 1e-6f) continue;
+                const int x0 = int(std::max(cx0, std::floor(std::min({v[0]->pos.x, v[1]->pos.x, v[2]->pos.x})))), x1 = int(std::min(cx1, std::ceil(std::max({v[0]->pos.x, v[1]->pos.x, v[2]->pos.x}))));
+                const int y0 = int(std::max(cy0, std::floor(std::min({v[0]->pos.y, v[1]->pos.y, v[2]->pos.y})))), y1 = int(std::min(cy1, std::ceil(std::max({v[0]->pos.y, v[1]->pos.y, v[2]->pos.y}))));
+                for (int y = y0; y < y1; ++y)
+                    for (int x = x0; x < x1; ++x) {
+                        const float px = float(x) + 0.5f - ax, py = float(y) + 0.5f - ay;
+                        const float s = (px * dy - py * dx) / area, t = (bx * py - by * px) / area, r = 1 - s - t;
+                        // (A pixel on an edge two triangles share is one's only: the one it lies left or above of, near enough.)
+                        if (s < 0 || t < 0 || r < 0 || (r == 0 && area > 0)) continue;
+                        float c[4];
+                        for (int k = 0; k < 4; ++k)
+                            c[k] = (r * float((v[0]->col >> (8 * k)) & 255) + s * float((v[1]->col >> (8 * k)) & 255) + t * float((v[2]->col >> (8 * k)) & 255)) / 255.0f;
+                        if (tex) {
+                            const float u = (r * v[0]->uv.x + s * v[1]->uv.x + t * v[2]->uv.x) * float(tex->Width) - 0.5f;
+                            const float q = (r * v[0]->uv.y + s * v[1]->uv.y + t * v[2]->uv.y) * float(tex->Height) - 0.5f;
+                            const int iu = int(std::floor(u)), iq = int(std::floor(q));
+                            float a = 0;
+                            for (int j = 0; j < 4; ++j) {
+                                const int tx = std::clamp(iu + (j & 1), 0, tex->Width - 1), ty = std::clamp(iq + (j >> 1), 0, tex->Height - 1);
+                                const uint8_t* texel = tex->Pixels + size_t(tx + ty * tex->Width) * size_t(tex->BytesPerPixel);
+                                a += float(texel[tex->BytesPerPixel - 1]) * ((j & 1) ? u - float(iu) : 1 - (u - float(iu))) * ((j >> 1) ? q - float(iq) : 1 - (q - float(iq)));
+                            }
+                            c[3] *= a / 255.0f;
+                        }
+                        uint8_t* p = &out[(size_t(y) * size_t(w) + size_t(x)) * 4];
+                        for (int k = 0; k < 3; ++k) p[k] = uint8_t(std::lround(float(p[k]) * (1 - c[3]) + 255.0f * c[k] * c[3]));
+                    }
+            }
+        }
+    return out;
+}
+
+// Letters (the font's quads) whose right or left side lies outside what is shown of their window.
+unsigned cut_letters(float& worst) {
+    unsigned cut = 0;
+    const ImDrawData* data = ImGui::GetDrawData();
+    const ImVec2 white = ImGui::GetIO().Fonts->TexUvWhitePixel;
+    for (const ImDrawList* list : data->CmdLists)
+        for (const ImDrawCmd& cmd : list->CmdBuffer)
+            for (unsigned i = 0; i + 5 < cmd.ElemCount; i += 6) {
+                const ImDrawIdx* at = &list->IdxBuffer[int(cmd.IdxOffset + i)];
+                const ImDrawVert &a = list->VtxBuffer[int(cmd.VtxOffset + at[0])], &c = list->VtxBuffer[int(cmd.VtxOffset + at[2])];
+                if (at[3] != at[0] || at[4] != at[2] || a.uv.x == c.uv.x || a.uv.y == c.uv.y || (a.uv.x == white.x && a.uv.y == white.y)) continue;
+                if (c.pos.y < cmd.ClipRect.y || a.pos.y > cmd.ClipRect.w) continue;  // (scrolled away)
+                const float out = std::max(c.pos.x - cmd.ClipRect.z, cmd.ClipRect.x - a.pos.x);
+                if (out > 1.0f) ++cut, worst = std::max(worst, out);
+            }
+    return cut;
+}
+
+struct Bench {
+    using Clock = std::chrono::steady_clock;
+    static void run(const char* name, mkdd::Menu& menu) {
+        constexpr int kFrames = 300;
+        for (int i = 0; i < 5; ++i) mkdd::MenuProbe::again(menu), menu.tick(), textures_made();
+        const uint64_t before = g_allocations, imgui = uint64_t(ImGui::GetIO().MetricsRenderVertices);
+        const auto start = Clock::now();
+        for (int i = 0; i < kFrames; ++i) mkdd::MenuProbe::again(menu), menu.tick();
+        const double us = std::chrono::duration<double, std::micro>(Clock::now() - start).count() / kFrames;
+        std::printf("%-22s %7.1f us  %6.1f allocations  %6llu vertices a frame\n", name, us, double(g_allocations - before) / kFrames, static_cast<unsigned long long>(imgui));
+    }
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    const std::filesystem::path out = argc > 1 && !bench ? qilin::native_path(argv[1]) : std::filesystem::path();
+    const std::string only = argc > 2 ? argv[2] : "";
+    const std::filesystem::path data = std::filesystem::temp_directory_path() / "mkdd_menu_view";
+    std::filesystem::create_directories(data);
+    if (!out.empty()) std::filesystem::create_directories(out);
+    vkDeviceWaitIdle = [](VkDevice) { return VK_SUCCESS; };  // (the menu waits for the device as it ends)
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) return std::printf("SDL: %s\n", SDL_GetError()), 1;
+    for (const Screen& screen : kScreens) {
+        for (const char* language : mkdd::kMenuLanguages) {
+            if (bench && (std::strcmp(language, "de") || std::strcmp(screen.name, "720p"))) continue;
+            const std::string base = std::string(screen.name) + "-" + language;
+            if (!only.empty() && base.find(only) == std::string::npos) continue;
+            qilin::host::Display::Options o;
+            o.width = uint32_t(screen.w), o.height = uint32_t(screen.h);
+            qilin::host::Display display(o);
+            mkdd::Settings settings = mkdd::default_settings();
+            settings.menu_language = language, settings.menu_scale = screen.zoom;
+            settings.touch = screen.inches > 0 ? mkdd::TouchControls::on : mkdd::TouchControls::off;
+            settings.hud_placement = mkdd::HudPlacement::custom, settings.fsr = true, settings.frame_rate = mkdd::FrameRate::custom;
+            settings.look = qilin::host::Look::crt, settings.lan = true, settings.first_start = false;
+            mkdd::Menu::forced_scale = screen.scale;
+            mkdd::Menu menu(display, settings, data);
+            auto* window = static_cast<SDL_Window*>(display.sdl_window());
+            const auto look = [&](const std::string& what, int w, int h) {
+                float worst = 0;
+                for (int i = 0; i < 4; ++i) mkdd::MenuProbe::again(menu), menu.tick(), textures_made();
+                const std::string name = base + "-" + what;
+                if (const unsigned cut = cut_letters(worst)) std::printf("CUT  %s: %u letters, by up to %.0f pixels\n", name.c_str(), cut, double(worst)), ++g_wrong;
+                if (out.empty()) return;
+                std::string error;
+                const std::filesystem::path file = out / (name + ".png");
+                std::filesystem::remove(file);
+                const std::vector<uint8_t> picture = paint(w, h);
+                if (qilin::host::save_new_png(file, uint32_t(w), uint32_t(h), picture.data(), error) != qilin::host::NewPng::written) std::printf("%s: %s\n", name.c_str(), error.c_str());
+            };
+            // Over the game: the touch controls, the hint and the readout.
+            settings.performance_overlay = true;
+            mkdd::MenuProbe::hint(menu, true);
+            menu.set_frame_details({"processor 6.1 ms, graphics 9.8 ms"});
+            if (bench) {
+                Bench::run("readout, hint, touch", menu);
+                settings.touch = mkdd::TouchControls::off, mkdd::MenuProbe::hint(menu, false);
+                Bench::run("readout", menu);
+                settings.performance_overlay = false, settings.touch = mkdd::TouchControls::on;
+                Bench::run("touch", menu);
+            } else {
+                look("game", screen.w, screen.h);
+            }
+            if (screen.inches > 0) {  // a finger's target: 7 mm across at least, and none over another
+                const float mm = screen.inches * 25.4f / std::hypot(float(screen.w), float(screen.h));
+                const mkdd::TouchLayout& t = mkdd::MenuProbe::touch(menu);
+                for (unsigned c = 0; c < mkdd::TouchLayout::kControls; ++c)
+                    if (2 * t.at(c).radius * mm < 7.0f) std::printf("TINY %s: %s is %.1f mm across\n", base.c_str(), mkdd::TouchLayout::kNames[c], double(2 * t.at(c).radius * mm)), ++g_wrong;
+            }
+            settings.performance_overlay = false;
+            mkdd::MenuProbe::hint(menu, false);
+            mkdd::MenuProbe::given_up(menu);
+            mkdd::MenuProbe::open(menu);
+            static constexpr const char* kPages[] = {"controls", "display", "gamepage"};
+            for (int page = 0; page < 3; ++page) {
+                if (page) mkdd::MenuProbe::turn(menu, page);
+                for (int i = 0; i < 2; ++i) mkdd::MenuProbe::again(menu), menu.tick(), textures_made();
+                if (mkdd::MenuProbe::page(menu) != page) std::printf("PAGE %s: page %d, not %d\n", base.c_str(), mkdd::MenuProbe::page(menu), page), ++g_wrong;
+                if (bench) {
+                    Bench::run(kPages[page], menu);
+                    continue;
+                }
+                if (page == 0) look("screen", screen.w, screen.h);
+                // The whole page at that width, as if the screen were tall enough.
+                const int tall = int(2600.0f * screen.scale * float(screen.zoom) / 100.0f);
+                SDL_SetWindowSize(window, screen.w, tall);
+                look(kPages[page], screen.w, tall);
+                SDL_SetWindowSize(window, screen.w, screen.h);
+            }
+            if (!bench) mkdd::MenuProbe::arrange(menu), look("arrange", screen.w, screen.h);
+            (void)qilin::host::file_writes().wait(std::chrono::seconds(5));
+        }
+    }
+    SDL_Quit();
+    if (!bench) std::printf(g_wrong ? "%d faults\n" : "all shown whole\n", g_wrong);
+    return g_wrong ? 1 : 0;
+}

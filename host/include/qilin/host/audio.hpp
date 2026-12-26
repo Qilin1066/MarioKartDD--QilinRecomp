@@ -41,6 +41,14 @@ struct SDL_AudioStream;
 
 namespace qilin::host {
 
+// A sample worked out in floats, to the nearest (halves away from 0). Cut off towards 0 it was up to a
+// whole step off, always inwards: a distortion that quiet sound at a low volume is loud enough to
+// show. (No library call and no branch, so that a loop of these is done in vectors.)
+inline int16_t nearest_sample(float v) {
+    v = std::clamp(v, -32768.0f, 32767.0f);
+    return static_cast<int16_t>(static_cast<int>(v + (v < 0.0f ? -0.5f : 0.5f)));
+}
+
 // The queue's rules, on their own (no device): frames are left/right pairs.
 class AudioQueue {
 public:
@@ -286,7 +294,7 @@ public:
             sounding_ = sounding;
             for (unsigned c = 0; c < 2; ++c) {
                 const float v = float(raw[c]) * gain + (remaining_ ? offset_[c] * float(remaining_) / float(ramp_) : 0.0f);
-                data[2 * i + c] = last_[c] = static_cast<int16_t>(std::clamp(v, -32768.0f, 32767.0f));
+                data[2 * i + c] = last_[c] = nearest_sample(v);
             }
             if (remaining_) --remaining_;
             if (rising_) --rising_;
@@ -316,14 +324,15 @@ public:
         size_t i = 0;
         for (; i < frames && now_ != target_; ++i) {
             now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
-            for (unsigned c = 0; c < 2; ++c) data[2 * i + c] = static_cast<int16_t>(float(data[2 * i + c]) * now_);
+            for (unsigned c = 0; c < 2; ++c) data[2 * i + c] = nearest_sample(float(data[2 * i + c]) * now_);
         }
         if (i == frames || now_ == 1.0f) return;
         if (now_ == 0.0f) {
             std::fill_n(data + 2 * i, 2 * (frames - i), int16_t{0});
             return;
         }
-        for (size_t at = 2 * i; at < 2 * frames; ++at) data[at] = static_cast<int16_t>(float(data[at]) * now_);
+        const float gain = now_;  // (a local: the samples' stores can't change it)
+        for (size_t at = 2 * i; at < 2 * frames; ++at) data[at] = nearest_sample(float(data[at]) * gain);
     }
 private:
     float now_ = 1.0f, target_ = 1.0f, step_ = 1.0f / 480;
@@ -388,15 +397,14 @@ public:
             if (++at_ == delay_.size()) at_ = 0;
             int16_t* o = out + 6 * i;
             o[0] = lr[2 * i], o[1] = lr[2 * i + 1];
-            o[2] = clip((l + r) * half_power);
+            o[2] = nearest_sample((l + r) * half_power);
             o[3] = 0;
             // One rear signal for two speakers: each at half its power.
-            o[4] = o[5] = clip(rear * half_power);
+            o[4] = o[5] = nearest_sample(rear * half_power);
         }
     }
 
 private:
-    static int16_t clip(float v) { return static_cast<int16_t>(std::clamp(v, -32768.0f, 32767.0f)); }
     unsigned rate_ = 32000;
     std::vector<float> delay_;
     size_t at_ = 0;
@@ -490,6 +498,7 @@ public:
     Stats take_stats();
 
 private:
+    void make_room(size_t frames);
     void feed(SDL_AudioStream* stream, int bytes);
     unsigned output_channels(uint32_t device) const;
     // One opening of a device, made on a thread of its own once the game runs: a Bluetooth headset
@@ -530,6 +539,9 @@ private:
     static constexpr uint64_t kPreferredHealthyNs = 5'000'000'000;
     bool started_ = false;            // SDL's audio subsystem is up (the constructor's try, or keep_playing's)
     std::atomic<uint64_t> feeds_{0};  // the device's callbacks so far
+    // The stream is being faded out, stopped or closed, which takes up to a tenth of a second with device_lock_
+    // held: push drops its sound instead of waiting there (the queue is emptied afterwards anyway).
+    std::atomic<bool> leaving_{false};
     std::atomic<bool> lost_{false};   // SDL failed on the stream (lose): keep_playing opens a device again
     uint64_t feeds_seen_ = 0, retry_ns_ = 0;  // keep_playing's own
     std::atomic<uint64_t> checked_ns_{0};  // avoid locking the device between health checks

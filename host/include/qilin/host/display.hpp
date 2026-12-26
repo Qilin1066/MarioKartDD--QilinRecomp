@@ -40,6 +40,7 @@ public:
         int x = kCentered, y = kCentered;
         bool maximized = false, size_kept = false;
         bool headless = false;
+        bool never_shown = false;             // tests: a window with its swapchain that stays hidden, and is presented to all the same
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
         Picture picture;
@@ -87,6 +88,10 @@ public:
     // Nothing is presented meanwhile (the system allows no GPU work there);
     // the caller should stop its own drawing too. Always false elsewhere.
     bool in_background() const;
+    // Minimised or hidden: nothing presented is seen.
+    bool hidden() const;
+    // Waits until something happens (a key, the mouse, a controller, the window), `ms` at most: for a still picture.
+    void rest(unsigned ms);
     // Run as the app leaves the front, or the system ends it, before the system may stop it (which it does without another
     // word): what is only in memory is written there. Inside poll().
     void set_background_step(std::function<void()> step);
@@ -140,6 +145,29 @@ public:
     };
     PresentStats take_present_stats();
     Gpu& gpu();
+    // The program's pipeline cache (the renderer's, kept on disk), for the window's own pipelines made from
+    // now on: some phones' drivers keep none themselves and compiled SMAA's and FSR's again at every start.
+    // Null again before the cache is destroyed.
+    void set_pipeline_cache(VkPipelineCache cache);
+    VkPipelineCache pipeline_cache() const;
+    // The time (steady_clock's) of one of the display's vblanks, and the time between two, as the pictures shown
+    // tell it; false while they don't. For the systems with no clock of their own for it.
+    bool seen_vblank(uint64_t& vblank_ns, uint64_t& period_ns) const;
+    // After host::DeviceLost: a new graphics device, and all the display draws with made again on it. The window, the
+    // controllers and the input stay. Everything others made on gpu() must have been destroyed before; gpu() is the new
+    // device's then (the same object), the overlay is gone, and the pipeline cache is to be set again. Nothing has been
+    // shown yet, as after the start. Ends the program with the reason where there is no device to be had.
+    void renew_device();
+    // How long the GPU spent on each pass of the last picture presented, in milliseconds, while measured (waits for the
+    // picture; none where the device can't tell). For the bench and for reports.
+    struct PassTime {
+        const char* what;
+        double ms;
+    };
+    void measure_passes(bool on);
+    std::vector<PassTime> pass_times();
+    // (Tests.) The next `n` swapchains are refused, as a driver does while another program has the screen.
+    void refuse_swapchains_for_test(int n);
     // Headless: the last frame presented, as RGBA8 at the target's size.
     std::vector<uint8_t> read_back();
     // The last picture as it is shown (through the settings' passes and look,

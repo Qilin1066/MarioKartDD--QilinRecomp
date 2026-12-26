@@ -65,6 +65,12 @@
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<!-- Controllers: played with one (the Mac app's README says which). -->
+	<!-- Game Mode (controllers and headphones over Bluetooth asked more often, less at work in the
+	     background): the key of iOS 18, and the one of iOS 26 on. -->
+	<key>GCSupportsGameMode</key>
+	<true/>
+	<key>LSSupportsGameMode</key>
+	<true/>
 	<key>GCSupportsControllerUserInteraction</key>
 	<true/>
 	<key>GCSupportedGameControllers</key>

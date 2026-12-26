@@ -5,7 +5,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
-#include <mutex>
 #include <utility>
 
 #include "input_map.hpp"
@@ -22,11 +21,16 @@ namespace {
 // 15, which the SDK doesn't use, is "connected"), then the six analogue bytes.
 struct PadPort {
     std::atomic<uint64_t> state{0};
-    std::mutex lock;  // synchronize physical button edges with publication of the latest pad
-    uint16_t live_buttons = 0, pressed = 0;
-    uint8_t pressed_l = 0, pressed_r = 0;
+    // The presses since the last PADRead: buttons, then how far L and R went (16 and 24 bits up).
+    // No lock: the game's thread never waits for a main thread that was put aside holding one. A
+    // press is noted before the pad it belongs to, so a reader between the two only has it sooner.
+    std::atomic<uint32_t> pressed{0};
+    std::atomic<uint32_t> early{0};  // presses PADRead's own look gave the game before the main thread saw them
+    uint16_t live_buttons = 0;       // the main thread's
 };
 PadPort g_ports[kGcPorts];
+std::atomic<LateLook> g_late_look{nullptr};
+constexpr uint32_t presses(uint16_t buttons, uint8_t l, uint8_t r) { return uint32_t(buttons) | uint32_t(l) << 16 | uint32_t(r) << 24; }
 std::atomic<bool> g_motor[kGcPorts];
 std::atomic<bool> g_wheel[kGcPorts];
 std::atomic<uint64_t> g_wheel_axes[kGcPorts];  // a GcWheel in one word (bit 32: real; 33, 34: the paddles)
@@ -97,11 +101,17 @@ GcPad gc_pad(int port) {
 GcPad consume_gc_pad(int port) {
     if (port < 0 || port >= kGcPorts) return GcPad{};
     PadPort& input = g_ports[port];
-    const std::lock_guard lock(input.lock);
-    GcPad pad = gc_pad(port);
-    const uint16_t pressed = std::exchange(input.pressed, uint16_t{0});
-    const uint8_t left = std::exchange(input.pressed_l, uint8_t{0});
-    const uint8_t right = std::exchange(input.pressed_r, uint8_t{0});
+    GcPad pad = unpack(input.state.load(std::memory_order_acquire));
+    if (const LateLook look = g_late_look.load(std::memory_order_acquire)) {
+        const uint16_t before = pad.buttons;
+        // (What the main thread will find pressed at its next look the game has by now: not twice.)
+        if (look(port, pad))
+            if (const uint32_t fresh = pad.buttons & ~uint32_t(before) & 0x7FFFu) input.early.fetch_or(fresh, std::memory_order_acq_rel);
+    }
+    if (input.pressed.load(std::memory_order_acquire) == 0) return pad;
+    const uint32_t word = input.pressed.exchange(0, std::memory_order_acq_rel);
+    const auto pressed = uint16_t(word & 0x7FFFu);
+    const auto left = uint8_t(word >> 16), right = uint8_t(word >> 24);
     if ((pressed & kGcL) && !(pad.buttons & kGcL)) pad.l = std::max(pad.l, left);
     if ((pressed & kGcR) && !(pad.buttons & kGcR)) pad.r = std::max(pad.r, right);
     pad.buttons |= pressed;
@@ -113,20 +123,30 @@ void gc_rumble(int port, bool on) {
 void set_gc_pad(int port, const GcPad& pad, const GcPad* live) {
     if (port < 0 || port >= kGcPorts) return;
     PadPort& input = g_ports[port];
-    const std::lock_guard lock(input.lock);
     if (pad.connected && live && live->connected) {
         const uint16_t buttons = static_cast<uint16_t>(live->buttons & 0x7FFFu);
-        const uint16_t fresh = static_cast<uint16_t>(buttons & ~input.live_buttons);
+        uint16_t fresh = static_cast<uint16_t>(buttons & ~input.live_buttons);
         input.live_buttons = buttons;
-        input.pressed |= fresh;
-        if (fresh & kGcL) input.pressed_l = std::max(input.pressed_l, live->l);
-        if (fresh & kGcR) input.pressed_r = std::max(input.pressed_r, live->r);
+        // (All of them are over with this look: one it doesn't find was a tap already let go, and must
+        // not swallow the next press of that button.)
+        if (input.early.load(std::memory_order_acquire))
+            fresh = static_cast<uint16_t>(fresh & ~input.early.exchange(0, std::memory_order_acq_rel));
+        if (fresh) {
+            uint32_t was = input.pressed.load(std::memory_order_relaxed), now = 0;
+            do {
+                now = presses(static_cast<uint16_t>(was | fresh),
+                              std::max(uint8_t(was >> 16), (fresh & kGcL) ? live->l : uint8_t{0}),
+                              std::max(uint8_t(was >> 24), (fresh & kGcR) ? live->r : uint8_t{0}));
+            } while (!input.pressed.compare_exchange_weak(was, now, std::memory_order_acq_rel, std::memory_order_relaxed));
+        }
     } else {
-        input.live_buttons = input.pressed = 0;
-        input.pressed_l = input.pressed_r = 0;
+        input.live_buttons = 0;
+        input.early.store(0, std::memory_order_relaxed);
+        input.pressed.store(0, std::memory_order_relaxed);
     }
-    input.state.store(pack(pad), std::memory_order_relaxed);
+    input.state.store(pack(pad), std::memory_order_release);
 }
+void set_late_look(LateLook look) { g_late_look.store(look, std::memory_order_release); }
 bool gc_rumble_wanted(int port) { return port >= 0 && port < kGcPorts && g_motor[port].load(std::memory_order_relaxed); }
 bool gc_wheel(int port) { return port >= 0 && port < kGcPorts && g_wheel[port].load(std::memory_order_relaxed); }
 void set_gc_wheel(int port, bool wheel) {
@@ -153,15 +173,35 @@ void set_gc_wheel_force(int port, int level) {
 }
 int gc_wheel_force(int port) { return port >= 0 && port < kGcPorts ? g_wheel_force[port].load(std::memory_order_relaxed) : 0; }
 
+void fit_controls(BoundControls& bound, const PadShape& shape, bool dpad_steers) {
+    // An input at its default place goes to another control.
+    const auto move = [&](Control from, uint32_t bit, Control to) {
+        const auto same = [bit](const BoundInput& in) { return in.kind == Binding::kPad && in.pad == bit; };
+        if (std::erase_if(bound.controls[from], same)) bound.controls[to].push_back({Binding::kPad, bit, -1});
+    };
+    if (dpad_steers || !shape.stick) {
+        move(kCtlUp, host::kPadUp, kCtlStickUp);
+        move(kCtlDown, host::kPadDown, kCtlStickDown);
+        move(kCtlLeft, host::kPadLeft, kCtlStickLeft);
+        move(kCtlRight, host::kPadRight, kCtlStickRight);
+    }
+    if (shape.wheel) {
+        bound.no_dead_zone = true;
+        move(kCtlR, host::kPadRT, kCtlA);
+        move(kCtlL, host::kPadLT, kCtlB);
+    }
+    if (shape.wheel || !shape.triggers) move(kCtlZ, host::kPadRB, kCtlR);
+}
+
 GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const KeySource& keys, unsigned stick_deadzone,
                  unsigned trigger_threshold, uint8_t& clicks) {
-    if (!pad.connected && !keys.key_down && !keys.mouse) {
+    if (!pad.connected && !keys.down && !keys.mouse) {
         clicks &= 0xFCu;
         return {};
     }
     float lx = pad.lx, ly = pad.ly, rx = pad.rx, ry = pad.ry;
     if (pad.connected) {
-        if (lx != 0.0f || ly != 0.0f) host::stick_deadzone(lx, ly, stick_deadzone);
+        if (lx != 0.0f || ly != 0.0f) host::stick_deadzone(lx, ly, bound.no_dead_zone ? 0 : stick_deadzone);
         if (rx != 0.0f || ry != 0.0f) host::stick_deadzone(rx, ry, stick_deadzone);
     }
     // How far a control is pressed: the furthest of its inputs.
@@ -170,7 +210,7 @@ GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const Ke
         for (const BoundInput& in : bound.controls[c]) {
             const float a = in.kind == Binding::kPad     ? (pad.connected ? pad_amount(in.pad, pad, lx, ly, rx, ry) : 0.0f)
                             : in.kind == Binding::kMouse ? (keys.mouse ? 1.0f : 0.0f)
-                                                         : (keys.key_down && in.key >= 0 && keys.key_down(in.key) ? 1.0f : 0.0f);
+                                                         : (keys.held(in.key) ? 1.0f : 0.0f);
             most = std::max(most, a);
         }
         return std::min(most, 1.0f);
@@ -182,7 +222,7 @@ GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const Ke
         for (const BoundInput& in : bound.controls[b.control]) {
             const bool on = in.kind == Binding::kPad     ? pad.connected && (pad.buttons & in.pad) != 0
                             : in.kind == Binding::kMouse ? keys.mouse
-                                                         : keys.key_down && in.key >= 0 && keys.key_down(in.key);
+                                                         : keys.held(in.key);
             if (on) out.buttons |= b.bit;
         }
     gc_stick(amount(kCtlStickRight) - amount(kCtlStickLeft), amount(kCtlStickUp) - amount(kCtlStickDown), out.stick_x, out.stick_y);
@@ -301,7 +341,7 @@ bool script_reset(const std::vector<ScriptStep>& script, double now) {
 bool reset_held(const std::vector<BoundInput>& bound, const host::PadState* pads, unsigned count, const KeySource& keys) {
     for (const BoundInput& in : bound) {
         if (in.kind == Binding::kMouse && keys.mouse) return true;
-        if (in.kind == Binding::kKey && keys.key_down && in.key >= 0 && keys.key_down(in.key)) return true;
+        if (in.kind == Binding::kKey && keys.held(in.key)) return true;
         if (in.kind == Binding::kPad)
             for (unsigned p = 0; p < count; ++p)
                 if (pads[p].connected && (pads[p].buttons & in.pad)) return true;

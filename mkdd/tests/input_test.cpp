@@ -1,6 +1,7 @@
 // The controller ports (mkdd/src/input.cpp): a player's bindings applied to
 // a controller and the keyboard give the GameCube controller expected, the
 // ports hold what is put in them, and scripts read and play back.
+#include <array>
 #include <clocale>
 #include <cstdio>
 #include <limits>
@@ -10,6 +11,7 @@
 
 #include "input.hpp"
 #include "input_map.hpp"
+#include "late_merge.hpp"
 #include "settings.hpp"
 #include "qilin/rt/options.hpp"
 
@@ -40,8 +42,44 @@ mkdd::BoundControls bind_player(const mkdd::Player& p, std::vector<std::string>&
 }  // namespace
 
 int main() {
+    {
+        mkdd::LetGo l;
+        check(!l.look(true, 5), "nothing to let go: the game has all");
+        l.ask();
+        const bool held = l.look(true, 100) && l.look(true, 900), last = l.look(false, 950);
+        check(held && last && !l.look(true, 960), "the press that closed the menu isn't the game's");
+        l.ask();
+        check(l.look(true, 1000) && l.look(true, 2400) && l.look(true, 2500) && !l.look(true, 2510), "a stick that never rests is played with after a moment");
+        l.ask(), (void)l.look(true, 3000), l.ask();
+        check(l.look(true, 9000) && l.waiting(), "the moment begins when the menu has closed");
+    }
     namespace host = qilin::host;
     using mkdd::GcPad;
+    {
+        const mkdd::Settings usual = mkdd::default_settings();
+        std::vector<std::string> none;
+        const auto play = [&](mkdd::PadShape shape, bool dpad, uint32_t buttons, float rt = 0) {
+            mkdd::BoundControls b = bind_player(usual.players[1], none);
+            mkdd::fit_controls(b, shape, dpad);
+            host::PadState p;
+            p.connected = true, p.buttons = buttons | (rt > 0.5f ? uint32_t(host::kPadRT) : 0u), p.rt = rt;
+            uint8_t clicks = 0;
+            return mkdd::map_gc_pad(b, p, {}, 15, 50, clicks);
+        };
+        const GcPad stickless = play({false, true, false}, false, host::kPadLeft);
+        check(stickless.stick_x <= -100 && stickless.buttons == 0, "an arcade stick's lever steers");
+        check(play({}, false, host::kPadLeft).buttons == mkdd::kGcLeft && play({}, true, host::kPadUp).stick_y >= 100, "a pad's own D-pad only when asked");
+        const GcPad half = play({true, false, false}, false, host::kPadRB), item = play({true, false, false}, false, host::kPadLB);
+        check((half.buttons & mkdd::kGcR) && half.r > 200 && item.buttons == mkdd::kGcZ, "a single Joy-Con drifts with its right shoulder button");
+        const GcPad gas = play({true, true, true}, false, 0, 1.0f);
+        check(gas.buttons == mkdd::kGcA && gas.r == 0, "a wheel's gas pedal accelerates");
+        mkdd::Settings own = usual;
+        own.players[1].controls[mkdd::kCtlZ] = {{mkdd::Binding::kPad, host::kPadLB, {}}};
+        own.players[1].controls[mkdd::kCtlX] = {{mkdd::Binding::kPad, host::kPadRB, {}}};
+        mkdd::BoundControls b = bind_player(own.players[1], none);
+        mkdd::fit_controls(b, {true, false, false}, false);
+        check(b.controls[mkdd::kCtlX].size() == 1 && b.controls[mkdd::kCtlR].size() == 1, "what the player bound stays");
+    }
     const mkdd::Settings d = mkdd::default_settings();
     std::vector<std::string> names;
     const mkdd::BoundControls one = bind_player(d.players[0], names);
@@ -51,8 +89,15 @@ int main() {
 
     std::set<std::string> down;
     mkdd::KeySource keys;
-    keys.key_down = [&](int code) { return code >= 0 && down.count(names[size_t(code)]) != 0; };
+    const auto held_of = [](const std::vector<std::string>& all, const std::set<std::string>& which) {
+        std::array<bool, 64> on{};
+        for (size_t i = 0; i < all.size() && i < on.size(); ++i) on[i] = which.count(all[i]) != 0;
+        return on;
+    };
+    std::array<bool, 64> codes{};
+    keys.down = codes.data(), keys.count = int(codes.size());
     const auto map = [&](const mkdd::BoundControls& b, const host::PadState& pad, uint8_t* clicks = nullptr) {
+        codes = held_of(names, down);
         uint8_t local = 0;
         return mkdd::map_gc_pad(b, pad, keys, d.stick_deadzone, d.trigger_threshold, clicks ? *clicks : local);
     };
@@ -307,13 +352,16 @@ int main() {
         const mkdd::BoundControls bound = bind_player(holder, reset_keys);
         std::set<std::string> held;
         mkdd::KeySource k;
-        k.key_down = [&](int code) { return code >= 0 && held.count(reset_keys[size_t(code)]) != 0; };
+        std::array<bool, 64> on{};
+        k.down = on.data(), k.count = int(on.size());
         host::PadState pads[2];
         pads[0].connected = pads[1].connected = true;
         check(!mkdd::reset_held(bound.controls[0], pads, 2, k), "nothing pressed: not held");
         held.insert("Backspace");
+        on = held_of(reset_keys, held);
         check(mkdd::reset_held(bound.controls[0], pads, 2, k), "its key holds it");
         held.clear();
+        on = {};
         pads[1].buttons = host::kPadBack;
         check(mkdd::reset_held(bound.controls[0], pads, 2, k), "its pad button on any controller holds it");
         pads[1].connected = false;
@@ -322,6 +370,58 @@ int main() {
         k.mouse = true;
         check(!mkdd::reset_held(bound.controls[0], pads, 2, k), "other inputs don't");
         check(!mkdd::reset_held(mkdd::BoundControls{}.controls[0], pads, 2, k), "unbound, nothing holds it");
+    }
+    {
+        // PADRead's own look: what it finds pressed isn't given to the game a second time when the
+        // main thread's look finds the same press after it.
+        static GcPad seen{};
+        mkdd::set_gc_pad(2, {true, 0, 0, 0, 0, 0, 0, 0}, nullptr);
+        mkdd::set_late_look([](int port, GcPad& p) { return port == 2 ? (p = seen, true) : false; });
+        seen = {true, mkdd::kGcA, 50, 0, 0, 0, 0, 0};
+        const GcPad first = mkdd::consume_gc_pad(2);
+        check(first.buttons == mkdd::kGcA && first.stick_x == 50, "a look at PADRead gives the game a press the main thread hasn't seen");
+        const GcPad tap{true, mkdd::kGcA | mkdd::kGcB, 0, 0, 0, 0, 0, 0};
+        mkdd::set_gc_pad(2, tap, &tap);
+        seen = {true, 0, 0, 0, 0, 0, 0, 0};
+        check(mkdd::consume_gc_pad(2).buttons == mkdd::kGcB, "the same press found later by the main thread isn't given twice; another is");
+        const GcPad up{true, 0, 0, 0, 0, 0, 0, 0};
+        mkdd::set_gc_pad(2, up, &up);
+        mkdd::set_gc_pad(2, tap, &tap);
+        check(mkdd::consume_gc_pad(2).buttons == (mkdd::kGcA | mkdd::kGcB), "the next press of the same button counts again");
+        // A tap over before the main thread looks: only PADRead saw it.
+        mkdd::set_gc_pad(2, up, &up);
+        mkdd::consume_gc_pad(2);
+        seen = {true, mkdd::kGcX, 0, 0, 0, 0, 0, 0};
+        check(mkdd::consume_gc_pad(2).buttons == mkdd::kGcX, "a tap between two looks of the main thread reaches the game");
+        seen = up;
+        mkdd::set_gc_pad(2, up, &up);
+        const GcPad again{true, mkdd::kGcX, 0, 0, 0, 0, 0, 0};
+        mkdd::set_gc_pad(2, again, &again), mkdd::set_gc_pad(2, up, &up);
+        check(mkdd::consume_gc_pad(2).buttons == mkdd::kGcX, "and doesn't swallow the button's next tap");
+        mkdd::set_late_look(nullptr);
+    }
+    {
+        namespace late = mkdd::late_input;
+        check(late::merge_key(true, true, true) && late::merge_key(false, false, true), "a key held for the game, or pressed since, is down");
+        check(!late::merge_key(false, true, true) && !late::merge_key(true, true, false) && !late::merge_key(true, false, false),
+              "a key the menu took, one let go and a tap already over aren't");
+        const auto look = [](host::PadState p, late::RawPad then, late::RawPad now) {
+            late::merge_pad(p, then, now, 50, 50);
+            return p;
+        };
+        host::PadState p;
+        p.connected = true;
+        const late::RawPad idle, a{host::kPadA, {}}, b{host::kPadB, {}};
+        check(look(p, idle, a).buttons == host::kPadA && look(p, a, a).buttons == 0, "a new press joins; one withheld from the game doesn't");
+        p.buttons = host::kPadA | host::kPadStart;
+        check(look(p, a, b).buttons == (host::kPadB | host::kPadStart), "a release and a press at once; Start stays the main thread's");
+        p.buttons = 0;
+        const late::RawPad full{0, {32767, 0, 0, 0, 0, 32767}};
+        const host::PadState turned = look(p, idle, full);
+        check(turned.lx == 1.0f && turned.rt == 1.0f && turned.buttons == (host::kPadLSRight | host::kPadRT), "sticks and triggers as they are now, and as buttons");
+        check(look(p, full, full).lx == 0.0f && look(p, full, full).buttons == 0, "a stick and trigger the menu holds stay at rest");
+        const late::RawPad up{0, {0, -32767, 0, 0, 0, 0}};
+        check(look(p, idle, up).ly == 1.0f && (look(p, idle, up).buttons & host::kPadLSUp), "up is up");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

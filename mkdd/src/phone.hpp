@@ -1,11 +1,51 @@
-// What a phone is given by its kind (issue #8, a Redmi 14C: Mali-G52 MC2, two fast cores of eight,
-// a 90 Hz screen): whether its GPU counts as a low-end one, and the refresh to ask Android's display
-// for. Pure, so weak_device_test can check it.
+// What a phone or tablet is asked for and what it says of itself: its heat, its battery mode, and
+// the clocks the game's threads need (Android; the heat on an iPad too). Elsewhere nothing. And what one is
+// given by its kind (issue #8, a Redmi 14C: Mali-G52 MC2, two fast cores of eight, a 90 Hz screen):
+// whether its GPU counts as a low-end one (pure: weak_device_test checks it). The refresh asked of
+// the display is PhoneRules.java's.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+
+namespace mkdd::phone {
+
+// Android's thermal status, 0 none to 6 shutdown (0 where there is none to ask); an iPad's in the same scale.
+int thermal_status();
+// Hot from "severe" on (the clocks are being taken down), until it is "light" again: not to and fro at the edge.
+constexpr bool hot_after(bool hot, int status) { return hot ? status >= 2 : status >= 3; }
+// Pictures between the game's frames are left out: none of a hot phone's work that isn't the game's,
+// unless they are few (at most 30 a second more than its frames), and none in a battery mode.
+constexpr bool fewer_pictures(bool hot, bool saving, double present_hz, double field_hz) {
+    return saving || (hot && (present_hz <= 0 || present_hz > field_hz + 32));
+}
+
+#if defined(QILIN_ANDROID) || defined(QILIN_IOS)
+// Main thread, once a second: looks at the heat. True when it became hot or cool again.
+bool look();
+bool hot();
+bool saving();
+void set_saving(bool on);  // the phone's battery mode (any thread)
+#else
+inline bool look() { return false; }
+inline bool hot() { return false; }
+inline bool saving() { return false; }
+#endif
+
+#if defined(QILIN_ANDROID)
+// The phone's own motor, for touch play without a controller (main thread, each pass; `strength` 0-100).
+void rumble(bool on, unsigned strength);
+// Called by a thread that paces frames, at least once a frame: tells the system how much of each
+// sixtieth of a second it worked (its processor time), so the cores' clocks follow the game rather
+// than an average that comes too late. MKDD_PHONE_HINTS=0: not.
+void frame_work();
+#else
+inline void rumble(bool, unsigned) {}
+inline void frame_work() {}
+#endif
+
+}  // namespace mkdd::phone
 
 namespace mkdd {
 
@@ -48,16 +88,6 @@ constexpr bool low_end_gpu(std::string_view name, uint64_t ram_bytes) {
     }
     if (const unsigned adreno = number_after(name, "adreno")) return adreno < 615 || (adreno >= 700 && adreno < 710);
     return find(name, "powervr") != std::string_view::npos;
-}
-
-// The refresh to ask the display for, in Hz (0: no wish, the system's own). At the game's own frame
-// rate, its field rate (59.94, or 50 for a PAL console showing PAL): a 90 Hz screen shows 60 frames a
-// second unevenly, one picture for one refresh and the next for two (11 and 22 ms), which feels
-// slower than an even 60, and on a 60 Hz mode (or 120) each frame gets the same time. With pictures
-// between frames at a rate of the player's own (`custom_hz`), that; at the display's (0), no wish.
-constexpr float display_rate_to_ask(bool between_frames, double custom_hz, double field_hz) {
-    if (!between_frames) return float(field_hz);
-    return custom_hz > 0 ? float(custom_hz) : 0.0f;
 }
 
 }  // namespace mkdd

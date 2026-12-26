@@ -103,7 +103,7 @@ void ARStartDMA(Cpu& c) {
     g_dma_end = now + std::min(aram_dma_ticks(length, kTimerHz), kDmaIdle - 1 - now);
     if (!g_dma_timer) {
         g_dma_timer = true;
-        add_timer_source([] { if (g_dma_end != kDmaIdle) complete_dma(time_base()); }, [] { return g_dma_end; });
+        add_timer_source([] { if (g_dma_end != kDmaIdle) complete_dma(poll_now()); }, [] { return g_dma_end; });
     }
     note_deadline(g_dma_end);
     if (devices_log()) {

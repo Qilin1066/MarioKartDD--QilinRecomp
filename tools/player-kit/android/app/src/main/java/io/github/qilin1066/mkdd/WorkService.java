@@ -59,7 +59,7 @@ public final class WorkService extends Service {
     // be an hour's build. (Android drops it where notifications aren't allowed.)
     static void done(Context app, String title, String what) {
         NotificationManager notifications = app.getSystemService(NotificationManager.class);
-        notifications.createNotificationChannel(new NotificationChannel(DONE_CHANNEL, "Finished", NotificationManager.IMPORTANCE_DEFAULT));
+        notifications.createNotificationChannel(new NotificationChannel(DONE_CHANNEL, Say.text("Finished"), NotificationManager.IMPORTANCE_DEFAULT));
         notifications.notify(DONE, new Notification.Builder(app, DONE_CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title)
@@ -78,7 +78,7 @@ public final class WorkService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         running = this;
         manager = getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Copying and building", NotificationManager.IMPORTANCE_LOW));
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, Say.text("Copying and building"), NotificationManager.IMPORTANCE_LOW));
         builder = new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
@@ -95,7 +95,7 @@ public final class WorkService extends Service {
         return START_NOT_STICKY;
     }
     private Notification notification() {
-        return builder.setContentText(text.isEmpty() ? "Working…" : text).build();
+        return builder.setContentText(Say.text(text.isEmpty() ? "Working…" : text)).build();
     }
     private void show() { manager.notify(NOTIFICATION, notification()); }
     private void sleep() {

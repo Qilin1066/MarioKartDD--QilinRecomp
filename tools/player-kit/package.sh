@@ -71,6 +71,7 @@ bash "$here/try-again.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_TOOLCHAI
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher mkdd_kit mkdd_kit_link_check --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
 python3 "$here/check-kit-includes.py" "$pkg/kit/include"
+python3 "$here/keep-used-toolchain.py" "$pkg/kit" "$LLVM_MINGW_CROSS"
 cmake --install "$build" --component mkdd_arcade --prefix "$pkg"
 cp "$build/qilin_launcher.exe" "$pkg/Play $TITLE.exe"
 cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
@@ -82,7 +83,7 @@ printf '%s\n' "$version" > "$pkg/kit/VERSION"
 # What the steps and the build use: fail here, not on a player's PC.
 for f in "Play $TITLE.exe" recomplauncher.json kit/qilin.exe kit/qilin-disc.exe kit/qilin-dsp.exe \
          kit/lib/libmkdd_kit.a kit/lib/mkdd_manifest.o kit/lib/icon.o kit/build-flags.txt kit/plan.tsv \
-         kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv kit/include/dsp_core.hpp kit/include/qilin/rt/system.hpp \
+         kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv kit/sound/dsp_core.hpp kit/include/qilin/rt/lifted.hpp \
          "kit/arcade/Play Mario Kart Arcade GP.bat" kit/arcade/tools/play-arcade.ps1; do
     [ -f "$pkg/$f" ] && [ -s "$pkg/$f" ] ||
         { echo "package.sh: missing or empty kit file: $f" >&2; exit 1; }

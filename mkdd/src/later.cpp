@@ -22,7 +22,8 @@ uint64_t g_sequence = 0;
 bool g_source = false;
 
 void poll() {
-    const uint64_t now = time_base();
+    if (g_due.empty()) return;
+    const uint64_t now = poll_now();
     while (!g_due.empty() && g_due.begin()->first.first <= now) {
         post_interrupt(std::move(g_due.begin()->second));
         g_due.erase(g_due.begin());

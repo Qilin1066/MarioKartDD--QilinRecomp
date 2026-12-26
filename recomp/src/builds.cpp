@@ -260,6 +260,7 @@ constexpr Place kGm4e01Places[] = {
     {"simpleDraw__7ExModelFUlPA4_fUl", 0x801832F0u, true},
     {"draw__10TFlareLineFv", 0x8026F5B0u, true},  // 0x350 bytes: its own matrix loads
     // The game's own (the plan's wraps, the widened picture, the pilot and touch controls)
+    {"beginRender__10JFWDisplayFv", 0x8007A984u, true},
     {"endRender__10JFWDisplayFv", 0x8007AE78u, true},
     {"calc__7LogoAppFv", 0x801CFB24u, true},
     {"drawPlayerMark__6Race2DFv", 0x8014573Cu, true},
@@ -280,6 +281,7 @@ constexpr Place kGm4e01Places[] = {
     {"mCtrl__8KartCtrl", 0x803CC588u, false, "makeKartCtrl__8KartCtrlFv"},  // set by makeKartCtrl, never cleared
     {"createManager__8JUTVideoFPC16_GXRenderModeObj", 0x8002392Cu, true},
     {"sManager__8JUTVideo", 0x803CAD40u, false, "createManager__8JUTVideoFPC16_GXRenderModeObj"},
+    {"sManager__6JUTXfb", 0x803CAD58u, false, "beginRender__10JFWDisplayFv"},  // r13 - 0x66C8
     {"gGamePad1P", 0x803B4410u, false, "calc__7LogoAppFv"},  // +0x18 its held buttons
     {"tstPause__12PauseManagerFv", 0x80127158u, true},
     {"mIsPause__12PauseManager", 0x803CB6DCu, false, "tstPause__12PauseManagerFv"},  // r13 - 0x5D44
@@ -291,6 +293,28 @@ constexpr Place kGm4e01Places[] = {
 constexpr MemoryRoutine kGm4e01Memory[] = {
     {0x80003540u, 0x50, "2ae30d938e412adf2364d7d2c9768f1b36c4b0bcefaf934345ec62b428b2a046", "try_native_memcpy_2007"},
     {0x80003488u, 0xB8, "d1f1a1fe917b2c7bb44a8a2f9e7aaccd8c0cd1849e5fb616f027fb22bb86ae12", "try_native_fill_mem"},
+    // __THPDecompressiMCURowNxN (native_thp.hpp)
+    {0x800F4E50u, 0x1AAC, "44f6b1854cf2cc5f2d5d4c8ceb1a866f2bac2b488e3c76212d9a32ea1e4cf6de", "try_native_thp_row(c, kThpGm4e01)", "qilin/rt/native_thp.hpp"},
+    // decompSZS_subroutine of JKRDvdRipper.cpp and of JKRAram.cpp, with their nextSrcData (native_szs.hpp)
+    {0x80012210u, 0x2BC, "c8051529b12a225b7074767bdfe438454894497a2571d1585adc24b69f8dbdf1", "try_native_szs(c, kSzsDvdGm4e01, fn_8001258C)", "qilin/rt/native_szs.hpp"},
+    {0x8000AF04u, 0x2AC, "3bdd448650362f35a09d4ec9019aa0d3dd2ffb39761e35cde61c00b058d22aef", "try_native_szs(c, kSzsAramGm4e01, fn_8000B250)", "qilin/rt/native_szs.hpp"},
+    // ExModel::setCurrentViewNo, with the ctrlPacket it calls (native_models.hpp)
+    {0x80182FA4u, 0x9C, "f85c9fb1f5bb8ad4e4f1b2ef11730cf2b2f2a62e459a6b99d99f4acccbd9d7c3", "try_native_set_current_view", "qilin/rt/native_models.hpp"},
+    // CrsData::GroundC::checkPosition (native_course.hpp)
+    {0x8017DDD4u, 0x468, "cd2a8e6bfb48621ca4b419f539ff220f50e0e1f9f8f497febd00c669df22a3c3", "try_native_check_position", "qilin/rt/native_course.hpp"},
+    // CrsData::GridC::searchGround, which calls it for each triangle of a cell
+    {0x8017DA80u, 0xF0, "5f89cba04182d065d4bb3e97d6709d25826b8c094a68eb01d100e20b399d86b4", "try_native_search_ground", "qilin/rt/native_course.hpp"},
+    // J3DDifferedTexMtx::loadExecute, with the ten routines it goes through (native_texgen.hpp)
+    {0x80076EB8u, 0x614, "76c23bdf3cbd5b19efc68453fb2f458ab7f9033d5cb771d98642a0accec6f638", "try_native_load_texgens<>(c, kTexGenGm4e01)", "qilin/rt/native_texgen.hpp"},
+    // J3DShape::loadPreDrawSetting
+    {0x80050ED0u, 0xA0, "bd7ebd643db938f03bef45a72150b9c557e164f3205dbb0e9d20a6cbaf3c40a7", "try_native_pre_draw", "qilin/rt/native_lists.hpp"},
+    // J3DMaterial::calcCurrentMtx, with the eight virtual calls it makes
+    {0x80053478u, 0x29C, "cde962adae21c8e25d47dd15299c65ddb08713c1406538472e50f42b2c06321f", "try_native_current_matrices(c, kTexGenGm4e01)", "qilin/rt/native_texgen.hpp"},
+    // PSMTXConcat and J3DPSMtxArrayConcat, with the addresses of their (0, 1) (native_math.hpp)
+    {0x800A9774u, 0xCC, "6e66680364de85d2a6406633c023ee587543deaf950424afccebd199d065d429", "try_native_mtx_concat<>(c, 0x803C9568u)", "qilin/rt/native_math.hpp"},
+    {0x8004F890u, 0xDC, "eebc158039f0140e014e072411696cbe363a48210e841988a22a4997669ced14", "try_native_mtx_array_concat<>(c, 0x803C9490u)", "qilin/rt/native_math.hpp"},
+    // JASChannel::updateEffectorParam (native_jaudio.hpp)
+    {0x80093294u, 0x2B4, "ee9c7e9840bf7a346ca801701f3d710217b463f5d4b014e65958ea36767926e7", "try_native_update_effector", "qilin/rt/native_jaudio.hpp"},
 };
 
 // ---- GM4P01, revision 0 (Europe): unchecked ----

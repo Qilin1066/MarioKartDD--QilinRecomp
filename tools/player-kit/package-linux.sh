@@ -64,8 +64,11 @@ wrap() {
     printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_program'" "$2" > "$tools/$1"
     chmod 755 "$tools/$1"
 }
-wrap zig-cc "cc -mcpu=baseline -g0"      # (-g0: zig writes debug information by default)
-wrap zig-c++ "c++ -mcpu=baseline -g0"
+# (-g0: zig writes debug information by default; and it keeps a frame pointer and reaches a program's own
+# variables through a table, as a shared library must, unless told otherwise.)
+code="-mcpu=baseline -g0 -fomit-frame-pointer -fvisibility=hidden"
+wrap zig-cc "cc $code"
+wrap zig-c++ "c++ $code"
 wrap zig-ar ar
 wrap zig-ranlib ranlib
 
@@ -84,31 +87,22 @@ bash "$here/try-again.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TY
 cmake --build "$build" --target qilin qilin_disc_tool qilin-dsp qilin_launcher mkdd_kit mkdd_kit_link_check --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
 python3 "$here/check-kit-includes.py" "$pkg/kit/include"
+sh "$here/zig-libraries.sh" "$tools/zig-c++" "$pkg/kit/lib"
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"
 cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
 for f in "Play $TITLE" recomplauncher.json kit/qilin kit/qilin-disc kit/qilin-dsp "kit/lib/lib${game}_kit.a" \
+         kit/lib/libc++.a kit/lib/libc++abi.a kit/lib/libunwind.a kit/lib/libcompiler_rt.a \
          kit/build-flags.txt kit/plan.tsv kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv \
-         kit/include/dsp_core.hpp kit/include/qilin/rt/system.hpp; do
+         kit/sound/dsp_core.hpp kit/include/qilin/rt/lifted.hpp; do
     [ -f "$pkg/$f" ] && [ -s "$pkg/$f" ] ||
         { echo "package-linux.sh: missing or empty kit file: $f" >&2; exit 1; }
 done
 chmod 755 "$pkg/Play $TITLE" "$pkg/kit/qilin" "$pkg/kit/qilin-disc" "$pkg/kit/qilin-dsp"
 
-# zig, without the C libraries and headers of systems it won't compile for
-# here (Windows, macOS, the BSDs, WebAssembly): about 130 MB of 300.
+# zig, with what compiling the game here needs and no more (trim-zig.sh).
 mkdir -p "$pkg/kit/toolchain"
-# Resolve links in the staged copy. Pruning a linked lib tree would otherwise
-# remove files from the source installation, and a linked compiler may not
-# exist once the archive is unpacked elsewhere.
-cp -RLp "$zig_dir" "$pkg/kit/toolchain/zig"
 z="$pkg/kit/toolchain/zig"
-rm -rf "$z/doc" "$z/lib/libc/mingw" "$z/lib/libc/darwin" "$z/lib/libc/wasi" \
-       "$z/lib/libc/freebsd" "$z/lib/libc/netbsd" "$z/lib/libc/openbsd"
-for d in "$z"/lib/libc/include/*; do
-    case $(basename "$d") in
-    *-windows-*|*-darwin-*|*-freebsd*|*-netbsd*|*-openbsd*|generic-freebsd|generic-netbsd|generic-openbsd|wasm*) rm -rf "$d" ;;
-    esac
-done
+sh "$here/trim-zig.sh" "$zig_dir" "$z" "$(uname -m)"
 
 # What the launcher needs to know about the game (games.sh), and the
 # compiler: the bundled zig, run as `zig c++`.
@@ -124,7 +118,7 @@ project_licenses "$lic"
 mkdir -p "$lic/zig"
 # zig's (MIT) and those of what it bundles, as zig ships them, at their
 # places in its folder: libc++, libc++abi and libunwind (the LLVM
-# licence), glibc's and musl's notices for their headers and stubs.
+# licence), and glibc's for its headers and stubs.
 (cd "$z" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \)) > "$stage/zig-licenses.raw"
 LC_ALL=C sort "$stage/zig-licenses.raw" > "$stage/zig-licenses.txt"
 while IFS= read -r f; do
@@ -137,8 +131,8 @@ zig (kit/toolchain/zig) is under the MIT licence: LICENSE.
 The zig program contains LLVM, Clang and LLD, under the Apache License 2.0
 with LLVM Exceptions: the same text as lib/libcxx/LICENSE.TXT, which also
 covers libc++, libc++abi (lib/libcxxabi) and libunwind (lib/libunwind).
-lib/libc/glibc/LICENSES and lib/libc/musl/COPYRIGHT cover the C library
-headers and sources zig bundles (the game links with this system's glibc).
+lib/libc/glibc/LICENSES covers the C library's headers and sources zig
+bundles (the game links with this system's glibc).
 The other files keep their places in zig's folder.
 EOF
 

@@ -12,6 +12,9 @@
 #endif
 #include <windows.h>
 #endif
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include "audio.hpp"
 
 #include <algorithm>
@@ -32,8 +35,11 @@
 
 #include "boot.hpp"
 #include "build.hpp"
+#include "cpu_rest.hpp"
 #include "guest_clock.hpp"
+#include "poll_alarm.hpp"
 #include "priority.hpp"
+#include "qilin/rt/flight.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/thread.hpp"
 #include "threads.hpp"
@@ -289,7 +295,7 @@ void PPCHalt(Cpu&) {  // where exit() ends
     before_exit();
     rt::flush_log();
     std::fflush(nullptr);
-    std::_Exit(0);  // other guest threads are parked on host threads: no static destructors
+    std::_Exit(0);  // the other threads are still at work: no static destructors
 }
 void PPCMfhid2(Cpu& c) { c.r[3] = g_hid2; }
 void PPCMthid2(Cpu& c) { g_hid2 = c.r[3]; }
@@ -303,6 +309,7 @@ struct Timer {
 };
 std::vector<Timer> g_timers;
 bool g_in_interrupt = false;
+uint64_t g_polled_at = 0;  // when every timer source was last asked (time base; 0: ask now)
 void OSDisableInterrupts(Cpu& c) {
     c.r[3] = g_enabled;
     g_enabled = false;
@@ -490,7 +497,7 @@ bool call_reset_functions(Cpu& c, bool final) {
     before_exit();
     rt::flush_log();
     std::fflush(nullptr);
-    std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+    std::_Exit(0);  // the other threads are still at work: no static destructors
 }
 void OSResetSystem(Cpu& c) {  // (reset: 0 restart, 1 hot reset, 2 shutdown; resetCode; forceMenu)
     const uint32_t reset = c.r[3], code = c.r[4], menu = c.r[5];
@@ -749,7 +756,7 @@ GuestClock g_clock;
 }, true);
 int64_t host_ns() noexcept { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count(); }
 std::atomic<bool> g_pause_asked{false};  // for any reason below
-bool g_menu_pause = false, g_background_pause = false, g_focus_pause = false;  // under g_pause_lock
+bool g_menu_pause = false, g_background_pause = false, g_focus_pause = false, g_start_pause = false;  // under g_pause_lock
 // Never destroyed: a guest thread parked on them at exit (the window closed
 // from the menu) would block glibc's pthread_cond_destroy (see gpu.cpp).
 std::mutex& g_pause_lock = *new std::mutex;
@@ -771,7 +778,7 @@ void ask_pause(bool& reason, bool on) {
     {
         std::lock_guard l(g_pause_lock);
         reason = on;
-        g_pause_asked.store(g_menu_pause || g_background_pause || g_focus_pause, std::memory_order_relaxed);
+        g_pause_asked.store(g_menu_pause || g_background_pause || g_focus_pause || g_start_pause, std::memory_order_relaxed);
     }
     g_pause_cv.notify_all();
 }
@@ -786,7 +793,19 @@ bool game_parked() {
     return g_parked;
 }
 
+void graphics_ready() {
+    {
+        const std::lock_guard l(g_pause_lock);
+        g_graphics_ready.store(true, std::memory_order_relaxed);
+    }
+    ask_pause(g_start_pause, false);
+}
+
 void park_if_requested() {
+    if (!g_graphics_ready.load(std::memory_order_relaxed) && g_first_picture.load(std::memory_order_relaxed)) {
+        const std::lock_guard l(g_pause_lock);
+        if (!g_graphics_ready.load(std::memory_order_relaxed)) g_start_pause = true, g_pause_asked.store(true, std::memory_order_relaxed);
+    }
     if (!g_pause_asked.load(std::memory_order_relaxed)) return;
     std::unique_lock l(g_pause_lock);
     const bool froze = g_clock.freeze(host_ns);  // the time base stands still meanwhile
@@ -794,24 +813,59 @@ void park_if_requested() {
     g_pause_cv.wait(l, [] { return !g_pause_asked.load(std::memory_order_relaxed); });
     g_parked = false;
     if (froze) g_clock.thaw(host_ns());
+    l.unlock();
+    g_pause_cv.notify_all();  // (the poll clock, which stood still as well)
+}
+// While the game is parked no deadline comes nearer: the poll clock waits for the pause's end, where it
+// woke a few hundred times a second for nothing, for as long as a menu stood open or an app was away.
+static void wait_while_parked() {
+    if (!g_pause_asked.load(std::memory_order_relaxed)) return;
+    std::unique_lock l(g_pause_lock);
+    g_pause_cv.wait(l, [] { return !g_parked; });
 }
 
 void add_timer_source(std::function<void()> poll, std::function<uint64_t()> deadline, bool exact) {
     g_timers.push_back({std::move(poll), std::move(deadline), exact});
+    g_polled_at = 0;  // (its first deadline isn't known yet: asked at the next safe point)
 }
 void on_wpar_write(void (*reset)()) { g_wpar_reset = reset; }
 
 namespace {
-// The yielding before an exact deadline, timed for the report (idle_spin_ns).
-std::atomic<uint64_t> g_spin_ns{0};
+// The last stretch before an exact deadline, awake, timed for the report (idle_spin_ns).
+std::atomic<uint64_t> g_spin_ns{0}, g_spins{0};
 struct Spin {
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     ~Spin() {
+        g_spins.fetch_add(1, std::memory_order_relaxed);
         g_spin_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                             std::memory_order_relaxed);
     }
 };
+// How long before an exact deadline the OS's sleep is asked to end, the rest being spent awake: as
+// much as its sleeps have lately come late on this machine, and a little. A fixed half millisecond
+// (a quarter elsewhere than Windows) of a core was yielded away before each, sixty times a second
+// and more, where most systems wake within a tenth. A later wake than allowed for raises it at once;
+// it comes down slowly.
+class SleepMargin {
+public:
+    explicit constexpr SleepMargin(int64_t most) : ns_(most), most_(most) {}
+    std::chrono::nanoseconds get() const { return std::chrono::nanoseconds(ns_); }
+    void woke(std::chrono::nanoseconds late) {
+        const int64_t need = std::clamp<int64_t>(late.count() + kSpare, kLeast, most_);
+        ns_ = need > ns_ ? need : ns_ - (ns_ - need) / 64;
+    }
+private:
+#if defined(QILIN_ANDROID) || defined(QILIN_IOS)
+    // (A phone's display shows what comes at its own refreshes: some hundredths of a millisecond late now and then
+    // are nothing there, and the stretch awake, on a fast core, costs its battery.)
+    static constexpr int64_t kSpare = 25'000, kLeast = 40'000;
+#else
+    static constexpr int64_t kSpare = 50'000, kLeast = 80'000;
+#endif
+    int64_t ns_, most_;
+};
 }  // namespace
+uint64_t idle_spins() { return g_spins.load(std::memory_order_relaxed); }
 uint64_t idle_spin_ns() { return g_spin_ns.load(std::memory_order_relaxed); }
 
 #if defined(_WIN32)
@@ -842,14 +896,20 @@ struct IdleTimer {
     IdleTimer(const IdleTimer&) = delete;
     IdleTimer& operator=(const IdleTimer&) = delete;
 };
+// Whether a sleep ends within about half a millisecond of its time (else at a tick of the system's clock).
+bool fine_idle_timer() {
+    static const bool fine = IdleTimer().fine;
+    return fine;
+}
 }  // namespace
 static void idle_sleep_for(uint64_t ns, bool on_time) {
     using clock = std::chrono::steady_clock;
     const auto end = clock::now() + std::chrono::nanoseconds(ns);
     if (g_idle_woken.exchange(false, std::memory_order_acq_rel)) return;
     thread_local IdleTimer timer;
-    const auto slack = timer.fine ? std::chrono::microseconds(500) : std::chrono::microseconds(1500);
-    const auto os_end = on_time ? end - slack : end;
+    static SleepMargin fine_margin(500'000);  // (the guest's threads only, one at a time)
+    const auto slack = timer.fine ? fine_margin.get() : std::chrono::nanoseconds(1'500'000);
+    const auto os_end = on_time ? end - std::chrono::duration_cast<clock::duration>(slack) : end;
     const HANDLE event = idle_event();
     for (auto now = clock::now(); now < os_end; now = clock::now()) {
         DWORD r = WAIT_FAILED;
@@ -872,18 +932,16 @@ static void idle_sleep_for(uint64_t ns, bool on_time) {
             break;
         }
         if (g_idle_woken.exchange(false, std::memory_order_acq_rel)) return;
+        if (r == WAIT_OBJECT_0 + 1 && timer.fine && on_time) fine_margin.woke(clock::now() - os_end);
         if (r != WAIT_OBJECT_0) break;  // the timer or timeout: on to the last stretch
         // The event without the flag: a wake already taken. Wait on.
     }
     if (!on_time) return;
     const Spin spin;
-    while (clock::now() < end) {  // the last stretch, as below
-        if (g_idle_woken.exchange(false, std::memory_order_acq_rel)) return;
-        std::this_thread::yield();
-    }
+    if (rest_until(g_idle_woken, end)) g_idle_woken.exchange(false, std::memory_order_acq_rel);  // the last stretch, as below
 }
 void wake_idle() {
-    rt::g_poll_due.store(true, std::memory_order_relaxed);  // (a guest thread busy in a loop sees it at its next back edge)
+    rt::g_poll_due.store(true, std::memory_order_release);  // (a guest thread busy in a loop sees it at its next back edge, and with it what it is raised for)
     g_idle_woken.store(true, std::memory_order_release);
     if (const HANDLE e = idle_event()) SetEvent(e);
 }
@@ -894,33 +952,38 @@ std::mutex& g_idle_lock = *new std::mutex;
 std::condition_variable& g_idle_cv = *new std::condition_variable;
 std::atomic<bool> g_idle_woken{false};  // written under g_idle_lock; read without it while yielding
 // How early an OS sleep may end up late: within ~100 us.
-constexpr auto kSleepSlack = std::chrono::microseconds(250);
+constexpr auto kSleepSlack = std::chrono::nanoseconds(250'000);
+constexpr bool fine_idle_timer() { return true; }
 }  // namespace
 static void idle_sleep_for(uint64_t ns, bool on_time) {
     using clock = std::chrono::steady_clock;
     const auto end = clock::now() + std::chrono::nanoseconds(ns);
+#if defined(__linux__)
+    // The kernel may end a sleep 50 us late to spare a wake: a microsecond for this thread, whose
+    // lateness is yielded away instead.
+    thread_local const bool fine = prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL) == 0;
+    (void)fine;
+#endif
+    static SleepMargin margin(kSleepSlack.count());  // (the guest's threads only, one at a time)
     {
         std::unique_lock l(g_idle_lock);
-        const auto os_end = on_time ? end - kSleepSlack : end;
-        if (clock::now() < os_end)
-            g_idle_cv.wait_until(l, os_end, [] { return g_idle_woken.load(std::memory_order_relaxed); });
+        const auto os_end = on_time ? end - std::chrono::duration_cast<clock::duration>(margin.get()) : end;
+        if (clock::now() < os_end &&
+            !g_idle_cv.wait_until(l, os_end, [] { return g_idle_woken.load(std::memory_order_relaxed); }) && on_time)
+            margin.woke(clock::now() - os_end);
         if (g_idle_woken.exchange(false, std::memory_order_relaxed) || !on_time) return;
     }
-    // The last stretch: yield until the deadline or a wake. A retrace posted
+    // The last stretch: awake (cpu_rest.hpp) until the deadline or a wake. A retrace posted
     // a millisecond late is a frame paced a millisecond late; this costs at
     // most kSleepSlack of a core per deadline.
     const Spin spin;
-    while (clock::now() < end) {
-        if (g_idle_woken.load(std::memory_order_relaxed)) {
-            std::lock_guard l(g_idle_lock);
-            g_idle_woken.store(false, std::memory_order_relaxed);
-            return;
-        }
-        std::this_thread::yield();
+    if (rest_until(g_idle_woken, end)) {
+        std::lock_guard l(g_idle_lock);
+        g_idle_woken.store(false, std::memory_order_relaxed);
     }
 }
 void wake_idle() {
-    rt::g_poll_due.store(true, std::memory_order_relaxed);  // (a guest thread busy in a loop sees it at its next back edge)
+    rt::g_poll_due.store(true, std::memory_order_release);  // (a guest thread busy in a loop sees it at its next back edge, and with it what it is raised for)
     {
         std::lock_guard l(g_idle_lock);
         g_idle_woken.store(true, std::memory_order_relaxed);
@@ -931,100 +994,138 @@ void wake_idle() {
 
 namespace {
 std::atomic<uint64_t> g_idle_ns{0};
+constexpr rt::flight::Stage kGameWork{"the game's code, and what the system's part of it asks of us", rt::flight::Kind::work};
+constexpr rt::flight::Stage kGameIdle{"the game with nothing to run", rt::flight::Kind::idle};
+constexpr rt::flight::Stage kClockIdle{"waiting for the next deadline", rt::flight::Kind::idle};
 }
-void idle_sleep(uint64_t ns, bool on_time) {
-    const auto t0 = std::chrono::steady_clock::now();
-    idle_sleep_for(ns, on_time);
-    g_idle_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
-                        std::memory_order_relaxed);
-}
-uint64_t idle_time_ns() { return g_idle_ns.load(std::memory_order_relaxed); }
-
 // ---- the poll clock (start_poll_clock): its thread sets rt::g_poll_due for
 // lifted loops when the next deadline comes. The guest's thread publishes the
-// deadline wherever it works it out; the clock waits for it, woken early if a
-// sooner one is published.
+// deadline wherever it works it out, and sets the clock's alarm for it itself, so that
+// the clock's thread is woken by the time alone. While every guest thread waits
+// (idle_sleep) the alarm is off: the guest's own sleep ends at the same deadline, and
+// there is no loop to tell. (The clock woke some 650 times a second, for five deadlines
+// a retrace: at each, a millisecond after, at each sooner one published, and four
+// milliseconds after the last.)
 namespace {
-std::atomic<uint64_t> g_poll_points{0}, g_clock_sets{0};
+std::atomic<uint64_t> g_poll_points{0}, g_clock_sets{0}, g_clock_wakes{0};
 std::atomic<uint64_t> g_due_at{UINT64_MAX};  // the next deadline, as the guest's thread last published it
 std::atomic<uint64_t> g_published_at{0};     // when (time base)
-std::atomic<uint64_t> g_clock_until{0};      // what the clock waits for
 std::atomic<bool> g_clock_running{false};
-#if defined(_WIN32)
-HANDLE clock_event() {
-    static const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);  // auto-reset
-    return e;
+constexpr uint64_t kClockRetry = kTimerHz / 1000, kClockStale = kTimerHz / 250;  // 1 ms, 4 ms
+// Never destroyed: the clock thread is detached and may be waiting on it at exit.
+PollAlarm& clock_alarm() {
+    static PollAlarm& alarm = *new PollAlarm;
+    return alarm;
 }
-void wake_clock() {
-    if (const HANDLE e = clock_event()) SetEvent(e);
-}
-#else
-// Never destroyed: the clock thread is detached and may be waiting on them at
-// exit, where glibc's pthread_cond_destroy would block (see gpu.cpp).
-std::mutex& g_clock_lock = *new std::mutex;
-std::condition_variable& g_clock_cv = *new std::condition_variable;
-bool g_clock_woken = false;  // under g_clock_lock
-void wake_clock() {
-    {
-        std::lock_guard l(g_clock_lock);
-        g_clock_woken = true;
+std::mutex& g_alarm_lock = *new std::mutex;  // whoever sets the alarm last has seen the newest deadline
+bool g_guest_idle = false;                   // (under g_alarm_lock)
+std::atomic<uint64_t> g_alarm_for{0};        // the deadline the guest's thread last set it for; 0: none
+std::atomic<uint64_t> g_alarm_due_ns{0};      // when it goes off, on the steady clock; 0: off, or no flight recorder
+int64_t ticks_to_ns(uint64_t ticks) { return static_cast<int64_t>(std::min<uint64_t>(ticks, kTimerHz) * 2000 / 81); }
+
+void set_alarm(uint64_t ticks) {
+    const int64_t ns = ticks_to_ns(ticks);
+    clock_alarm().set(ns);
+    if (rt::flight::on()) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        g_alarm_due_ns.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() + ns), std::memory_order_relaxed);
     }
-    g_clock_cv.notify_one();
 }
-#endif
-void publish_deadline(uint64_t t, uint64_t now) {
-    // Woken only for a deadline sooner than its wait. The clock stores its wait and then reads
-    // the deadline again, this exchanges the deadline and then reads the wait (all four
-    // sequentially consistent): one of the two sees the other's, so no sooner deadline is
-    // missed. A wake made before the clock's wait starts stays set.
-    // Refresh the age even if the devices have kept the same deadline. Only a
-    // change needs the read-modify-write and wake handshake with the poll clock.
-    if (g_due_at.load(std::memory_order_relaxed) == t) {
-        g_published_at.store(now, std::memory_order_relaxed);
-        return;
-    }
-    const uint64_t was = g_due_at.exchange(t);
+void set_clock_alarm(uint64_t due, uint64_t now) {
+    const std::lock_guard l(g_alarm_lock);
+    // (4 ms from now at most: a timer may be set later without a word, see clock_main.)
+    set_alarm(due > now ? std::min(due - now, kClockStale) : kClockRetry);
+    g_alarm_for.store(due, std::memory_order_relaxed);
+}
+// `idling`: the guest's thread is about to sleep until it (or to look again): no loop runs meanwhile.
+void publish_deadline(uint64_t t, uint64_t now, bool idling = false) {
+    if (g_due_at.load(std::memory_order_relaxed) != t) g_due_at.store(t, std::memory_order_relaxed);
     g_published_at.store(now, std::memory_order_relaxed);
-    if (t < was && t < g_clock_until.load() && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
+    if (idling || g_alarm_for.load(std::memory_order_relaxed) == t || !g_clock_running.load(std::memory_order_relaxed)) return;
+    set_clock_alarm(t, now);
 }
 }  // namespace
+
+void idle_sleep(uint64_t ns, bool on_time) {
+    const bool clocked = g_clock_running.load(std::memory_order_relaxed);
+    if (clocked) {
+        const std::lock_guard l(g_alarm_lock);
+        g_guest_idle = true;
+        clock_alarm().clear();
+        g_alarm_due_ns.store(0, std::memory_order_relaxed);
+        g_alarm_for.store(0, std::memory_order_relaxed);
+    }
+    rt::flight::begin(kGameIdle);
+    const auto t0 = std::chrono::steady_clock::now();
+    idle_sleep_for(ns, on_time);
+    rt::flight::woke(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count()) + ns);
+    rt::flight::begin(kGameWork);
+    g_idle_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                        std::memory_order_relaxed);
+    if (clocked) {
+        {
+            const std::lock_guard l(g_alarm_lock);
+            g_guest_idle = false;
+        }
+        set_clock_alarm(g_due_at.load(std::memory_order_relaxed), time_base());
+    }
+}
+uint64_t idle_time_ns() { return g_idle_ns.load(std::memory_order_relaxed); }
 
 void note_deadline(uint64_t t) {
     if (t < g_due_at.load(std::memory_order_relaxed)) publish_deadline(t, time_base());
 }
 
 namespace {
-template<bool ReportExact>
-uint64_t find_timer_deadline(bool* exact) {
+// Exact deadlines apart by less than kNear from an earlier one that isn't: that one is met on time too, as a sleep that
+// ends late (half a millisecond, a clock's tick where there is only that) would make the exact one late with it. Closer
+// than kTogether, one sleep and one last stretch do for both: the first is no later than its own sleep may end.
+constexpr uint64_t kTogether = kTimerHz / 2000, kNear = kTimerHz / 1000, kNearCoarse = kTimerHz / 500;
+uint64_t find_timer_deadline(bool idling, bool* exact) {
     uint64_t t = UINT64_MAX, t_exact = UINT64_MAX;
     for (const auto& timer : g_timers) {
         const uint64_t d = timer.deadline();
         t = std::min(t, d);
-        if constexpr (ReportExact)
-            if (timer.exact) t_exact = std::min(t_exact, d);
+        if (timer.exact) t_exact = std::min(t_exact, d);
     }
-    if constexpr (ReportExact) {
-        // An inexact one just before an exact one is met on time too: a wake as late as the OS's
-        // slack (up to a couple of milliseconds) would make the exact one late with it.
-        *exact = t_exact != UINT64_MAX && t_exact - t <= kTimerHz / 500;
-    }
-    publish_deadline(t, time_base());
-    return t;
+    const uint64_t now = time_base();
+    publish_deadline(t, now, idling);
+    if (!idling) return t;
+    const bool fine = fine_idle_timer();
+    *exact = t_exact != UINT64_MAX && t_exact - t <= (fine ? kNear : kNearCoarse);
+    return *exact && fine && t > now && t_exact - t <= kTogether ? t_exact : t;
 }
 }  // namespace
-uint64_t next_timer_deadline(bool& exact) { return find_timer_deadline<true>(&exact); }
-uint64_t next_timer_deadline() { return find_timer_deadline<false>(nullptr); }
+uint64_t next_timer_deadline(bool& exact) { return find_timer_deadline(true, &exact); }
+uint64_t next_timer_deadline() { return find_timer_deadline(false, nullptr); }
 bool has_pending_interrupts() { return !g_pending.empty(); }
 void set_interrupts_enabled(bool on) { g_enabled = on; }
 bool in_interrupt() { return g_in_interrupt; }
 
 namespace {
-void poll_timers() {
+void poll_timers(uint64_t now) {
+    g_poll_now = now;
     for (const auto& timer : g_timers) timer.poll();
+    g_poll_now = 0;
+}
+
+// The guest turns interrupts on after every few instructions of its libraries' locks, thousands of
+// times a frame, and nothing is due at nearly all of them. The soonest deadline is known (g_due_at,
+// kept by whoever sets a timer), and a device with something new raises g_poll_due: so one look at
+// the clock answers for all the sources, which were each called, most reading the clock again. A
+// source whose deadline moved without a word is still asked every tenth of a millisecond.
+constexpr uint64_t kPollTrusted = kTimerHz / 10000;
+bool nothing_due() {
+    if (!g_pending.empty() || rt::g_poll_due.load(std::memory_order_relaxed)) return false;
+    const uint64_t now = time_base();
+    return now < g_due_at.load(std::memory_order_relaxed) && now - g_polled_at < kPollTrusted;
 }
 
 bool run_pending(Cpu& c) {
-    poll_timers();
+    // (Lowered before the sources are asked: what is raised meanwhile stays for the next time.)
+    if (rt::g_poll_due.load(std::memory_order_relaxed)) rt::g_poll_due.exchange(false);
+    g_polled_at = time_base();
+    poll_timers(g_polled_at);
     bool ran = false;
     while (!g_pending.empty()) {
         auto work = std::move(g_pending.front());
@@ -1036,13 +1137,15 @@ bool run_pending(Cpu& c) {
         g_enabled = true;
         ran = true;
     }
-    if (ran) next_timer_deadline();  // handlers set timers (the next audio DMA): published for the poll clock
+    // Handlers set timers (the next audio DMA): published for the poll clock. A deadline that has
+    // passed is over too: the next one takes its place.
+    if (ran || g_due_at.load(std::memory_order_relaxed) <= g_polled_at) next_timer_deadline();
     return ran;
 }
 }  // namespace
 
 void deliver_interrupts(Cpu& c) {
-    if (!g_enabled || g_in_interrupt) return;
+    if (!g_enabled || g_in_interrupt || nothing_due()) return;
     if (run_pending(c)) preempt(c);
 }
 
@@ -1058,7 +1161,7 @@ void poll_loop(Cpu& c) {
             return;
         }
     } else {
-        poll_timers();  // the hardware's state moves on; delivery waits
+        poll_timers(time_base());  // the hardware's state moves on; delivery waits
         // A game standing still in a loop with interrupts off (the AI library's timing of the
         // sample counter, issue #7) never takes the retrace that would report it: said here.
         if (g_masked_poll_report.load(std::memory_order_relaxed) && g_masked_poll_report.exchange(false, std::memory_order_acq_rel)) {
@@ -1077,55 +1180,36 @@ void poll_loop(Cpu& c) {
 }
 
 uint64_t poll_point_count() { return g_poll_points.load(std::memory_order_relaxed); }
+uint64_t poll_clock_wakes() { return g_clock_wakes.load(std::memory_order_relaxed); }
 uint64_t poll_clock_count() { return g_clock_sets.load(std::memory_order_relaxed); }
 
 void poll_point(Cpu& c) {
-    rt::g_poll_due.store(false, std::memory_order_relaxed);
+    rt::g_poll_due.exchange(false);  // (before the sources are asked, as in run_pending)
     g_poll_points.fetch_add(1, std::memory_order_relaxed);
-    if (g_enabled && !g_in_interrupt) deliver_interrupts(c);
-    else poll_timers();
+    if (!g_enabled || g_in_interrupt) poll_timers(time_base());
+    else if (run_pending(c)) preempt(c);
     next_timer_deadline();  // published: the clock's next wait
 }
 
 namespace {
-// Wait until the time base reaches `until`, or wake_clock.
-void clock_wait(uint64_t until) {
-    const uint64_t now = time_base();
-    if (until <= now) return;
-    const int64_t ns = static_cast<int64_t>(std::min<uint64_t>(until - now, kTimerHz) * 2000 / 81);
-#if defined(_WIN32)
-    // A high-resolution waitable timer (as idle_sleep_for's): within half a
-    // millisecond of the deadline, where a sleep ends on the 1 ms tick.
-    thread_local IdleTimer timer;
-    const HANDLE event = clock_event();
-    LARGE_INTEGER due;
-    due.QuadPart = -std::max<int64_t>(1, ns / 100);
-    if (timer.h && event && SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
-        const HANDLE both[2] = {event, timer.h};
-        if (WaitForMultipleObjects(2, both, FALSE, INFINITE) != WAIT_FAILED) return;
-    }
-    // A normal event wait still notices a new deadline if the timer is unavailable.
-    const auto milliseconds = static_cast<DWORD>((ns + 999999) / 1000000);
-    if (event && WaitForSingleObject(event, milliseconds) != WAIT_FAILED) return;
-    std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
-#else
-    std::unique_lock l(g_clock_lock);
-    g_clock_cv.wait_for(l, std::chrono::nanoseconds(ns), [] { return g_clock_woken; });
-    g_clock_woken = false;
-#endif
-}
-
 void clock_main() {
     rt::prepare_crash_stack();  // (a crash here: a report, as on the game's threads)
     run_on_any_core();
     set_this_thread_priority(Priority::high);  // late, it makes a deadline late
     rt::set_thread_role("the poll clock");
-    constexpr uint64_t kRetry = kTimerHz / 1000, kStale = kTimerHz / 250;  // 1 ms, 4 ms
     const auto set = [] {
         rt::g_poll_due.store(true, std::memory_order_relaxed);
         g_clock_sets.fetch_add(1, std::memory_order_relaxed);
     };
     for (uint64_t flagged_stale = UINT64_MAX;;) {
+        // For the flight recorder it is the witness of whether the system runs us on time: it does next to nothing itself.
+        rt::flight::begin(kClockIdle);
+        clock_alarm().wait();
+        if (const uint64_t due_ns = g_alarm_due_ns.load(std::memory_order_relaxed)) rt::flight::woke(due_ns);
+        g_clock_wakes.fetch_add(1, std::memory_order_relaxed);
+        wait_while_parked();
+        const std::lock_guard l(g_alarm_lock);
+        if (g_guest_idle) continue;  // (the alarm is off until the guest's thread wakes)
         const uint64_t now = time_base(), due = g_due_at.load(std::memory_order_relaxed);
         const uint64_t published = g_published_at.load(std::memory_order_relaxed);
         uint64_t until;
@@ -1134,25 +1218,21 @@ void clock_main() {
             // while it stays undelivered (the guest has interrupts off). Not
             // taken: the guest's thread is asleep or parked, and wakes itself.
             if (rt::g_poll_due.load(std::memory_order_relaxed)) {
-                until = now + kStale;
+                until = now + kClockStale;
             } else {
                 set();
-                until = now + kRetry;
+                until = now + kClockRetry;
             }
-        } else if (now >= published + kStale && flagged_stale != published) {
+        } else if (now >= published + kClockStale && flagged_stale != published) {
             // Nothing published for 4 ms: a timer may have been set since
             // without a word (an audio DMA started by the game's own code).
             set();
             flagged_stale = published;
             until = due;
         } else {
-            until = flagged_stale == published ? due : std::min(due, published + kStale);
+            until = flagged_stale == published ? due : std::min(due, published + kClockStale);
         }
-        g_clock_until.store(until);
-        // A deadline published meanwhile that ends the wait sooner (publish_deadline). Against
-        // `until`, not `due`: when already due the wait runs past it.
-        if (const uint64_t d = g_due_at.load(); d != due && d < until) continue;
-        clock_wait(until);
+        set_alarm(until - now);
     }
 }
 }  // namespace
@@ -1167,13 +1247,15 @@ void start_poll_clock() {
         std::thread([] {
             rt::prepare_crash_stack();
             for (;;) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                clock_alarm().set(1'000'000);
+                clock_alarm().wait();
                 rt::g_poll_due.store(true, std::memory_order_relaxed);
                 g_clock_sets.fetch_add(1, std::memory_order_relaxed);
             }
         }).detach();
         return;
     }
+    clock_alarm().set(0);  // (its first look)
     g_clock_running.store(true, std::memory_order_relaxed);
     rt::needed_thread("the game's clock", clock_main).detach();
 }

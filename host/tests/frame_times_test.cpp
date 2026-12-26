@@ -4,9 +4,12 @@
 #include "qilin/host/audio.hpp"
 #include "qilin/host/pause_rest.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/precise_sleep.hpp"
 #include "qilin/host/viewport.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <array>
 #include <limits>
 #include <cstdio>
@@ -43,6 +46,16 @@ int main() {
         check(near(vblank_target_slack(1e9 / 60, 0), 3e6) &&
                   near(vblank_target_slack(1e9 / 60, 1e6), 5e6),
               "60 Hz vblank steering keeps its minimum and grows the lead with jitter");
+        {
+            VblankMargin m;
+            check(near(vblank_target_slack(1e9 / 60, 0, m.least_ns()), 2e6), "a display never missed is steered 2 ms ahead of");
+            for (int i = 0; i < 9; ++i) m.shown(true);
+            check(near(m.least_ns(), 4e6), "missed vblanks widen the margin, to 4 ms at most");
+            for (int i = 0; i < 3599; ++i) m.shown(false);
+            const bool kept = near(m.least_ns(), 4e6);
+            m.shown(false);
+            check(kept && near(m.least_ns(), 3.75e6), "and a minute without one narrows it again");
+        }
         check(near(vblank_target_slack(1e9 / 180, 0), 0.5e9 / 180) &&
                   near(vblank_target_slack(1e9 / 480, 0), 0.5e9 / 480),
               "high-refresh vblank steering never targets outside half a refresh, even with low jitter");
@@ -54,6 +67,29 @@ int main() {
         constexpr auto maximum = std::numeric_limits<uint64_t>::max();
         check(next_vblank(maximum - 1, maximum - 51, 10) == maximum,
               "a scheduled vblank cannot wrap the clock");
+        // Vblanks told by pictures: a 59.951 Hz display whose mode says 60, seen up to 0.4 ms late, one look in 30.
+        VblankClock clock;
+        const double period = 1e9 / 59.951;
+        uint64_t vblank = 0, now = 0;
+        unsigned seed = 7;
+        double worst = 0;
+        for (int i = 0; i < 200; ++i) {
+            vblank = 1'000'000'000 + uint64_t(period * (i < 10 ? i * 5 : 50 + i * 30));
+            seed = seed * 1103515245 + 12345;
+            now = vblank + (seed >> 16) % 400'000;
+            clock.saw(now, 1e9 / 60);
+            if (i < 60) continue;
+            double off = std::fmod(double(int64_t(vblank - clock.vblank_ns())), double(clock.period_ns()));
+            if (off > period / 2) off -= period;
+            if (off < -period / 2) off += period;
+            worst = std::max(worst, std::fabs(off));
+        }
+        check(clock.steady(now) && worst < 6e5, "vblanks are known to 0.6 ms from pictures seen half a second apart");
+        check(std::fabs(double(clock.period_ns()) - period) < 3000, "... and the display's true period");
+        check(!clock.steady(now + 6'000'000'000), "... until nothing is seen for five seconds");
+        VblankClock lost;
+        for (int i = 0; i < 100; ++i) seed = seed * 1103515245 + 12345, lost.saw(uint64_t(i) * 20'000'000 + (seed >> 8) % 16'000'000, 1e9 / 60);
+        check(!lost.steady(2'000'000'000), "sightings that don't agree give no clock");
     }
 
     FrameTimes t;
@@ -264,6 +300,22 @@ int main() {
         dec.set_rate(48000);
         dec.decode(in.data(), n, out.data());
         check(peak(0, 0) == 8000 && peak(1, 0) == 0 && peak(2, 0) > 5000 && peak(4, 960) > 3000, "surround: one side alone leaks to centre and rear, as the matrix does");
+    }
+
+    {   // A clocked present's wait on a timer that goes off every half millisecond only.
+        qilin::host::TimerLead lead;
+        double sum = 0, worst = 0;
+        int n = 0;
+        const auto wait = [](uint64_t until) { return (until + 499'999) / 500'000 * 500'000; };
+        for (uint64_t k = 1; k <= 1200; ++k) {
+            const uint64_t time = 1'000'000'000 + k * 6'944'444, aim = time - lead.ns(), woke = wait(aim);
+            lead.woke(woke - aim);
+            if (k > 200) sum += double(woke) - double(time), worst = std::max(worst, std::fabs(double(woke) - double(time))), ++n;
+        }
+        check(std::fabs(sum / n) < 20e3 && worst < 330e3, "the timer's lateness is learnt and taken off");
+        const uint64_t before = lead.ns();
+        lead.woke(20'000'000);
+        check(lead.ns() == before, "a thread held up says nothing about the timer");
     }
 
     // When the screen may go off while the game waits (pause_rest.hpp).

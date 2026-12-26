@@ -8,7 +8,12 @@
 
 layout(push_constant) uniform Constants {
     vec4 metrics;  // 1 / width, 1 / height, width, height
+    vec4 red, green, blue;  // the last pass, into the window: the player's colours (grade.glsl)
+    float power;
 } pc;
+#if defined(FRAGMENT) && PASS == 3
+#include "grade.glsl"
+#endif
 
 #define SMAA_RT_METRICS pc.metrics
 #define SMAA_PRESET_HIGH 1
@@ -77,7 +82,8 @@ void main() {
 #elif PASS == 2
     result = SMAABlendingWeightCalculationPS(texcoord, pixcoord, offset, tex0, tex1, tex2, vec4(0.0));
 #else
-    result = SMAANeighborhoodBlendingPS(texcoord, offset[0], tex0, tex1);
+    // (Drawn into the window's image itself where the picture is shown at its own size: opaque.)
+    result = vec4(graded(SMAANeighborhoodBlendingPS(texcoord, offset[0], tex0, tex1).rgb, pc.red, pc.green, pc.blue, pc.power), 1.0);
 #endif
 }
 #endif

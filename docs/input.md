@@ -14,6 +14,21 @@ a controller is there, its buttons as the SDK's `PAD_BUTTON_*` bits, both
 sticks as -128..127, both triggers as 0..255. Which pad or keys feed which
 port, and scripted input for tests, are the host's business.
 
+### When a press is read
+
+The main thread looks at the controllers and keys once a pass, and again
+2 ms before the retrace after which the game reads them (`runtime.md`,
+"Response time"). On top of that `PADRead` itself looks once more, at the
+moment the game reads (`mkdd/src/late_input.cpp`): each player's controller
+through SDL, and on Windows the bound keys through the system's own state.
+It never waits for the main thread: where that one is at the controllers, or
+the menu has them, what it last gave stands. A press found this way is given
+once (`input.cpp`'s `early`), and Back, Start and the mouse stay the main
+thread's (the menu's shortcut is made of them). Not on macOS or iOS, where
+controllers are only read by the main thread's event loop; not for a port
+played by a script or a wheel. `MKDD_LATE_INPUT=0` turns it off, to measure
+against. The state between the two threads has no lock.
+
 `PADRead` fills the SDK's 12-byte status per port: buttons (only the twelve a
 controller has), stick, C stick, triggers, the pressure of A and B (always 0:
 a standard controller has no sensors there), and an error. `PADSetAnalogMode`
@@ -37,7 +52,39 @@ A port follows the SDK's states, which is how controllers come and go:
 `SIProbe` says what a port holds: a standard controller (0x09000000) or no
 response (0x08).
 
-## Touch controls (Android)
+### Controllers that lack something
+
+The defaults ask for a stick, two triggers and two shoulder buttons. For what
+hasn't them, `fit_controls` (`mkdd/src/input.cpp`) moves an input that is at
+its default place, once a controller comes to a port (`late_input::pad_shape`
+asks SDL what it is):
+
+- No left stick, or an arcade stick (which often claims one that never moves):
+  the D-pad is the main stick. `dpad_steers = true` in a `[playerN]` section,
+  *The D-pad steers* in the menu, does the same for any controller.
+- No triggers (a single Joy-Con, a SNES-style pad): the right shoulder button
+  is R, the left one stays Z.
+- A PC steering wheel on a port that holds a standard controller: the gas
+  pedal is A, the brake B, the right paddle R, and the wheel has no dead zone.
+
+An input the player has bound elsewhere isn't moved. The menu names each
+player's inputs as their controller has them printed (`settings.cpp`,
+`pad_label`); `mkdd.ini` keeps an Xbox pad's names.
+
+### The GameCube controller adapter
+
+SDL reads Nintendo's own USB adapter (and one of another make set to *Wii U*)
+through libusb alone, as it does the Switch 2 controllers:
+
+- **Linux:** with the system's libusb (`libusb-1.0-0`) and leave to open the
+  device, which the distribution's `steam-devices` rules give. A build made
+  without libusb's headers can't use it.
+- **Windows:** the downloads have no libusb, so the adapter isn't seen. One
+  with a *PC* switch works in that position, as ordinary controllers.
+
+## Touch controls
+
+### Android
 
 On Android the launcher's **Use touch controls** box (on by default) puts a
 driving layout over the game (`TouchLayout.java`, `TouchControls.java`). It
@@ -52,6 +99,11 @@ both count, and of the two sticks the one pushed further wins.
 - **Confirm** (A) appears only in the game's menus, not during a race.
 - **Start**, bottom center, sends the GameCube Start button at the title
   screen and pauses or resumes a race.
+- Fingers reach the game as the screen reports them (unbuffered), not once a
+  refresh; without a controller the phone's own motor plays the rumble.
+  **Arrange the touch controls** on the start screen moves each by finger
+  (kept as parts of the screen), **Feel each press** gives a tick at each,
+  and the two sliders set their size and strength.
 - **Settings**, top: opens the settings menu (F1's), which takes touch; the
   driving layout is hidden and sends nothing while it is open, and stays
   silent after it closes until every finger has been lifted. Android's Back
@@ -66,6 +118,17 @@ state is read from the game's `RaceMgr` on the game's own thread when the pad
 is read. Outside a race (menus, course previews, results) touch gives only the
 buttons pressed. With the app in the background, every touch input is
 released.
+
+### An iPad, a handheld or a tablet PC
+
+`touch_layout.hpp` is the same layout for the fingers SDL reports, drawn by
+the menu's ImGui over the picture and rebuilt only when a finger or the race
+changes something (`menu.cpp`, `finger`, `draw_touch`), with **Menu** at the
+top right. The Controls page's *Touch controls* has them automatic (on an iPad
+or iPhone while no controller is connected), on or off, with their size,
+strength and places (`[controls]` `touch`, `touch_size`, `touch_opacity`,
+`touch_places`). In the menu a finger moving up or down scrolls the page.
+Not tried on a device.
 
 `mkdd_touch_test` checks the race-state rules and the merge with a controller
 on a fake race; `tools/tests/android_touch_test.py` runs the layout's

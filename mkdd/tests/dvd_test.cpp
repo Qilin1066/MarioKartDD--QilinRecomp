@@ -272,6 +272,30 @@ int main() {
           "a nested cancellation does not start the next transfer before the outer callback returns");
     check(dvd("DVDCheckDisk") == 1 && dvd("DVDGetCurrentDiskID") == 0x80000000u, "the disc is in; its ID is where the boot ROM read it");
 
+    // ---- the cover opened and closed mid-read, with another game's disc put in for a while.
+    {
+        callbacks.clear();
+        dvd("DVDReadAsyncPrio", file2, buffer, 0x1000, 0x20000, cb + 16, 2);
+        advance(cpu, ms(1));
+        mkdd::g_disc_cover_open.store(true);
+        advance(cpu, ms(400));
+        check(callbacks.empty() && rt::peek32(file2 + 0x0C) == 5 && dvd("DVDGetDriveStatus") == 5 && dvd("DVDCheckDisk") == 0,
+              "the cover opened mid-read: the drive and the read say so, and nothing ends");
+        disc_is_another = true;
+        mkdd::g_disc_cover_open.store(false);
+        advance(cpu, ms(100));
+        check(callbacks.empty() && rt::peek32(file2 + 0x0C) == 6 && dvd("DVDGetDriveStatus") == 6, "closed over another game's disc: the wrong disc");
+        advance(cpu, ms(5000));
+        check(callbacks.empty() && dvd("DVDGetDriveStatus") == 6, "and still, however long it stays in");
+        disc_is_another = false;
+        if (auto again = qilin::disc::Disc::open(path)) disc_back.emplace(std::move(*again));
+        advance(cpu, ms(700));
+        check(callbacks.empty(), "the right disc back: not read before the drive has spun up");
+        advance(cpu, ms(2400));
+        check(callbacks.size() == 1 && callbacks[0].a0 == 0x1000 && holds(buffer, kBig + 0x20000, 0x1000) && dvd("DVDGetDriveStatus") == 0,
+              "and the read goes on to its end");
+    }
+
     // ---- the image goes away mid-read: tried again without stopping the game; after a few tries the
     // drive says there's no disc; when the image can be opened again, the read finishes.
     {

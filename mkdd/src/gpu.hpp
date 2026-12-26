@@ -14,6 +14,7 @@ struct Frame;
 
 struct Stats {
     uint64_t fifo_bytes = 0, draws = 0, vertices = 0, display_lists = 0, indexed_loads = 0;
+    uint64_t pages_opened = 0, pages_watched = 0;  // memory_watch.hpp: by writes, and those a write would be told of now
     uint64_t display_lists_copied = 0;  // of display_lists, those decoded from the copy made as the call was sent
     uint64_t xfb_copies = 0, texture_copies = 0;
 };

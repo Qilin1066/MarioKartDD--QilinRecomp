@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <utility>
 #include <vector>
 #include <atomic>
 
@@ -26,7 +28,9 @@
 #include "gpu.hpp"
 #include "video.hpp"
 #include "os.hpp"
+#include "profile.hpp"
 #include "threads.hpp"
+#include "qilin/rt/flight.hpp"
 #include "qilin/rt/options.hpp"
 
 namespace mkdd {
@@ -67,6 +71,36 @@ bool g_flush_pending = false;
 uint32_t g_frames = 0;  // frame buffers handed over
 std::atomic<uint32_t> g_frames_seen{0};  // the same, for other threads
 
+// The longest stretch without a new picture since the last report, and what the time went into: a change
+// of scene, where the console waits for its drive too, or work and waits of this computer's.
+struct Stretch {
+    std::chrono::steady_clock::time_point at{};
+    uint64_t idle = 0, gpu_thread = 0, main_thread = 0, drive = 0, drive_late = 0;
+};
+Stretch g_picture_at, g_longest_from, g_longest_to;
+rt::flight::Pictures g_pictures{"the game's pictures"};
+void note_picture() {
+    g_pictures.came(g_period.load(std::memory_order_relaxed) * 2000 / 81);
+    const auto of = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
+    const Stretch now{std::chrono::steady_clock::now(), idle_time_ns(), fifo_wait_ns(), of(gx::recorder_stats().wait_ns), of(g_drive_ticks),
+                      of(g_drive_late_ticks)};
+    if (g_picture_at.at.time_since_epoch().count() && now.at - g_picture_at.at > g_longest_to.at - g_longest_from.at)
+        g_longest_from = g_picture_at, g_longest_to = now;
+    g_picture_at = now;
+}
+void report_stretch() {
+    const Stretch from = std::exchange(g_longest_from, {}), to = std::exchange(g_longest_to, {});
+    const double wall = std::chrono::duration<double, std::milli>(to.at - from.at).count();
+    if (wall < 50.0) return;
+    const auto ms = [](uint64_t later, uint64_t earlier) { return double(later - earlier) / 1e6; };
+    const auto ticks_ms = [](uint64_t later, uint64_t earlier) { return double(later - earlier) * 1e3 / double(kTimerHz); };
+    rt::log("  longest without a new picture: %.0f ms, in which the game's threads worked %.0f ms (waiting for the GPU thread %.0f ms of "
+            "it) and the recorder waited for the main thread %.0f ms; disc reads ended that take the console's drive %.0f ms, this "
+            "computer's disc image %.0f ms late with them",
+            wall, std::max(0.0, wall - ms(to.idle, from.idle)), ms(to.gpu_thread, from.gpu_thread), ms(to.main_thread, from.main_thread),
+            ticks_ms(to.drive, from.drive), ticks_ms(to.drive_late, from.drive_late));
+}
+
 // How on time the retraces are (the host's timers and the guest's load decide):
 // for the five-second report, and the frame-time overlay.
 struct Lateness {
@@ -74,6 +108,18 @@ struct Lateness {
     uint64_t worst_us = 0, total_us = 0;
 };
 Lateness g_late;
+
+// The game's threads' work since the last report (the first: since VIInit).
+struct Work {
+    std::chrono::steady_clock::time_point at{};
+    uint64_t idle = 0, fifo = 0, polls = 0, sets = 0, spin = 0, spins = 0, wakes = 0;
+    uint32_t retraces = 0;
+};
+Work g_work_last;
+Work work_now() {
+    return {std::chrono::steady_clock::now(), idle_time_ns(), fifo_wait_ns(), poll_point_count(), poll_clock_count(), idle_spin_ns(), idle_spins(),
+            poll_clock_wakes(), g_retraces};
+}
 
 // Every five seconds: what the GPU's front end has seen.
 void report() {
@@ -86,6 +132,9 @@ void report() {
             static_cast<unsigned long long>(s.display_lists_copied - last.display_lists_copied),
             static_cast<unsigned long long>(s.xfb_copies - last.xfb_copies), static_cast<unsigned long long>(s.texture_copies - last.texture_copies),
             static_cast<unsigned long long>((s.fifo_bytes - last.fifo_bytes) / 1024));
+    if (s.pages_watched || s.pages_opened != last.pages_opened)
+        rt::log("  memory: %llu pages watched for writes, %llu opened by one", static_cast<unsigned long long>(s.pages_watched),
+                static_cast<unsigned long long>(s.pages_opened - last.pages_opened));
     last = s;
     last_frames = g_frames;
     static AudioStats a_last;
@@ -103,43 +152,51 @@ void report() {
                 static_cast<unsigned long long>(g_late.resyncs));
         g_late = {};
     }
+    report_stretch();
+    static uint64_t last_faults = 0;
+    const ProcessMemory memory = process_memory();
+    const auto kb = [](const std::atomic<uint64_t>& v) { return static_cast<unsigned long long>(v.load(std::memory_order_relaxed) >> 10); };
+    const gx::RecorderStats& kept = gx::recorder_stats();
+    static uint64_t last_own = 0, last_own_frames = 0;
+    const uint64_t own = kept.own_geometry.load(std::memory_order_relaxed), own_frames = kept.own_frames.load(std::memory_order_relaxed);
+    const double own_kb = double(own - std::exchange(last_own, own)) / 1024.0 / double(std::max<uint64_t>(1, own_frames - std::exchange(last_own_frames, own_frames)));
+    rt::log("  memory: %llu MB, %llu page faults (last 5 s); kept geometry %llu KB (%llu used), %llu KB of its lists' own, %.1f KB a frame not kept",
+            static_cast<unsigned long long>(memory.bytes >> 20),
+            static_cast<unsigned long long>(memory.faults - std::exchange(last_faults, memory.faults)), kb(kept.kept_room), kb(kept.kept_used),
+            kb(kept.kept_beside), own_kb);
     // The game's own work a retrace: all the time its threads weren't idle. Near a
     // retrace's 16.7 ms, the game can't keep up and retraces come late.
     {
-        static auto t_last = std::chrono::steady_clock::now();
-        static uint64_t idle_last = 0, fifo_last = 0, polls_last = 0, sets_last = 0, spin_last = 0;
-        static uint32_t retraces_last = 0;
-        const auto t = std::chrono::steady_clock::now();
-        const uint64_t idle = idle_time_ns(), fifo = fifo_wait_ns(), polls = poll_point_count(), sets = poll_clock_count(), spin = idle_spin_ns();
-        const double n = double(std::max<uint32_t>(1, g_retraces - retraces_last));
-        const double wall = std::chrono::duration<double, std::milli>(t - t_last).count();
-        const double busy = std::max(0.0, wall - double(idle - idle_last) / 1e6);
+        const Work now = work_now(), was = std::exchange(g_work_last, now);
+        const double n = double(std::max<uint32_t>(1, now.retraces - was.retraces));
+        const double wall = std::max(1e-3, std::chrono::duration<double, std::milli>(now.at - was.at).count());
+        const double busy = std::max(0.0, wall - double(now.idle - was.idle) / 1e6);
         rt::log("  the game's threads: %.2f ms of work a retrace (%.0f%% of one), of which waiting for the GPU thread %.2f ms; "
-                "%.1f safe points taken inside loops a retrace, the poll clock raising the flag %.1f times; idle, %.2f ms yielding "
-                "before deadlines a retrace",
-                busy / n, busy / wall * 100.0, double(fifo - fifo_last) / 1e6 / n, double(polls - polls_last) / n, double(sets - sets_last) / n,
-                double(spin - spin_last) / 1e6 / n);
-        t_last = t, idle_last = idle, fifo_last = fifo, polls_last = polls, sets_last = sets, spin_last = spin, retraces_last = g_retraces;
+                "%.1f safe points taken inside loops a retrace, the poll clock raising the flag %.1f times (woken %.1f); idle, %.2f ms "
+                "resting awake before %.1f deadlines a retrace",
+                busy / n, busy / wall * 100.0, double(now.fifo - was.fifo) / 1e6 / n, double(now.polls - was.polls) / n,
+                double(now.sets - was.sets) / n, double(now.wakes - was.wakes) / n, double(now.spin - was.spin) / 1e6 / n,
+                double(now.spins - was.spins) / n);
     }
     // Drawing: per frame, the guest thread's recording and the main thread's drawing.
     struct Drawing {
-        uint64_t frames, record, wait, lookups, hash, decoded, bytes, decode, rendered, render, gpu, made, gpu_ns, gpu_timed;
+        uint64_t frames, record, wait, lookups, hash, decoded, bytes, decode, rendered, render, gpu, made, gpu_ns, gpu_timed, render_ticks;
     };
     const gx::RecorderStats& g = gx::recorder_stats();
     const auto rd = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
     const Drawing now{rd(g.frames),   rd(g.record_ns), rd(g.wait_ns), rd(g.texture_lookups), rd(g.hash_ns),
                       rd(g.textures_decoded), rd(g.texture_bytes), rd(g.decode_ns), rd(g.rendered) - rd(g.confirmed), rd(g.render_ns), rd(g.gpu_wait_ns), rd(g.images_made),
-                      rd(g.gpu_ns), rd(g.gpu_timed)};
+                      rd(g.gpu_ns), rd(g.gpu_timed), rd(g.render_ticks)};
     static Drawing d_last{};
     if (now.frames != d_last.frames) {
         const double frames = double(now.frames - d_last.frames), rendered = double(std::max<uint64_t>(1, now.rendered - d_last.rendered));
         const auto ms = [&](uint64_t later, uint64_t earlier, double n) { return double(later - earlier) / 1e6 / n; };
         rt::log("  drawing, per frame: recording %.2f ms (checking %.0f textures %.2f ms, decoding %.1f %.2f ms), "
-                "waiting for the main thread %.2f ms; the main thread drawing %.2f ms, of which waiting for the GPU %.2f ms; "
+                "waiting for the main thread %.2f ms; the main thread drawing %.2f ms (%.2f million %s of its own), of which waiting for the GPU %.2f ms; "
                 "%llu KB of textures decoded; %llu textures on the GPU, %llu spare, %llu images made",
                 ms(now.record, d_last.record, frames), double(now.lookups - d_last.lookups) / frames, ms(now.hash, d_last.hash, frames),
                 double(now.decoded - d_last.decoded) / frames, ms(now.decode, d_last.decode, frames), ms(now.wait, d_last.wait, frames),
-                ms(now.render, d_last.render, rendered), ms(now.gpu, d_last.gpu, rendered), static_cast<unsigned long long>((now.bytes - d_last.bytes) / 1024),
+                ms(now.render, d_last.render, rendered), ms(now.render_ticks, d_last.render_ticks, rendered), thread_cpu_unit(), ms(now.gpu, d_last.gpu, rendered), static_cast<unsigned long long>((now.bytes - d_last.bytes) / 1024),
                 static_cast<unsigned long long>(rd(g.gpu_textures)), static_cast<unsigned long long>(rd(g.gpu_spares)),
                 static_cast<unsigned long long>(now.made - d_last.made));
         if (now.gpu_timed != d_last.gpu_timed)
@@ -210,7 +267,7 @@ void log_guest_words() {
 // a little behind the wall clock; its frames stay evenly spaced.
 void poll_retrace() {
     if (g_next_retrace == 0) return;  // before VIInit
-    const uint64_t now = time_base();
+    const uint64_t now = poll_now();
     if (now >= g_next_retrace) {
         const uint64_t period = g_period.load(std::memory_order_relaxed);
         const uint64_t late = now - g_next_retrace;
@@ -236,9 +293,10 @@ void poll_retrace() {
             // A retrace due while the callbacks run is then delivered after them, as on the console,
             // and the retrace never depends on this handler reaching its end.
             g_retrace_pending = false;
+            const auto before_pause = std::chrono::steady_clock::now();
             park_if_requested();  // the settings menu's pause: here, between frames
+            if (std::chrono::steady_clock::now() - before_pause > std::chrono::milliseconds(20)) g_picture_at = {}, g_pictures.restart();  // (not a picture late)
             ++g_retraces;
-            if (const auto hook = g_retrace_hook.load(std::memory_order_acquire)) hook();
             static const std::vector<double> threads_at = thread_report_times();
             // The watchdog's report of a game that stands still (request_stuck_report): what each
             // guest thread waits on, and the drive, from here, where the guest's state can be read.
@@ -277,6 +335,7 @@ void poll_retrace() {
 
 void VIInit(Cpu&) {
     if (g_next_retrace) return;
+    g_work_last = work_now();
     set_pal50(vi_pal50());
     g_next_retrace = time_base() + g_period.load(std::memory_order_relaxed);
     g_next_retrace_seen.store(g_next_retrace, std::memory_order_relaxed);
@@ -325,6 +384,8 @@ void VISetNextFrameBuffer(Cpu& c) {
     g_set.fb = c.r[3];
     ++g_frames;
     g_frames_seen.store(g_frames, std::memory_order_relaxed);
+    g_first_picture.store(true, std::memory_order_relaxed);
+    note_picture();
 }
 // The buffer VIFlush passed on (the SDK's NextBufAddr, stored at 800B0480 in VIFlush), not the
 // one set since: the frame buffer the next retrace shows.
@@ -355,9 +416,92 @@ void VIGetTvFormat(Cpu& c) {
 }
 void VIGetDTVStatus(Cpu& c) { c.r[3] = g_component_cable.load(std::memory_order_relaxed); }
 
+// What decides the picture beginRender's copy to the frame buffer makes, besides the EFB:
+// JUTVideo's render mode (the source, the scaling, the copy filter: GXRenderModeObj, 0x3C
+// bytes), and the display's gamma (+0x14) and clamp (+0x26).
+struct CopyLook {
+    uint32_t mode = 0;
+    uint8_t words[0x3C] = {};
+    uint16_t gamma = 0, clamp = 0;
+    bool operator==(const CopyLook& o) const {
+        return mode == o.mode && std::memcmp(words, o.words, sizeof words) == 0 && gamma == o.gamma && clamp == o.clamp;
+    }
+};
+bool copy_look(uint32_t display, CopyLook& look) {
+    const uint32_t video = rt::peek32(build::at("sManager__8JUTVideo"));
+    if (!display || !video) return false;
+    look.mode = rt::peek32(video + 4);
+    if (!look.mode) return false;
+    std::memcpy(look.words, rt::guest_ptr(look.mode), sizeof look.words);
+    look.gamma = rt::peek16(display + 0x14), look.clamp = rt::peek16(display + 0x26);
+    return true;
+}
+CopyLook g_end_look;           // at the last endRender
+bool g_end_look_ok = false;
+
+// Why a frame's copy wasn't certain at beginRender's entry, counted (the log, every 3600 passes).
+enum Uncertain : unsigned { kCertain, kNotSet, kNotCopying, kBlack, kNoWait, kSettings, kSent, kUncertainKinds };
+uint64_t g_certainty[kUncertainKinds], g_certainty_total = 0;
+
+// JFWDisplay::beginRender (8007A984, the plan's wrap) waits for the retrace, then copies the
+// picture the pass before drew to the frame buffer. All that decides that copy is settled as
+// it is entered: only the wait stands before it, and what runs meanwhile (the retrace's own
+// callbacks) changes none of it but by turning the picture black, which JUTVideo's flag
+// (+0x2C) or VISetBlack says beforehand. Its double-buffered branch (8007AB58):
+//   copies if the buffer drawn last (JUTXfb +0x16) is the one displayed (+0x18), to buffer
+//   +0x14; else it clears, a picture dropped.
+// preRetraceProc (80023BF4) makes the one drawn the one displayed at each retrace, unless
+// sDrawWaiting; and waitForTick (8007B3C4) waits for a retrace if none has come since the
+// last pass's: its message queue (JUTVideo +0x38) is then empty, and the display counts
+// retraces, not ticks (+0x20 zero).
+Uncertain copy_ahead(uint32_t display, uint32_t video, uint32_t buffers) {
+    if (!display || !video || !buffers || !*rt::guest_ptr(display + 0x40)) return kNotSet;
+    // Two buffers; no callback before the copy, which might draw; the copy waited for there.
+    if (rt::peek32(buffers + 0x10) != 2 || rt::peek32(display + 0x44) || rt::peek32(display + 0x18)) return kNotSet;
+    if (rt::peek16(buffers + 0x14) > 2) return kNotCopying;  // (negative: none to draw to)
+    if (*rt::guest_ptr(video + 0x2C) || g_set.black || g_flushed.black || g_shown.black) return kBlack;
+    if (rt::peek16(buffers + 0x16) != rt::peek16(buffers + 0x18) &&
+        (*rt::guest_ptr(build::at("sManager__8JUTVideo") + 0xC) || rt::peek32(display + 0x20) || rt::peek32(video + 0x38 + 0x1C)))
+        return kNoWait;
+    return kCertain;
+}
+void JFWDisplay_beginRender(Cpu& c) {
+    static const uint32_t video_at = build::at("sManager__8JUTVideo"), buffers_at = build::at("sManager__6JUTXfb");
+    static CopyLook last;           // as the last copy was made with
+    static bool last_ok = false;    // ... and it was made
+    static uint64_t pass_start = 0;  // the retrace the pass now ending began at
+    static uint64_t dropped = 0;
+    const uint32_t display = c.r[3], video = rt::peek32(video_at), buffers = rt::peek32(buffers_at);
+    CopyLook look;
+    const bool looked = copy_look(display, look);
+    Uncertain why = looked ? copy_ahead(display, video, buffers) : kNotSet;
+    if (why == kCertain && !(last_ok && g_end_look_ok && look == last && look == g_end_look)) why = kSettings;
+    const uint32_t before = buffers ? rt::peek16(buffers + 0x14) : 0;
+    if (why == kCertain) {
+        sync_decoder();  // (the early end's draw done was waited for: nothing is left, or a few words)
+        if (!gx::copy_certain(rt::peek32(buffers + 4 * before), pass_start)) why = kSent;
+    }
+    if (++g_certainty[why], ++g_certainty_total == 1200 || g_certainty_total % 3600 == 0)
+        rt::log("frames whose copy is certain before the retrace: %llu of %llu (not: %llu not set up, %llu no buffer, %llu black, %llu no "
+                "retrace to wait for, %llu other settings, %llu drawn or sent since; %llu certain and not made)",
+                static_cast<unsigned long long>(g_certainty[kCertain]), static_cast<unsigned long long>(g_certainty_total),
+                static_cast<unsigned long long>(g_certainty[kNotSet]), static_cast<unsigned long long>(g_certainty[kNotCopying]),
+                static_cast<unsigned long long>(g_certainty[kBlack]), static_cast<unsigned long long>(g_certainty[kNoWait]),
+                static_cast<unsigned long long>(g_certainty[kSettings]), static_cast<unsigned long long>(g_certainty[kSent]),
+                static_cast<unsigned long long>(dropped));
+    rt::wrapped(build::at("beginRender__10JFWDisplayFv"))(c);
+    // Made: the buffer to draw to has moved on.
+    const bool made = buffers && rt::peek32(buffers + 0x10) == 2 && rt::peek16(buffers + 0x14) != before;
+    if (why == kCertain && !made && ++dropped <= 5) rt::log("a frame shown before its retrace was not copied by the game after it");
+    last = look, last_ok = looked && made;
+    const uint64_t next = next_retrace_ns(), period = retrace_period_ns();
+    pass_start = next > period ? next - period : 0;
+}
+
 // JFWDisplay::endRender (8007AE78, the plan's wrap): the pass's drawing ends in it, with
 // a draw done; the recorder ends its frame there (recorder.hpp's request_frame_end).
 void JFWDisplay_endRender(Cpu& c) {
+    g_end_look_ok = copy_look(c.r[3], g_end_look);
     // The copy filter the next beginRender will set: GXSetCopyFilter(rmode->aa,
     // rmode->sample_pattern, GX_TRUE, rmode->vfilter) at 8007AC0C, the render mode being
     // JUTVideo::sManager's (GM4E01: 803CAD40, +4); its seven vertical taps at +0x32.
@@ -395,6 +539,7 @@ void LogoApp_calc(Cpu& c) {
 }
 
 const build::Native kReplacements[] = {
+    {"beginRender__10JFWDisplayFv", JFWDisplay_beginRender, "JFWDisplay::beginRender (wrapped: whether its copy is certain)"},
     {"endRender__10JFWDisplayFv", JFWDisplay_endRender, "JFWDisplay::endRender (wrapped: the early frame end)"},
     {"VISetPreRetraceCallback", VISetPreRetraceCallback},
     {"VISetPostRetraceCallback", VISetPostRetraceCallback},
@@ -451,6 +596,9 @@ void set_retrace_rate(uint32_t num, uint32_t den) {
 uint64_t next_retrace_ns() {
     const uint64_t t = g_next_retrace_seen.load(std::memory_order_relaxed);
     return t ? steady_ns_at(t) : 0;
+}
+uint64_t retrace_period_ns() {
+    return static_cast<uint64_t>(double(g_period.load(std::memory_order_relaxed)) * 1e9 / double(kTimerHz));
 }
 void set_pal50(bool on) {
     {

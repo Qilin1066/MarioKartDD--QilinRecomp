@@ -165,17 +165,25 @@ int main() {
     }
 #endif
     // Those a program left by ending while it wrote: gone with the next write once old, and nothing else.
-    const auto left = [&](const char* name, int hours) {
+    const auto left = [&](const fs::path& name, int hours) {
         std::ofstream(root / name) << "left";
         fs::last_write_time(root / name, fs::file_time_type::clock::now() - std::chrono::hours(hours));
     };
     left(".qilin.tmp.cache.123.0", 2), left(".qilin.tmp.cache.123.1", 0);
-    const char* const others[] = {".qilin.tmp.cache.123", ".qilin.tmp.cache.123.1.bin", ".qilin.tmp.cache.a.1", "save.gci"};
+    const char* const others[] = {".qilin.tmp.cache.123", ".qilin.tmp.cache.123.1.bin", ".qilin.tmp.cache.a.1", "save.gci", "pipelines.bin.tmp"};
     for (const char* name : others) left(name, 2);
     check(cache::write(path, "again"), "write beside what another program left");
     check(!fs::exists(root / ".qilin.tmp.cache.123.0"), "an old temporary is removed");
     check(fs::exists(root / ".qilin.tmp.cache.123.1"), "a young one, perhaps being written, stays");
     for (const char* name : others) check(fs::exists(root / name) && fs::remove(root / name), "a file of another name stays, however old");
+    // The same without a write, and those named as they once were: once a day old, their program ended.
+    // (400000004: no program's number.)
+    left("pipelines.bin.tmp.400000004.0", 25), left("pipelines.bin.tmp.400000004.1", 2), left("pipelines.bin.tmp.bak", 25), left("save.gci.tmp.400000004.0", 25);
+    left(".qilin.tmp.cache.124.0", 2);
+    cache::clear_abandoned(path);
+    check(!fs::exists(root / "pipelines.bin.tmp.400000004.0") && !fs::exists(root / ".qilin.tmp.cache.124.0"), "old temporaries are cleared, by either name");
+    for (const char* name : {"pipelines.bin.tmp.400000004.1", "pipelines.bin.tmp.bak", "save.gci.tmp.400000004.0"})
+        check(fs::exists(root / name) && fs::remove(root / name), "a young one and other files stay");
     fs::remove(root / ".qilin.tmp.cache.123.1", ec);
     // The seal: a driver's pipeline cache given back only as it was written.
     check(cache::write_sealed(path, "pipelines") && cache::unsealed(read(path)) == "pipelines", "a sealed file gives back its bytes");
@@ -184,16 +192,31 @@ int main() {
         damaged.back() = static_cast<char>(damaged.back() ^ 1);
         const std::string cut = read(path).substr(0, damaged.size() - 1);
         check(!cache::unsealed(damaged) && !cache::unsealed(cut) && !cache::unsealed(cut.substr(0, 20)), "a changed or cut one gives nothing");
+        const auto whole = cache::read_sealed(path);
+        check(whole.bytes == "pipelines" && whole.size == 9 + 32, "a sealed file read whole");
+        check(cache::read_sealed(root / "not there").size == 0, "one that isn't there");
+        const auto other = root / "damaged";
+        std::ofstream(other, std::ios::binary) << damaged;
+        const auto spoilt = cache::read_sealed(other);
+        check(spoilt.bytes.empty() && spoilt.size == damaged.size(), "a damaged one gives nothing, but says it is there");
+        fs::remove(other, ec);
         check(cache::unsealed("an earlier version's") == "an earlier version's" && cache::unsealed("") == "", "one without the seal is taken as it is");
+    }
+    {
+        const auto old = fs::file_time_type::clock::now() - std::chrono::hours(5);
+        fs::last_write_time(path, old, ec);
+        const auto before = fs::last_write_time(path);
+        check(cache::write_sealed(path, "pipelines") && fs::last_write_time(path) == before, "the same bytes aren't written again");
+        check(cache::write_sealed(path, "pipelineS") && fs::last_write_time(path) != before && cache::unsealed(read(path)) == "pipelineS",
+              "others of the same length are");
+        std::string damaged = read(path);
+        damaged.back() = 'x';
+        std::ofstream(path, std::ios::binary).write(damaged.data(), static_cast<std::streamsize>(damaged.size()));
+        check(cache::write_sealed(path, "pipelineS") && cache::unsealed(read(path)) == "pipelineS", "one damaged since is written again");
     }
     {
         // The older versions' temporaries: gone with the next write once a day old and their program ended,
         // and nothing else. (4000000 and more: no program's number.)
-#ifdef _WIN32
-        const std::string own = std::to_string(_getpid());
-#else
-        const std::string own = std::to_string(getpid());
-#endif
         const auto leave = [&](const std::string& name, int hours) {
             std::ofstream(root / name) << "left";
             fs::last_write_time(root / name, fs::file_time_type::clock::now() - std::chrono::hours(hours));
@@ -201,7 +224,7 @@ int main() {
         };
         const auto gone = leave("pipelines.bin.tmp.400000004.0", 25), gone_keys = leave("pipelines.keys.tmp.400000004.12", 25);
         const std::filesystem::path stay[] = {
-            leave("pipelines.bin.tmp.400000004.1", 23), leave("pipelines.bin.tmp." + own + ".0", 25), leave("pipelines.bin", 999),
+            leave("pipelines.bin.tmp.400000004.1", 23), leave("pipelines.bin.tmp." + std::to_string(pid) + ".0", 25), leave("pipelines.bin", 999),
             leave("pipelines.keys", 999), leave("pipelines.bin.tmp.400000004", 25),
             leave("pipelines.bin.tmp.a.0", 25), leave("pipelines.bin.tmp.400000004.0.bin", 25), leave("save.gci.tmp.400000004.0", 25),
             leave("pipelines.bin.tmp.4000000040.0", 25)};

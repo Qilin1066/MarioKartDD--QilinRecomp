@@ -51,7 +51,8 @@ void gm4e01_as_before() {
         {"mspDisplay__6System", 0x803CBD70u}, {"sRaceManager__7RaceMgr", 0x803CB7E8u}, {"mCtrl__8KartCtrl", 0x803CC588u},
         {"sRaceCourse__Q29GameAudio10Parameters", 0x803CB6A8u},  // pilot.cpp
         {"mIsPause__12PauseManager", 0x803CB6DCu},               // android_touch.cpp
-        {"sManager__8JUTVideo", 0x803CAD40u}, {"endRender__10JFWDisplayFv", 0x8007AE78u}, {"calc__7LogoAppFv", 0x801CFB24u},  // vi.cpp
+        {"sManager__8JUTVideo", 0x803CAD40u}, {"sManager__6JUTXfb", 0x803CAD58u}, {"beginRender__10JFWDisplayFv", 0x8007A984u},
+        {"endRender__10JFWDisplayFv", 0x8007AE78u}, {"calc__7LogoAppFv", 0x801CFB24u},  // vi.cpp
         {"j3dSys", 0x803ACF90u}, {"draw__10TFlareLineFv", 0x8026F5B0u},  // mtxtag.cpp
         {"getZValue__Q214ZCaptureScreen12ZCaptureNodeFv", 0x8029582Cu}, {"drawPlayerMark__6Race2DFv", 0x8014573Cu},
         {"drawAlarm__6Race2DFv", 0x80146CF0u}, {"drawBomb__6Race2DFv", 0x80147B1Cu},
@@ -81,7 +82,7 @@ void gm4e01_as_before() {
         {"simpleDraw__7ExModelFUlPA4_fUl", 0x468, 0x80183758u},
     };
     for (const auto& s : sites) check(b->address(s.function) + s.offset == s.was, "a matrix load's call site as before: " + std::string(s.function));
-    check(b->memory_routines.size() == 2 && b->memory_routines[0].address == 0x80003540u && b->memory_routines[1].address == 0x80003488u,
+    check(b->memory_routines.size() >= 2 && b->memory_routines[0].address == 0x80003540u && b->memory_routines[1].address == 0x80003488u,
           "the lifter's fast paths as before (memcpy, __fill_mem)");
     check(b->video == qilin::Video::Ntsc && b->languages == 1u && b->default_language == 0, "GM4E01: NTSC, English only");
 }

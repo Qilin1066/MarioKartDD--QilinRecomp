@@ -36,6 +36,7 @@
 // or bottom third by a share of its height, through the same copy of the
 // projection (a translation added to rows 0 and 1).
 #include "hud.hpp"
+#include "kept_geometry.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -103,25 +104,30 @@ bool trails_to(const Flat& t, const Flat& h) {
 }
 
 // The extent of a draw's vertices as the vertex shader places them.
-template <class V>
-void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* v, float lo[2], float hi[2]) {
-    const auto one = [&](const V& p) {
+template <class VertexAt>
+void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, VertexAt v, float lo[2], float hi[2]) {
+    uint32_t placed = ~0u;  // the matrix row `by` is for: the projection and that matrix in one
+    float by[2][4] = {};
+    const auto one = [&](const auto& p) {
         const uint32_t row = p.matrices[0] & 63u;
-        float view[4] = {0, 0, 0, 1};
-        for (unsigned k = 0; k < 3; ++k) {
-            const float* m = s.posmtx[std::min(row + k, 63u)];
-            view[k] = m[0] * p.pos[0] + m[1] * p.pos[1] + m[2] * p.pos[2] + m[3];
+        if (row != placed) {
+            placed = row;
+            for (unsigned a = 0; a < 2; ++a) {
+                const float* r = s.projection[a];
+                for (unsigned c = 0; c < 4; ++c) by[a][c] = c == 3 ? r[3] : 0.0f;
+                for (unsigned k = 0; k < 3; ++k)
+                    for (unsigned c = 0; c < 4; ++c) by[a][c] += r[k] * s.posmtx[std::min(row + k, 63u)][c];
+            }
         }
         for (unsigned a = 0; a < 2; ++a) {
-            const float* r = s.projection[a];
-            const float c = r[0] * view[0] + r[1] * view[1] + r[2] * view[2] + r[3];
+            const float c = by[a][0] * p.pos[0] + by[a][1] * p.pos[1] + by[a][2] * p.pos[2] + by[a][3];
             lo[a] = std::min(lo[a], c), hi[a] = std::max(hi[a], c);
         }
     };
     if (d.direct)
-        for (uint32_t i = 0; i < d.index_count; ++i) one(v[d.first_index + i]);
+        for (uint32_t i = 0; i < d.index_count; ++i) one(v(d.first_index + i));
     else
-        for (uint32_t i = 0; i < d.index_count; ++i) one(v[f.indices[d.first_index + i]]);
+        for (uint32_t i = 0; i < d.index_count; ++i) one(v(gx::frame_index(f, d.first_index + i)));
 }
 
 }  // namespace
@@ -231,9 +237,9 @@ void place(gx::Frame& f) {
         }
         if (!flat_state) continue;  // perspective: the cameras' business
         float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
-        if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, f.tiny.data(), lo, hi);
-        else if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi);
-        else extent(f, d, s, f.vertices.data(), lo, hi);
+        if (d.pipeline.small_vertices == gx::kLayoutTiny) extent(f, d, s, [&f](uint32_t i) -> const gx::TinyVertex& { return gx::tiny_vertex(f, i); }, lo, hi);
+        else if (d.pipeline.small_vertices) extent(f, d, s, [&f](uint32_t i) -> const gx::SmallVertex& { return gx::small_vertex(f, i); }, lo, hi);
+        else extent(f, d, s, [&f](uint32_t i) -> const gx::Vertex& { return f.vertices[i]; }, lo, hi);
         if (!std::isfinite(lo[0]) || !std::isfinite(hi[0])) continue;
         Flat fl{};
         fl.draw = f.packets[pi].index;

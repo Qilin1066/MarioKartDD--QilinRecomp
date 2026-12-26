@@ -85,6 +85,10 @@ jobs:
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           { echo "QILIN_KEYSTORE=$RUNNER_TEMP/release.jks"; echo "QILIN_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
             echo "QILIN_KEY_ALIAS=$KEY_ALIAS"; echo "QILIN_KEY_PASSWORD=$KEY_PASSWORD"; } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/ccache
+        with:
+          name: android-apk
+          size: 500M
       - name: Build the APK
         run: tools/player-kit/build-android-apk.sh "$VERSION" apk
       - name: Forget the release key
@@ -95,6 +99,7 @@ jobs:
           name: android-apk
           path: apk/*.apk
           retention-days: 14
+          compression-level: 0   # (compressed already)
 
   # The toolchain the APK carries, run as the phone runs it, on a program that
   # isn't the game (DeviceBuild.selfTest): no game data goes to GitHub. The

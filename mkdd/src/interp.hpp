@@ -20,6 +20,7 @@
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -67,12 +68,10 @@ bool between_frames(double field_hz);
 bool unlimited();
 // custom: at a number of the player's own, by a clock where that is below the display's refresh.
 bool custom();
-// The phase of the picture to present at `now_ns` (the time it will reach the
-// screen, as near as the caller knows: the retrace clock), the newest frame
-// having come at `arrived_ns`: above 0, the frame before, up to 1, the newest
-// frame itself, reached one tick after it came. Where the display's rate is a
-// whole multiple n of the game's, phases are the n even steps k/n.
-double phase(uint64_t arrived_ns, uint64_t now_ns, double field_hz);
+// The pictures a tick where the rate asked for is a whole multiple of the game's (0: it isn't, or
+// there is none). A picture's phase, from the frame before (0) to the newest itself (1), is
+// BetweenClock's (between_clock.hpp).
+unsigned steps(double field_hz);
 
 // Whether state `state` of `f` draws the 3D scene (FSR 3's, renderer.cpp): a perspective
 // projection, the one first drawn under its camera's view where the frame has views (not a
@@ -92,6 +91,9 @@ struct Motion {
     } kind;
     float q[2][4], s[2][9];
     float m[2][12];
+    // The turn from q[0] to q[1] the short way (motion_of): its angle, or 0 where it is so small that
+    // the two are weighed straight; one over its sine; and q[1]'s sign.
+    float angle, per_sine, sign;
 };
 void motion_of(const float a[12], const float b[12], Motion& out);
 void motion_at(const Motion& motion, float t, float out[12]);
@@ -128,7 +130,18 @@ public:
     // `cur`'s states for a picture at `phase` (0 to 1) into `out` (room for
     // cur.states.size()): position and normal matrices, lights and
     // projections moved towards the frame before; at 1, cur's own, bit for bit.
-    void states(const gx::Frame& cur, float phase, gx::State* out);
+    // `held`, if given, is the caller's note of what `out` holds (0: nothing known; it stays with the
+    // buffer, which only this writes): a second picture of the same pair then writes only what moves.
+    void states(const gx::Frame& cur, float phase, gx::State* out, uint64_t* held = nullptr);
+    // The same into parts of states, for a caller that has each part once: what moves alone is written (the
+    // rest is the caller's, as `cur` has it). `out` + matrices[i] is where state i's matrices are (gx::State's
+    // posmtx and nrmmtx), `out` + lights[i] its lights and projection; states that repeat the part of the one
+    // before (`repeats`) are left out. `out` is only written: it can be the GPU's memory.
+    void parts(const gx::Frame& cur, float phase, uint8_t* out, const std::vector<uint32_t>& matrices, const std::vector<uint32_t>& lights);
+    // Whether state i has the matrices (kMatrices), or the lights, projection, materials and XF registers (kLights), of
+    // state i - 1 in every picture of this pair.
+    static constexpr uint8_t kMatrices = 1, kLights = 2;
+    uint8_t repeats(size_t i) const { return repeats_[i]; }
     // What the last pair() found (the tests, the stats line).
     struct Counts {
         uint32_t loads = 0, paired = 0, alone = 0, jumped = 0, views = 0, cuts = 0;
@@ -139,6 +152,10 @@ public:
 
 private:
     void pair_textures(const gx::Frame& prev, const gx::Frame& cur);
+    void plan(const gx::Frame& cur);
+    void plan_repeats(const gx::Frame& cur);
+    template <class Out>
+    void move(const gx::Frame& cur, float t, const Out& out);
     struct Key {
         uint64_t key;  // tag and id
         uint32_t slot, view, index;
@@ -153,15 +170,63 @@ private:
         uint32_t prev;  // paired: the older frame's load
         bool turned_on;  // paired: a wheel whose angle started again (wheel_turned_on); motion's newer matrix is that one
     };
-    // A state's texture matrices (XF rows 30-59, GX_TEXMTX0-9) blended from those of the older
+    // One of a state's texture matrices (XF rows 30-59, GX_TEXMTX0-9), blended from that of the older
     // frame's matching material state under its first paired position load. Counts and image
     // bindings must agree: an animated texture moves without borrowing another material's transform.
     struct TexBlend {
-        uint32_t state, groups;  // groups: bit g, the matrix at row 30 + 3g
-        uint32_t turns, wheels;  // of those: turned about a point (texture_turn), and made from a wheel's turned-on matrix
-        float from[30][4];
+        uint32_t row;
+        float from[3][4], to[3][4];  // (to: with a wheel's reflection turned on as its matrix is)
+        bool turned;                 // turned about a point (texture_turn), by `turn`
+        TextureTurn turn;
     };
     std::vector<TexBlend> tex_;
+    struct TexMove {  // two states' texture matrices compared, by the blocks of the frames they lie in (texture_moves)
+        uint64_t pair = 0;  // pairs_, when it was found: the blocks are another frame's after that
+        std::array<const uint8_t*, 3> was{}, now{};
+        uint32_t first = 0, last = 0, snaps = 0;  // which of tex_; how many jumped
+        bool wheel = false, still = false;
+    };
+    std::array<TexMove, 256> tex_moves_;
+    const TexMove& texture_moves(const gx::Frame& prev, uint32_t j, const gx::Frame& cur, uint32_t i, bool wheel);
+    struct TexRange {
+        uint32_t first = 0, last = 0;
+    };
+    std::vector<TexRange> tex_at_;      // each state's in tex_ (states with the same matrices have the same ones)
+    std::vector<uint32_t> tex_states_;  // the states that have some
+    // What of the newer frame's states moves in a picture between, found once for the pair (plan).
+    // A position matrix as a state holds it, and the load it came from.
+    struct Stand {
+        uint32_t load, next;  // next: another of the same load, held otherwise (kNone: none)
+        float mv[12];
+    };
+    struct SlotWork {  // a slot of a state: its position matrix and the normal matrix with it
+        uint32_t state, stand, slot;
+        float normal[3][4];
+    };
+    struct MarkWork {  // a HUD mark's matrix that follows the scene
+        uint32_t state, slot;
+        float from[12], to[12];
+    };
+    struct LightSet {  // eight lights under one view: position and direction
+        uint32_t view;
+        float at[8][2][4];
+    };
+    struct StateWork {
+        uint32_t state, view;
+        uint32_t lights;  // the LightSet
+        bool projection;  // the view's own, which moves
+    };
+    std::vector<Stand> stands_;
+    std::vector<uint32_t> first_stand_;
+    std::vector<SlotWork> slot_works_;
+    std::vector<MarkWork> mark_works_;
+    std::vector<LightSet> light_sets_;
+    std::vector<StateWork> state_works_;
+    std::vector<uint8_t> repeats_;      // (repeats)
+    std::vector<float> lit_;            // scratch: the light sets, moved
+    std::vector<uint8_t> prev_scene_, cur_scene_;  // each state: whether its projection is the scene's
+    size_t planned_ = 0;                // the states planned for (0: none)
+    uint64_t pairs_ = 0;                // pairs made: what `held` notes
     struct TextureState { uint32_t load, state; };
     std::vector<TextureState> prev_tex_states_, cur_tex_states_;
     std::vector<uint8_t> matched_loads_;
@@ -170,8 +235,18 @@ private:
         Pose from, to;      // the camera: rotation and eye position
         float inverse[12];  // of the newer view
         float projection[2][6];
-        bool has_projection;
+        bool has_projection, zooms;  // zooms: the projection differs between the two
+        float inverse0[12];          // of the older view
+        float far_z;
     };
+    // A load's matrix with the view taken off (its own), and that as rotation, scale and translation.
+    struct World {
+        float m[12];
+        float q[4], s[3], t[3];
+        bool rigid, known, parted;
+    };
+    std::vector<World> prev_worlds_, cur_worlds_;
+    uint64_t kept_serial_ = 0;  // the frame cur_keys_, cur_worlds_ and cur_scene_ are of (0: none): the next pair's older one
     std::vector<Key> prev_keys_, cur_keys_;
     std::vector<Prepared> prepared_;  // one for each of cur's loads
     std::vector<ViewPair> views_;

@@ -29,6 +29,7 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -38,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -53,11 +55,13 @@
 #include "gpu_load.hpp"
 #include "enhance.hpp"
 #include "eth.hpp"
+#include "fiber.hpp"
 #include "lan.hpp"
 #include "hud.hpp"
 #include "interp.hpp"
 #include "input.hpp"
 #include "input_map.hpp"
+#include "late_input.hpp"
 #include "latency.hpp"
 #include "menu.hpp"
 #include "os.hpp"
@@ -74,15 +78,19 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/thread.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/flight.hpp"
 #include "qilin/rt/options.hpp"
+#include "qilin/rt/program_image.hpp"
 #include "qilin/rt/report.hpp"
+#include "device_loss.hpp"
 #include "renderer.hpp"
 #include "texture.hpp"
+#include "tuning.hpp"
 #include "recorder.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/pacing.hpp"
-#include "qilin/host/screen_rest.hpp"
+#include "qilin/host/precise_sleep.hpp"
 #include "qilin/host/refresh_rate.hpp"
 #include <SDL3/SDL_cpuinfo.h>
 #include <SDL3/SDL_hints.h>
@@ -95,8 +103,11 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <pthread.h>
-#include "android_touch.hpp"
 #endif
+#include "android_touch.hpp"
+#include "between_clock.hpp"
+#include "clock_tick.hpp"
+#include "early_show.hpp"
 #include "threads.hpp"
 #include "video.hpp"
 #if defined(_WIN32)
@@ -118,7 +129,6 @@
 #include <SDL3/SDL_main.h>
 #include <cctype>
 #include <exception>
-#include <tuple>
 #include "qilin/host/ios.hpp"
 #include "qilin/rt/memory.hpp"
 #endif
@@ -148,17 +158,42 @@ bool g_display_locked = false;  // the retraces run at the display's refresh (or
 // display allows, without the slow drift between the two clocks bringing
 // spells where a frame waits most of a refresh. A PI loop on the time from
 // the present to the next vblank (the slack), against a target of 1 ms plus
-// four standard deviations of its spread, bounded by half a refresh.
+// four standard deviations of its spread, at least what vblanks just missed have
+// asked for (host/pacing.hpp's VblankMargin), bounded by half a refresh. A picture whose
+// frame the GPU is still drawing counts from when it will have finished, by the time
+// its last frames took: with a slow GPU the present alone said nothing about that.
+// The display's vblanks: the system's own word (Windows), or what the pictures shown tell.
+qilin::host::Display* g_vblank_display = nullptr;
+bool vblank_times(uint64_t& vblank, uint64_t& period) {
+    return mkdd::display_vblank(vblank, period) || (g_vblank_display && g_vblank_display->seen_vblank(vblank, period));
+}
 struct VblankSteer {
     double mean = 0, var = 0, integral = 0, delta = 0;
     uint64_t last = 0, frames = 0, late = 0, slack_count = 0;
     double slack_sum = 0, target = 0;
+    qilin::host::VblankMargin margin;
 } g_vbl;
-void steer_to_vblank() {
+// The GPU's own time on one of the game's frames lately (ns; 0 until timed).
+uint64_t gpu_frame_ns() {
+    static uint64_t ns = 0, timed = 0, average = 0;
+    const auto& r = mkdd::gx::recorder_stats();
+    const uint64_t t = r.gpu_timed.load(std::memory_order_relaxed);
+    if (t >= timed + 30) {
+        const uint64_t n = r.gpu_ns.load(std::memory_order_relaxed);
+        average = (n - ns) / (t - timed), ns = n, timed = t;
+    }
+    return average;
+}
+// `ended_ns`, with pictures between frames: the end of the game's frame is what is held to its place before a vblank,
+// not the present. That waits for the display, so it stands still however the game's clock runs, and steered by it
+// the game ran 0.2% fast or slow and passed the vblank every few seconds.
+void steer_to_vblank(uint64_t drawn_ns = 0, uint64_t ended_ns = 0) {
     uint64_t vblank = 0, period = 0;
-    if (!g_display_locked || !mkdd::display_vblank(vblank, period)) return;
-    const auto now = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    if (!g_display_locked || !vblank_times(vblank, period)) return;
+    const uint64_t gpu = drawn_ns ? gpu_frame_ns() : 0;
+    const uint64_t now = ended_ns ? ended_ns : std::max(static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()),
+        drawn_ns + gpu);
     const double dt = g_vbl.last ? double(now - g_vbl.last) : 0;
     g_vbl.last = now;
     if (dt <= 0 || dt > 4.0 * 1e9 / 59.0) {  // a long gap (loading, the menu): start the averages again
@@ -169,11 +204,13 @@ void steer_to_vblank() {
     double since = std::fmod(double(int64_t(now - vblank)), p);
     if (since < 0) since += p;
     const double slack = p - since;  // to the next vblank
-    g_vbl.target = qilin::host::vblank_target_slack(p, std::sqrt(g_vbl.var));
+    g_vbl.target = qilin::host::vblank_target_slack(p, std::sqrt(g_vbl.var), g_vbl.margin.least_ns());
     double e = slack - g_vbl.target;
     if (e > p / 2) e -= p;
     if (e < -p / 2) e += p;
-    if (g_vbl.frames >= 16 && std::abs(g_vbl.mean) < 0.5e6 && slack > p - 0.5e6) ++g_vbl.late;  // just missed one
+    const bool missed = g_vbl.frames >= 16 && std::abs(g_vbl.mean) < 0.5e6 && slack > p - 0.5e6;  // just missed one
+    if (missed) ++g_vbl.late;
+    g_vbl.margin.shown(missed);
     ++g_vbl.frames;
     constexpr double a = 1.0 / 16;  // about a quarter of a second
     if (g_vbl.frames == 1) g_vbl.mean = e, g_vbl.var = 0;
@@ -206,7 +243,7 @@ void match_retrace_to_display(qilin::host::Display& display) {
     }
 #if defined(QILIN_ANDROID)
     // What Android's display listener said (GameActivity.java): SDL's mode keeps the refresh the
-    // screen had as it opened, not the one asked for since (ask_for_refresh).
+    // screen had as it opened, not the one asked for since (GameActivity's askRefresh).
     if (const float hz = mkdd::display_refresh_hz(); hz > 0) {
         static float said = 0;
         if (hz != said) rt::log("the display refreshes at %.2f Hz (Android)", double(said = hz));
@@ -233,11 +270,30 @@ void match_retrace_to_display(qilin::host::Display& display) {
 }
 }  // namespace
 
+#if defined(_WIN32)
+// Windows' tick of a millisecond, asked for or given back as the power is now. True: changed.
+static bool look_at_clock_tick() {
+    static mkdd::ClockTick tick(std::getenv("MKDD_TIMER_TICK"), qilin::host::has_precise_timers());
+    SYSTEM_POWER_STATUS power{};
+    std::optional<bool> on_battery;
+    if (GetSystemPowerStatus(&power) && power.ACLineStatus <= 1) on_battery = power.ACLineStatus == 0;  // (255: not known)
+    return tick.look(on_battery, [](bool on) { return (on ? timeBeginPeriod(1) : timeEndPeriod(1)) == TIMERR_NOERROR; });
+}
+#endif
+
 // Passes of the main loop, for the watchdog, and what the loop is doing (a phrase that lives
 // for the program), for its report of a loop that has stopped.
 static std::atomic<uint64_t> g_main_passes{0};
 static std::atomic<const char*> g_main_doing{"starting"};
 static void main_doing(const char* what) { g_main_doing.store(what, std::memory_order_relaxed); }
+// The same for the flight recorder, and the main loop's development work, which no player has.
+namespace stage {
+using qilin::rt::flight::Kind;
+constexpr qilin::rt::flight::Stage input{"the window's events, input and settings", Kind::work}, draw{"drawing a frame of the game", Kind::work},
+    show{"showing the picture", Kind::work}, renew{"making everything again on a new graphics device", Kind::wait}, clock{"the picture's time", Kind::idle},
+    dump{"a picture read back and written (MKDD_DUMP, MKDD_DFF)", Kind::test};
+}  // namespace stage
+static qilin::rt::flight::Pictures g_shown_pictures{"the pictures shown"};
 
 // A thread that only watches: says in the log when the game draws no new
 // frame for 10 s while not paused (stuck, or a long load), and when the main
@@ -278,101 +334,96 @@ static void start_watchdog() {
     } catch (const std::system_error&) {}  // (it only watches)
 }
 
+// MKDD_PACE_LOG=<file> (development): when each of the game's frames was finished and drawn, and for each picture
+// between them when the loop last looked for a frame, when the picture is seen, and its moment (the frame's number
+// less one, and the phase), in nanoseconds. Its steps against the seen times' are how even the motion is.
+struct PaceLog {
+    std::FILE* out = [] {
+        const std::filesystem::path path = qilin::rt::environment_path("MKDD_PACE_LOG");
+        return path.empty() ? nullptr : qilin::rt::open_file(path, "w");
+    }();
+    void frame(uint64_t ended, uint64_t drawn) const {
+        if (out) std::fprintf(out, "frame,%llu,%llu\n", static_cast<unsigned long long>(ended), static_cast<unsigned long long>(drawn));
+    }
+    void picture(uint64_t looked, uint64_t seen, uint64_t serial, double phase) const {
+        if (out) std::fprintf(out, "picture,%llu,%llu,%llu,%.4f\n", static_cast<unsigned long long>(looked), static_cast<unsigned long long>(seen), static_cast<unsigned long long>(serial), phase);
+    }
+};
+
 // Pictures presented (the game's frames, and those between them), for the readout.
 static uint64_t g_pictures_shown = 0;  // counted and reported on the render thread
 
-// What a phone's GPU can't keep up with (gpu_load.hpp), on Android or with MKDD_GPU_LOAD=1. On the render thread.
+// What the GPU can't keep up with (gpu_load.hpp), with a window (what is drawn offscreen is compared: MKDD_GPU_LOAD=1
+// turns it on there too). On the render thread.
 static mkdd::GpuLoad g_gpu_load;
+static unsigned g_window_scale = 0;  // the render resolution the window's size asks for, on auto (0: the player's own)
 // Whether this device's GPU is taken for a low-end one (phone.hpp; Android only), for low_end_gpu = auto.
 static bool g_low_end_auto = false;
-static bool gpu_load_watched() {
-#if defined(QILIN_ANDROID)
+static bool gpu_load_watched(bool window) {
     static const bool on = [] { const char* e = std::getenv("MKDD_GPU_LOAD"); return !e || std::strcmp(e, "0") != 0; }();
-#else
-    static const bool on = [] { const char* e = std::getenv("MKDD_GPU_LOAD"); return e && std::strcmp(e, "1") == 0; }();
-#endif
-    return on;
+    static const bool always = [] { const char* e = std::getenv("MKDD_GPU_LOAD"); return e && std::strcmp(e, "1") == 0; }();
+    return on && (window || always);
 }
 // The frame rate asked for, less what the load has taken.
+static bool g_window_hidden = false;  // minimised: pictures between frames are drawn for nobody
 static mkdd::FrameRate frame_rate_now(const mkdd::Settings& s) {
-    return g_gpu_load.between_off() ? mkdd::FrameRate::original : s.frame_rate;
+    if (g_window_hidden) return mkdd::FrameRate::original;
+    if (g_gpu_load.between_off() || mkdd::phone::fewer_pictures(mkdd::phone::hot(), mkdd::phone::saving(),
+            s.frame_rate == mkdd::FrameRate::custom ? double(s.frame_rate_hz) : mkdd::g_display_hz.load(std::memory_order_relaxed), mkdd::vi_field_hz()))
+        return mkdd::FrameRate::original;
+    // (At a part of the display's refresh: a number like the player's own, by the clock.)
+    return s.frame_rate == mkdd::FrameRate::display && g_gpu_load.share() > 1 ? mkdd::FrameRate::custom : s.frame_rate;
 }
-static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned frames, double gpu_ms, mkdd::Menu* menu) {
+static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned frames, double gpu_ms, unsigned pictures, double picture_ms,
+                           mkdd::Menu* menu, bool window) {
     using Change = mkdd::GpuLoad::Change;
     // A setting chosen starts afresh: a low-end GPU with both given up (low_end_gpu), else with neither.
-    const bool low_end = mkdd::low_end_in_effect(s, g_low_end_auto);
+    const bool low_end = mkdd::low_end_in_effect(s, g_low_end_auto), watched = gpu_load_watched(window);
+    const auto given_up = [&] {
+        if (menu)
+            menu->set_given_up(g_gpu_load.between_off(), g_gpu_load.columns_off(), g_gpu_load.scale_for(g_window_scale) < g_window_scale, low_end);
+    };
     const auto asked = [&s, low_end] { return std::tuple{s.frame_rate, s.frame_rate_hz, s.scale, low_end}; };
     static std::optional<decltype(asked())> chosen;
     if (const auto now = asked(); now != chosen) {
         const bool first = !chosen;
         chosen = now;
+        if (!first) g_gpu_load.reset();  // (at the start it may have been told to begin at 1x: start_at)
         if (low_end) g_gpu_load.start_given_up(s.scale == 0);
-        else g_gpu_load.reset();
-        if (low_end && (first || !gpu_load_watched()))
+        if (low_end && (first || !watched))
             qilin::rt::log("low-end GPU (low_end_gpu = %s): %sno pictures between frames, from the start%s",
                            s.low_end_gpu == mkdd::LowEndGpu::on ? "on" : "auto", s.scale == 0 ? "half the wide picture's columns and " : "",
-                           gpu_load_watched() ? "; each back when the GPU has room" : "");
-        if (menu) menu->set_given_up(g_gpu_load.between_off(), g_gpu_load.columns_off(), low_end);
+                           watched ? "; each back when the GPU has room" : "");
+        given_up();
     }
-    if (!gpu_load_watched()) return;
+    if (!watched) return;
     const double field_hz = mkdd::vi_field_hz();
     mkdd::GpuLoad::Second second;
-    second.frames = frames, second.gpu_ms = gpu_ms, second.field_hz = field_hz;
+    second.frames = frames, second.gpu_ms = gpu_ms, second.field_hz = field_hz, second.pictures = pictures, second.picture_ms = picture_ms;
     // (Unlimited is as many as the GPU can draw: there is no telling how many it would be; taken as twice.)
-    second.picture_hz = s.frame_rate == mkdd::FrameRate::display ? std::max(display_hz, field_hz)
+    second.picture_hz = s.frame_rate == mkdd::FrameRate::display ? std::max(display_hz * g_gpu_load.share(), field_hz)
                       : s.frame_rate == mkdd::FrameRate::custom ? double(s.frame_rate_hz) : 2 * field_hz;
     second.between = !g_gpu_load.between_off() && mkdd::interp::between_frames(field_hz);
     second.wide = s.scale == 0 && !g_gpu_load.columns_off() && mkdd::enhance::widening() > 1.01f;
+    second.scale = g_window_scale;
+    static const bool early = [] { const char* e = std::getenv("MKDD_GPU_LOAD"); return e && std::strcmp(e, "early") == 0; }();
+    second.early = early;
     const Change c = g_gpu_load.second(second);
-    if (menu) menu->set_given_up(g_gpu_load.between_off(), g_gpu_load.columns_off(), low_end);
+    given_up();
     if (c == Change::none) return;
+    if (c == Change::fewer_between || c == Change::more_between) {
+        qilin::rt::log("GPU load: %u frames and %u pictures in the last second, %.1f ms of GPU a frame, %.1f of them a picture between: %s, at 1 in %u, for now; mkdd.ini is not changed",
+                       frames, pictures, gpu_ms, picture_ms, c == Change::fewer_between ? "fewer pictures between frames" : "more pictures between frames again", g_gpu_load.share());
+        return;
+    }
     const char* const what = c == Change::drop_between      ? "pictures between frames off (frame_rate)"
                              : c == Change::drop_columns    ? "half the columns for the wide picture (render_resolution = auto)"
+                             : c == Change::lower_scale     ? "a lower render resolution (render_resolution = auto)"
+                             : c == Change::raise_scale     ? "a higher render resolution again"
                              : c == Change::restore_columns ? "all the wide picture's columns again"
                                                             : "pictures between frames on again";
     qilin::rt::log("GPU load: %u frames in the last second, %.1f ms of GPU each: %s, for now; mkdd.ini is not changed", frames, gpu_ms, what);
 }
-
-#if defined(QILIN_ANDROID)
-// Once a second: the refresh the game's frames want of the display, asked of
-// Android for the game's window (phone.hpp's display_rate_to_ask). A 90 Hz phone's screen then runs at
-// 60 for the game's own 59.94 frames a second, each shown for the same time.
-static void ask_for_refresh(qilin::host::Display& display, const mkdd::Settings& s) {
-    auto* window = static_cast<SDL_Window*>(display.sdl_window());
-    void* const native = window ? SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr) : nullptr;
-    const mkdd::FrameRate rate = frame_rate_now(s);
-    const float hz = mkdd::display_rate_to_ask(rate != mkdd::FrameRate::original, rate == mkdd::FrameRate::custom ? double(s.frame_rate_hz) : 0.0,
-                                               mkdd::vi_field_hz());
-    switch (mkdd::ask_display_rate(native, hz)) {
-        case 1:
-            if (hz > 0) qilin::rt::log("display: asked Android for a refresh of %.2f Hz, for the game's frames", double(hz));
-            else qilin::rt::log("display: no refresh asked of Android (pictures between frames at the display's rate)");
-            break;
-        case -1: {
-            static bool said = false;
-            if (!std::exchange(said, true)) qilin::rt::log("display: this Android can't be asked for a refresh");
-            break;
-        }
-        case -2: qilin::rt::log("display: Android refused a refresh of %.2f Hz", double(hz)); break;
-        default: break;
-    }
-}
-// Each retrace, on the game's thread (os.hpp's g_retrace_hook): the game's work since the last, its
-// threads' time not idle, for the performance hint session (priority.hpp).
-static void report_retrace_work() {
-    static uint64_t t_last = 0, idle_last = 0;
-    const auto t = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-    const uint64_t idle = mkdd::idle_time_ns();
-    const double field_hz = mkdd::vi_field_hz();
-    const uint64_t target = field_hz > 1 ? uint64_t(1e9 / field_hz) : 16683333;
-    if (t_last && t > t_last) {
-        const uint64_t wall = t - t_last, idled = idle - idle_last;
-        // (A pause, the menu's or the background's, isn't work: at most a few retraces' worth.)
-        mkdd::report_game_work(std::min(wall > idled ? wall - idled : 0, 4 * target), target);
-    }
-    t_last = t, idle_last = idle;
-}
-#endif
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
 static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin::host::AudioOut* audio, mkdd::Renderer* renderer = nullptr,
@@ -387,19 +438,22 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
     // Per frame over the last second: the game's recording, the main thread's
     // drawing, the GPU's own time, and waiting to present.
     struct Totals {
-        uint64_t frames, record, rendered, render, gpu_ns, gpu_timed, between_ns;
+        uint64_t frames, record, rendered, render, gpu_ns, gpu_timed, between_ns, between_timed, shown;
     };
     const mkdd::gx::RecorderStats& g = mkdd::gx::recorder_stats();
     const auto rd = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
     const Totals now{rd(g.frames), rd(g.record_ns), rd(g.rendered) - rd(g.confirmed), rd(g.render_ns), rd(g.gpu_ns), rd(g.gpu_timed),
-                     renderer ? renderer->between_gpu_ns() : 0};
+                     renderer ? renderer->between_gpu_ns() : 0, renderer ? renderer->between_timed() : 0, g_pictures_shown};
     static Totals last = now;
     const auto per = [](uint64_t a, uint64_t b, uint64_t n) { return n ? double(a - b) / 1e6 / double(n) : 0.0; };
     const double record = per(now.record, last.record, now.frames - last.frames);
     const double draw = per(now.render, last.render, now.rendered - last.rendered);
     const double gpu_ms = per(now.gpu_ns, last.gpu_ns, now.gpu_timed - last.gpu_timed);
     const unsigned logic_fps = unsigned(now.rendered - last.rendered);  // the game's frames drawn in this second
-    if (settings && renderer) watch_gpu_load(*settings, display_hz, logic_fps, gpu_ms + per(now.between_ns, last.between_ns, logic_fps), menu);
+    if (settings && renderer) watch_gpu_load(*settings, display_hz, logic_fps, gpu_ms + per(now.between_ns, last.between_ns, logic_fps),
+                                              unsigned(now.shown - last.shown), per(now.between_ns, last.between_ns, now.between_timed - last.between_timed), menu,
+                                              display && display->sdl_window());
+    const auto between_before = last.between_ns;
     last = now;
     // Pictures between frames: how many were shown, and what the newest frame's matrices paired with.
     static uint64_t shown_last = 0;
@@ -435,7 +489,11 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
                           shown_fps, pairs.paired, pairs.loads, pairs.alone, pairs.jumped, pairs.cuts);
         else
             std::snprintf(c, sizeof c, "logic %u fps  shown %u fps", logic_fps, shown_fps);
-        menu->set_frame_details({a, b, c});
+        std::vector<std::string> lines{a, b, c};
+        if (const auto l = mkdd::what_limits(logic_fps, mkdd::vi_field_hz(), gpu_ms + per(now.between_ns, between_before, logic_fps), record, draw);
+            l != mkdd::Limit::none)
+            lines.emplace_back(mkdd::limit_text(l));
+        menu->set_frame_details(std::move(lines));
     }
     static unsigned logic_sum = 0, shown_sum = 0;
     logic_sum += logic_fps, shown_sum += shown_fps;
@@ -562,7 +620,18 @@ void show_stop_reason(const char* why) {
 // The file a start leaves in the data folder until the game's first picture (main).
 std::filesystem::path starting_file(const std::filesystem::path& folder) { return folder / "mkdd.starting"; }
 bool g_starting = false;  // made by this run, and still there
+// Where a start's time goes, for the log's one line about it, at the first picture (ms since run()).
+struct StartTimes {
+    std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
+    double disc = 0, device = 0, renderer = 0, sound = 0;
+    bool said = false;
+    double now() const { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(); }
+} g_start;
 void start_done() {
+    if (!std::exchange(g_start.said, true))
+        qilin::rt::log("start: the disc and main.dol read by %.0f ms, the window and the graphics device made by %.0f, the renderer by %.0f, "
+                       "the sound device by %.0f; the first picture at %.0f ms",
+                       g_start.disc, g_start.device, g_start.renderer, g_start.sound, g_start.now());
     if (!std::exchange(g_starting, false)) return;
     std::error_code ec;
     std::filesystem::remove(starting_file(qilin::host::user_folder()), ec);
@@ -642,20 +711,24 @@ static int run(int argc, char** argv) {
         std::fputs("--headless and --offscreen cannot be used together\n", stderr);
         return usage(2);
     }
+    rt::fetch_program_image();           // (a page of it first needed in a race stood the picture still)
     mkdd::set_command_line(argc, argv);  // for the game's reset
     mkdd::start_profiler();              // MKDD_PROFILE, for development
+    rt::flight::count_faults([] { return mkdd::process_memory().faults; });
+    rt::flight::count("textures decoded", mkdd::gx::recorder_stats().textures_decoded);
+    rt::flight::count("ms of disc reads (the console's drive)", mkdd::g_drive_ticks, mkdd::kTimerHz / 1000);
+    rt::flight::start();                 // (why a picture came late: MKDD_FLIGHT)
 #if defined(_WIN32)
-    // Windows' timers tick every 15.6 ms unless a program asks for finer: then a
-    // sleep to a retrace could end a whole frame late. Ended with the process.
-    timeBeginPeriod(1);
+    // Windows' clock ticks every 15.6 ms unless a program asks for finer: a thousand interrupts a second, for as long as
+    // it runs, paused or not. The waits that need it (to a retrace, to a frame) have timers of their own that end as
+    // well without, so it isn't asked for on battery where the system has those (Windows 10 1803 and later). On the
+    // mains it is, for the waits of the system, the driver and SDL as well. MKDD_TIMER_TICK=1 or 0: always, or never.
+    // (Looked at again in the main loop: clock_tick.hpp.)
+    (void)look_at_clock_tick();
 #endif
     mkdd::tune_process();  // Windows: above-normal priority; no throttling when the window is hidden or covered
     // The main loop presents frames: ahead of shader compiles and cache saves.
     mkdd::set_this_thread_priority(mkdd::Priority::high);
-    mkdd::join_performance_session();  // (Android 13 and up: priority.hpp)
-#if defined(QILIN_ANDROID)
-    mkdd::g_retrace_hook.store(report_retrace_work, std::memory_order_release);
-#endif
 #if !defined(QILIN_IOS)  // (an app runs once, in a container of its own)
     // One copy of the game to a data folder (paths.hpp), taken before the log is turned over. A
     // copy started again by the game's reset (restart.cpp) waits for the old one to let go.
@@ -672,6 +745,7 @@ static int run(int argc, char** argv) {
     // The log, beside the settings: mkdd.log for this run, mkdd.old.log
     // the run before. On Windows the console closes with the game, so after
     // a crash the file is what's left to read (or send).
+    g_start.began = std::chrono::steady_clock::now();
     rt::install_crash_handler();
     rt::set_thread_role("the main thread (the window, drawing, presenting)");
 #if defined(_WIN32)
@@ -766,8 +840,31 @@ static int run(int argc, char** argv) {
         std::fflush(nullptr);
         std::_Exit(0);
     }
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    // Other programs' Vulkan overlays (Steam's, OBS's, RivaTuner's...) load into the game unasked, and
+    // one that misbehaves can keep the window black. A start leaves mkdd.starting in the data folder
+    // until its first picture: the start after one that never got there leaves them out, as
+    // QILIN_VULKAN_LAYERS=off always does (=on: never). (From Ridge Racer 7 QilinRecomp.)
+    std::string layers_note;
+    if (!headless) {
+        const char* asked = std::getenv("QILIN_VULKAN_LAYERS");
+        if (asked && std::strcmp(asked, "on") != 0 && std::strcmp(asked, "off") != 0)
+            rt::fatal(nullptr, "QILIN_VULKAN_LAYERS is on or off, not \"%s\"", asked);
+        std::error_code ec;
+        if (asked && std::strcmp(asked, "off") == 0) layers_note = "QILIN_VULKAN_LAYERS=off";
+        else if (!asked && !offscreen && std::filesystem::exists(starting_file(qilin::host::user_folder()), ec))
+            layers_note = "the last start didn't get as far as the game's first picture";
+        if (!layers_note.empty()) qilin::host::Gpu::leave_out_overlays();
+    }
+#endif
+    // While the disc is opened and checked: the graphics driver found and read in, a fifth of a second or more.
+    // (After leave_out_overlays: that writes the environment, which the driver reads.)
+#if !defined(QILIN_IOS)
+    if (!headless) qilin::host::Gpu::start_early();
+#endif
     // Validate the disc before applying a pending save change.
     mkdd::load_game(folder);
+    g_start.disc = g_start.now();
     std::string restore_error;
     if (!mkdd::apply_save_restore(qilin::host::user_folder(), restore_error)) {
         // A request still waiting (the save was held by another program: a cloud sync, an antivirus)
@@ -785,6 +882,7 @@ static int run(int argc, char** argv) {
     rt::provide(mkdd::vi_replacements());
     rt::provide(mkdd::thread_replacements());
     rt::provide(mkdd::pad_replacements());
+    mkdd::g_card_off_thread = true;
     rt::provide(mkdd::card_replacements());
     rt::provide(mkdd::exi_replacements());
     rt::provide(mkdd::ar_replacements());
@@ -817,6 +915,7 @@ static int run(int argc, char** argv) {
     // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
     mkdd::set_console(settings.language, settings.sound != 0, settings.progressive, settings.eu_rgb60);
     mkdd::g_component_cable.store(settings.component_cable, std::memory_order_relaxed);
+    mkdd::g_disc_speed.store(float(settings.disc_speed), std::memory_order_relaxed);
     {  // LAN play: the Broadband Adapter in serial port 1, for this run, as the settings say (eth.hpp)
         mkdd::LanSettings lan;
         lan.on = settings.lan;
@@ -833,6 +932,7 @@ static int run(int argc, char** argv) {
     float aspect = 4.0f / 3.0f;
     std::unique_ptr<qilin::host::Display> display;
     std::unique_ptr<mkdd::Renderer> renderer;
+    std::function<void()> renewed = [] {};  // (another renderer: what is saved at the exit is its)
     std::unique_ptr<mkdd::Menu> menu;
     // Texture packs (texture.hpp): textures/load and textures/dump in the data folder, as the settings
     // say; told again only when they change or `again` (the menu's Reload): telling reads the load folder again.
@@ -844,31 +944,28 @@ static int run(int argc, char** argv) {
                                     settings.texture_dump ? data / "textures" / "dump" : std::filesystem::path{});
     };
     unsigned renderer_scale = 1;
+    auto begin_game = [begun = false]() mutable {
+        if (!std::exchange(begun, true)) mkdd::run_on_host_thread([](void*) { mkdd::start_game(); }, nullptr);
+    };
+    // The game starts while the sound device opens (the system can take a good part of a second over
+    // that, Bluetooth longer); what it plays before, at its start, is silence.
+    // (MKDD_AUDIO=1: sound without a window too, to test its queue; SDL_AUDIO_DRIVER=dummy plays to nowhere.)
+    const bool with_sound = (!headless && !offscreen) || std::getenv("MKDD_AUDIO");
+    static std::atomic<qilin::host::AudioOut*> sounding{nullptr};
+    if (with_sound)
+        mkdd::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void*) {
+            if (auto* const out = sounding.load(std::memory_order_acquire)) out->push(lr, frames, rate);
+        }, nullptr);
     if (!headless) {
         qilin::host::Gpu::prefer(settings.gpu);
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
-        // Other programs' Vulkan overlays (Steam's, OBS's, RivaTuner's...) load into the game unasked, and
-        // one that misbehaves can keep the window black. A start leaves mkdd.starting in the data folder
-        // until its first picture: the start after one that never got there leaves them out, as
-        // QILIN_VULKAN_LAYERS=off always does (=on: never). (From Ridge Racer 7 QilinRecomp.)
-        std::string layers_note;
-        {
-            const char* asked = std::getenv("QILIN_VULKAN_LAYERS");
-            if (asked && std::strcmp(asked, "on") != 0 && std::strcmp(asked, "off") != 0)
-                rt::fatal(nullptr, "QILIN_VULKAN_LAYERS is on or off, not \"%s\"", asked);
-            std::error_code ec;
-            if (asked && std::strcmp(asked, "off") == 0) layers_note = "QILIN_VULKAN_LAYERS=off";
-            else if (!asked && !offscreen && std::filesystem::exists(starting_file(data), ec))
-                layers_note = "the last start didn't get as far as the game's first picture";
-            if (!layers_note.empty()) qilin::host::Gpu::leave_out_overlays();
-            if (!offscreen)
-                if (std::FILE* f = qilin::rt::open_file(starting_file(data), "wb")) {
-                    std::fputs("The game started and hasn't shown its first picture yet (or it never did: then the next start leaves other "
-                               "programs' Vulkan overlays out of the game). The game deletes this file at its first picture.\n", f);
-                    std::fclose(f);
-                    g_starting = true;
-                }
-        }
+        if (!offscreen)  // (looked for before the disc was opened, above)
+            if (std::FILE* f = qilin::rt::open_file(starting_file(data), "wb")) {
+                std::fputs("The game started and hasn't shown its first picture yet (or it never did: then the next start leaves other "
+                           "programs' Vulkan overlays out of the game). The game deletes this file at its first picture.\n", f);
+                std::fclose(f);
+                g_starting = true;
+            }
 #endif
         qilin::host::Display::Options o;
         o.title = "Mario Kart: Double Dash!!";
@@ -883,7 +980,15 @@ static int run(int argc, char** argv) {
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
         o.picture = mkdd::picture_of(settings);
+        // The game starts now, beside the window and the graphics device: it sets itself up and reads its
+        // first files, and stops at the retrace after its first picture until there is something to draw
+        // it with, its own time standing still meanwhile.
+        mkdd::set_gc_pad(0, mkdd::GcPad{true, 0, 0, 0, 0, 0, 0, 0});  // (as the main loop has it from its first pass: never unplugged)
+        mkdd::gx::set_rendering(true);
+        mkdd::g_graphics_ready.store(false, std::memory_order_relaxed);
+        begin_game();
         display = std::make_unique<qilin::host::Display>(o);
+        g_start.device = g_start.now();
         {
             const qilin::host::Gpu& gpu = display->gpu();
             rt::log("graphics driver: %s, %s", gpu.name.c_str(), gpu.driver.c_str());
@@ -908,6 +1013,16 @@ static int run(int argc, char** argv) {
         int window_w = 0, window_h = 0;
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &window_w, &window_h);
         unsigned scale = mkdd::render_scale(settings, window_h);
+        if (settings.scale == 0) {
+            // A software driver and a Raspberry Pi's GPU start at the console's own resolution, and are
+            // given more if they can (gpu_load.hpp); from the window's they were slow for the first ten seconds.
+            const qilin::host::Gpu& gpu = display->gpu();
+            g_window_scale = scale;
+            if (gpu_load_watched(display->sdl_window() != nullptr) &&
+                (gpu.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || gpu.name.find("V3D") != std::string::npos))
+                g_gpu_load.start_at(1);
+            scale = g_gpu_load.scale_for(scale);
+        }
         if (settings.scale == 0) rt::log("render resolution auto: %ux for a window %d pixels high", scale, window_h);
         if (mkdd::enhance::aspect_supported()) {
             aspect = mkdd::aspect_ratio(settings, window_h > 0 ? float(window_w) / float(window_h) : 4.0f / 3.0f);
@@ -923,10 +1038,14 @@ static int run(int argc, char** argv) {
         if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
         renderer = std::make_unique<mkdd::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
         if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
+        g_vblank_display = display.get();
+        display->set_pipeline_cache(renderer->pipeline_cache());  // (the window's own pipelines kept with the game's)
         static mkdd::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
         saving = renderer.get();
-        mkdd::g_before_exit = [] { saving->save_now(); };
-        mkdd::gx::set_rendering(true);
+        mkdd::g_before_exit = [] {
+            if (saving) saving->save_now();
+        };
+        renewed = [&] { saving = renderer.get(); };
 #if defined(QILIN_ANDROID)
         {
             const uint64_t memory = mkdd::physical_memory_bytes();
@@ -950,21 +1069,22 @@ static int run(int argc, char** argv) {
             }
         }
         apply_texture_packs();
+        mkdd::graphics_ready();
+        g_start.renderer = g_start.now();
     }
     std::unique_ptr<qilin::host::AudioOut> audio;
-    // (MKDD_AUDIO=1: sound without a window too, to test its queue; SDL_AUDIO_DRIVER=dummy plays to nowhere.)
-    if ((!headless && !offscreen) || std::getenv("MKDD_AUDIO")) {
+    if (with_sound) {
         // (With no window nothing reads SDL's events, so SDL mustn't turn Ctrl+C or a kill into one.)
         if (headless) SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
         qilin::host::AudioOut::Options ao;
         ao.device = settings.sound_device, ao.output = settings.sound_output, ao.latency_ms = settings.sound_latency_ms;
+        begin_game();
         audio = std::make_unique<qilin::host::AudioOut>(ao);
         rt::log("sound: %s, %s; %.0f ms queued ahead of a %.1f ms device period%s", audio->device_name().c_str(),
                 audio->surround() ? "5.1 from the game's Dolby Surround" : "stereo", audio->target_ms(), audio->device_period_ms(),
                 audio->latency_raised() ? " (the latency asked for is less than this device can be kept fed with: raised)" : "");
-        mkdd::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void* out) {
-            static_cast<qilin::host::AudioOut*>(out)->push(lr, frames, rate);
-        }, audio.get());
+        sounding.store(audio.get(), std::memory_order_release);
+        g_start.sound = g_start.now();
     }
     // The host's other ways of asking the program to end (g_host_quit): from now, the main loop takes them.
 #if defined(_WIN32)
@@ -975,10 +1095,12 @@ static int run(int argc, char** argv) {
     if (headless || offscreen) catch_quit_signal(SIGINT), catch_quit_signal(SIGTERM);
     catch_quit_signal(SIGHUP);  // (the terminal it was started from closing)
 #endif
-    mkdd::run_on_host_thread([](void*) { mkdd::start_game(); }, nullptr);
+    if (!headless) mkdd::late_input::start();
+    begin_game();
 
     // Each port's controls, with each key's name looked up once (again when the menu changes them).
     mkdd::BoundControls bound[mkdd::kPlayers];
+    uint32_t bound_for[mkdd::kPlayers] = {};  // the controller each is fitted to (fit_controls), by its id
     std::vector<mkdd::BoundInput> bound_reset;  // the console's reset button
     const auto look_up_controls = [&] {
         bound_reset.clear();
@@ -1004,6 +1126,9 @@ static int run(int argc, char** argv) {
                     if (b.kind != mkdd::Binding::kPad) bound[p].has_keys = true;
                     bound[p].controls[c].push_back({b.kind, b.pad, key});
                 }
+            mkdd::PadShape shape = mkdd::late_input::pad_shape(bound_for[p]);
+            shape.wheel = shape.wheel && !settings.players[p].wheel;
+            mkdd::fit_controls(bound[p], shape, settings.players[p].dpad_steers);
         }
     };
     look_up_controls();
@@ -1046,12 +1171,19 @@ static int run(int argc, char** argv) {
     const auto clock_ns = [] {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     };
-    uint64_t arrived_ns = 0, next_present_ns = 0;
+    mkdd::interp::BetweenClock beat;   // the moment of the game each picture between shows
+    mkdd::interp::SeenAt seen_at;
+    const PaceLog pace_log;
+    uint64_t looked_ns = 0, next_present_ns = 0;  // looked_ns: the last look for a new frame that found none
+    qilin::host::TimerLead timer_lead;                 // (a clocked present's wait)
+    uint64_t own_shown = 0;  // the last picture presented, if it was a held frame's own: that frame's serial and 1, else 0
+    uint64_t own_shown_ns = 0;  // ... and when
+    const auto tick_ns = [] { return 1e9 / mkdd::vi_field_hz(); };
     uint32_t vi_xfb = 0, vi_h = 0;
     bool was_between = false, was_unlimited = false;
     double shown_phase = 1.0;
     uint8_t trigger_clicks[mkdd::kPlayers] = {};
-    bool wait_control_release = false;
+    mkdd::LetGo let_go;
     uint64_t sequence = 0, shown = 0;
     // The wait for a frame to draw ends at VI's next retrace too, which is then shown at once: a
     // retrace while the main thread waited showed its picture only when a frame came or the wait
@@ -1059,7 +1191,11 @@ static int run(int argc, char** argv) {
     // QilinRecomp's did before the same change.
     static const uint64_t* vi_seen = nullptr;
     vi_seen = &sequence;
-    const auto vi_ahead = +[] { return mkdd::xfb_sequence() != *vi_seen; };
+    // ... and when the frame drawn becomes certain (early_show.hpp).
+    static uint64_t certain_seen = 0;
+    const auto vi_ahead = +[] {
+        return mkdd::xfb_sequence() != *vi_seen || mkdd::gx::g_certain_serial.load(std::memory_order_relaxed) != certain_seen;
+    };
     uint64_t taken = 0;                                // frames taken from the recorder, numbered as it hands them over
     std::unordered_map<uint32_t, uint64_t> xfb_frame;  // the frame that last copied to each XFB (MKDD_LATENCY)
     std::unordered_map<uint32_t, float> xfb_aspects;  // each buffer keeps the shape of its recorded picture
@@ -1073,7 +1209,15 @@ static int run(int argc, char** argv) {
     bool vi_pending = false;                           // a retrace waiting for that real copy, until confirm_by
     uint32_t pending_xfb = 0, pending_w = 0, pending_h = 0;
     uint64_t confirm_by = 0;
+    // The game's own rate: each frame shown once it is drawn and its copy certain, without the wait
+    // for the retrace and the real copy (MKDD_EARLY_SHOW=0: at the retrace, as before it).
+    static const bool early_show_on = [] { const char* e = std::getenv("MKDD_EARLY_SHOW"); return !e || *e != '0'; }();
+    mkdd::EarlyShow early_show;
+    uint64_t newest_serial = 0, shown_serial = 0;      // the newest frame drawn, and the newest shown (Frame::serial)
+    uint64_t shown_early = 0, shown_at_retrace = 0;
+    uint64_t frame_drawn_ns = 0;                       // when the newest frame was given to the GPU
     bool window_closed = false;                        // (seen by a look at the input between passes)
+    bool sound_rests = false;                          // stopped for a menu left alone
     // Quitting (the window closed, the menu's Quit) while the game writes to a memory card: the
     // write is made when the card's time is up, in game time, which stands still while the game is
     // parked or once the program has ended, so leaving at once dropped the save. The game runs on
@@ -1136,12 +1280,19 @@ static int run(int argc, char** argv) {
             settings.window_width != settings_at_start.window_width || settings.window_height != settings_at_start.window_height ||
             settings.window_maximized != settings_at_start.window_maximized)
             mkdd::save_settings_later(data, settings);
+        g_start.said = true;
         start_done();  // (closed by the player before the first picture: nothing went wrong)
+        // Closed for the player now: the pipelines' last save, up to a second and a half, went on under a window that
+        // stood still.
+        if (audio) audio->set_paused(true);
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        if (display && display->sdl_window()) SDL_HideWindow(static_cast<SDL_Window*>(display->sdl_window()));
+#endif
         mkdd::before_exit();
         rt::flush_log();
         std::fflush(nullptr);
         qilin::host::quit_done();  // (a session that is ending: the system may go on)
-        std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+        std::_Exit(0);  // the other threads are still at work: no static destructors
     };
     const uint64_t input_lead_ns = [] {
         return uint64_t(std::max(0, rt::env_integer<int>("MKDD_INPUT_LEAD_US").value_or(2000))) * 1000;
@@ -1177,11 +1328,14 @@ static int run(int argc, char** argv) {
     // MKDD_EXIT_AFTER=<seconds> (test runs): the program ends itself that long after the game starts, as a
     // closed window does, so what went through C's streams (a Vulkan layer's messages among it) is flushed;
     // a run stopped from outside lost it.
+    std::optional<qilin::host::DeviceLost> lost_while_held;
     // While the window is moved or resized (Display::set_live_resize: Windows holds poll meanwhile), the
     // frames the game sends are drawn in order and what VI shows is presented, as a pass would: the game,
     // its pictures and its sound stood still for as long as the window was held.
     if (display && renderer && display->sdl_window())
         display->set_live_resize([&] {
+            if (lost_while_held) return;
+            try {
             g_main_passes.fetch_add(1, std::memory_order_relaxed);
             if (quit_by || display->in_background()) return;
             if (menu && menu->is_open()) {
@@ -1199,10 +1353,14 @@ static int run(int argc, char** argv) {
                         xfb_frame[c.dest & 0x1FFFFFFFu] = taken;
                         xfb_aspects[c.dest & 0x1FFFFFFFu] = f->aspect();
                         newest_xfb = c.dest, newest_foretold = f->foretold;
+                        if (!f->confirming) newest_serial = f->serial;
                     }
+                renderer->set_racing(mkdd::enhance::frame_in_race());
+                early_show.forget();
                 if (was_between) {
                     renderer->render_held(std::move(f));
-                    arrived_ns = clock_ns();
+                    if (const mkdd::gx::Frame* h = renderer->held()) beat.frame(h->ended_ns, tick_ns());
+                    own_shown = 0;
                 } else {
                     renderer->render(*f);
                     renderer->keep_for_motion(std::move(f));
@@ -1215,6 +1373,9 @@ static int run(int argc, char** argv) {
                 renderer->set_shown(x);
                 if (display->present_image(x->image, x->view, x->width, x->height, aspect_for(vi_xfb), vi_h ? vi_h : x->height / renderer_scale))
                     ++g_pictures_shown;
+            }
+            } catch (const qilin::host::DeviceLost& lost) {
+                lost_while_held = lost;  // (nothing may be thrown through the window's own procedure: the next pass has it)
             }
         });
     // Put away, the app may be ended without another word (iPadOS, Android): the menu's changes and the log's last lines
@@ -1235,13 +1396,65 @@ static int run(int argc, char** argv) {
     const double exit_after = rt::env_finite_real("MKDD_EXIT_AFTER").value_or(0.0);
     const auto loop_start = std::chrono::steady_clock::now();
     uint64_t main_pass = 0;
-    for (;;) {
+    auto looked_over = std::chrono::steady_clock::time_point{};
+    // The graphics device lost, and everything made again on a new one (device_loss.hpp), rather than the game ended.
+    mkdd::DeviceLosses losses;
+    uint64_t shown_from = 0;  // no frame before it is shown (its textures went with the device); 0: all are
+    std::chrono::steady_clock::time_point shown_by{};  // ... until then: a game that draws nothing new
+    const auto draw_again = [&](const char* call) {
+        namespace host = qilin::host;
+        host::throw_lost(false);  // (lost again meanwhile: the end, with the reason)
+        const auto began = std::chrono::steady_clock::now();
+        const auto rest = losses.another(began);
+        rt::log("the graphics device was lost (%s): %s", call, rest ? "making everything again on a new one" : "for the third time in two minutes");
+        if (!rest) host::check(VK_ERROR_DEVICE_LOST, call);
+        main_doing("waiting for the graphics driver, and making everything again after it stopped");
+        rt::flight::begin(stage::renew);
+        lost_while_held.reset();
+        display->rumble_off();
+        if (menu) menu->device_lost();
+        // (The game may end on another thread meanwhile: what it saves then mustn't be the renderer going away.)
+        if (const auto old = std::move(renderer)) renewed();
+        mkdd::gx::send_textures_again();
+        std::this_thread::sleep_for(*rest);
+        display->renew_device();
+        renderer = std::make_unique<mkdd::Renderer>(display->gpu(), renderer_scale, settings.anisotropy, settings.msaa);
+        renderer->after_device_loss();
+        renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
+        display->set_pipeline_cache(renderer->pipeline_cache());
+        renewed();
+        if (menu) {
+            menu->device_renewed();
+            menu->notify("The graphics driver stopped and was started again: the game goes on.");
+        }
+        beat.forget(), seen_at.forget(), next_present_ns = 0, own_shown = 0;
+        shown_from = UINT64_MAX, shown_by = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        rt::log("drawing again with %s after %.1f s", display->device_name().c_str(),
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
+        host::throw_lost(true);
+    };
+    if (renderer) qilin::host::throw_lost(true);
+    // MKDD_TEST_DEVICE_LOST=<seconds>: the device made out to be lost that long after the start (tests).
+    double lose_after = rt::env_finite_real("MKDD_TEST_DEVICE_LOST").value_or(0.0);
+    for (;;) try {
         g_main_passes.store(++main_pass, std::memory_order_relaxed);
-        if (exit_after > 0 && std::chrono::steady_clock::now() - loop_start >= std::chrono::duration<double>(exit_after)) {
+        if (lost_while_held) throw qilin::host::DeviceLost(*lost_while_held);
+        // A frame takes six to ten passes (the waits for it, for its real copy, for the input before the
+        // retrace, for the retrace), each woken into cold caches. What only the player or the system
+        // changes (settings, the sound device, the screen, sleep) is looked over every 8 ms, not in each.
+        const auto pass_began = std::chrono::steady_clock::now();
+        const bool look_over = pass_began - looked_over >= std::chrono::milliseconds(8) || (menu && menu->is_active());
+        if (look_over) looked_over = pass_began;
+        if (exit_after > 0 && pass_began - loop_start >= std::chrono::duration<double>(exit_after)) {
             if (!quit_by) leave("MKDD_EXIT_AFTER: the time is up, closing");
         }
+        if (lose_after > 0 && renderer && pass_began - loop_start >= std::chrono::duration<double>(lose_after)) {
+            lose_after = 0;
+            qilin::host::lose_submit_for_test();
+        }
         main_doing("the window's events, input and settings");
-        {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
+        rt::flight::begin(stage::input);
+        if (look_over) {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
             const auto take_change = [](std::atomic<int>& setting) {
                 if (setting.load(std::memory_order_relaxed) < 0) return -1;
                 return setting.exchange(-1, std::memory_order_relaxed);
@@ -1261,8 +1474,10 @@ static int run(int argc, char** argv) {
                 mkdd::save_settings_later(data, settings);  // (on the file thread: this one presents)
             }
         }
-        for (unsigned p = 0; p < mkdd::kPlayers; ++p) mkdd::set_gc_wheel(int(p), settings.players[p].wheel);  // (the menu's choice, live)
-        if (display) {
+        if (look_over)
+            for (unsigned p = 0; p < mkdd::kPlayers; ++p) mkdd::set_gc_wheel(int(p), settings.players[p].wheel);  // (the menu's choice, live)
+        if (look_over) mkdd::g_disc_speed.store(float(settings.disc_speed), std::memory_order_relaxed);
+        if (display && look_over) {
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
                 const std::string& selected = settings.players[p].controller;
                 if (chosen_controllers[p] != selected) chosen_controllers[p] = selected;
@@ -1271,7 +1486,7 @@ static int run(int argc, char** argv) {
             display->set_input_thresholds(settings.stick_threshold, settings.trigger_threshold);
             display->set_rumble_strength(settings.rumble_strength);
         }
-        if (audio) {
+        if (audio && look_over) {
             const bool muted = settings.mute_unfocused && display && display->sdl_window() && !display->focused();
             if (audio_volume != settings.volume || audio_muted != muted) {
                 audio_volume = settings.volume;
@@ -1279,8 +1494,10 @@ static int run(int argc, char** argv) {
                 audio->set_volume(audio_volume, audio_muted);
             }
         }
-        if (audio)  // a sound device unplugged: on to the default one
+        if (audio && look_over)  // a sound device unplugged: on to the default one
             if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());
+        mkdd::phone::frame_work();
+        mkdd::late_input::hold();
         if (display && (window_closed || !display->poll())) {
             window_closed = false;
             if (!quit_by) leave("window closed");
@@ -1301,6 +1518,7 @@ static int run(int argc, char** argv) {
             const mkdd::Background::Act act =
                 background.look({display->in_background(), mkdd::card_saving(mkdd::kCardQuietNs), mkdd::game_parked(), SDL_GetTicks()});
             if (act.enter) {  // (the menu's changes are saved already: set_background_step)
+                if (renderer) renderer->save_soon();
                 if (audio) audio->set_paused(true);
                 display->rumble_off();
             }
@@ -1336,7 +1554,7 @@ static int run(int argc, char** argv) {
         // [controls] pause_on_disconnect: a controller being played with goes (its battery, a cable): the
         // settings menu opens over the paused game. [display] pause_asleep: the same once the computer
         // has slept. (From Punch-Out!! Wii and Grabbed by the Ghoulies QilinRecomp.)
-        if (display && menu) {
+        if (display && menu && look_over) {
             const int joined = display->joined_pads();
             if (joined < joined_pads && settings.pause_on_disconnect && !lan_on && !menu->is_active()) {
                 rt::log("a controller that was playing was disconnected: the settings menu opens (pause_on_disconnect)");
@@ -1357,10 +1575,19 @@ static int run(int argc, char** argv) {
             }
 #endif
         }
-        {
+#if defined(_WIN32)
+        if (look_over) {  // (a laptop unplugged, or plugged in)
+            static auto next_power = pass_began + std::chrono::seconds(2);
+            if (pass_began >= next_power) {
+                next_power = pass_began + std::chrono::seconds(2);
+                if (look_at_clock_tick()) rt::log("the power has changed: Windows' clock tick of a millisecond asked for or given back");
+            }
+        }
+#endif
+        if (look_over) {
             static auto next_look = std::chrono::steady_clock::time_point{};
-            if (const auto t = std::chrono::steady_clock::now(); display && t >= next_look) {
-                next_look = t + std::chrono::seconds(1);
+            if (display && pass_began >= next_look) {
+                next_look = pass_began + std::chrono::seconds(1);
                 follow_window();
             }
         }
@@ -1370,21 +1597,26 @@ static int run(int argc, char** argv) {
             mkdd::save_settings_later(data, settings);  // (on the file thread: this one presents)
         }
         if (menu) {
-#if defined(QILIN_ANDROID)
             if (mkdd::android_touch::take_menu_request()) menu->request_toggle();
-#endif
             menu->tick();
-#if defined(QILIN_ANDROID)
-            mkdd::android_touch::update_ui(menu->is_active(), menu->is_active() || wait_control_release);
-#endif
+            mkdd::android_touch::update_ui(menu->is_active(), menu->is_active() || let_go.waiting());
             if (menu->quit_requested() && !quit_by) leave("quit from the settings menu");
             if (menu->take_controls_changed()) look_up_controls();
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
-            qilin::host::rest_screen(menu->is_open() || focus_paused);  // (the game and its sound wait: the screen may go off)
+            // (The device asked for silence a hundred times a second for as long as the menu stood open, and kept
+            // the sound chip awake. The first touch starts it again, before the menu can be closed.)
+            if (const bool alone = menu->left_alone(); alone != sound_rests) {
+                sound_rests = alone;
+                if (audio) audio->set_paused(alone);
+            }
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
-                wait_control_release = true;
+                let_go.ask();
                 let_go_controls();
                 display->rumble_off();
+                if (menu->resting()) {  // nothing to show anew: until the next input, or its next look
+                    display->rest(100);
+                    continue;
+                }
                 display->present_again();
                 if (!settings.vsync) SDL_Delay(8);  // without vsync the menu needn't spin
                 continue;
@@ -1402,27 +1634,29 @@ static int run(int argc, char** argv) {
                 rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");
             }
             if (focus_paused && mkdd::game_parked()) {  // (until then its frames are taken, below)
-                wait_control_release = true;
+                let_go.ask();
                 let_go_controls();
                 display->rumble_off();
                 display->present_again();
-                SDL_Delay(16);
+                display->rest(500);  // (a still picture: twice a second, and at once when something comes)
                 continue;
             }
         }
 #endif
         // A save the card couldn't be given, or two copies of one (card.cpp): on screen, as the game can't say it.
-        if (menu)
+        if (menu && look_over)
             if (const std::string note = mkdd::take_card_problem(); !note.empty()) menu->notify(note);
-        if (renderer) {
+        if (renderer && look_over) {
             if (menu)
                 if (const std::string note = renderer->take_notice(); !note.empty()) menu->notify(note);
             renderer->set_texture_filtering(settings.anisotropy, float(settings.lod_bias) / 4.0f);
             renderer->set_true_color(settings.true_color);
         }
-        apply_texture_packs();
-        mkdd::enhance::set_draw_distance(settings.draw_distance);
-        if (display && mkdd::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
+        if (look_over) {
+            apply_texture_packs();
+            mkdd::enhance::set_draw_distance(settings.draw_distance);
+        }
+        if (display && look_over && mkdd::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
             int ww = 0, wh = 0;
             if (!settings.aspect_w || !settings.aspect_h)
                 if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
@@ -1433,7 +1667,7 @@ static int run(int argc, char** argv) {
                 mkdd::enhance::set_aspect(aspect, applied_hud);
             }
         }
-        {
+        if (look_over) {
             float across = 0, down = 0;
             mkdd::hud_insets(settings, across, down);
             if (across != applied_hud_across || down != applied_hud_down) {
@@ -1454,7 +1688,7 @@ static int run(int argc, char** argv) {
                 // for the window's focus again.)
                 int count = 0;
                 const bool* down = display->keys_down(count);
-                keys.key_down = [down, count](int code) { return down && code >= 0 && code < count && down[code]; };
+                keys.down = down, keys.count = down ? count : 0;
                 keys.mouse = (display->buttons() & qilin::host::kPadClick) != 0;
             }
             const double now = mkdd::frame_count() / 60.0;  // game time: see the top
@@ -1465,6 +1699,7 @@ static int run(int argc, char** argv) {
                 qilin::host::PadState pad = display ? display->pad_state(int(p)) : qilin::host::PadState{};
                 if (menu && pad.connected) pad.buttons = menu->game_pad_buttons(pad.id, pad.buttons);  // (Back and Start: the menu's shortcut)
                 states[p] = pad;
+                if (pad.connected && pad.id != bound_for[p]) bound_for[p] = pad.id, look_up_controls();
                 pads[p] = mkdd::map_gc_pad(bound[p], pad, keys, settings.stick_deadzone, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
                 // A PC wheel on a wheel port is the game's wheel itself: its steering the whole way,
@@ -1481,9 +1716,7 @@ static int run(int argc, char** argv) {
                 mkdd::set_gc_wheel_axes(int(p), wheel);
                 any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l > 25 || pads[p].r > 25;
             }
-#if defined(QILIN_ANDROID)
             any = any || mkdd::android_touch::manual_held();
-#endif
             // The reset button, held while its input is; the game's own reset (ResetAgent) does the rest.
             // Reset is bound by pressing on any controller (the menu reads them all), so it is held from
             // any too: one on no player's port included.
@@ -1495,16 +1728,17 @@ static int run(int argc, char** argv) {
             any = any || reset;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).
             const bool focused = !display || display->focused();
-            if (!focused) wait_control_release = true;
-            const bool block_controls = wait_control_release;
-            if (focused && !any) wait_control_release = false;
+            if (!focused) let_go.ask();
+            const bool block_controls = let_go.look(any || !focused, SDL_GetTicks());
             if (block_controls) reset = false;
             if (mkdd::g_reset_button.load(std::memory_order_relaxed) != reset) {
                 if (reset) mkdd::g_reset_presses.fetch_add(1, std::memory_order_relaxed);
                 mkdd::g_reset_button.store(reset, std::memory_order_relaxed);
                 rt::log("the reset button %s", reset ? "pressed" : "let go");
             }
+            mkdd::late_input::Port late[mkdd::kPlayers];  // what PADRead may look at again itself
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
+                if (!block_controls && !scripted[p] && !settings.players[p].wheel) late[p] = {&bound[p], states[p], trigger_clicks[p]};
                 if (block_controls) {
                     pads[p] = mkdd::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
                     mkdd::GcWheel rest = mkdd::gc_wheel_axes(int(p));  // a real wheel at rest too, pedals up
@@ -1522,8 +1756,10 @@ static int run(int argc, char** argv) {
                     const float force = as_wheel && felt ? float(mkdd::gc_wheel_force(int(p))) / 127.0f : 0.0f;
                     const bool turned = states[p].wheel && display->wheel_force(int(p), force) && as_wheel;  // (0: let go)
                     display->rumble_pad(int(p), !turned && felt && mkdd::gc_rumble_wanted(int(p)));
+                    if (p == 0) mkdd::phone::rumble(felt && !states[0].connected && mkdd::android_touch::configured() && mkdd::gc_rumble_wanted(0), settings.rumble_strength);
                 }
             }
+            mkdd::late_input::publish(late, keys, settings.stick_deadzone, settings.stick_threshold, settings.trigger_threshold);
         };
         sample_input();
         // The input again just before the next retrace, after which the game's pass reads the
@@ -1534,6 +1770,7 @@ static int run(int argc, char** argv) {
             return r > input_lead_ns ? r - input_lead_ns : 0;
         }() : 0;
         const auto sample_late = [&] {
+            mkdd::late_input::hold();
             if (display && !display->poll()) window_closed = true;
             sample_input();
         };
@@ -1554,26 +1791,35 @@ static int run(int argc, char** argv) {
         // looked at (below), or the stand-in.
         const double display_hz = present_hz_override > 0 ? present_hz_override : mkdd::g_display_hz.load(std::memory_order_relaxed);
         // (A number of the player's own; with vsync no more than the display's refresh, which it waits for.)
-        const double present_hz = settings.frame_rate != mkdd::FrameRate::custom ? display_hz
-                                  : display_hz > 0 && settings.vsync && display->sdl_window() ? std::min(double(settings.frame_rate_hz), display_hz)
-                                                                                                : double(settings.frame_rate_hz);
+        // (Less what the GPU can't do: one in so many of them, gpu_load.hpp.)
+        const double present_hz = (settings.frame_rate != mkdd::FrameRate::custom ? display_hz
+                                   : display_hz > 0 && settings.vsync && display->sdl_window() ? std::min(double(settings.frame_rate_hz), display_hz)
+                                                                                                 : double(settings.frame_rate_hz)) / g_gpu_load.share();
+        g_window_hidden = display && display->hidden();
         if (mkdd::enhance::frame_rate_supported()) mkdd::enhance::set_frame_rate(frame_rate_now(settings), present_hz);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
         const double field_hz = mkdd::vi_field_hz();
         const bool between = mkdd::interp::between_frames(field_hz);
+#if defined(QILIN_ANDROID)
+        mkdd::android_touch::set_wishes(frame_rate_now(settings) != mkdd::FrameRate::original, settings.low_latency, mkdd::phone::hot(), lan_on,
+                                        mkdd::vi_field_hz() < 55, settings.frame_rate == mkdd::FrameRate::custom ? settings.frame_rate_hz : 0u);
+#endif
+        bool frames_made = false;  // (FSR 3's frame generation runs)
         {
             // AMD FSR 3 (renderer.hpp): at the game's own frame rate and a render resolution high
             // enough for its mode (settings.hpp's fsr3_in_effect), in MSAA's place; frame generation
             // with a display of twice the game's rate or more.
             const mkdd::Fsr3 fsr3 = between ? mkdd::Fsr3::off : mkdd::fsr3_in_effect(settings, renderer->scale());
+            frames_made = fsr3 != mkdd::Fsr3::off && settings.fsr3_frame_generation && present_hz > 90.0;
             renderer->set_fsr3(mkdd::fsr3_ratio(fsr3), settings.fsr3_frame_generation && present_hz > 90.0, float(settings.sharpness) / 100.0f);
             renderer->set_msaa(fsr3 != mkdd::Fsr3::off ? 1 : settings.msaa);  // (applied between two frames, when changed)
         }
         if (between != was_between) {
             renderer->discard_held();
-            arrived_ns = next_present_ns = 0;
+            beat.forget(), seen_at.forget(), next_present_ns = 0, own_shown = 0;
             vi_pending = false;
+            early_show.forget();
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
                     !between ? "" : mkdd::interp::unlimited() ? "unlimited, no vsync" : mkdd::interp::custom() ? "a number of the player's own" : "the display's refresh rate");
             was_between = between;
@@ -1592,29 +1838,41 @@ static int run(int argc, char** argv) {
         // Draw what the guest recorded, then show what VI shows.
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
             if (auto f = waiting_frame ? std::move(waiting_frame) : !away_frames.empty() ? take_away() : mkdd::gx::next_frame_us(between ? 0 : i == 0 ? [&]() -> uint64_t {
-                    // Up to 4 ms, ending at the input's time before the retrace if that comes first;
+                    // Until a frame, a certain copy or a retrace comes (each wakes it), 16 ms at most, ending at the
+                    // input's time before the retrace if that comes first (it woke every 4 ms, for nothing);
                     // at a retrace waiting for a foretold copy's real one, until that wait ends.
                     const uint64_t now = clock_ns();
                     if (vi_pending) return confirm_by > now ? (confirm_by - now) / 1000 : 0;
-                    return input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000;
+                    return input_due > now && input_due - now < 16'000'000 ? (input_due - now) / 1000 : 16'000;
                 }() : 0, vi_ahead)) {
                 if (!f->confirming) ++taken;  // (MKDD_LATENCY numbers the passes' frames)
+                if (shown_from && f->serial >= mkdd::gx::textures_whole_from()) shown_from = 0;
                 for (const auto& c : f->copies)
                     if (c.to_xfb) {
                         xfb_frame[c.dest & 0x1FFFFFFFu] = taken;
                         xfb_aspects[c.dest & 0x1FFFFFFFu] = f->aspect();
                         newest_xfb = c.dest, newest_foretold = f->foretold;
+                        if (!f->confirming) newest_serial = f->serial;
+                        else if (!f->as_foretold && shown_serial == newest_serial) {
+                            static unsigned said = 0;  // (not seen yet but for the clearing, which is no other picture: same_picture)
+                            if (++said <= 5) rt::log("a frame shown before its retrace was copied otherwise than foretold: shown again");
+                            newest_serial = f->serial;
+                        }
                     }
                 main_doing("drawing a frame of the game (the GPU, compiling a pipeline new to this run)");
+                rt::flight::begin(stage::draw);
+                renderer->set_racing(mkdd::enhance::frame_in_race());
                 if (between) {  // drawn as ever, and kept: the pictures until the next one are blended towards it
                     mkdd::gx::Frame* kept = f.get();
                     renderer->render_held(std::move(f));
                     mkdd::latency::frame_drawn(taken);
-                    arrived_ns = clock_ns(), frame_came = true;
+                    beat.frame(kept->ended_ns, tick_ns()), frame_came = true;
+                    pace_log.frame(kept->ended_ns, clock_ns());
                     if (kept->captured) rt::log("MKDD_DFF: no picture of the captured frame while pictures between frames are on (frame_rate)");
                     continue;
                 }
                 renderer->render(*f);
+                if (!f->confirming) frame_drawn_ns = clock_ns();
                 mkdd::latency::frame_drawn(taken);
                 if (mkdd::latency::hashing_frames() && display && !display->sdl_window())  // MKDD_PICTURE_HASHES: each frame's own picture
                     for (const auto& c : f->copies)
@@ -1625,6 +1883,7 @@ static int run(int argc, char** argv) {
                                                         f->foretold ? "foretold" : f->confirming ? "real" : "frame");
                         }
                 if (f->captured && display) {  // MKDD_DFF: write a companion PPM for offscreen captures
+                    const rt::flight::Scope dumping(stage::dump);
                     if (display->sdl_window()) {
                         rt::log("MKDD_DFF: the companion PPM requires --offscreen");
                     } else {
@@ -1649,23 +1908,31 @@ static int run(int argc, char** argv) {
                 }
                 renderer->keep_for_motion(std::move(f));  // (FSR 3 pairs the next frame's matrices with its; else recycled)
             }
-            else break;
+            else {
+                looked_ns = clock_ns();
+                break;
+            }
         // Every second: the retrace rate follows the display (it may have moved, or changed mode).
         if (display) {
             static auto next_match = std::chrono::steady_clock::time_point{};
             if (const auto t = std::chrono::steady_clock::now(); t >= next_match) {
                 next_match = t + std::chrono::seconds(1);
-#if defined(QILIN_ANDROID)
-                ask_for_refresh(*display, settings);  // (in the background too: no window there, which is noted)
-#endif
                 match_retrace_to_display(*display);
+                if (mkdd::phone::look()) {  // (a phone or tablet)
+                    const bool hot = mkdd::phone::hot();
+                    rt::log("the device %s", hot ? "is hot: fewer pictures between the game's frames, for now" : "has cooled down");
+                    if (menu && hot && settings.frame_rate != mkdd::FrameRate::original)
+                        menu->notify("The device is hot: fewer pictures between the game's frames until it has cooled down.");
+                }
                 // And the render resolution follows the settings and, on auto, the window (looked at
                 // once a second, so a window being dragged to a new size settles first).
                 renderer->request_widening(g_gpu_load.columns_off() ? 1.0f : mkdd::enhance::widening());  // (the EFB's columns follow the picture's shape)
                 if (!scale_override) {
                     int ww = 0, wh = 0;
                     if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
-                    const unsigned want = wh > 0 || settings.scale ? mkdd::render_scale(settings, wh) : renderer->requested_scale();
+                    g_window_scale = settings.scale ? 0 : wh > 0 ? mkdd::render_scale(settings, wh) : g_window_scale;
+                    const unsigned want = settings.scale ? mkdd::render_scale(settings, wh)
+                                          : g_window_scale ? g_gpu_load.scale_for(g_window_scale) : renderer->requested_scale();
                     if (want != renderer->requested_scale()) {
                         rt::log("render resolution: %ux (was %ux)", want, renderer->scale());
                         renderer->request_scale(want);
@@ -1681,7 +1948,40 @@ static int run(int argc, char** argv) {
         uint32_t xfb, w, h;
         bool vi_new = mkdd::take_xfb(&sequence, 0, xfb, w, h);
         if (vi_new) vi_xfb = xfb, vi_h = h;
-        if (!between) {
+        bool early_now = false;
+        // (here, not at the wait: one that came after the look below ends the next wait at once)
+        certain_seen = mkdd::gx::g_certain_serial.load(std::memory_order_acquire);
+        if (!between && early_show_on) {
+            // The newest frame, its real copy not yet made but certain: shown at its time. Not while VI shows
+            // black, nor where the frame made between two (FSR 3) is shown at the retrace before it.
+            const bool usable = vi_xfb && newest_xfb && !shown_from && !frames_made &&
+                                renderer->xfb(newest_xfb) && !renderer->cpu_wrote_xfb(newest_xfb) && !renderer->cpu_wrote_xfb(vi_xfb);
+            const uint64_t now = clock_ns();
+            uint64_t early_due = 0;
+            if (!usable) {
+                early_show.forget();
+            } else if (newest_foretold && newest_serial != shown_serial) {
+                if (const mkdd::gx::CertainFrame certain = mkdd::gx::certain_frame(); certain.serial == newest_serial)
+                    early_due = early_show.due(certain.start_ns, now, mkdd::retrace_period_ns(), display->sdl_window() && display->picture().vsync);
+            }
+            if (early_due) {
+                vi_new = vi_pending = false;  // (a retrace meanwhile: this frame is the one it would show)
+                if (now < early_due) {
+                    const rt::flight::Scope waits(stage::clock);  // (not the drawing before it, whose stage it was)
+                    if (input_due > now && input_due < early_due) {
+                        qilin::host::sleep_until(std::chrono::steady_clock::now() + std::chrono::nanoseconds(input_due - now));
+                        sample_late();
+                    }
+                    const uint64_t then = clock_ns();
+                    if (then < early_due) qilin::host::sleep_until(std::chrono::steady_clock::now() + std::chrono::nanoseconds(early_due - then));
+                }
+                early_now = true;
+                vi_new = true, xfb = newest_xfb, h = vi_h;
+            } else if (usable && vi_new && newest_serial == shown_serial && !early_show.again()) {
+                vi_new = false;  // the retrace's frame is on the screen already
+            }
+        }
+        if (!between && !early_now) {
             // The game's own rate with the early frame end: a retrace whose newest frame's copy
             // was foretold waits (3 ms at most) for the real copy, whose picture is the one shown;
             // without it in time, VI's picture (what the console would show).
@@ -1700,13 +2000,22 @@ static int run(int argc, char** argv) {
         // from the frame before (just above 0) to the newest (1, a tick after it came). Not while
         // VI shows black or before a frame is held: then, and with the game's own rate, the path
         // below, which shows each frame as VI shows it and nothing else.
+        if (shown_from) {  // after a lost device: frames drawn, but their textures not all there yet
+            if (std::chrono::steady_clock::now() < shown_by) {
+                if (between) qilin::host::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            shown_from = 0;
+        }
         const mkdd::gx::Frame* newest = between ? renderer->held() : nullptr;
-        if (newest) renderer->take_real_copy();  // (a wrong foretold copy's real one, once it has come)
+        if (newest && renderer->take_real_copy()) own_shown = 0;  // (a wrong foretold copy's real one, once it has come)
         bool presented = false;
         main_doing("showing the picture (presenting to the display)");
+        rt::flight::begin(stage::show);
         if (newest && vi_xfb && !renderer->cpu_wrote_xfb(vi_xfb)) {
             const bool vsynced = display->sdl_window() && display->picture().vsync;
             uint64_t now = clock_ns(), seen = now;
+            const mkdd::interp::SeenAt seen_before = seen_at;  // (a pass that shows nothing takes no vblank)
             // A rate of the player's own below the display's is paced by the clock below, vsync or not.
             const bool clocked = mkdd::interp::custom() && (display_hz <= 0 || present_hz < display_hz - 0.5);
             if (mkdd::interp::unlimited()) {
@@ -1714,7 +2023,8 @@ static int run(int argc, char** argv) {
             } else if (vsynced && !clocked) {
                 // The present itself waits for the display; the picture is seen at the next vblank.
                 uint64_t vblank = 0, period = 0;
-                if (mkdd::display_vblank(vblank, period)) seen = qilin::host::next_vblank(now, vblank, period);
+                if (display->picture().variable_refresh && display_hz > 0) seen = seen_at.at_once(now, uint64_t(1e9 / display_hz));
+                else if (vblank_times(vblank, period)) seen = seen_at(qilin::host::next_vblank(now, vblank, period), period);
             } else {
                 // No vsync, or no window, or a rate of the player's own: a clock at the display's rate (the
                 // game's if that isn't known) or the player's.
@@ -1727,17 +2037,27 @@ static int run(int argc, char** argv) {
                     sample_late();
                     now = clock_ns();
                 }
-                if (now < next_present_ns && (waiting_frame = mkdd::gx::next_frame_us((next_present_ns - now) / 1000))) continue;
-                now = clock_ns();
-                if (now < next_present_ns) std::this_thread::sleep_for(std::chrono::nanoseconds(next_present_ns - now));
+                // (Asked to end sooner by as much as the timers have lately come late: precise_sleep.hpp.)
+                const uint64_t aim = next_present_ns - timer_lead.ns();
+                const bool waited = now < aim;
+                if (waited && (waiting_frame = mkdd::gx::next_frame_us((aim - now) / 1000))) continue;
+                looked_ns = now = clock_ns();
+                const rt::flight::Scope waits(stage::clock);
+                if (now < aim) qilin::host::sleep_until(std::chrono::steady_clock::now() + std::chrono::nanoseconds(aim - now));
+                if (waited) timer_lead.woke(clock_ns() - aim);
                 seen = next_present_ns;
                 next_present_ns += period;
                 uint64_t vblank = 0, refresh = 0;  // (with vsync, a clocked present is seen at the vblank after it)
-                if (vsynced && mkdd::display_vblank(vblank, refresh)) seen = qilin::host::next_vblank(seen, vblank, refresh);
+                if (vsynced && !display->picture().variable_refresh && vblank_times(vblank, refresh)) {
+                    seen = qilin::host::next_vblank(seen, vblank, refresh);
+                    if (mkdd::interp::whole_refreshes(display_hz, present_hz)) next_present_ns = mkdd::interp::off_the_vblank(next_present_ns, vblank, refresh);
+                }
             }
-            const double phase = mkdd::interp::phase(arrived_ns, seen, field_hz);
+            const double phase = beat.phase(std::min(looked_ns, seen), seen, tick_ns(), mkdd::interp::steps(field_hz));
             float picture_aspect = newest->aspect();
-            const qilin::host::Image* x = phase < 1.0 ? renderer->render_between(float(phase)) : nullptr;
+            const qilin::host::Image* x = phase <= 0 ? renderer->before_held() : nullptr;  // (the frame before itself: drawn already)
+            if (!x && phase < 1.0) x = renderer->render_between(float(phase));
+            pace_log.picture(looked_ns, seen, newest->serial, x ? phase : 1.0);
             if (!x) {  // the newest frame itself (its phase has come, or it can't be blended): its own picture
                 uint32_t at = vi_xfb;
                 for (const auto& c : newest->copies)
@@ -1745,25 +2065,43 @@ static int run(int argc, char** argv) {
                 x = renderer->xfb(at);
                 if (!x) x = renderer->xfb(vi_xfb), picture_aspect = aspect_for(vi_xfb);
                 shown_phase = 1.0;
+                // Shown already, and nothing newer has come (a menu, a movie or a pause, where nothing is drawn
+                // between frames; a late frame): the display keeps it. It was given again at every refresh, all the
+                // window's work on the picture with it, and as fast as the GPU could with the rate unlimited.
+                // (But every four ticks: for what is drawn over it, the menu's notes and the readout, and for a window
+                // whose images were made anew: early_show.hpp's kQuiet.)
+                if (x && own_shown == newest->serial + 1 && !frame_came && double(clock_ns() - own_shown_ns) < mkdd::EarlyShow::kQuiet * tick_ns()) {
+                    seen_at = seen_before;
+                    if (clocked || !(vsynced || mkdd::interp::unlimited())) continue;  // (the next pass waits for its time)
+                    now = clock_ns();
+                    waiting_frame = mkdd::gx::next_frame_us(input_due > now && input_due - now < 4'000'000 ? (input_due - now) / 1000 : 4000);
+                    continue;
+                }
             } else {
                 shown_phase = phase;
             }
-            if (!x) continue;  // (no picture of it yet)
+            if (!x) {  // (no picture of it yet)
+                seen_at = seen_before;
+                continue;
+            }
             renderer->set_shown(x);  // (kept for the menu and a capture: renderer.hpp)
             presented = display->present_image(x->image, x->view, x->width, x->height, picture_aspect,
                                    vi_h ? vi_h : x->height / renderer->scale());
+            if (!presented) seen_at = seen_before;
             if (presented) mkdd::latency::presented(taken);  // (blended or whole, the newest frame is in it)
             if (presented && (mkdd::latency::checking() || mkdd::latency::hashing()) && !display->sdl_window()) {
                 const std::vector<uint8_t> px = display->read_back();
                 if (mkdd::latency::checking()) mkdd::latency::check_picture(px, dump_w, dump_h);
                 if (mkdd::latency::hashing()) mkdd::latency::hash_picture(px, mkdd::frame_count() / 60.0, "shown");
             }
+            own_shown = presented && shown_phase == 1.0 ? newest->serial + 1 : 0, own_shown_ns = clock_ns();
             if (presented) ++g_pictures_shown;
-            if (presented && frame_came) steer_to_vblank();
+            if (presented && frame_came) steer_to_vblank(0, newest->ended_ns);
             if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
         } else {
+            own_shown = 0;
             if (!vi_new) {
-                if (between) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // (frames aren't waited for above)
+                if (between) qilin::host::sleep_for(std::chrono::milliseconds(1));  // (frames aren't waited for above)
                 continue;
             }
             shown_phase = 1.0;
@@ -1772,6 +2110,17 @@ static int run(int argc, char** argv) {
             // already (the early frame end, recorder.hpp). With that off, VI's own.
             const bool cpu_wrote = xfb && renderer->cpu_wrote_xfb(xfb);
             if (xfb && newest_xfb && !newest_foretold && mkdd::gx::early_frame_end() && !cpu_wrote) xfb = newest_xfb;
+            if (!between && early_show_on) {
+                if (xfb == newest_xfb) {
+                    if (newest_serial != shown_serial) ++(early_now ? shown_early : shown_at_retrace);
+                    if (const uint64_t n = shown_early + shown_at_retrace; newest_serial != shown_serial && (n == 1200 || n % 3600 == 0))
+                        rt::log("frames shown as soon as they were certain: %llu, at the retrace: %llu; %.1f ms after their passes' starts now",
+                                static_cast<unsigned long long>(shown_early), static_cast<unsigned long long>(shown_at_retrace),
+                                early_show.distance_ns() / 1e6);
+                    shown_serial = newest_serial;
+                }
+                if (!early_now) early_show.forget();
+            }
             if (const qilin::host::Image* x = xfb && !cpu_wrote ? renderer->xfb(xfb) : nullptr) {
                 // FSR 3's frame generation: the frame made between the last one and this, a refresh before it.
                 if (const qilin::host::Image* m = renderer->take_made(xfb)) {
@@ -1788,7 +2137,8 @@ static int run(int argc, char** argv) {
                     if (mkdd::latency::hashing()) mkdd::latency::hash_picture(px, mkdd::frame_count() / 60.0, "shown");
                 }
                 if (presented) ++g_pictures_shown;
-                if (presented) steer_to_vblank();
+                early_show.shown(clock_ns());
+                if (presented) steer_to_vblank(frame_drawn_ns);
                 if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
             } else {
                 uint64_t s2 = sequence - 1;
@@ -1801,15 +2151,26 @@ static int run(int argc, char** argv) {
             }
         }
         if (presented) start_done();
+        if (presented) g_shown_pictures.came(static_cast<uint64_t>(1e9 / std::max(1.0, field_hz)));
         if (presented && !dump.empty() && ++shown % every == 0) {
-            const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
-                const auto path = dump / name;
-                if (!rt::write_ppm(path, px, dump_w, dump_h, dump_w, dump_h))
-                    rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(path).c_str());
-                dump_index << name << ',' << sequence << '\n';
-                dump_index.flush();
-                if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
-                rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, mkdd::frame_count() / 60.0, phase);
+            const rt::flight::Scope dumping(stage::dump);
+            // On the file thread: made here, each stopped the picture for some 70 ms, and the game with it,
+            // which then counted as the worst frames of the very runs that measure them.
+            static std::atomic<int> writing{0};
+            const auto write = [&](const char* name, std::vector<uint8_t> px, double phase) {
+                if (writing.load(std::memory_order_acquire) >= 8) (void)qilin::host::file_writes().wait(std::chrono::seconds(10));  // (MKDD_DUMP_EVERY=1)
+                writing.fetch_add(1, std::memory_order_relaxed);
+                qilin::host::file_writes().post([&dump_index, path = dump / name, file = std::string(name), px = std::move(px), at = sequence,
+                                                 when = mkdd::frame_count() / 60.0, phase] {
+                    if (!rt::write_ppm(path, px, dump_w, dump_h, dump_w, dump_h))
+                        rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(path).c_str());
+                    dump_index << file << ',' << at << '\n';
+                    dump_index.flush();
+                    if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
+                    rt::log("dumped %s at %.1f s of game time (phase %.3f)", file.c_str(), when, phase);
+                    writing.fetch_sub(1, std::memory_order_release);
+                    return std::string{};
+                });
             };
             char name[80];
             std::snprintf(name, sizeof name, "frame%05llu.ppm", static_cast<unsigned long long>(shown / every));
@@ -1838,6 +2199,8 @@ static int run(int argc, char** argv) {
                 }
             }
         }
+    } catch (const qilin::host::DeviceLost& lost) {
+        draw_again(lost.call);
     }
 }
 
@@ -1848,7 +2211,10 @@ int main(int argc, char** argv) {
     SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");  // our background loop parks the game and sound
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");  // tap/drag the F1 menu through ImGui's mouse input
     qilin::rt::on_fatal([](const char* message) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Double Dash", message, nullptr);
+        // (A call into Java, which looks at the stack it is made on: not on a guest thread's own.)
+        mkdd::on_thread_stack([](void* text) {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Double Dash", static_cast<const char*>(text), nullptr);
+        }, const_cast<char*>(message));
     });
     // Android's Java-created SDL thread has a small stack. The lifted code
     // gets the same 16 MB as the guest's other host threads.

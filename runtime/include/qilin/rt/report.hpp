@@ -48,6 +48,10 @@ void set_thread_role(const char* role);
 // the program rather than mixing its lines into it. Memory the system refuses
 // is from then on asked for again for a moment before `new` throws.
 void install_crash_handler();
+// Asked first about a store a page refused (memory_fault.hpp; any other fault is a crash), on the thread that made it and inside its signal's handler: true, and
+// the program goes on where it was (memory_watch.hpp's pages, writable again). POSIX; on Windows whoever
+// needs it has a vectored handler. Set before install_crash_handler or after, once.
+bool on_memory_fault(bool (*handled)(const void* address));
 // On POSIX, a stack of its own for the handler on this thread, so a stack
 // overflow is reported too (the handler can't run on the stack that ran out).
 // Each thread that may overflow calls it once; elsewhere it does nothing.

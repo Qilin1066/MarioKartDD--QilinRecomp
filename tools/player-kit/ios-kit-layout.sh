@@ -7,7 +7,7 @@ ios_kit_layout() (
         iphonesimulator) target=arm64-apple-ios16.0-simulator ;;
         *) fail "Unknown iOS kit SDK: $expected_sdk" ;;
     esac
-    for f in "lib/lib${game}_ios_kit.a" include/qilin/rt/system.hpp include/dsp_core.hpp build-flags.txt README-ios.txt VERSION \
+    for f in "lib/lib${game}_ios_kit.a" include/qilin/rt/lifted.hpp include/dsp_core.hpp build-flags.txt README-ios.txt VERSION \
              xcode/QilinGame.xcodeproj/project.pbxproj xcode/QilinGame.xcodeproj/xcshareddata/xcschemes/QilinGame.xcscheme \
              xcode/Info.plist xcode/Game.xcconfig xcode/QilinGame.xcconfig xcode/app.c \
              xcode/Assets.xcassets/Contents.json xcode/Assets.xcassets/AppIcon.appiconset/Contents.json \

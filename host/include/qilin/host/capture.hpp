@@ -25,7 +25,7 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
 // as before. The PNGs come out the same either way, in the order the pictures were added.
 class CaptureFrames {
 public:
-    static constexpr size_t kRawLimit = size_t{96} << 20;  // four 2560x1440 pictures; 4K ones past the second are encoded at once
+    static constexpr size_t kRawLimit = size_t{136} << 20;  // four 4K pictures; larger ones past it are encoded at once
     // none: not kept (not a picture png_rgb takes, or no memory); raw: kept to be encoded later;
     // encoded: made into its PNG now, past the limit; first_encoded: the same, the first time in this capture.
     enum class Kept { none, raw, encoded, first_encoded };

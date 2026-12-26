@@ -1,0 +1,42 @@
+name: Compiler cache
+description: >
+  ccache in front of every compiler CMake configures later in the job, its files kept between runs: a
+  push compiles only what it changed. Without ccache (it can't be installed) the job compiles as before.
+inputs:
+  name:
+    description: Which build this is (its own cache)
+    required: true
+  size:
+    description: The most the cache may hold
+    default: 400M
+  type:
+    description: The compiler's family, where ccache can't tell it by its name (zig's wrapper is "clang")
+    default: auto
+runs:
+  using: composite
+  steps:
+    - name: Install ccache
+      shell: bash
+      run: |
+        command -v ccache > /dev/null || {
+          if [ "$RUNNER_OS" = macOS ]; then HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --quiet ccache
+          else sudo apt-get install -y -qq --no-install-recommends ccache; fi
+        } || echo "::warning::ccache can't be installed: everything is compiled"
+    - name: Files compiled in earlier runs
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ inputs.name }}-${{ github.sha }}
+        restore-keys: ccache-${{ inputs.name }}-
+    - name: Use them
+      shell: bash
+      run: |
+        if command -v ccache > /dev/null; then
+          # By the compiler's content: the toolchains are unpacked anew in every run, zig's wrapper written anew.
+          # The checkout's folder and the time of day don't count.
+          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_OBJC_COMPILER_LAUNCHER=ccache"
+            echo "CCACHE_DIR=$RUNNER_TEMP/ccache"; echo "CCACHE_MAXSIZE=${{ inputs.size }}"
+            echo "CCACHE_COMPILERTYPE=${{ inputs.type }}"; echo "CCACHE_COMPILERCHECK=content"; echo "CCACHE_COMPRESSLEVEL=6"
+            echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime"; } >> "$GITHUB_ENV"
+        fi

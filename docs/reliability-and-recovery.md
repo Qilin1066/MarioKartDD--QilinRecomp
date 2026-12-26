@@ -4,6 +4,10 @@
 
 The memory cards, the history of previous saves and restoring one are in `saves.md`. From the player's side: **F1 → Game → Previous saves** lists them, and **Restore and restart** queues one, saves the settings and starts the game again.
 
+## Settings
+
+`mkdd.ini` is written beside itself and renamed, on a thread of its own. A line that doesn't read goes back to its default and the file as it was is kept as `mkdd.ini.bad`; a file changed by someone else while the game ran is kept as `mkdd.ini.edited`. The last file that read whole is kept as `mkdd.ini.good`: when `mkdd.ini` is found empty or all zeros (a power cut, a full disk) that one is read and put back, and the menu says so. Deleting `mkdd.ini` still gives the defaults.
+
 ## Controllers
 
 The game has four controller ports. Each is filled from one player's bindings (`mkdd/src/input_map.hpp`), applied to that player's controller and, where the player has keys bound, the keyboard and mouse. The game's side of it (the SDK's PAD library) is in `input.md`.

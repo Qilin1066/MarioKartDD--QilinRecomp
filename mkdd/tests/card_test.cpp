@@ -12,6 +12,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -41,6 +42,9 @@ const rt::FunctionEntry kFunctions[] = {{0x800EC33Cu, os_get_time}};
 }  // namespace
 namespace qilin::host {
 fs::path user_folder() { return folder; }
+}
+namespace mkdd {
+bool game_parked() { return true; }  // (vi.cpp's: the menu looks at the cards with the game stopped)
 }
 
 int main(int argc, char** argv) {
@@ -77,13 +81,25 @@ int main(int argc, char** argv) {
     const fs::path save = folder / "card-a" / "GM4E01-MarioKart Double Dash!!.gci";
 
     // ---- a save another program holds, and the "~2" copy earlier versions made of one (held_card_cases.hpp)
-    const auto held_saves = [&](const fs::path& card_folder) {
+    const auto held_saves = [&](const fs::path& card_folder, bool off_thread) {
+        mkdd::g_card_off_thread = off_thread;
         set(name2, "Held.sav");
         held_cases::Card card;
         card.folder = card_folder;
         card.game = "GM4E01";
-        card.unmount = [&] { call("CARDUnmount", 0); };
-        card.mount = [&] { return static_cast<int>(call("CARDMount", 0, buffer, 0)); };
+        card.unmount = [&] {
+            call("CARDUnmount", 0);
+            if (off_thread) std::this_thread::sleep_for(std::chrono::milliseconds(30));  // (a look at the slot under way: the folder is taken away next)
+        };
+        card.mount = [&] {
+            int32_t r = call("CARDMount", 0, buffer, 0);
+            for (int tries = 0; r == -3 && off_thread && tries < 2000; ++tries) {  // (put back, seen a moment later)
+                advance(cpu, ms(1));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                r = call("CARDMount", 0, buffer, 0);
+            }
+            return static_cast<int>(r);
+        };
         card.open = [&] { return static_cast<int>(call("CARDOpen", 0, name2, info2)); };
         card.create = [&] { return static_cast<int>(call("CARDCreate", 0, name2, 0x2000, info2)); };
         card.first_byte = [&] { return call("CARDRead", info2, buffer2, 0x200, 0) == 0 ? static_cast<int>(*rt::guest_ptr(buffer2)) : -1; };
@@ -98,7 +114,13 @@ int main(int argc, char** argv) {
                 if (s.file.filename() == file) return s.copy == Copy::only ? "only" : s.copy == Copy::used ? "used" : "left out";
             return "";
         };
-        held_cases::run(card, [](bool ok, const char* what) { check(ok, what); });
+        held_cases::run(card, [off_thread](bool ok, const char* what) {
+            // (Said once a run for a file and reason: of these two the first round has heard.)
+            const std::string_view text = what;
+            const bool heard = off_thread && (text == "both files are named to the player" || text == "the player is told of a file that can't be read, and to move it away");
+            check(ok != heard, (std::string(off_thread ? "off the game's thread: " : "") + (heard ? "not said again: " : "") + what).c_str());
+        });
+        mkdd::g_card_off_thread = false;
     };
 #if defined(_WIN32)
     if (deep) {
@@ -106,7 +128,7 @@ int main(int argc, char** argv) {
         const fs::path card_folder = fs::path(L"\\\\?\\" + fs::path(folder).make_preferred().native()) / "card-a";
         check(folder.native().size() < 248 && (card_folder / "GM4E01-Held.sav.gci").native().size() > 264, "the folder is within the limit, its files aren't");
         call("CARDInit");
-        held_saves(card_folder);
+        for (const bool off_thread : {false, true}) held_saves(card_folder, off_thread);
         std::ofstream(card_folder / "GM4E01-Held.sav.gci", std::ios::binary) << std::string(100, 'x');
         check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDCreate", 0, name2, 0x2000, info2) == 0, "a save is made there");
         call("CARDUnmount", 0);
@@ -693,7 +715,65 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    held_saves(folder / "card-a");
+    // ---- the changes made on a thread of their own, as in play (card.hpp's g_card_off_thread)
+    {
+        mkdd::g_card_off_thread = true;
+        set(name2, "OffThread");
+        call("CARDUnmount", 0);
+        const bool mounted = call("CARDMount", 0, buffer, 0) == 0;
+        const uint64_t began = now;
+        const int32_t made = call("CARDCreate", 0, name2, 8192, info);
+        const fs::path file = folder / "card-a" / "GM4E01-OffThread.gci";
+        check(mounted && made == 0 && now - began >= ms(300) && fs::exists(file), "off the game's thread: a call that waits ends once its file is there");
+        std::memset(rt::guest_ptr(buffer), 0x5A, 8192);
+        callbacks.clear();
+        const int32_t started = call("CARDWriteAsync", info, buffer, 8192, 0, cb);
+        advance(cpu, ms(300));
+        const bool still_busy = !callbacks.empty() || call("CARDOpen", 0, name2, info2) == -1;
+        for (int tries = 0; callbacks.empty() && tries < 4000; ++tries) {
+            advance(cpu, ms(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const std::string written = bytes(file);
+        check(started == 0 && still_busy && callbacks.size() == 1 && callbacks[0].fn == cb && callbacks[0].a1 == 0 && written.size() == 64 + 8192 &&
+                  written.find_first_not_of('\x5A', 64) == std::string::npos,
+              "an asynchronous one keeps the card busy until its file is written, then calls back");
+        // A read and a mount look at the files there too: the bytes come, a card whose file has gone says so,
+        // and one pulled out meanwhile is no card.
+        std::memset(rt::guest_ptr(buffer2), 0, 0x400);
+        const uint64_t read_began = now;
+        const int32_t read = call("CARDRead", info, buffer2, 0x200, 0x200);
+        check(read == 0 && now - read_began >= ms(1) && *rt::guest_ptr(buffer2) == 0x5A && *rt::guest_ptr(buffer2 + 0x1FF) == 0x5A &&
+                  *rt::guest_ptr(buffer2 + 0x200) == 0,
+              "a read off the game's thread fills the buffer, and only it");
+        const fs::path aside = folder / "aside.gci";
+        fs::rename(file, aside);
+        check(call("CARDRead", info, buffer2, 0x200, 0) == -5, "a file that has gone: an I/O error");
+        fs::rename(aside, file);
+        const auto probed = [&](int32_t wanted) {
+            int32_t r = 1;
+            for (int tries = 0; tries < 2000 && r != wanted; ++tries) {
+                r = call("CARDProbeEx", 0, out, out + 4);
+                advance(cpu, ms(1));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return r == wanted;
+        };
+        call("CARDUnmount", 0);
+        fs::rename(folder / "card-a", folder / "card-gone");
+        check(probed(-3) && call("CARDMount", 0, buffer, 0) == -3, "a card pulled out: the probe says so a moment later, and it can't be mounted");
+        fs::rename(folder / "card-gone", folder / "card-a");
+        check(probed(0) && call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info) == 0, "put back, it mounts with its save");
+        call("CARDWriteAsync", info, buffer, 8192, 0, cb);
+        check(mkdd::card_finish_now() == 1 && !mkdd::card_saving(0), "a change asked to be made now is made");
+        callbacks.clear();
+        advance(cpu, ms(400));
+        check(callbacks.size() == 1 && callbacks[0].a1 == 0 && call("CARDDelete", 0, name2) == 0 && !fs::exists(file), "and its call ends in its own time");
+        mkdd::g_card_off_thread = false;
+    }
+
+    // On the game's thread, then as in play: the card's files looked at on a thread of their own.
+    for (const bool off_thread : {false, true}) held_saves(folder / "card-a", off_thread);
 
     fs::remove_all(folder);
     return failures ? 1 : 0;

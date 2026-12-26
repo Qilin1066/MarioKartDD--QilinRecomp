@@ -13,6 +13,7 @@
 //   FB DIRQ  bit 0: interrupt the CPU
 //   FC/FD    mail to the CPU (FD sets "unread")    FE/FF  mail from the CPU (reading FF takes it)
 #include "dsp_core.hpp"
+#include "dsp_simd.hpp"
 
 #include <bit>
 #include <cstdarg>
@@ -174,6 +175,13 @@ void Core::hw_write(uint16_t a, uint16_t v) {
     }
 }
 
+void Core::start_dma(uint16_t control, uint16_t high, uint16_t low, uint16_t bytes) {
+    progress = true;
+    ifx[0xC9] = control, ifx[0xCE] = high, ifx[0xCF] = low, ifx[0xCB] = bytes;
+    if (ifx[0xEF] == 0) dma();
+    ifx[0xCB] = 0;
+}
+
 void Core::dma() {
     const uint32_t address = (uint32_t(ifx[0xCE]) << 16) | ifx[0xCF];
     const unsigned control = ifx[0xC9] & 3, words = ifx[0xCB] / 2, at = ifx[0xCD];
@@ -185,9 +193,9 @@ void Core::dma() {
     dma_bytes += words * 2;
     if (dma_hook) dma_hook(user, control, at, words, p);
     if (control & 1) {
-        for (unsigned i = 0; i < words; ++i) store_be16(p + 2 * i, dram[at + i]);
+        simd::words_to_be(p, dram + at, words);
     } else {
-        for (unsigned i = 0; i < words; ++i) dram[at + i] = load_be16(p + 2 * i);
+        simd::words_from_be(dram + at, p, words);
     }
 }
 

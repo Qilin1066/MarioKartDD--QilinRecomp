@@ -7,6 +7,8 @@
 // with the console's own blends.
 #include "pack_names.hpp"
 #include "texture.hpp"
+#include "hash_bytes.hpp"
+#include "memory_watch.hpp"
 #include "recorder.hpp"
 
 #include <algorithm>
@@ -20,6 +22,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -41,6 +44,7 @@
 #include "qilin/host/image.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/flight.hpp"
 #include "qilin/rt/system.hpp"
 #include "qilin/rt/thread.hpp"
 
@@ -79,6 +83,10 @@ void palette(uint8_t* p, const uint8_t* tlut, unsigned index, unsigned format) {
 }
 
 
+// (Below: sixteen texels, a tile's 32 bytes, to four rows of four pixels.)
+template<bool HasAlpha> void decode_rgb16_tile(const uint8_t* src, uint8_t* dst, size_t pitch);
+void decode_ia8_tile(const uint8_t* src, uint8_t* dst, size_t pitch);
+
 // Expand the TLUT once, then write RGBA pixels with a single indexed copy.
 // A clipped tile still advances by the full encoded row width.
 template<bool FourBit>
@@ -88,7 +96,12 @@ void decode_indexed(const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* t
     constexpr unsigned kTileHeight = FourBit ? 8 : 4;
     constexpr unsigned kSourcePitch = FourBit ? 4 : 8;
     uint8_t rgba[kEntries][4];
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+    const auto expand = tf == 0 ? decode_ia8_tile : tf == 1 ? decode_rgb16_tile<false> : decode_rgb16_tile<true>;
+    for (unsigned i = 0; i < kEntries; i += 16) expand(tlut + 2 * i, rgba[i], 16);  // (its entries are texels of those formats)
+#else
     for (unsigned i = 0; i < kEntries; ++i) palette(rgba[i], tlut, i, tf);
+#endif
 
     const size_t pitch = size_t(w) * 4;
     for (uint32_t y0 = 0; y0 < h; y0 += kTileHeight) {
@@ -159,6 +172,12 @@ void decode_cmpr(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* out) {
                 const unsigned rows = std::min(h - by, 4u), columns = std::min(w - bx, 4u);
 #if defined(__aarch64__) || defined(_M_ARM64)
                 const uint8x16_t table = vld1q_u8(reinterpret_cast<const uint8_t*>(colors));
+#elif defined(__x86_64__) || defined(_M_X64)
+                // An index's two bits as masks choose by exclusive or: low takes colour 0 to 1, high 0 to 2, both on to 3.
+                const __m128i first = _mm_set1_epi32(int(colors[0])), low_turns = _mm_set1_epi32(int(colors[0] ^ colors[1])),
+                              high_turns = _mm_set1_epi32(int(colors[0] ^ colors[2])),
+                              both_turn = _mm_set1_epi32(int(colors[0] ^ colors[1] ^ colors[2] ^ colors[3]));
+                const __m128i low_bit = _mm_setr_epi32(0x40, 0x10, 0x04, 0x01), high_bit = _mm_setr_epi32(0x80, 0x20, 0x08, 0x02);
 #endif
                 for (unsigned y = 0; y < rows; ++y) {
                     uint8_t* dst = out + (size_t(by) + y) * pitch + size_t(bx) * 4;
@@ -166,6 +185,12 @@ void decode_cmpr(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* out) {
                     if (columns == 4) {
 #if defined(__aarch64__) || defined(_M_ARM64)
                         vst1q_u8(dst, vqtbl1q_u8(table, vld1q_u8(kCmprRowOrder[indices].data())));
+#elif defined(__x86_64__) || defined(_M_X64)
+                        const __m128i v = _mm_set1_epi32(int(indices));
+                        const __m128i low = _mm_cmpeq_epi32(_mm_and_si128(v, low_bit), low_bit), high = _mm_cmpeq_epi32(_mm_and_si128(v, high_bit), high_bit);
+                        const __m128i turned = _mm_xor_si128(_mm_xor_si128(_mm_and_si128(low, low_turns), _mm_and_si128(high, high_turns)),
+                                                             _mm_and_si128(_mm_and_si128(low, high), both_turn));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_xor_si128(first, turned));
 #else
                         const uint32_t row[] = {colors[indices >> 6], colors[(indices >> 4) & 3],
                                                 colors[(indices >> 2) & 3], colors[indices & 3]};
@@ -327,6 +352,53 @@ void decode_ia8_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
 }
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
+// The same with SSE2: sixteen intensities and alphas to four registers of pixels (i i i a).
+void store_intensities(uint8_t* first, uint8_t* second, __m128i intensity, __m128i alpha) {
+    const __m128i ii_low = _mm_unpacklo_epi8(intensity, intensity), ia_low = _mm_unpacklo_epi8(intensity, alpha);
+    const __m128i ii_high = _mm_unpackhi_epi8(intensity, intensity), ia_high = _mm_unpackhi_epi8(intensity, alpha);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(first), _mm_unpacklo_epi16(ii_low, ia_low));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(first + 16), _mm_unpackhi_epi16(ii_low, ia_low));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(second), _mm_unpacklo_epi16(ii_high, ia_high));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(second + 16), _mm_unpackhi_epi16(ii_high, ia_high));
+}
+// Nibbles in the low half of each byte to bytes (v * 17).
+__m128i expand_nibbles(__m128i v) { return _mm_or_si128(v, _mm_slli_epi16(v, 4)); }
+
+void decode_i4_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
+    const __m128i low = _mm_set1_epi8(15);
+    for (unsigned y = 0; y < 8; y += 4) {
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + y * 4));
+        const __m128i left = expand_nibbles(_mm_and_si128(_mm_srli_epi16(packed, 4), low)), right = expand_nibbles(_mm_and_si128(packed, low));
+        const __m128i a = _mm_unpacklo_epi8(left, right), b = _mm_unpackhi_epi8(left, right);
+        store_intensities(dst + y * pitch, dst + (y + 1) * pitch, a, a);
+        store_intensities(dst + (y + 2) * pitch, dst + (y + 3) * pitch, b, b);
+    }
+}
+
+template<bool HasAlpha>
+void decode_i8_ia4_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
+    const __m128i low = _mm_set1_epi8(15);
+    for (unsigned y = 0; y < 4; y += 2) {
+        const __m128i rows = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + y * 8));
+        if constexpr (HasAlpha)
+            store_intensities(dst + y * pitch, dst + (y + 1) * pitch, expand_nibbles(_mm_and_si128(rows, low)),
+                              expand_nibbles(_mm_and_si128(_mm_srli_epi16(rows, 4), low)));
+        else store_intensities(dst + y * pitch, dst + (y + 1) * pitch, rows, rows);
+    }
+}
+
+void decode_ia8_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
+    for (unsigned y = 0; y < 4; y += 2) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + y * 8));  // alpha, intensity
+        const __m128i i = _mm_srli_epi16(v, 8), ii = _mm_or_si128(i, _mm_slli_epi16(i, 8));
+        const __m128i ia = _mm_or_si128(i, _mm_slli_epi16(v, 8));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + y * pitch), _mm_unpacklo_epi16(ii, ia));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (y + 1) * pitch), _mm_unpackhi_epi16(ii, ia));
+    }
+}
+#endif
+
 struct Layout {
     unsigned x_shift, y_shift, byte_shift;  // powers of two for the tile dimensions and its size
     uint32_t bytes(uint32_t w, uint32_t h) const {
@@ -386,7 +458,7 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
                 const uint8_t v = c4((tile[i / 2] >> ((i & 1) ? 0 : 4)) & 15);
                 put(dst, v, v, v, v);
             };
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
             return decode_tiles<8, 8>(src, w, h, out, pixel, decode_i4_tile);
 #else
             return decode_tiles<8, 8>(src, w, h, out, pixel);
@@ -397,7 +469,7 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
                 const uint8_t v = tile[i];
                 put(dst, v, v, v, v);
             };
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
             return decode_tiles<8, 4>(src, w, h, out, pixel, decode_i8_ia4_tile<false>);
 #else
             return decode_tiles<8, 4>(src, w, h, out, pixel);
@@ -407,7 +479,7 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
             const auto pixel = [](const uint8_t* tile, unsigned i, uint8_t* dst) {
                 ia8(dst, c4(tile[i] >> 4), c4(tile[i] & 15));
             };
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
             return decode_tiles<8, 4>(src, w, h, out, pixel, decode_i8_ia4_tile<true>);
 #else
             return decode_tiles<8, 4>(src, w, h, out, pixel);
@@ -417,7 +489,7 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
             const auto pixel = [](const uint8_t* tile, unsigned i, uint8_t* dst) {
                 ia8(dst, tile[2 * i], tile[2 * i + 1]);
             };
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
             return decode_tiles<4, 4>(src, w, h, out, pixel, decode_ia8_tile);
 #else
             return decode_tiles<4, 4>(src, w, h, out, pixel);
@@ -473,33 +545,6 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
 
 namespace {
 
-// Whether texture data changed: four independent lanes of 8 bytes, so the
-// multiplies overlap (about 3x a single chain); every single-bit change
-// changes the result.
-uint64_t hash_bytes(const uint8_t* p, size_t n) {
-    constexpr uint64_t k = 0x9E3779B97F4A7C15ull, m = 0xFF51AFD7ED558CCDull;
-    uint64_t a = k ^ n, b = ~k, c = k * 3, d = n;
-    size_t i = 0;
-    for (; i + 32 <= n; i += 32) {
-        uint64_t v[4];
-        std::memcpy(v, p + i, 32);
-        a = (a ^ v[0]) * m;
-        a ^= a >> 32;
-        b = (b ^ v[1]) * m;
-        b ^= b >> 32;
-        c = (c ^ v[2]) * m;
-        c ^= c >> 32;
-        d = (d ^ v[3]) * m;
-        d ^= d >> 32;
-    }
-    uint64_t h = a ^ (b * 31) ^ (c * 131) ^ (d * 1031);
-    for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
-    h ^= h >> 33;
-    h *= m;
-    h ^= h >> 33;
-    return h;
-}
-
 // Texture data already hashed since the GPU's texture cache was last
 // invalidated (BP 0x66) or the frame began, by address and length. On the
 // Wii the GPU keeps what it fetched until told to drop it, so a game that
@@ -508,25 +553,40 @@ uint64_t hash_bytes(const uint8_t* p, size_t n) {
 struct TextureHash {
     uint64_t value = 0;
     uint64_t epoch = 0;
+    uint64_t stamp = 0;  // of its memory when it was hashed (memory_watch.hpp)
 };
 std::unordered_map<uint64_t, TextureHash> g_hashed;
 uint64_t g_hash_epoch = 1;
+const bool g_check_hashes = std::getenv("MKDD_CHECK_DECODE") != nullptr;
+uint64_t g_places_serial = 1;  // one more whenever an entry of g_hashed or g_cache is gone (NearTexture)
 
 void forget_texture_hashes() {
     // Keep nodes for hot addresses between frames so the next check can reuse
     // them. Clear old addresses in bulk before they grow beyond the cache.
-    if (++g_hash_epoch == 0 || g_hashed.size() > 2 * kCacheEntries) g_hashed.clear();
+    if (++g_hash_epoch == 0 || g_hashed.size() > 2 * kCacheEntries) g_hashed.clear(), ++g_places_serial;
     if (g_hash_epoch == 0) g_hash_epoch = 1;
 }
 
-uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
+void hash_again(TextureHash& cached, uint32_t address, const uint8_t* src, uint32_t bytes) {
+    const uint32_t at = address & 0x03FFFFFFu;
+    if (memory_same(at, bytes, cached.stamp)) {  // nothing was written to it
+        if (g_check_hashes && hash_bytes(src, bytes) != cached.value && memory_same(at, bytes, cached.stamp)) [[unlikely]]
+            rt::fatal(nullptr, "MKDD_CHECK_DECODE: the texture at %08X changed without its write being seen", at);
+        cached.epoch = g_hash_epoch;
+        return;
+    }
+    RecorderStats& st = recorder_stats();
+    const uint64_t t0 = now_ns();
+    const uint64_t stamp = memory_stamp(at, bytes);  // (before the bytes are read)
+    cached = {hash_bytes(src, bytes), g_hash_epoch, stamp};
+    st.hash_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+    st.hashed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+TextureHash& hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
     const uint64_t key = uint64_t(address) << 32 | bytes;
     TextureHash& cached = g_hashed[key];
-    if (cached.epoch != g_hash_epoch) {
-        recorder_stats().hashed_bytes.fetch_add(bytes, std::memory_order_relaxed);
-        cached = {hash_bytes(src, bytes), g_hash_epoch};
-    }
-    return cached.value;
+    if (cached.epoch != g_hash_epoch) hash_again(cached, address, src, bytes);
+    return cached;
 }
 
 // `map`: the texture map it is for (0-7), for the report; 8: a palette load's source; 9: an EFB copy's destination.
@@ -556,13 +616,31 @@ size_t g_cache_bytes = 0;
 TextureCache::iterator release_texture(TextureCache::iterator it, Frame& frame) {
     frame.released.push_back(it->second.id);
     g_cache_bytes -= it->second.bytes;
+    ++g_places_serial;
     return g_cache.erase(it);
 }
 
 void clear_texture_cache(Frame& frame) {
     for (const auto& [key, entry] : g_cache) frame.released.push_back(entry.id);
     g_cache.clear();
+    ++g_places_serial;
     g_cache_bytes = 0;
+}
+
+// The textures lately bound, by a hash of their key: where their entry and their data's hash are, so that
+// binding one again (after a cache invalidation or a palette load, hundreds of times a frame) doesn't
+// search the two maps.
+struct NearTexture {
+    Key key{};
+    uint64_t serial = 0;  // g_places_serial when it was put here: another now, and the pointers mean nothing
+    TextureHash* hash = nullptr;
+    Entry* entry = nullptr;
+    uint32_t bytes = 0;
+};
+std::array<NearTexture, 512> g_near;
+NearTexture& near_texture(uint32_t address, uint32_t image0, uint32_t levels, uint64_t palette_hash) {
+    const uint64_t h = ((uint64_t{address} << 32) + (image0 & 0xFFFFFF) + (uint64_t{levels} << 24)) ^ palette_hash;
+    return g_near[(h * 0x9E3779B97F4A7C15ull) >> 55];
 }
 
 struct PaletteHash {
@@ -579,6 +657,8 @@ struct CopyEntry {
     uint64_t used;
 };
 std::map<uint32_t, CopyEntry> g_copies;
+uint64_t g_copies_near = 0;  // a bit for each of 64 kinds of address a copy has been made to: none there, no search
+constexpr uint64_t copy_near(uint32_t address) { return uint64_t{1} << ((address >> 5) * 0x9E3779B1u >> 26); }
 
 // The last answer for each texture map: draws mostly reuse their textures,
 // and the answer can only change with the map's registers, or when what
@@ -592,6 +672,7 @@ struct Memo {
 };
 Memo g_memo[8];
 void forget_memo() {
+    ++g_textures_serial;
     for (Memo& m : g_memo) m.valid = false;
 }
 int32_t g_next_id = 1;
@@ -614,7 +695,7 @@ uint32_t copy_bits(uint32_t format) {
 // or a frame's end).
 uint64_t ram_hash(uint32_t address, uint32_t w, uint32_t h, uint32_t bits) {
     const uint32_t n = texture_bytes(bits == 4 ? 0 : bits == 8 ? 1 : bits == 16 ? 3 : 6, w, h);
-    return hash_texture(address, guest(address, n, 9), n);
+    return hash_texture(address, guest(address, n, 9), n).value;
 }
 
 }  // namespace
@@ -631,7 +712,7 @@ namespace {
 static_assert(std::endian::native == std::endian::little, "pack_hash reads little-endian words: the names must be the same everywhere");
 
 // The hash pack names are made of: their own, so that the cache's change check (hash_bytes) may change
-// without renaming every pack's files. Four lanes of 8 bytes, as hash_bytes, then a full avalanche.
+// without renaming every pack's files. Four lanes of 8 bytes, then a full avalanche.
 uint64_t pack_hash(const uint8_t* p, size_t n, uint64_t seed) {
     constexpr uint64_t m = 0x9FB21C651E98DF25ull;
     uint64_t a = seed ^ 0x243F6A8885A308D3ull, b = seed + 0x13198A2E03707344ull, c = ~seed ^ 0xA4093822299F31D0ull, d = seed * m + n;
@@ -708,8 +789,39 @@ void downsample_level(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, 
         downsample_odd_level(src, dst, w, h, nw, nh);
         return;
     }
+    // Two pixels by two (a pack's 4K texture has 22 million of them to go through), four at a time.
+    uint32_t together = 0;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+    if (w > 1 && h > 1) together = nw & ~3u;
+    for (uint32_t y = 0; together && y < nh; ++y) {
+        const uint8_t* const upper = src + size_t(2 * y) * w * 4;
+        const uint8_t* const lower = upper + size_t(w) * 4;
+        uint8_t* const to = dst + size_t(y) * nw * 4;
+        for (uint32_t x = 0; x < together; x += 4) {
+#if defined(__x86_64__) || defined(_M_X64)
+            const auto half = [&](size_t at) {  // two pixels' sums, 16 bits a channel
+                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(upper + at)), b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lower + at));
+                const __m128i zero = _mm_setzero_si128();
+                const __m128i left = _mm_add_epi16(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero));
+                const __m128i right = _mm_add_epi16(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero));
+                const __m128i sum = _mm_add_epi16(_mm_unpacklo_epi64(left, right), _mm_unpackhi_epi64(left, right));
+                return _mm_srli_epi16(_mm_add_epi16(sum, _mm_set1_epi16(2)), 2);
+            };
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * size_t(x)), _mm_packus_epi16(half(8 * size_t(x)), half(8 * size_t(x) + 16)));
+#else
+            const auto half = [&](size_t at) {
+                const uint8x16_t a = vld1q_u8(upper + at), b = vld1q_u8(lower + at);
+                const uint16x8_t left = vaddl_u8(vget_low_u8(a), vget_low_u8(b)), right = vaddl_u8(vget_high_u8(a), vget_high_u8(b));
+                const uint16x8_t sum = vaddq_u16(vcombine_u16(vget_low_u16(left), vget_low_u16(right)), vcombine_u16(vget_high_u16(left), vget_high_u16(right)));
+                return vrshrn_n_u16(sum, 2);
+            };
+            vst1q_u8(to + 4 * size_t(x), vcombine_u8(half(8 * size_t(x)), half(8 * size_t(x) + 16)));
+#endif
+        }
+    }
+#endif
     for (uint32_t y = 0; y < nh; ++y)
-        for (uint32_t x = 0; x < nw; ++x) {
+        for (uint32_t x = together; x < nw; ++x) {
             const uint32_t x0 = std::min(2 * x, w - 1), x1 = std::min(2 * x + 1, w - 1);
             const uint32_t y0 = std::min(2 * y, h - 1), y1 = std::min(2 * y + 1, h - 1);
             for (unsigned k = 0; k < 4; ++k) {
@@ -1048,7 +1160,7 @@ struct Packs {
     bool deferred_loads = false;
     // The replacements read, up to kReady bytes (the oldest let go first, read again if wanted again).
     static constexpr size_t kReady = size_t{256} << 20;
-    std::unordered_map<PackId, Replacement, PackIdHash> ready;
+    std::unordered_map<PackId, std::shared_ptr<const Replacement>, PackIdHash> ready;  // (their pixels shared with the textures: Texture::replaced)
     std::deque<PackId> order;
     size_t ready_bytes = 0;
     // Places in memory (address, format, size) a texture was dumped from: when, and how many times
@@ -1106,9 +1218,11 @@ bool pack_texture(Texture& t, PackId& id, unsigned format, uint32_t address, con
     }
     if (file == g_packs.files->end()) return false;
     if (const auto r = g_packs.ready.find(id); r != g_packs.ready.end()) {
-        if (r->second.rgba.empty()) return false;  // (its file couldn't be read: the game's own)
-        t.width = r->second.width, t.height = r->second.height, t.levels = r->second.levels, t.lod_shift = r->second.lod_shift;
-        t.rgba.assign(r->second.rgba.begin(), r->second.rgba.end());
+        const std::shared_ptr<const Replacement>& with = r->second;
+        if (with->rgba.empty()) return false;  // (its file couldn't be read: the game's own)
+        t.width = with->width, t.height = with->height, t.levels = with->levels, t.lod_shift = with->lod_shift;
+        t.replaced = std::shared_ptr<const std::vector<uint8_t>>(with, &with->rgba);
+        t.rgba = {};
         g_pack_replaced.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -1266,7 +1380,7 @@ void packs_reread(const PackFiles& now, const std::vector<PackId>& failed_dumps,
     for (const PackId& id : changed) {
         g_packs.requested.erase(id);
         if (const auto r = g_packs.ready.find(id); r != g_packs.ready.end()) {
-            g_packs.ready_bytes -= r->second.rgba.capacity();
+            g_packs.ready_bytes -= r->second->rgba.capacity();
             g_packs.ready.erase(r);
         }
     }
@@ -1328,7 +1442,7 @@ void packs_take_loaded(PackWorker* w, Frame& frame) {
         if (d.generation != g_packs.generation) continue;  // (asked for before the folders changed)
         g_packs.ready_bytes += d.r.rgba.capacity();
         g_packs.order.push_back(d.id);
-        g_packs.ready[d.id] = std::move(d.r);
+        g_packs.ready[d.id] = std::make_shared<const Replacement>(std::move(d.r));
         completed.insert(d.id);
     }
     if (!completed.empty()) {
@@ -1343,7 +1457,7 @@ void packs_take_loaded(PackWorker* w, Frame& frame) {
         const PackId oldest = g_packs.order.front();
         g_packs.order.pop_front();
         if (const auto it = g_packs.ready.find(oldest); it != g_packs.ready.end()) {
-            g_packs.ready_bytes -= it->second.rgba.capacity();
+            g_packs.ready_bytes -= it->second->rgba.capacity();
             g_packs.ready.erase(it);
         }
         g_packs.requested.erase(oldest);  // (read again if a texture wants it again)
@@ -1387,7 +1501,7 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     const unsigned format = (image0 >> 20) & 15;
     if (address == 0) return -1;
 
-    if (auto c = g_copies.find(address); c != g_copies.end()) {  // an EFB copy, if memory still holds what it did
+    if (auto c = (g_copies_near & copy_near(address)) ? g_copies.find(address) : g_copies.end(); c != g_copies.end()) {  // an EFB copy, if memory still holds what it did
         if (c->second.width == w && c->second.height == h && c->second.ram == ram_hash(address, w, h, c->second.bits)) {
             c->second.used = g_frame;
             return c->second.id;
@@ -1399,12 +1513,6 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
         const uint32_t max_lod = (mode1 >> 8) & 0xFF;
         levels = std::min<uint32_t>((max_lod + 15) / 16 + 1, std::bit_width(std::max(w, h)));  // (3.5: blends levels 3 and 4)
     }
-    const Layout tile = layout(format);
-    uint32_t bytes = 0;
-    for (uint32_t l = 0, lw = w, lh = h; l < levels; ++l, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2))
-        bytes += tile.bytes(lw, lh);
-    const uint8_t* src = guest(address, bytes, map);
-    if (g_dff_use) [[unlikely]] dff_use_memory(address, bytes);
     const uint8_t* palette = nullptr;
     uint32_t palette_bytes = 0;
     uint64_t palette_hash = 0;
@@ -1421,14 +1529,29 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     }
     RecorderStats& st = recorder_stats();
     st.texture_lookups.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t h0 = now_ns();
-    const uint64_t hash = hash_texture(address, src, bytes);
-    st.hash_ns.fetch_add(now_ns() - h0, std::memory_order_relaxed);
     const Key key{address, format, w, h, levels, palette_hash};
+    NearTexture& near = near_texture(address, image0, levels, palette_hash);
+    if (near.serial == g_places_serial && near.key == key && !g_dff_use) {
+        if (near.hash->epoch != g_hash_epoch) hash_again(*near.hash, address, guest(address, near.bytes, map), near.bytes);
+        if (near.entry->hash == near.hash->value) {
+            near.entry->used = g_frame;
+            return near.entry->id;
+        }
+    }
+    const Layout tile = layout(format);
+    uint32_t bytes = 0;
+    for (uint32_t l = 0, lw = w, lh = h; l < levels; ++l, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2))
+        bytes += tile.bytes(lw, lh);
+    const uint8_t* src = guest(address, bytes, map);
+    if (g_dff_use) [[unlikely]] dff_use_memory(address, bytes);
+    TextureHash& hashed = hash_texture(address, src, bytes);
+    const uint64_t hash = hashed.value;
+    const auto remember = [&](Entry& e) { near = {key, g_places_serial, &hashed, &e, bytes}; };
     auto it = g_cache.lower_bound(key);
     const bool found = it != g_cache.end() && it->first == key;
     if (found && it->second.hash == hash) {
         it->second.used = g_frame;
+        remember(it->second);
         return it->second.id;
     }
     Texture t;
@@ -1454,14 +1577,15 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
     bool waiting = false;
     if (g_packs.active) [[unlikely]] waiting = pack_texture(t, pack, format, address, data, bytes, palette, palette_bytes, tf);
     const int32_t id = t.id;
-    const Entry entry{id, hash, g_frame, pack, waiting, t.rgba.size()};
+    const Entry entry{id, hash, g_frame, pack, waiting, t.pixels().size()};
     if (found) {
         frame.released.push_back(it->second.id);
         g_cache_bytes -= it->second.bytes;
         it->second = entry;
     } else {
-        g_cache.emplace_hint(it, key, entry);
+        it = g_cache.emplace_hint(it, key, entry);
     }
+    remember(it->second);
     g_cache_bytes += entry.bytes;
     frame.textures.push_back(std::move(t));
     return id;
@@ -1470,6 +1594,7 @@ static int32_t texture_lookup(const uint32_t*, unsigned map, Frame& frame, uint3
 int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t format, Frame& frame) {
     forget_memo();
     auto& e = g_copies[address & 0x03FFFFFFu];
+    g_copies_near |= copy_near(address & 0x03FFFFFFu);
     if (e.id) frame.released.push_back(e.id);
     e = {g_next_id++, w, h, copy_bits(format), ram_hash(address, w, h, copy_bits(format)), g_frame};
     return e.id;
@@ -1485,6 +1610,7 @@ struct CpuCopy {
     uint64_t ticket;
     const uint8_t* rgba;
     uint32_t width, height;
+    CpuPixels pixels;
 };
 // Never destroyed: the guest's threads may wait on them as static destructors run.
 std::mutex& g_cpu_lock = *new std::mutex;
@@ -1496,6 +1622,7 @@ void* g_ticket_context = nullptr;
 uint64_t g_cpu_waits = 0, g_cpu_wait_ns = 0;
 uint64_t g_cpu_progress = 0;  // the renderer's steps: a frame taken, copies handed over or written
 uint64_t g_cpu_generation = 0;
+unsigned g_cpu_drawing = 0;  // frames being drawn (CpuCopiesDrawing)
 unsigned g_ticket_waiters = 0;
 
 // As the console writes a copy in RGBA8's layout (Z24X8's too: X, Z high | Z middle, low):
@@ -1505,7 +1632,9 @@ void write_tile(const CpuCopy& c) {
     for (uint32_t y = 0; c.rgba && y < c.height; ++y)  // (null: one the renderer couldn't read back)
         for (uint32_t x = 0; x < c.width; ++x) {
             const uint32_t i = y * 4 + x;
+            uint8_t made[4];
             const uint8_t* px = c.rgba + 4 * i;
+            if (c.pixels != CpuPixels::rgba) depth_copy_bytes(px, c.pixels, made), px = made;
             tile[2 * i] = px[3], tile[2 * i + 1] = px[0];
             tile[32 + 2 * i] = px[1], tile[32 + 2 * i + 1] = px[2];
         }
@@ -1522,14 +1651,26 @@ void reach(uint64_t ticket) {  // (under g_cpu_lock)
 }
 }  // namespace
 
+void depth_copy_bytes(const uint8_t* depth, CpuPixels pixels, uint8_t rgba[4]) {
+    float z;
+    if (pixels == CpuPixels::depth_float) {
+        std::memcpy(&z, depth, sizeof z);
+    } else {  // (as sampling it gives a shader the number)
+        uint32_t n;
+        std::memcpy(&n, depth, sizeof n);
+        z = float(double(n & 0xFFFFFFu) / 16777215.0);
+    }
+    const uint32_t bits = z > 0.0f ? uint32_t(std::min(z * 16777216.0f, 16777215.0f)) : 0u;
+    rgba[0] = uint8_t(bits >> 16), rgba[1] = uint8_t(bits >> 8), rgba[2] = uint8_t(bits), rgba[3] = 255;
+}
 void cpu_copies_queued(const Frame& frame) {
     std::lock_guard l(g_cpu_lock);
     for (const Copy& c : frame.copies)
         if (c.to_memory && !c.to_xfb) ++g_cpu_outstanding[cpu_key(c.dest)];
 }
-void cpu_copy_submitted(uint32_t dest, uint64_t ticket, const uint8_t* rgba, uint32_t width, uint32_t height) {
+void cpu_copy_submitted(uint32_t dest, uint64_t ticket, const uint8_t* rgba, uint32_t width, uint32_t height, CpuPixels pixels) {
     std::lock_guard l(g_cpu_lock);
-    g_cpu_submitted.push_back({dest, ticket, rgba, width, height});
+    g_cpu_submitted.push_back({dest, ticket, rgba, width, height, pixels});
     ++g_cpu_progress;
     g_cpu_cv.notify_all();
 }
@@ -1554,15 +1695,26 @@ void cpu_copies_progress() {
     ++g_cpu_progress;
     g_cpu_cv.notify_all();
 }
+CpuCopiesDrawing::CpuCopiesDrawing() {
+    std::lock_guard l(g_cpu_lock);
+    ++g_cpu_drawing;
+}
+CpuCopiesDrawing::~CpuCopiesDrawing() {
+    std::lock_guard l(g_cpu_lock);
+    --g_cpu_drawing, ++g_cpu_progress;  // (a step: the quiet second begins here)
+    g_cpu_cv.notify_all();
+}
 bool await_cpu_copy(uint32_t dest) {
     std::unique_lock l(g_cpu_lock);
     const uint32_t key = cpu_key(dest);
     if (!g_cpu_outstanding.contains(key)) return true;
     // How long: while the renderer is still on its way to the copy (frames before it, a shader
-    // compiled), as long as it keeps going, kQuiet at a time; once the copy is on the GPU, the
+    // compiled), as long as it draws a frame or keeps going, kQuiet at a time; once the copy is on the GPU, the
     // GPU's time. Never past kMost. (A fixed 250 ms gave up on a slow or busy machine, and the
     // game read what memory held: the sun's glare drawn or hidden wrongly for that frame.)
     constexpr uint64_t kQuiet = 1'000'000'000ull, kMost = 5'000'000'000ull, kStep = 50'000'000ull;
+    static constexpr qilin::rt::flight::Stage kCopy{"the main thread and the GPU, for a copy of the picture the game reads", qilin::rt::flight::Kind::wait};
+    const qilin::rt::flight::Scope held(kCopy);
     const uint64_t t0 = now_ns();
     const uint64_t generation = g_cpu_generation;
     uint64_t seen = g_cpu_progress, quiet_from = t0;
@@ -1576,7 +1728,7 @@ bool await_cpu_copy(uint32_t dest) {
                 ticket = c.ticket;
                 break;
             }
-        const uint64_t deadline = ticket ? t0 + kMost : std::min(t0 + kMost, quiet_from + kQuiet);
+        const uint64_t deadline = ticket || g_cpu_drawing ? t0 + kMost : std::min(t0 + kMost, quiet_from + kQuiet);
         if (now >= deadline || !g_ticket_wait) {
             ok = false;
             break;
@@ -1625,7 +1777,19 @@ void bound_cache(Frame& frame) {
     }
 }
 
+static std::atomic<bool> g_send_again{false};
+static std::atomic<uint64_t> g_whole_from{0};
+void send_textures_again() {
+    g_whole_from.store(UINT64_MAX, std::memory_order_relaxed);
+    g_send_again.store(true, std::memory_order_release);
+}
+uint64_t textures_whole_from() { return g_whole_from.load(std::memory_order_acquire); }
+
 void textures_end_frame(Frame& frame) {
+    if (g_send_again.load(std::memory_order_relaxed) && g_send_again.exchange(false, std::memory_order_acquire)) [[unlikely]] {
+        clear_texture_cache(frame);
+        g_whole_from.store(frame.serial + 1, std::memory_order_release);
+    }
     packs_end_frame(frame);
     ++g_frame;
     forget_texture_hashes();

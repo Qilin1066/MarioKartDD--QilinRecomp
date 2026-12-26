@@ -45,14 +45,20 @@ void post_interrupt(std::function<void(qilin::rt::Cpu&)> work);
 // polling the hardware, poll_loop, meets every deadline on time: it may be
 // timing it.)
 void add_timer_source(std::function<void()> poll, std::function<uint64_t()> deadline, bool exact = false);
+// For a source's `poll`: the time its pass over the sources began, read once for all of them. (Any
+// other time, now.) The game's thread.
+inline uint64_t g_poll_now = 0;
+uint64_t time_base();
+inline uint64_t poll_now() { return g_poll_now ? g_poll_now : time_base(); }
 uint64_t next_timer_deadline();
 uint64_t next_timer_deadline(bool& exact);  // and whether the soonest is an exact one's
-// (It also publishes that deadline to the poll clock: start_poll_clock.)
+// (Both also publish the soonest to the poll clock: start_poll_clock. The second is asked for before idle_sleep: where
+// an exact deadline comes within half a millisecond of the soonest, it says that one, and both are met by one sleep.)
 // Sleep up to `ns` while every guest thread waits, or until another host
 // thread calls wake_idle because it has something for a timer source to
 // post (the GPU thread, reaching a draw-done command). `on_time`: the end is a
 // timer's deadline (a retrace), so it is met to within tens of microseconds:
-// the OS sleeps until shortly before it, and the rest is spent yielding.
+// the OS sleeps until shortly before it, and the rest is spent awake (cpu_rest.hpp).
 // Otherwise the end is only an upper bound and the OS's timer slack is fine.
 void idle_sleep(uint64_t ns, bool on_time = true);
 void wake_idle();
@@ -60,6 +66,7 @@ void wake_idle();
 uint64_t idle_time_ns();
 // Of that, the time spent yielding just before exact deadlines (a core kept busy), for the report.
 uint64_t idle_spin_ns();
+uint64_t idle_spins();  // ... and how many times
 
 // Called when the guest writes WPAR (PPCMtwpar), which resets the write-gather
 // pipe; the GPU (gpu.cpp) installs it.
@@ -91,12 +98,19 @@ inline std::atomic<uint32_t> g_reset_presses{0};
 // The disc drive's cover, open or not: the settings menu opens and closes it; the drive (dvd.cpp)
 // stops while it's open, and the game shows its own "the Disc Cover is open" message.
 inline std::atomic<bool> g_disc_cover_open{false};
+// The drive's time over the game's reads so far, by the console's own timing, and how much later than
+// that the host's bytes came: for the report (time base ticks).
+inline std::atomic<uint64_t> g_drive_ticks{0}, g_drive_late_ticks{0};
+// The game starts beside the window and the graphics device (main.cpp), which take the longest: until they
+// are there (graphics_ready), it stops at the retrace after its first picture, its time stopped with it.
+inline std::atomic<bool> g_graphics_ready{true}, g_first_picture{false};
+void graphics_ready();
+// The drive's speed against the console's, read as each read starts, so it can change in play: 1 the
+// console's own, 4 a quarter of its loading times, 0 none. MKDD_DVD_SPEED goes before it.
+inline std::atomic<float> g_disc_speed{1.0f};
 // A line for the five-second report (vi.cpp) from a device that has one to give: the Broadband
 // Adapter's traffic while LAN play is on (eth.cpp). Set once, before the game runs.
 inline std::atomic<void (*)()> g_device_report{nullptr};
-// Called at each retrace, on the game's thread, as it is taken (main.cpp's, on Android: the game's
-// work for the performance hint session).
-inline std::atomic<void (*)()> g_retrace_hook{nullptr};
 
 // Pausing the game for the settings menu. The main thread asks; the guest's
 // running thread parks at the next retrace (vi.cpp), and since only one
@@ -156,6 +170,7 @@ void poll_point(qilin::rt::Cpu& c);
 void note_deadline(uint64_t t);
 uint64_t poll_point_count();  // how many times it has run (the report's)
 uint64_t poll_clock_count();  // how many times the clock has set the flag
+uint64_t poll_clock_wakes();  // ... and how many times its thread woke
 void start_poll_clock();
 bool interrupts_enabled();
 uint32_t interrupt_mask();  // the OS's: bit 31-n set masks interrupt n

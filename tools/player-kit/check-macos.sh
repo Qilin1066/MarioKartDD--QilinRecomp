@@ -73,14 +73,14 @@ ios_kit="$contents/Resources/ios-kit"
 # The layout.
 for f in "$mnt/README.txt" "$mnt/recomplauncher.json" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" "$contents/Frameworks/libMoltenVK.dylib" \
          "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/qilin-disc" "$kit/qilin-dsp" "$kit/lib/libmkdd_kit.a" \
-         "$kit/include/qilin/rt/system.hpp" "$kit/include/dsp_core.hpp" \
+         "$kit/include/qilin/rt/lifted.hpp" "$kit/sound/dsp_core.hpp" \
          "$kit/plan.tsv" "$kit/plans/GM4E01/plan.tsv" "$kit/plans/GM4P01/plan.tsv" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$contents/Resources/LICENSES/$PACKAGE/LICENSE.txt" "$contents/Resources/LICENSES/SDL3/LICENSE.txt" \
          "$contents/Resources/LICENSES/mkdd-decomp/LICENSE.txt" "$contents/Resources/LICENSES/SMAA/LICENSE.txt" \
          "$contents/Resources/LICENSES/FidelityFX-FSR/license.txt" "$contents/Resources/LICENSES/FidelityFX-SDK/LICENSE.txt" \
          "$contents/Resources/LICENSES/MoltenVK/LICENSE.txt" "$contents/Resources/LICENSES/MoltenVK/SPIRV-Cross-LICENSE.txt" \
          "$contents/Resources/LICENSES/MoltenVK/cereal-LICENSE.txt" \
-         "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/include/qilin/rt/system.hpp" "$ios_kit/include/dsp_core.hpp" \
+         "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/include/qilin/rt/lifted.hpp" "$ios_kit/include/dsp_core.hpp" \
          "$ios_kit/build-flags.txt" "$ios_kit/README-ios.txt" "$ios_kit/VERSION" \
          "$ios_kit/xcode/QilinGame.xcodeproj/project.pbxproj" "$ios_kit/xcode/Info.plist" \
          "$ios_kit/xcode/Game.xcconfig" "$ios_kit/xcode/Assets.xcassets/AppIcon.appiconset/AppIcon.png"; do

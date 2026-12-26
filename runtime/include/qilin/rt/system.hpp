@@ -12,6 +12,7 @@
 #include <span>
 
 #include "qilin/rt/cpu.hpp"
+#include "qilin/rt/lifted.hpp"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define QILIN_PRINTF(f, a) __attribute__((format(printf, f, a)))
@@ -21,16 +22,7 @@
 
 namespace qilin::rt {
 
-// What qilin lift generates (functions.hpp, table.cpp, replaced.cpp).
-struct FunctionEntry {
-    uint32_t address;
-    GuestFn fn;
-};
-struct ReplacedEntry {
-    uint32_t address;
-    const char* library;
-    bool dropped;  // dropped code never runs; replaced code runs natively
-};
+// What qilin lift generates (lifted.hpp).
 struct Program {
     std::span<const FunctionEntry> functions;  // sorted by address
     std::span<const ReplacedEntry> replaced;   // sorted by address
@@ -94,6 +86,8 @@ void on_fatal(void (*show)(const char* message));
 // there (a few seconds at most) for the files it was writing on a thread of its own.
 void on_fatal_exit(void (*finish)());
 void log(const char* format, ...) QILIN_PRINTF(1, 2);
+// Milliseconds since the program was started (Windows: its loading included; elsewhere since the first call).
+double process_age_ms();
 
 namespace detail {
 // The runtime sets this once in init(), before starting any guest threads.

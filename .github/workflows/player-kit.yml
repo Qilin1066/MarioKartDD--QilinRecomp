@@ -10,6 +10,7 @@ on:
   push:
     branches: ['**']
     tags: ['v*']
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**']   # (text; a tag runs whatever changed)
   workflow_dispatch:
 
 permissions:
@@ -40,7 +41,7 @@ jobs:
         with:
           fetch-depth: 0   # the tags, for the version of an untagged build
       - name: Ninja and zip (Linux, for the cross build)
-        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build zip
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ninja-build zip
       - name: Get the toolchains (pinned, checked)
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
@@ -54,6 +55,9 @@ jobs:
           unzip -q windows.zip -d windows
           echo "LLVM_MINGW_CROSS=$PWD/cross/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64" >> "$GITHUB_ENV"
           echo "LLVM_MINGW_WINDOWS=$PWD/windows/llvm-mingw-$LLVM_MINGW-ucrt-x86_64" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/ccache
+        with:
+          name: windows-cross
       - name: Package
         id: package
         run: |
@@ -82,7 +86,7 @@ jobs:
           [[ ${#entries[@]} -eq 1 && "${entries[0]}" == "$top" && -d "$top" && ! -L "$top" ]] ||
             { echo "The ZIP must contain only the $PACKAGE folder" >&2; exit 1; }
           for f in "Play $TITLE.exe" README.txt recomplauncher.json kit/qilin.exe kit/qilin-disc.exe kit/qilin-dsp.exe kit/plan.tsv kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv \
-                   kit/lib/libmkdd_kit.a kit/lib/mkdd_manifest.o kit/lib/icon.o kit/include/qilin/rt/system.hpp kit/include/dsp_core.hpp \
+                   kit/lib/libmkdd_kit.a kit/lib/mkdd_manifest.o kit/lib/icon.o kit/include/qilin/rt/lifted.hpp kit/sound/dsp_core.hpp \
                    kit/build-flags.txt kit/game.txt kit/files.txt kit/VERSION kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe \
                    "kit/arcade/Play Mario Kart Arcade GP.bat" kit/arcade/tools/play-arcade.ps1 \
                    "LICENSES/$PACKAGE/LICENSE.txt" LICENSES/mkdd-decomp/LICENSE.txt LICENSES/llvm-mingw/LLVM-LICENSE.TXT \
@@ -103,6 +107,7 @@ jobs:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64
           path: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64.zip
           retention-days: 14
+          compression-level: 0   # (compressed already)
 
   # The download tried on Windows, from a folder with a space and an accent in its name: the bundled
   # compiler starts and links the kit, and what it makes starts.

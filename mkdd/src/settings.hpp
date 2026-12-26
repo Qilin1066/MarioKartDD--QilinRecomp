@@ -48,6 +48,9 @@ struct Binding {
 // shows it ("Pad A", "Space", "Mouse").
 std::string binding_text(const Binding& b);
 std::string binding_label(const Binding& b);
+// What is printed on a pad's input, by the pad's make: a player with a DualSense looks for Cross, not "Pad A".
+enum class PadStyle { xbox, playstation, nintendo, gamecube };
+const char* pad_label(uint32_t bit, PadStyle style);
 // The pad inputs that can be bound, by the file's names.
 const char* pad_button_name(uint32_t bit);  // null if it isn't one
 // Keys kept for the program: Escape and F1 (the menu), F3 (frame times), F9
@@ -66,6 +69,8 @@ struct Player {
     // wheel is played with the same controls: the stick's left and right steer, A and B are the
     // gas and brake pedals, L and R the paddles.
     bool wheel = false;
+    // The D-pad steers in place of its own buttons (an arcade stick's or a stickless pad's always does).
+    bool dpad_steers = false;
     std::vector<Binding> controls[kControlCount];
 };
 
@@ -97,6 +102,8 @@ inline constexpr unsigned kHudInsetMost = 25;  // percent of the picture's width
 // Settings::window_x and window_y for a window centred on its display.
 inline constexpr int kWindowCentered = -32768;
 
+enum class TouchControls { automatic, on, off };
+
 struct Settings {
     // [display]
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
@@ -122,6 +129,12 @@ struct Settings {
     qilin::host::Look look = qilin::host::Look::plain;
     unsigned scanlines = 60;          // CRT: the gaps between raster lines, 0-100 (percent dark)
     unsigned mask = 30;               // CRT: the phosphor stripes, 0-100
+    // The picture's colours in percent, 100 the game's own: brightness and contrast 50-150, gamma 50-200 (above 100
+    // lighter middle tones, black and white kept), saturation 0-200.
+    unsigned brightness = 100, contrast = 100, gamma = 100, saturation = 100;
+    // For players who see some colours alike: 0 off, 1 red-weak (protan), 2 green-weak (deutan), 3 blue-weak (tritan);
+    // and how strongly, 0-100.
+    unsigned colour_aid = 0, colour_aid_strength = 100;
     unsigned scale = 0;               // render_resolution: 1-8x the console's 640x480; 0: auto (follows the window's size, main.cpp)
     unsigned anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     unsigned msaa = 1;                // multisampling, samples a pixel: 1 (off, the console's), 2, 4 or 8
@@ -132,6 +145,7 @@ struct Settings {
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     FrameRate frame_rate = FrameRate::display;
     unsigned frame_rate_hz = 120;     // custom: pictures a second, kFrameRateLeast-kFrameRateMost
+    std::string menu_language = "auto";  // the menu's: auto (the system's) or one of menu_text.hpp's
     unsigned menu_scale = 100;        // the settings menu's and the overlay's size, in percent of the usual
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
     std::string gpu;                  // the graphics device's name (empty: the best one)
@@ -166,6 +180,10 @@ struct Settings {
     // None by default: a stray press throws away the race or cup being played.
     std::vector<Binding> reset;
     bool pause_on_disconnect = false; // the settings menu opened when a controller being played with goes
+    // Touch controls drawn over the game, for the first player (the Android app has its own, and its own settings).
+    TouchControls touch = TouchControls::automatic;  // automatic: on an iPad or iPhone without a controller
+    unsigned touch_size = 100, touch_opacity = 60;   // percent
+    std::string touch_places;                        // moved controls, "Drift=0.9000,0.8000;" (touch_layout.hpp)
     Player players[kPlayers];         // [player1] to [player4]
     // [console]: what the game reads as the GameCube's own settings (its SRAM). The os layer
     // answers OSGetLanguage, OSGetSoundMode, OSGetProgressiveMode and OSGetEuRgb60Mode from these;
@@ -177,6 +195,7 @@ struct Settings {
     unsigned sound = 1;               // OSGetSoundMode: 0 mono, 1 stereo
     bool progressive = true;          // OSGetProgressiveMode: 480p rather than 480i (the game saves its own choice here)
     bool component_cable = true;      // VIGetDTVStatus: the game offers progressive scan only with one
+    unsigned disc_speed = 1;          // the drive's speed against the console's: 1, 2, 4, 8; 0: no loading time but this computer's own ("disc_speed")
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode ("pal60"): the European disc's 60 Hz (EuRGB60) rather than 50; the game saves its own choice here
     // [network]: LAN play through the Broadband Adapter (eth.hpp, lan.hpp), from the next start.
     bool lan = false;                 // the adapter fitted in serial port 1 (the game then offers LAN play)
@@ -198,11 +217,15 @@ void set_original_display(Settings& s, bool original);
 // The menu's presets: low_end the console's own picture (1x, its shape and frame rate, 24-bit colour), else a
 // desktop GPU's (the window's resolution, 16x filtering, 4x MSAA, the screen's shape, the display's frame rate).
 void apply_preset(Settings& s, bool low_end);
+// The least time from a press to the picture that shows it; how the picture looks stays.
+void least_delay(Settings& s);
 // Every setting of the picture itself back to its default; the window, the display and its refresh, the
 // graphics device, the overlay and the texture packs stay.
 void picture_defaults(Settings& s);
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);
+// Whether this build's display has the colour controls (brightness and the rest).
+bool picture_has_colours();
 // The shape asked for: width over height, or `screen` (the screen's own, at
 // least 4:3) for auto.
 float aspect_ratio(const Settings& s, float screen);
