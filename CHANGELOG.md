@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- The European disc: a frame in a PAL picture size was taken one line too tall, which reached into the game's own memory.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
 - Android: a new installation pauses the game while another app is in front: in split screen, under the notifications, on a call's screen. It goes on when you are back. "Pause when another app is in front" in the menu turns this on or off.
 - Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
