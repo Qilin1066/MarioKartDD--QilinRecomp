@@ -607,8 +607,8 @@ VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, bool sur
 // ---- device memory for images, in blocks
 // (From Wii Sports and Wii Play QilinRecomp.) Every image had a vkAllocateMemory of its own. A
 // scene's start makes hundreds of images (its textures, its EFB copies), and an allocation can cost
-// the driver up to a millisecond, all on the main thread; drivers allow as few as 4,096 at once. Images the caller lets share (textures, EFB copies) up to kPooledMost
-// now share blocks of kBlockSize, each at an aligned offset in one (first fit, freed ranges joined);
+// the driver up to a millisecond, all on the main thread; drivers allow as few as 4,096 at once. Images the caller lets share (textures; not what is drawn into)
+// up to kPooledMost now share blocks of kBlockSize, each at an aligned offset in one (first fit, freed ranges joined);
 // larger ones, those the driver wants alone (dedicated) and the rest have their own.
 // QILIN_NO_IMAGE_POOL=1: every image its own again.
 namespace {
@@ -816,11 +816,12 @@ Image Image::make(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat form
     const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     // (One the driver wants alone, or would rather have alone, gets memory of its own.)
     const bool alone = dedicated.requiresDedicatedAllocation || dedicated.prefersDedicatedAllocation;
-    // Only the images the caller says may share a block do (`shared`): the renderer's textures and
-    // EFB copies. Its EFBs, depth buffers and pictures keep memory of their own: with them in a block,
-    // several programs drawing on one GPU at once lost draws into the EFB (the render test's pictures
-    // between frames, 4 to 11 runs in 16 failing; none with those images alone).
-    if (shared && !alone && samples == VK_SAMPLE_COUNT_1_BIT && pool_wanted() && req.size <= kPooledMost && req.alignment != 0 && std::has_single_bit(req.alignment)) {
+    // Only the images the caller says may share a block do (`shared`), the renderer's textures.
+    // (One drawn into never shares: with NVIDIA's 581.80 on a GTX 1080 Ti, one bound into a block already in
+    // use, just after buffers were allocated, lost all that was drawn into it for as long as it lived. An
+    // uploaded one doesn't. An allocation costs about 0.75 ms more, once an image: they are kept and used again.)
+    const bool drawn_into = (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+    if (shared && !drawn_into && !alone && samples == VK_SAMPLE_COUNT_1_BIT && pool_wanted() && req.size <= kPooledMost && req.alignment != 0 && std::has_single_bit(req.alignment)) {
         ImagePool& pool = pool_for(gpu.device);
         const std::lock_guard l(pool.lock);
         ImageBlock* in = nullptr;
