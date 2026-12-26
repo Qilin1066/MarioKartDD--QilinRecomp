@@ -25,6 +25,7 @@
 #include <map>
 #include <string_view>
 #include <cmath>
+#include <optional>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -388,6 +389,19 @@ struct Display::Impl {
     std::vector<SDL_JoystickID> unopenable;
     unsigned stick_threshold = 50, trigger_threshold = 50, rumble_strength = 100;
     std::array<std::string, kPlayerPlaces> selected;
+    // The controllers from a display to the one made in its place (Display::leave_pads).
+    struct KeptPads {
+        std::vector<Pad> pads;
+        std::vector<std::string> joined;
+        ControllerPaths last_paths;
+        decltype(Impl::selected) selected;
+    };
+    static std::optional<KeptPads>& kept_pads() {
+        static std::optional<KeptPads> kept;
+        return kept;
+    }
+    bool pads_left = false;  // left for the next display: SDL's gamepads aren't stopped with this one
+    void let_go_of_card();
     std::vector<std::string> joined;   // in the order each first had a button pressed
     ControllerPaths last_paths;
     bool controller_history_warned = false;
@@ -1241,6 +1255,11 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         d.log_input = std::getenv("MKDD_INPUT_LOG") != nullptr;
         list_controllers();
         d.last_paths = load_controller_paths(options.controller_history);
+        if (auto kept = std::exchange(Impl::kept_pads(), std::nullopt)) {
+            SDL_QuitSubSystem(SDL_INIT_GAMEPAD);  // (counted twice now: once is this display's)
+            d.pads = std::move(kept->pads), d.joined = std::move(kept->joined), d.last_paths = std::move(kept->last_paths);
+            d.selected = std::move(kept->selected);
+        }
         d.open_all_pads();  // those already connected (not only the ones SDL announces later)
         const SDL_DisplayID on = display_named(options.monitor);
         SDL_PropertiesID props = SDL_CreateProperties();
@@ -1330,9 +1349,9 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
     if (d.window && full_screen) set_fullscreen(true);  // created borderless: now the mode that shows frames evenly
 }
 
-Display::~Display() {
-    Impl& d = *impl_;
-    if (d.app_watched) SDL_RemoveEventWatch(Impl::app_event_watch, &d);
+// Everything of the graphics device, and it: the window stays.
+void Display::Impl::let_go_of_card() {
+    Impl& d = *this;
     if (d.gpu.device) {
         vkDeviceWaitIdle(d.gpu.device);
         d.staging.destroy(d.gpu);
@@ -1358,20 +1377,58 @@ Display::~Display() {
         if (d.swapchain) vkDestroySwapchainKHR(d.gpu.device, d.swapchain, nullptr);
     }
     if (d.surface) vkDestroySurfaceKHR(d.gpu.instance, d.surface, nullptr);
+    d.surface = VK_NULL_HANDLE;
 #if defined(QILIN_IOS)
     if (g_metal_view) SDL_Metal_DestroyView(g_metal_view);
     g_metal_view = nullptr;
 #endif
     d.gpu.destroy();
+}
+
+Display::~Display() {
+    Impl& d = *impl_;
+    if (d.app_watched) SDL_RemoveEventWatch(Impl::app_event_watch, &d);
+    if (d.live_watch) SDL_RemoveEventWatch(d.live_watch, &d);
+    d.let_go_of_card();
     while (!d.pads.empty()) d.close_pad(d.pads.back().id);
     if (d.window) {
-        if (d.live_watch) SDL_RemoveEventWatch(d.live_watch, &d);
         d.show_idle_cursor(false);
         SDL_DestroyWindow(d.window);
         // Only what this display started: SDL_Quit would also end the sound
         // output's audio subsystem, which it owns and quits itself.
-        SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
+        SDL_QuitSubSystem(d.pads_left ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
     }
+}
+
+Display::CardWait Display::wait_for_card(const std::function<bool(unsigned none_yet)>& step) {
+    using clock = std::chrono::steady_clock;
+    Impl& d = *impl_;
+    const bool software = d.gpu.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    d.let_go_of_card();
+    const auto from = clock::now();
+    auto look = from + std::chrono::seconds(1);  // (a driver starting again needs a moment)
+    for (unsigned none = 0;;) {
+        if (!poll() || !step(none)) return CardWait::Closed;
+        if (clock::now() >= look) {
+            if (Gpu::offered(software)) return CardWait::Back;
+            if (++none == 1 && d.window)
+                SDL_SetWindowTitle(d.window, (std::string(SDL_GetWindowTitle(d.window)) + " (waiting for the graphics driver)").c_str());
+            if (!d.window && clock::now() - from > std::chrono::seconds(90)) return CardWait::None;
+            look = clock::now() + std::chrono::seconds(1);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+void Display::leave_pads() {
+    Impl& d = *impl_;
+    if (!d.window || d.pads_left) return;
+    rumble_off();
+    Impl::KeptPads kept;
+    kept.pads = std::exchange(d.pads, {}), kept.joined = std::exchange(d.joined, {}), kept.last_paths = d.last_paths;
+    kept.selected = d.selected;
+    Impl::kept_pads() = std::move(kept);
+    d.pads_left = true;
 }
 
 bool Display::poll() {

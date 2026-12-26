@@ -1498,6 +1498,10 @@ uint64_t g_cpu_progress = 0;  // the renderer's steps: a frame taken, copies han
 uint64_t g_cpu_generation = 0;
 unsigned g_ticket_waiters = 0;
 
+void one_less(uint32_t dest) {  // of those outstanding (under g_cpu_lock)
+    if (auto it = g_cpu_outstanding.find(cpu_key(dest)); it != g_cpu_outstanding.end() && --it->second == 0) g_cpu_outstanding.erase(it);
+}
+
 // As the console writes a copy in RGBA8's layout (Z24X8's too: X, Z high | Z middle, low):
 // a 4x4 tile, alpha and red of each pixel, then green and blue. (Under g_cpu_lock.)
 void write_tile(const CpuCopy& c) {
@@ -1509,7 +1513,7 @@ void write_tile(const CpuCopy& c) {
             tile[2 * i] = px[3], tile[2 * i + 1] = px[0];
             tile[32 + 2 * i] = px[1], tile[32 + 2 * i + 1] = px[2];
         }
-    if (auto it = g_cpu_outstanding.find(cpu_key(c.dest)); it != g_cpu_outstanding.end() && --it->second == 0) g_cpu_outstanding.erase(it);
+    one_less(c.dest);
 }
 void reach(uint64_t ticket) {  // (under g_cpu_lock)
     const size_t before = g_cpu_submitted.size();
@@ -1536,6 +1540,13 @@ void cpu_copy_submitted(uint32_t dest, uint64_t ticket, const uint8_t* rgba, uin
 void cpu_copies_reached(uint64_t ticket) {
     std::lock_guard l(g_cpu_lock);
     reach(ticket);
+}
+void frame_dropped(const Frame& frame) {
+    std::lock_guard l(g_cpu_lock);
+    for (const Copy& c : frame.copies)
+        if (c.to_memory && !c.to_xfb) one_less(c.dest);
+    ++g_cpu_progress;
+    g_cpu_cv.notify_all();
 }
 void set_ticket_wait(TicketWait wait, void* context) {
     std::unique_lock l(g_cpu_lock);
@@ -1625,7 +1636,20 @@ void bound_cache(Frame& frame) {
     }
 }
 
+// textures_lost: how often it was asked, and how often the recorder's thread has done it.
+namespace {
+std::atomic<uint32_t> g_age_asked{0};
+uint32_t g_age = 0;
+}  // namespace
+uint32_t textures_age() { return g_age_asked.load(std::memory_order_acquire); }
+void textures_lost() { g_age_asked.fetch_add(1, std::memory_order_release); }
+
 void textures_end_frame(Frame& frame) {
+    frame.textures_age = g_age;
+    if (const uint32_t asked = textures_age(); asked != g_age) [[unlikely]] {
+        g_age = asked;
+        g_cache.clear(), g_copies.clear();
+    }
     packs_end_frame(frame);
     ++g_frame;
     forget_texture_hashes();

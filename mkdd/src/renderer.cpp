@@ -1403,6 +1403,7 @@ struct Renderer::Impl {
         submit(s);
     }
 
+    bool lose_device = false;  // (Renderer::lose_device)
     void submit(Slot& s) { submit(s.cmd, s.fence); }
     // `ticket`: the value cpu_timeline takes when the GPU has done this (and all before it); 0: none.
     void submit(VkCommandBuffer cmd, VkFence fence, uint64_t ticket = 0) {
@@ -1416,6 +1417,7 @@ struct Renderer::Impl {
         si.commandBufferInfoCount = 1;
         si.pCommandBufferInfos = &cbi;
         if (ticket) si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &signal;
+        if (lose_device) [[unlikely]] lose_device = false, check(VK_ERROR_DEVICE_LOST, "vkQueueSubmit2");
         host::queue_submit(gpu, si, fence, [this] { give_back_spares(); });
     }
 
@@ -1880,6 +1882,13 @@ struct Renderer::Impl {
     // (several times a specialised pipeline's work for the GPU).
     void compile_specialized(bool urgent_only) {
         set_this_thread_priority(Priority::background);  // the ubershaders cover it meanwhile
+        host::throw_lost(true);
+        try {
+            compile_queued(urgent_only);
+        } catch (const host::DeviceLost&) {  // (the drawing thread says it, at its next call)
+        }
+    }
+    void compile_queued(bool urgent_only) {
         keep_off_fastest_cores();                         // (a phone's slower cores only)
         for (;;) {
             Job job;
@@ -3865,6 +3874,7 @@ void Renderer::save_now() {
     impl_->save_now(keys);
 }
 Renderer::~Renderer() { impl_->destroy(); }
+void Renderer::lose_device() { impl_->lose_device = true; }
 void Renderer::render_held(std::unique_ptr<gx::Frame> frame) {
     const uint64_t t0 = gx::now_ns();
     impl_->render_held(std::move(frame));
