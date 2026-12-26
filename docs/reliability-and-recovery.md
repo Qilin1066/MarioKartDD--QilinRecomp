@@ -34,6 +34,16 @@ A controller's identity is its GUID with its serial number where it has one, oth
 
 Nothing about the sound device stops the game. With no device at all, or no sound system, it plays silently and looks for one every few seconds. A device chosen in the settings that isn't connected, or is connected but won't open (held by another program in exclusive mode, say), gives the system's default. A device that stops asking for sound for a second while the game runs (unplugged, a Bluetooth headset gone, the driver restarted) is given up for the system's default, which SDL itself follows as the system's changes. An error from SDL on the running stream (queuing samples, a change of rate, speed or volume) counts as the device lost: the sound goes nowhere until a device is opened again, within half a second. Each change is said in the log.
 
+## The graphics device lost
+
+The driver can stop or reset the GPU while the game runs (its fault or update, a card overheating, the PC woken from sleep): every Vulkan call then answers `VK_ERROR_DEVICE_LOST`. `host::check` throws `host::DeviceLost` on a thread that asked for it (`throw_lost`), and the main loop takes it (`draw_again`, `mkdd/src/main.cpp`): a save under way finishes, the game is parked at its next retrace, the window, the device, the renderer and the menu are made again, and the game goes on where it was. Lost three times within two minutes, it ends with the reason, its saves kept.
+
+Textures are decoded again from the game's memory (`textures_lost`; a frame recorded before carries the old `textures_age` and goes back undrawn, `frame_dropped`). A picture the game copied from the EFB is only on the graphics card: one copied every frame is back with the next frame, one made once stays blank until the game makes it again, usually with the next scene.
+
+Until a card can be drawn with again the window waits, answers and can be closed (`Display::wait_for_card`). The controllers stay open meanwhile (`Display::leave_pads`), and the next display takes them over in the order the players joined. The last Vulkan instance is kept until there is another (`let_go_of_instance`, `host/src/vulkan.cpp`): NVIDIA's driver is unloaded with the last one while a thread of its own may still be busy, and the game crashed there now and then.
+
+`MKDD_TEST_DEVICE_LOST=<seconds of game time>` takes the driver's answer to a frame then for a lost device; `QILIN_TEST_NO_CARD=<n>` answers the first `n` looks for a card with no. `mkdd_render_test --lost-device` compares a picture drawn before a loss with one from the renderer made after it.
+
 ## Updates and checks
 
 The launchers check the disc with `qilin-disc` before building (the game's id and revision, and the SHA-256 of its `main.dol`), take `main.dol` from it, and remember a changed disc only after a successful build. The Windows kit's build stamp includes hashes of the kit archive, the recompiler, the disc reader, the plan and the flags, so an update using the same version number still rebuilds. Executable copies are staged; replacing an existing Windows executable keeps its previous copy in `Double Dash.exe.previous`.

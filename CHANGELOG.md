@@ -41,6 +41,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: up to four of the game's files are compiled at once, as far as the phone's memory allows. Many phones compiled only one or two at a time.
 - Leftover files of up to 100 MB in the data folder, from a game that ended while it saved its compiled shaders, are removed.
 - The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
+- When the graphics driver stops or restarts while you play (a driver update, an overheating card, a PC woken from sleep), the game parks, lets a save finish, starts drawing again on the restarted driver and goes on where it was. Controllers keep their players. While no graphics card is there the window waits and can be closed. Before, the game ended there and the race was lost.
 
 ## [0.9.1] - 2026-12-25
 

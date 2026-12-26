@@ -69,6 +69,16 @@ public:
     struct Controller { std::string key, name; uint32_t id; };
     std::vector<Controller> controllers() const;
     void set_player_controllers(const std::array<std::string, kPlayerPlaces>& identities);
+    // Just before this display goes and another is made in its place (after a lost graphics device): the
+    // controllers stay open, each with its id and its player's place, and the next display takes them over.
+    void leave_pads();
+    // After a lost graphics device, once all else that draws is gone (the renderer, the menu): lets go
+    // of the device and waits until a card can be drawn with again, however long that takes; the
+    // window stays, answers, and can be closed. `step` is run some hundred times a second, with how
+    // often no card was there yet, and ends the wait by giving false. Without a window, which nobody
+    // could close, 90 seconds at most. After it this display only goes (leave_pads, its destructor).
+    enum class CardWait { Back, Closed, None };
+    CardWait wait_for_card(const std::function<bool(unsigned none_yet)>& step);
     void reset_player_order();
     int joined_pads() const;  // how many have had a button pressed
     bool pad_connected(int place) const;
