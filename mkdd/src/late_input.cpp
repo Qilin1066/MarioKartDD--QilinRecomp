@@ -75,7 +75,7 @@ void each_key(const BoundControls& bound, F&& f) {
             if (in.kind == Binding::kKey && in.key >= 0 && in.key < SDL_SCANCODE_COUNT) f(in.key);
 }
 
-bool look(int port, GcPad& pad) {
+[[maybe_unused]] bool look(int port, GcPad& pad) {  // (not asked for on Apple: start)
     const std::unique_lock lock(g.lock, std::try_to_lock);
     if (!lock.owns_lock() || !g.active) return false;
     bool looked = false;
