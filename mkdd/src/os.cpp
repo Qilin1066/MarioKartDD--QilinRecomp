@@ -310,13 +310,13 @@ void OSDisableInterrupts(Cpu& c) {
 void OSEnableInterrupts(Cpu& c) {
     const bool was = g_enabled;
     g_enabled = true;
-    deliver_interrupts(c);
+    deliver_restored(c);
     c.r[3] = was;
 }
 void OSRestoreInterrupts(Cpu& c) {
     const bool was = g_enabled;
     g_enabled = c.r[3] != 0;
-    deliver_interrupts(c);
+    deliver_restored(c);
     c.r[3] = was;
 }
 
@@ -1044,6 +1044,30 @@ bool run_pending(Cpu& c) {
 void deliver_interrupts(Cpu& c) {
     if (!g_enabled || g_in_interrupt) return;
     if (run_pending(c)) preempt(c);
+}
+
+// The timer sources publish when the next of them is due, and whatever comes from another thread
+// sets g_poll_due (wake_idle). Before the one and without the other there is nothing to ask them,
+// but for something set without a word: hence once in a quarter of a millisecond all the same.
+// (Asking them reads the host's clock several times, a fifth of the sound thread's work in Wii Sports Resort.)
+// Until set_between_polls they are asked every time: the GPU's source also sends the pipe's last
+// bursts on, and something has to do that in between.
+namespace {
+void (*g_between_polls)() = nullptr;
+uint64_t g_sources_asked = 0;  // when deliver_restored last asked them (the guest's threads run one at a time)
+}  // namespace
+void set_between_polls(void (*work)()) { g_between_polls = work; }
+void deliver_restored(Cpu& c) {
+    if (!g_enabled || g_in_interrupt) return;
+    if (!g_between_polls || rt::g_poll_due.load(std::memory_order_relaxed) || has_pending_interrupts()) return deliver_interrupts(c);
+    const uint64_t now = time_base();
+    if (now < g_due_at.load(std::memory_order_relaxed) && now - g_sources_asked < kTimerHz / 4000) {
+        g_between_polls();
+        return;
+    }
+    g_sources_asked = now;
+    if (run_pending(c)) preempt(c);
+    else next_timer_deadline();  // (published anew: the next calls go by it)
 }
 
 namespace {
