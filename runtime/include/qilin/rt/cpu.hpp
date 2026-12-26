@@ -83,10 +83,12 @@ using std::fabs, std::fma, std::nearbyint;
 #else
 #define QILIN_INLINE __forceinline
 #endif
+#define QILIN_APART_FN __declspec(noinline)
 #define QILIN_OUTLINE __declspec(noinline) inline
 #define QILIN_COLD_OUTLINE __declspec(noinline) inline  // MSVC has no "cold"
 #else
 #define QILIN_INLINE [[gnu::always_inline]] inline
+#define QILIN_APART_FN [[gnu::noinline]]
 #define QILIN_OUTLINE [[gnu::noinline]] inline
 #define QILIN_COLD_OUTLINE [[gnu::noinline, gnu::cold]] inline
 #endif
@@ -1475,7 +1477,8 @@ QILIN_INLINE bool psq_load_ints(Mem m, uint32_t ea, float k, bool w, float& ps0,
     ps0 = dequantize_at<T>(m, ea, k);
     return true;
 }
-QILIN_OUTLINE void psq_load_s_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float& ps0, float& ps1);
+template <int = 0>
+QILIN_APART_FN void psq_load_s_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float& ps0, float& ps1);
 template <bool Far = false, bool ByCall = kPsqIntsByCall, typename A>
 QILIN_INLINE void psq_load_s(Mem m, A ea, unsigned i, uint32_t g, bool w, float& ps0, float& ps1) {
     if (((g >> 16) & 7) == 0) [[likely]] {
@@ -1507,7 +1510,8 @@ QILIN_INLINE void psq_load_s(Mem m, A ea, unsigned i, uint32_t g, bool w, float&
         psq_load_quantized_s(m.c, ea, i, w, ps0, ps1);
     }
 }
-QILIN_OUTLINE void psq_load_s_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float& ps0, float& ps1) { psq_load_s<true>(m, ea, i, g, w, ps0, ps1); }
+template <int>
+QILIN_APART_FN void psq_load_s_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float& ps0, float& ps1) { psq_load_s<true>(m, ea, i, g, w, ps0, ps1); }
 // One element of an integer type for psq_st: k is 2^scale, lo and hi the type's ends.
 QILIN_INLINE uint32_t quantize_s(float value, float k, float lo, float hi) {
     return static_cast<uint32_t>(fp::scale_and_clamp(value, k, lo, hi));
@@ -1563,7 +1567,8 @@ QILIN_INLINE bool psq_store_ints(Mem m, uint32_t ea, float k, bool w, float ps0,
     }
     return true;
 }
-QILIN_OUTLINE void psq_store_s_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float ps0, float ps1);
+template <int = 0>
+QILIN_APART_FN void psq_store_s_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float ps0, float ps1);
 template <bool Far = false, bool ByCall = kPsqIntsByCall, typename A>
 QILIN_INLINE void psq_store_s(Mem m, A ea, unsigned i, uint32_t g, bool w, float ps0, float ps1, bool flushed = false) {
     if ((g & 7) == 0) [[likely]] {
@@ -1594,7 +1599,8 @@ QILIN_INLINE void psq_store_s(Mem m, A ea, unsigned i, uint32_t g, bool w, float
         psq_store_quantized_s(m.c, ea, i, w, ps0, ps1);
     }
 }
-QILIN_OUTLINE void psq_store_s_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float ps0, float ps1) { psq_store_s<true>(m, ea, i, g, w, ps0, ps1); }
+template <int>
+QILIN_APART_FN void psq_store_s_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float ps0, float ps1) { psq_store_s<true>(m, ea, i, g, w, ps0, ps1); }
 
 // psq_l and psq_st through the stack pointer (a prologue saving the halves it uses, the
 // epilogue restoring them, with the SDK's GQR0 of floats): the float pairs as plain stack
@@ -2169,7 +2175,7 @@ QILIN_INLINE V rsqrte(V b) { return make(fp::rsqrte_s(lo(b)), fp::rsqrte_s(hi(b)
     }
 // Lane 0 of a vector that holds nothing yet (at the function's start; lane 1 is anything after it).
 #if QILIN_PS_IMPL == 2
-QILIN_LANE_FETCH(first_lo, to_f_same, [](V, float f) { return splat(f); })
+QILIN_LANE_FETCH(first_lo, to_f_same, [](V, float x) { return splat(x); })
 #else
 QILIN_LANE_FETCH(first_lo, to_f_same, set_lo)
 #endif
@@ -2273,7 +2279,8 @@ QILIN_INLINE bool psq_store_ints_v(Mem m, uint32_t ea, float k, bool w, ps::V q)
     ps::store_ints<T>(m.base + ea, q, k, w);
     return true;
 }
-QILIN_OUTLINE void psq_load_v_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V& q);
+template <int = 0>
+QILIN_APART_FN void psq_load_v_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V& q);
 template <bool Far = false, bool ByCall = kPsqIntsByCall, typename A>
 QILIN_INLINE void psq_load_v(Mem m, A ea, unsigned i, uint32_t g, bool w, ps::V& q) {
     const unsigned type = (g >> 16) & 7;
@@ -2300,8 +2307,10 @@ QILIN_INLINE void psq_load_v(Mem m, A ea, unsigned i, uint32_t g, bool w, ps::V&
         q = ps::make(a, b);
     }
 }
-QILIN_OUTLINE void psq_load_v_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V& q) { psq_load_v<true>(m, ea, i, g, w, q); }
-QILIN_OUTLINE void psq_store_v_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V q);
+template <int>
+QILIN_APART_FN void psq_load_v_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V& q) { psq_load_v<true>(m, ea, i, g, w, q); }
+template <int = 0>
+QILIN_APART_FN void psq_store_v_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V q);
 template <bool Far = false, bool ByCall = kPsqIntsByCall, typename A>
 QILIN_INLINE void psq_store_v(Mem m, A ea, unsigned i, uint32_t g, bool w, ps::V q, bool flushed = false) {
     const unsigned type = g & 7;
@@ -2327,7 +2336,8 @@ QILIN_INLINE void psq_store_v(Mem m, A ea, unsigned i, uint32_t g, bool w, ps::V
         psq_store_quantized_s(m.c, ea, i, w, ps::lo(q), w ? 0.0f : ps::hi(q));
     }
 }
-QILIN_OUTLINE void psq_store_v_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V q) { psq_store_v<true>(m, ea, i, g, w, q); }
+template <int>
+QILIN_APART_FN void psq_store_v_far(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, ps::V q) { psq_store_v<true>(m, ea, i, g, w, q); }
 template <typename A>
 QILIN_INLINE void psq_load_v_stack(Mem m, A ea, unsigned i, uint32_t g, bool w, ps::V& q) {
     if (((g >> 16) & 7) == 0) [[likely]] {

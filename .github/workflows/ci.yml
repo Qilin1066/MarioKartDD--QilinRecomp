@@ -100,6 +100,8 @@ jobs:
       - name: Build
         # (A number: "--parallel" alone is make's "-j", every file of a program at once, on 7 to 16 GB.)
         shell: bash
+        env:
+          MAKEFLAGS: k  # (make goes on after a file that fails: every compiler's complaint in one run)
         run: cmake --build build --config Release --parallel ${{ matrix.cxx == 'g++-14' && '1' || '"${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}"' }}
       - name: Test
         shell: bash
