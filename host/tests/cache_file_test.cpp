@@ -76,6 +76,28 @@ int main() {
     for (size_t i = 0; i < journal.size(); ++i) journal[i] = static_cast<char>(i % 251);
     check(cache::write(path, journal) && cache::append(path, "batch") && read(path) == journal + "batch",
           "a journal spanning multiple blocks is copied without changing binary data");
+    {
+        // The same bytes again aren't written again (the file keeps its time); others are, of the same length
+        // too, and so is a file damaged since, whose seal is right.
+        const fs::path sealed = root / "sealed.bin";
+        const std::string pipelines(200000, 'p');
+        std::string changed = pipelines;
+        changed[150000] = 'q';
+        const auto set_old = [&] {
+            const auto old = fs::file_time_type::clock::now() - std::chrono::hours(5);
+            fs::last_write_time(sealed, old);
+            return fs::last_write_time(sealed);
+        };
+        const auto holds = [&](const std::string& bytes) { return cache::unsealed(read(sealed)) == std::string_view(bytes); };
+        check(cache::write_sealed(sealed, pipelines) && holds(pipelines), "a sealed file is written");
+        auto old = set_old();
+        check(cache::write_sealed(sealed, pipelines) && fs::last_write_time(sealed) == old, "the same bytes aren't written again");
+        check(cache::write_sealed(sealed, changed) && fs::last_write_time(sealed) != old && holds(changed), "others of that length are");
+        std::fstream(sealed, std::ios::binary | std::ios::in | std::ios::out).seekp(100000).put('x');
+        old = set_old();
+        check(cache::write_sealed(sealed, changed) && fs::last_write_time(sealed) != old && holds(changed), "a damaged file is written again");
+        fs::remove(sealed, ec);
+    }
     const std::string first(10000, 'a'), second(10000, 'b');
     bool first_ok = false, second_ok = false;
     std::thread a([&] { first_ok = cache::write(path, first); });
@@ -163,6 +185,28 @@ int main() {
         const std::string cut = read(path).substr(0, damaged.size() - 1);
         check(!cache::unsealed(damaged) && !cache::unsealed(cut) && !cache::unsealed(cut.substr(0, 20)), "a changed or cut one gives nothing");
         check(cache::unsealed("an earlier version's") == "an earlier version's" && cache::unsealed("") == "", "one without the seal is taken as it is");
+    }
+    {
+        // The older versions' temporaries: gone with the next write once a day old and their program ended,
+        // and nothing else. (4000000 and more: no program's number.)
+#ifdef _WIN32
+        const std::string own = std::to_string(_getpid());
+#else
+        const std::string own = std::to_string(getpid());
+#endif
+        const auto leave = [&](const std::string& name, int hours) {
+            std::ofstream(root / name) << "left";
+            fs::last_write_time(root / name, fs::file_time_type::clock::now() - std::chrono::hours(hours));
+            return root / name;
+        };
+        const auto gone = leave("pipelines.bin.tmp.400000004.0", 25), gone_keys = leave("pipelines.keys.tmp.400000004.12", 25);
+        const std::filesystem::path stay[] = {
+            leave("pipelines.bin.tmp.400000004.1", 23), leave("pipelines.bin.tmp." + own + ".0", 25), leave("pipelines.bin", 999),
+            leave("pipelines.keys", 999), leave("pipelines.bin.tmp.400000004", 25),
+            leave("pipelines.bin.tmp.a.0", 25), leave("pipelines.bin.tmp.400000004.0.bin", 25), leave("save.gci.tmp.400000004.0", 25),
+            leave("pipelines.bin.tmp.4000000040.0", 25)};
+        check(cache::write(path, "beside") && !fs::exists(gone) && !fs::exists(gone_keys), "an older version's temporaries are removed");
+        for (const auto& file : stay) check(fs::exists(file) && fs::remove(file), "a young one, a running program's and other files stay");
     }
     for (const auto& entry : fs::directory_iterator(root))
         check(entry.path().filename().native().find(fs::path(".tmp.").native()) == fs::path::string_type::npos, "no temporary files remain");

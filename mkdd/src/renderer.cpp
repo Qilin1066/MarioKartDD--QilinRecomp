@@ -2428,8 +2428,11 @@ struct Renderer::Impl {
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &layout;
         VkDescriptorSet set;
-        // A pool used up (a frame with more than 4096 textures and samplers): the next one.
-        while (vkAllocateDescriptorSets(gpu.device, &ai, &set) != VK_SUCCESS) {
+        // A pool used up (a frame with more than 4096 textures and samplers): the next one. (Another
+        // answer isn't the pool's doing: a driver out of memory was asked again with 15 more pools, and
+        // "out of descriptor sets" was what the player was told.)
+        for (VkResult r; (r = vkAllocateDescriptorSets(gpu.device, &ai, &set)) != VK_SUCCESS;) {
+            if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) check(r, "vkAllocateDescriptorSets");
             if (s.more_used == s.more_descriptors.size()) {
                 if (s.more_descriptors.size() == 15) rt::fatal(nullptr, "render: out of descriptor sets in a frame");
                 s.more_descriptors.push_back(descriptor_pool());
