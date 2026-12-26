@@ -1,4 +1,5 @@
 #include <array>
+#include <cstdlib>
 // The widened picture without the game (enhance.cpp, hud.cpp): the aspect
 // getters and the cameras' rescaling over guest memory laid out as the game's
 // (the offsets enhance.cpp names), and the HUD's placing on frames recorded

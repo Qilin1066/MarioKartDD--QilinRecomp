@@ -1,5 +1,6 @@
 // Self-contained tests: SHA-256, a synthetic DOL built in memory, the
 // Broadway decoder, and function discovery on a synthetic program. No game files required (runs in CI).
+#include <format>
 #include <limits>
 #include <algorithm>
 #include <initializer_list>
