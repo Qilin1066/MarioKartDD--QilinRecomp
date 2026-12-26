@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Mac: the game draws again. A name in the shader is a reserved word to Apple's Metal, which refused the whole shader. Tested with the drawing tests on an Apple M1, not yet in the game.
+- Mac: textures seen from far away use the level of detail the game asks for, and the texture LOD bias setting works. Metal ignored both. Tested with the drawing tests on an Apple M1.
 - Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
 - Android: a phone that went off just after a build could be left with "Ready to play" and a game that never started. The game is now on the storage before the app calls it ready, and one that isn't whole is built again.
 - Android: when the phone runs short of memory and ends the recompiler or the linker, the build starts that step again, up to twice, instead of stopping.

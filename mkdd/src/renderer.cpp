@@ -2064,6 +2064,8 @@ struct Renderer::Impl {
         return p;
     }
 
+    // state.glsl's FLAG_LOD_BIAS and the player's bias in quarters, 8 more: for a device whose samplers have none.
+    uint32_t shader_lod_bias() const { return (1u | uint32_t(std::lround(lod_bias * 4.0f) + 8) << 1) << 10; }
     VkSampler sampler(const gx::Sampler& raw) {
         const unsigned index = raw.wrap_s * 5u ^ raw.wrap_t * 11u ^ raw.mip * 3u ^ uint8_t(raw.lod_bias) ^ raw.max_lod;
         SamplerChoice& recent = sampler_choices[index % sampler_choices.size()];
@@ -2097,7 +2099,7 @@ struct Renderer::Impl {
         sci.minLod = s.mip ? float(std::min(s.min_lod, s.max_lod)) / 16.0f : 0.0f;
         // The player's bias (set_lod_bias) on top of the game's, within what the device takes.
         const float most = gpu.properties.limits.maxSamplerLodBias;
-        sci.mipLodBias = s.mip ? std::clamp(float(s.lod_bias) / 32.0f + lod_bias, -most, most) : 0.0f;
+        sci.mipLodBias = s.mip && gpu.sampler_lod_bias ? std::clamp(float(s.lod_bias) / 32.0f + lod_bias, -most, most) : 0.0f;
         // Anisotropic filtering: the game's own (GX filters up to 4x, a floor
         // at a grazing angle relies on it), or more as an enhancement. Linear
         // filtering throughout while it's on, as Dolphin has it.
@@ -2311,6 +2313,7 @@ struct Renderer::Impl {
         }
         if (d.pipeline.logic && !gpu.logic_op) b.flags |= kLogicBlend[d.pipeline.logic - 1u].help << 4;
         if (true_color) b.flags |= 0x100u;
+        if (!gpu.sampler_lod_bias) b.flags |= shader_lod_bias();
         return b;
     }
 

@@ -712,7 +712,7 @@ void logic_ops(Target& t, Gx& g, bool exact_only, const char* how) {
     }
 }
 
-void lines_and_points(Target& t, Gx& g, bool wide, const char* how) {
+void lines_and_points(Target& t, Gx& g, bool wide, bool large, const char* how) {
     g.BP(0x22, 36u | (60u << 8));                        // lines 6 pixels wide, points 10 pixels
     draw(g, 0xA8, {{100.0f, 200.0f, -0.5f, 255, 255, 255, 255}, {540.0f, 200.0f, -0.5f, 255, 255, 255, 255}});
     draw(g, 0xB8, {{320.0f, 400.0f, -0.5f, 255, 255, 255, 255}});
@@ -720,20 +720,16 @@ void lines_and_points(Target& t, Gx& g, bool wide, const char* how) {
     const auto px = t.finish(g);
     const int line = lit(px, 320, 180, 321, 220);   // the line's thickness, down one column
     const int point = lit(px, 300, 380, 340, 420);  // the point's area
-    if (wide) {
-        check(std::abs(line - 6) <= 1, "a line 6 pixels wide is " + std::to_string(line) + " (" + how + ")");
-        check(std::abs(point - 100) <= 21, "a point 10 pixels across covers " + std::to_string(point) + " pixels (" + how + ")");
-    } else if (t.renderer.msaa() > 1) {
-        // Multisampled, a pixel-wide line or point on the pixels' boundary is shared out between the
-        // pixels each side (half to each, or a quarter to four): a pixel's worth of light all the same.
-        const double line_light = light(px, 320, 180, 321, 220), point_light = light(px, 300, 380, 340, 420);
-        check(std::abs(line_light - 1.0) <= 0.2 && std::abs(point_light - 1.0) <= 0.2,
-              std::string("without wide lines and large points, multisampled: a pixel's light each (") + how + "), got " +
-                  std::to_string(line_light) + " and " + std::to_string(point_light));
-    } else {
-        check(line == 1 && point == 1, std::string("without wide lines and large points: 1 pixel each (") + how + "), got " +
-                                           std::to_string(line) + " and " + std::to_string(point));
-    }
+    // Each by itself: Metal has large points without wide lines.
+    if (wide) check(std::abs(line - 6) <= 1, "a line 6 pixels wide is " + std::to_string(line) + " (" + how + ")");
+    if (large) check(std::abs(point - 100) <= 21, "a point 10 pixels across covers " + std::to_string(point) + " pixels (" + how + ")");
+    // Multisampled, a pixel-wide line or point on the pixels' boundary is shared out between the
+    // pixels each side (half to each, or a quarter to four): a pixel's worth of light all the same.
+    const auto one = [&](int pixels, double light) { return t.renderer.msaa() > 1 ? std::abs(light - 1.0) <= 0.2 : pixels == 1; };
+    if (!wide)
+        check(one(line, light(px, 320, 180, 321, 220)), std::string("without wide lines: a pixel's line (") + how + "), got " + std::to_string(line));
+    if (!large)
+        check(one(point, light(px, 300, 380, 340, 420)), std::string("without large points: a pixel's point (") + how + "), got " + std::to_string(point));
 }
 
 // A copy's clear of the colour without the alpha (RGB8: no alpha to clear) is drawn by the clear
@@ -1877,7 +1873,7 @@ void between_textures(Target& t, Stream& st) {
 // than lines: enough whole ones for the stretch (Renderer::request_widening). The console's
 // pixel positions must hold in them: a copy's rectangle, the Z the CPU reads, the dither's
 // grid; and a one-pixel line stays as wide as the lines are high, not as the columns are many.
-void widened(Target& t, Stream& st) {
+void widened(Target& t, Stream& st, bool wide_lines) {
     constexpr uint32_t kZTile = 0x00970000u;
     struct Case { float times; unsigned scale, columns; const char* name; };
     static constexpr Case kCases[] = {{4.0f / 3.0f, 1, 2, "16:9 at 1x"}, {1.75f, 1, 2, "21:9 at 1x"}, {4.0f / 3.0f, 2, 3, "16:9 at 2x"}, {1.75f, 2, 4, "21:9 at 2x"}};
@@ -1914,7 +1910,7 @@ void widened(Target& t, Stream& st) {
         const auto at2 = [&](unsigned x, unsigned y, unsigned sub = 0) { return px.data() + (size_t(y * ys + ys / 2) * w + x * xs + sub) * 4; };
         int line = 0;
         for (unsigned c = 495 * xs; c < 506 * xs; ++c) line += px[(size_t(100 * ys) * w + c) * 4 + 1] > 128;
-        check(line == int(ys), std::string(k.name) + ": a one-pixel line is " + std::to_string(line) + " columns wide (" + std::to_string(ys) + ")");
+        check(line == (wide_lines ? int(ys) : 1), std::string(k.name) + ": a one-pixel line is " + std::to_string(line) + " columns wide (" + std::to_string(ys) + ")");
         // The copy's edge was at column 101, 37 texels into it: red up to 336, blue from 337, in every column of each.
         // Multisampled, the last column before the edge may hold up to half blue: GX's pixel centre
         // (7/12 of a pixel: recorder.cpp's pixel_center) moves the edge a twelfth of a console pixel
@@ -4635,7 +4631,7 @@ int main(int argc, char** argv) {
         presented_phases();
         copy_filter(t, g);
         if (gpu.logic_op) logic_ops(t, g, false, "the GPU's");
-        lines_and_points(t, g, gpu.wide_lines && gpu.large_points, "the GPU's");
+        lines_and_points(t, g, gpu.wide_lines, gpu.large_points, "the GPU's");
         clear_after_lines(t, g);
         strips_and_lists(t, g);
         z_textures(t, g);
@@ -4670,7 +4666,7 @@ int main(int argc, char** argv) {
         between_textures(t, st);
         between_real_copy(t, st);
         if (env_msaa() == 1) confirmed_copy(t, st);
-        widened(t, st);
+        widened(t, st, gpu.wide_lines);
         marks_follow(t, st);
         clip_off(t, st, gpu.depth_clamp);
         recorded_places(st);
@@ -4715,7 +4711,7 @@ int main(int argc, char** argv) {
         g.scratch = 0x00700000u;
         g.setup();
         logic_ops(t, g, true, "approximated");
-        lines_and_points(t, g, false, "fallback");
+        lines_and_points(t, g, false, false, "fallback");
         t.finish(g, false);
     }
     {

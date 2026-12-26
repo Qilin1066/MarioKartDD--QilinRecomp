@@ -91,11 +91,11 @@ uint ztexture_bias() { return bp(0xF4u); }
 
 // A register that shapes the pixel: a constant where the draw's shape is known.
 #ifdef STAGES
-uint shape(uint known, uint register) { return known; }
+uint shape(uint known, uint reg) { return known; }
 #else
-uint shape(uint known, uint register) {
+uint shape(uint known, uint reg) {
     if (SHAPE_KNOWN != 0u) return known;
-    return bp(register);
+    return bp(reg);
 }
 #endif
 // (No part of the shape: read from the registers in every module.)
@@ -170,15 +170,26 @@ ivec2 direct_coordinate(uint i) {
     return ivec2(clamp(coordinate(i) * (128.0 * vec2(sizes(i).zw)), vec2(-FURTHEST), vec2(FURTHEST)));
 }
 
+// The LOD bias of a map where the device's samplers have none (0 where they do): the game's, in 1/32
+// from BP 0x80-0x83 and 0xA0-0xA3, and the player's. Without mipmaps the sampler's range leaves level 0.
+uint lod_register(uint map) { return bp((map < 4u ? 0x80u : 0x9Cu) + map); }
+float lod_bias(uint map) {
+    if ((draw.flags & FLAG_LOD_BIAS) == 0u) return 0.0;
+    uint mode = lod_register(map);
+    float players = (mode & 0x60u) != 0u ? (float((draw.flags >> LOD_BIAS_AT) & 31u) - 8.0) / 4.0 : 0.0;  // (with mipmaps)
+    return float(bitfieldExtract(int(mode), 9, 8)) / 32.0 + players;
+}
+
 ivec4 sampled(uint map, ivec2 at) {
     // By the console's size of the map, which an enlarged copy's or a replacement's isn't.
-    return ivec4(texture(maps[map], vec2(at) / (128.0 * vec2(sizes(map).xy))) * 255.0 + 0.5);
+    return ivec4(texture(maps[map], vec2(at) / (128.0 * vec2(sizes(map).xy)), lod_bias(map)) * 255.0 + 0.5);
 }
 // The same, its level of detail that of coordinate i as the vertices have it (GXSetTevIndirect's
 // utcLod): an indirect texture's jumps don't take the texel from a smaller level.
 ivec4 sampled_unmodified(uint map, ivec2 at, uint i) {
     vec2 size = vec2(sizes(map).xy), plain = coordinate(i) * vec2(sizes(i).zw) / size;
-    return ivec4(textureGrad(maps[map], vec2(at) / (128.0 * size), dFdx(plain), dFdy(plain)) * 255.0 + 0.5);
+    float wider = exp2(lod_bias(map));
+    return ivec4(textureGrad(maps[map], vec2(at) / (128.0 * size), dFdx(plain) * wider, dFdy(plain) * wider) * 255.0 + 0.5);
 }
 
 // The direct coordinate's low bits, down to a modulus of 256, 128 .. 16 texels.

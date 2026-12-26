@@ -38,6 +38,7 @@ layout(push_constant) uniform Draw {
 
 const uint HAS_NORMAL = 0x2u, HAS_TANGENT = 0x4u, HAS_BINORMAL = 0x8u, HAS_COLOR0 = 0x10u, HAS_TEXCOORD0 = 0x40u;
 const uint FLAG_BLENDS_BY_ALPHA = 0x1u, FLAG_TRUE_COLOR = 0x100u, FLAG_DUAL_SOURCE = 0x200u;
+const uint FLAG_LOD_BIAS = 0x400u, LOD_BIAS_AT = 11u;  // the samplers have no LOD bias (Metal): added here, with the player's
 
 #ifdef LAST_FRAME
 // The motion pass alone: the same states once more, with last frame's matrices.
