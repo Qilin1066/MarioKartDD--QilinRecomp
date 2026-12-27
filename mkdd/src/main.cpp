@@ -1773,12 +1773,13 @@ static int run(int argc, char** argv) {
                 mkdd::set_gc_pad(int(p), pads[p], block_controls ? nullptr : &live);
                 if (display) {
                     // A wheel's motor turns the wheel itself where it can; otherwise it rumbles.
+                    const bool asked = mkdd::gc_rumble_wanted(int(p));  // (asked once a look: it forgets a short knock then)
                     const bool felt = !block_controls && settings.players[p].rumble;
                     const bool as_wheel = settings.players[p].wheel && states[p].wheel;
                     const float force = as_wheel && felt ? float(mkdd::gc_wheel_force(int(p))) / 127.0f : 0.0f;
                     const bool turned = states[p].wheel && display->wheel_force(int(p), force) && as_wheel;  // (0: let go)
-                    display->rumble_pad(int(p), !turned && felt && mkdd::gc_rumble_wanted(int(p)));
-                    if (p == 0) mkdd::phone::rumble(felt && !states[0].connected && mkdd::android_touch::configured() && mkdd::gc_rumble_wanted(0), settings.rumble_strength);
+                    display->rumble_pad(int(p), !turned && felt && asked);
+                    if (p == 0) mkdd::phone::rumble(felt && !states[0].connected && mkdd::android_touch::configured() && asked, settings.rumble_strength);
                 }
             }
             mkdd::late_input::publish(late, keys, settings.stick_deadzone, settings.stick_threshold, settings.trigger_threshold);

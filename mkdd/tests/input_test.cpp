@@ -2,11 +2,13 @@
 // a controller and the keyboard give the GameCube controller expected, the
 // ports hold what is put in them, and scripts read and play back.
 #include <array>
+#include <chrono>
 #include <clocale>
 #include <cstdio>
 #include <limits>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "input.hpp"
@@ -231,6 +233,11 @@ int main() {
         check(mkdd::gc_rumble_wanted(2) && !mkdd::gc_rumble_wanted(0) && !mkdd::gc_rumble_wanted(7), "rumble is per port");
         mkdd::gc_rumble(2, false);
         check(!mkdd::gc_rumble_wanted(2), "and stops");
+        mkdd::gc_rumble(2, true);
+        mkdd::gc_rumble(2, false);
+        check(mkdd::gc_rumble_wanted(2) && mkdd::gc_rumble_wanted(2), "a knock over before the first look is felt all the same");
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        check(!mkdd::gc_rumble_wanted(2), "for a frame, no longer");
     }
     {
         constexpr int port = 3;

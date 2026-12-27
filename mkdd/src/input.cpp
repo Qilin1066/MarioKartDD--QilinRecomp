@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <utility>
@@ -31,7 +32,8 @@ struct PadPort {
 PadPort g_ports[kGcPorts];
 std::atomic<LateLook> g_late_look{nullptr};
 constexpr uint32_t presses(uint16_t buttons, uint8_t l, uint8_t r) { return uint32_t(buttons) | uint32_t(l) << 16 | uint32_t(r) << 24; }
-std::atomic<bool> g_motor[kGcPorts];
+constexpr uint8_t kMotorOn = 1, kMotorUnseen = 2;  // (the second until the main loop has looked: gc_rumble_wanted)
+std::atomic<uint8_t> g_motor[kGcPorts];
 std::atomic<bool> g_wheel[kGcPorts];
 std::atomic<uint64_t> g_wheel_axes[kGcPorts];  // a GcWheel in one word (bit 32: real; 33, 34: the paddles)
 std::atomic<int> g_wheel_force[kGcPorts];
@@ -118,7 +120,9 @@ GcPad consume_gc_pad(int port) {
     return pad;
 }
 void gc_rumble(int port, bool on) {
-    if (port >= 0 && port < kGcPorts) g_motor[port].store(on, std::memory_order_relaxed);
+    if (port < 0 || port >= kGcPorts) return;
+    if (on) g_motor[port].store(kMotorOn | kMotorUnseen, std::memory_order_relaxed);
+    else g_motor[port].fetch_and(uint8_t(~kMotorOn), std::memory_order_relaxed);  // (an unseen one stays to be felt)
 }
 void set_gc_pad(int port, const GcPad& pad, const GcPad* live) {
     if (port < 0 || port >= kGcPorts) return;
@@ -147,7 +151,15 @@ void set_gc_pad(int port, const GcPad& pad, const GcPad* live) {
     input.state.store(pack(pad), std::memory_order_release);
 }
 void set_late_look(LateLook look) { g_late_look.store(look, std::memory_order_release); }
-bool gc_rumble_wanted(int port) { return port >= 0 && port < kGcPorts && g_motor[port].load(std::memory_order_relaxed); }
+bool gc_rumble_wanted(int port) {
+    if (port < 0 || port >= kGcPorts) return false;
+    using clock = std::chrono::steady_clock;
+    static clock::time_point until[kGcPorts];
+    const uint8_t motor = g_motor[port].fetch_and(uint8_t(~kMotorUnseen), std::memory_order_relaxed);
+    if (motor & kMotorOn) return until[port] = {}, true;
+    if (motor & kMotorUnseen) return until[port] = clock::now() + std::chrono::milliseconds(17), true;
+    return until[port] != clock::time_point{} && clock::now() < until[port];
+}
 bool gc_wheel(int port) { return port >= 0 && port < kGcPorts && g_wheel[port].load(std::memory_order_relaxed); }
 void set_gc_wheel(int port, bool wheel) {
     if (port >= 0 && port < kGcPorts) g_wheel[port].store(wheel, std::memory_order_relaxed);

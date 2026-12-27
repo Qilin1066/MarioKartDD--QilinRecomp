@@ -60,6 +60,7 @@ void set_gc_pad(int port, const GcPad& pad, const GcPad* live = nullptr);
 // it made `pad`, which holds what was published, anew. Before the game starts; null: none.
 using LateLook = bool (*)(int port, GcPad& pad);
 void set_late_look(LateLook look);
+// The main thread's. A knock the game began and ended between two looks counts at the next one, for a frame (17 ms).
 bool gc_rumble_wanted(int port);
 // The settings' device for a port: the steering wheel, or a controller (the main thread, at any time).
 void set_gc_wheel(int port, bool wheel);
