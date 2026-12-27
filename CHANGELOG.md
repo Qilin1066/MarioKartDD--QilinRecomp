@@ -4,6 +4,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- An interrupted save restoration can finish after its staged file has been moved.
+- On iPad, Low Power Mode can reduce optional frames.
+
 - Sound: "Sound off" on the settings' Game page, and a key or button of your choice for it (Controls page).
 - Sound for one ear, unequal ears or a quiet evening: the same sound on both sides (mono), a balance, and a night mode that makes loud moments quieter and quiet ones louder. All are off until you choose them.
 - A third preset, "Balanced", between "Low-end" and "Desktop" on the Display page.

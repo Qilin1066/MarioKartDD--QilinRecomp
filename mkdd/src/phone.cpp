@@ -19,6 +19,23 @@
 
 namespace mkdd::phone {
 
+#if defined(QILIN_IOS)
+namespace {
+id process_info() {
+    static const id info = [] {
+        const auto type = objc_getClass("NSProcessInfo");
+        return type ? reinterpret_cast<id (*)(Class, SEL)>(objc_msgSend)(type, sel_registerName("processInfo")) : id{};
+    }();
+    return info;
+}
+
+bool low_power_mode() {
+    const id info = process_info();
+    return info && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(info, sel_registerName("isLowPowerModeEnabled"));
+}
+}  // namespace
+#endif
+
 int thermal_status() {
 #if defined(QILIN_ANDROID)
     static AThermalManager* const manager = AThermal_acquireManager();  // (for as long as the program runs)
@@ -26,10 +43,7 @@ int thermal_status() {
     return status > 0 ? status : 0;
 #elif defined(QILIN_IOS)
     // [NSProcessInfo.processInfo thermalState]: 0 nominal, 1 fair, 2 serious, 3 critical.
-    static const id info = [] {
-        const auto type = objc_getClass("NSProcessInfo");
-        return type ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(type), sel_registerName("processInfo")) : id{};
-    }();
+    const id info = process_info();
     if (!info) return 0;
     const long state = reinterpret_cast<long (*)(id, SEL)>(objc_msgSend)(info, sel_registerName("thermalState"));
     return state <= 0 ? 0 : state == 1 ? 1 : static_cast<int>(state) + 1;  // serious: Android's severe
@@ -45,6 +59,10 @@ std::atomic<bool> g_hot{false}, g_saving{false};
 bool look() {
     const bool was = g_hot.load(std::memory_order_relaxed), now = hot_after(was, thermal_status());
     g_hot.store(now, std::memory_order_relaxed);
+#if defined(QILIN_IOS)
+    const bool saving_now = low_power_mode();
+    g_saving.store(saving_now, std::memory_order_relaxed);
+#endif
     return now != was;
 }
 bool hot() { return g_hot.load(std::memory_order_relaxed); }
