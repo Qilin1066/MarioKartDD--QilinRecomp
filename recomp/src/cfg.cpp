@@ -380,8 +380,9 @@ std::optional<uint32_t> Cfg::region_constant(uint32_t start, uint32_t fend, uint
 
 // A switch inside a loop whose index the compiler strength-reduced: the
 // table is indexed by rB, which steps by 4, and bounds-checked on rI, which
-// steps by 1. Proven when the last writes of both before the switch zero them
-// together (nothing can branch in between), and that zeroing heads a region
+// steps by 1 (or both down). Proven when the last writes of both before the switch zero
+// them together (nothing can branch in between), or the last write of rB is
+// `slwi rB, rI, 2`, and that heads a region
 // holding the switch that can only be entered through it: the region grows to
 // cover every branch back into it, a branch into it from before the zeroing
 // fails, and inside it the only writes to either register are one step of
