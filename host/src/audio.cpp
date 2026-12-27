@@ -37,6 +37,8 @@ struct Leaving {
     Leaving(const Leaving&) = delete;
     Leaving& operator=(const Leaving&) = delete;
 };
+// set_shape's three in one word, for the device's thread to read whole.
+AudioShape unpack_shape(uint32_t bits) { return {(bits & 256) != 0, (bits & 512) != 0, int(bits & 255) - 100}; }
 size_t frames_of(double ms, unsigned rate) { return static_cast<size_t>(ms * double(rate) / 1000.0); }
 // SDL failing on a running stream (a driver hiccup, a device gone in the middle
 // of a call) doesn't end the game, as in Punch-Out!! QilinRecomp's host: the
@@ -198,6 +200,9 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, u
     transitions_.set_rate(rate_);
     gain_ramp_.set_rate(rate_);
     gain_ramp_.jump(gain_);
+    shaper_.set_rate(rate_);
+    applied_shape_ = shape_.load(std::memory_order_relaxed);
+    shaper_.jump(unpack_shape(applied_shape_));
     pause_ramp_.set_rate(rate_);
     pause_ramp_.jump(paused_ ? 0.0f : 1.0f);
     pause_faded_.store(paused_, std::memory_order_relaxed);
@@ -531,7 +536,11 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
         if (!SDL_PutAudioStreamData(stream, band_limit_.process(data, frames, channels_), static_cast<int>(frames * frame_bytes)))
             lose(lost_, "the sound callback can't queue data");
     };
-    if (channels_ == 2 && !discontinuity_ && transitions_.can_pass_through() && gain_ramp_.unity() && pause_ramp_.unity() &&
+    if (const uint32_t shape = shape_.load(std::memory_order_relaxed); shape != applied_shape_) {
+        applied_shape_ = shape;
+        shaper_.set(unpack_shape(shape));
+    }
+    if (channels_ == 2 && !discontinuity_ && transitions_.can_pass_through() && shaper_.idle() && gain_ramp_.unity() && pause_ramp_.unity() &&
         queue_.drain_contiguous(frames, [&](const int16_t* data) {
             transitions_.remember_last(data + 2 * (frames - 1));
             put(data);  // SDL copies the samples while the callback still holds the stream lock.
@@ -549,6 +558,7 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     if (ran_dry) empty_.fetch_add(1, std::memory_order_relaxed), ran_dry_.store(true, std::memory_order_relaxed);
     transitions_.process(feeding_.data(), n, frames, discontinuity_);
     discontinuity_ = false;
+    shaper_.process(feeding_.data(), frames);  // (mono, balance, night mode: the game's two channels, before any surround)
     gain_ramp_.process(feeding_.data(), frames);  // (the volume)
     pause_ramp_.process(feeding_.data(), frames);  // (a pause's or a close's fade)
     pause_faded_.store(pause_ramp_.now() == 0.0f, std::memory_order_relaxed);
@@ -590,6 +600,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             surround_.change_rate(rate_);
             transitions_.retime(rate_);
             gain_ramp_.set_rate(rate_);
+            shaper_.set_rate(rate_);
             pause_ramp_.set_rate(rate_);
             band_limit_.set(rate_, device_rate_);
             queue_.set_crossfade(frames_of(kCrossfadeMs, rate_));
@@ -644,6 +655,11 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
         return;
     }
     gain_ramp_.set(gain);  // (on the samples, over 10 ms: feed)
+}
+
+void AudioOut::set_shape(const AudioShape& s) {
+    shape_.store(uint32_t(std::clamp(s.balance, -100, 100) + 100) | (s.mono ? 256u : 0u) | (s.night ? 512u : 0u),
+                 std::memory_order_relaxed);
 }
 
 void AudioOut::set_paused(bool paused) {

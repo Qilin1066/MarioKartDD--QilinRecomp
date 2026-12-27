@@ -409,6 +409,17 @@ void Gpu::start_early() {
     } catch (const std::system_error&) {}  // (no thread to be had: create does it all)
 }
 
+// An instance no longer needed, kept until the next one is: with the last one the system unloads the driver, and a thread
+// of NVIDIA's that is still ending then runs into code that is gone.
+static void let_go_of_instance(VkInstance instance) {
+    if (!instance) return;
+    static std::mutex lock;
+    static VkInstance kept = VK_NULL_HANDLE;
+    const std::lock_guard held(lock);
+    if (const VkInstance before = std::exchange(kept, instance))
+        if (const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(vkGetInstanceProcAddr(before, "vkDestroyInstance"))) destroy(before, nullptr);
+}
+
 bool Gpu::wait_for_driver(unsigned wait_ms) {
     static std::atomic<int> refused = [] {  // (tests: the first answers are no)
         const char* const n = std::getenv("QILIN_TEST_NO_CARD");
@@ -423,7 +434,6 @@ bool Gpu::wait_for_driver(unsigned wait_ms) {
             const auto get = [&](const char* name) { return vkGetInstanceProcAddr(e.instance, name); };
             const auto list = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get("vkEnumeratePhysicalDevices"));
             const auto ask = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(get("vkGetPhysicalDeviceProperties"));
-            const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(get("vkDestroyInstance"));
             std::vector<VkPhysicalDevice> devices;
             if (list && ask && detail::enumerate(devices, [&](uint32_t* n, VkPhysicalDevice* entries) { return list(e.instance, n, entries); }) == VK_SUCCESS)
                 for (VkPhysicalDevice d : devices) {
@@ -439,7 +449,7 @@ bool Gpu::wait_for_driver(unsigned wait_ms) {
                 made.set_value(std::move(e));
                 return true;
             }
-            if (destroy) destroy(e.instance, nullptr);
+            let_go_of_instance(e.instance);
         }
         if (ready || std::chrono::steady_clock::now() >= until) return ready;
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -461,8 +471,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     const bool ready = early.instance && std::all_of(instance_extensions.begin(), instance_extensions.end(),
                                                      [&](const char* name) { return has(early.enabled, name); });
     if (early.instance && !ready) {
-        if (const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(vkGetInstanceProcAddr(early.instance, "vkDestroyInstance")))
-            destroy(early.instance, nullptr);
+        let_go_of_instance(early.instance);
         early.instance = VK_NULL_HANDLE;
     }
     if (!early.instance) {
@@ -885,7 +894,7 @@ void Gpu::destroy() {
             for (const auto& b : pool->blocks) vkFreeMemory(device, b->memory, nullptr);
     }
     if (device) vkDestroyDevice(device, nullptr);
-    if (instance) vkDestroyInstance(instance, nullptr);
+    let_go_of_instance(instance);
     device = VK_NULL_HANDLE;
     instance = VK_NULL_HANDLE;
 }
