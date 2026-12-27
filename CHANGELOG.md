@@ -8,7 +8,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Sound for one ear, unequal ears or a quiet evening: the same sound on both sides (mono), a balance, and a night mode that makes loud moments quieter and quiet ones louder. All are off until you choose them.
 - A third preset, "Balanced", between "Low-end" and "Desktop" on the Display page.
 - Short knocks reach the controller's rumble again: one the game began and ended between two looks was lost.
-- NVIDIA: closing the game, or the driver starting again while you play, can no longer crash in a driver that is still finishing its work.
+- NVIDIA: the graphics driver stays loaded until its own threads have finished, as the game closes or draws again after a lost card. It was unloaded under them, which could crash.
 - A troubleshooting page (docs/troubleshooting.md): what the launcher's and the game's messages mean and what helps.
 
 ## [0.10.0] - 2026-12-27
