@@ -15,6 +15,7 @@
 #endif
 namespace fs = std::filesystem;
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     fs::path folder = fs::temp_directory_path() / u8"mkdd-history-セーブ-é-";  // a name outside the code page
     folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
     folder = qilin::rt::storage_path(folder, 120);
@@ -33,7 +34,7 @@ int main() {
     {
         // An old copy that can't be removed (held open by another program: an editor, a virus
         // scanner) doesn't refuse the save: the new copy is kept, and the old one goes at a later save.
-        const fs::path history = folder / "save-backups/card-a/GM4E01-save.gci.history";
+        const fs::path history = folder / "save-backups" / "card-a" / "GM4E01-save.gci.history";
         std::vector<fs::path> kept;
         for (const auto& e : fs::directory_iterator(history)) kept.push_back(e.path());
         std::sort(kept.begin(), kept.end());
@@ -61,8 +62,8 @@ int main() {
     check(backups.size() == 5, "history bounded to five per save");
     {
         const auto root = folder / "merged-retention";
-        const auto live = root / "card-a/shared.gci";
-        const auto history = root / "save-backups/card-a/shared.gci.history";
+        const auto live = root / "card-a" / "shared.gci";
+        const auto history = root / "save-backups" / "card-a" / "shared.gci.history";
         fs::create_directories(live.parent_path());
         fs::create_directories(history);
         const std::string stem = "00000000000000000001-000000";
@@ -82,7 +83,7 @@ int main() {
     const auto check_retention = [&](const char* fixture, bool restore) {
         const auto home = folder / fixture;
         const auto root = home;
-        const auto live = root / "card-a/shared.gci";
+        const auto live = root / "card-a" / "shared.gci";
         fs::create_directories(live.parent_path());
         const auto write_live = [&](const std::string& data) { std::ofstream(live, std::ios::binary) << data; };
         const std::string prefix(16401, 'a');
@@ -131,7 +132,7 @@ int main() {
     {
         const auto fixture = folder / "occupied-stages";
         const auto root = fixture;
-        const auto live = root / "card-a/shared.gci";
+        const auto live = root / "card-a" / "shared.gci";
         fs::create_directories(live.parent_path());
         std::ofstream(live, std::ios::binary) << "backup";
         const bool backed_up = mkdd::backup_save(root, live, error);
@@ -208,7 +209,7 @@ int main() {
     check(current_preserved, "pre-restore save can be recovered");
     check(!fs::exists(folder / "restore-save.txt"), "completed restore request removed");
     check(fs::is_directory(old_temporary), "queueing a restore leaves a pre-existing staging path alone");
-    check(!mkdd::request_save_restore(folder, folder / "../outside.bak", error), "outside path rejected");
+    check(!mkdd::request_save_restore(folder, folder / ".." / "outside.bak", error), "outside path rejected");
     { std::ofstream invalid(folder / "restore-save.txt"); invalid << "../../outside.bak\n"; }
     check(!mkdd::apply_save_restore(folder, error) && read(save) == selected_data, "bad request cannot modify current save");
     check(!fs::exists(folder / "restore-save.txt") && fs::exists(folder / "restore-save.failed.txt") &&
@@ -229,10 +230,7 @@ int main() {
     check(!mkdd::apply_save_restore(folder, error), "oversized request refused");
 #if !defined(__APPLE__)
     {
-        fs::path long_root = folder / "long-restore";
-#if defined(_WIN32)
-        long_root = std::wstring(L"\\\\?\\") + fs::absolute(long_root).make_preferred().native();
-#endif
+        const fs::path long_root = qilin::rt::storage_path(folder / "long-restore", 120);
         fs::path history = long_root / "save-backups" / "card-a";
         for (char part = 'a'; part < 'g'; ++part) history /= std::string(190, part);
         history /= "long.gci.history";
@@ -254,17 +252,17 @@ int main() {
     // A stale staging file from an interrupted operation is never offered as a backup.
     { fs::path tmp = backups.front().file; tmp += ".tmp"; std::ofstream partial(tmp); partial << "partial"; }
     check(mkdd::save_backups(folder).size() == 5, "incomplete backups ignored");
-    fs::create_directories(folder / "save-backups/card-a/blocked.gci.history");
+    fs::create_directories(folder / "save-backups" / "card-a" / "blocked.gci.history");
     const fs::path blocked = folder / "card-a" / "blocked.gci";
     fs::create_directory(blocked);
     check(!mkdd::backup_save(folder, blocked, error), "non-file destination reports failure");
     // Only the memory cards' files have a history, and only they can be restored over.
     { std::ofstream settings(folder / "settings.ini"); settings << "x"; }
     check(!mkdd::backup_save(folder, folder / "settings.ini", error), "a file outside the cards is refused");
-    fs::create_directories(folder / "save-backups/elsewhere/file.history");
-    { std::ofstream stray(folder / "save-backups/elsewhere/file.history/00000000000000000001-000000.bak"); stray << "x"; }
+    fs::create_directories(folder / "save-backups" / "elsewhere" / "file.history");
+    { std::ofstream stray(folder / "save-backups" / "elsewhere" / "file.history" / "00000000000000000001-000000.bak"); stray << "x"; }
     check(mkdd::save_backups(folder).size() == 5, "a backup that would restore outside the cards is not offered");
-    check(!mkdd::request_save_restore(folder, folder / "save-backups/elsewhere/file.history/00000000000000000001-000000.bak", error),
+    check(!mkdd::request_save_restore(folder, folder / "save-backups" / "elsewhere" / "file.history" / "00000000000000000001-000000.bak", error),
           "nor accepted");
     check(mkdd::save_backups(folder).front().label.starts_with("Card A: save / "), "labels name the card and the card file (not its host name's game code)");
     {
@@ -283,7 +281,7 @@ int main() {
     {
         // The clock set back: a new copy is named after the newest kept, so the pruning doesn't take it at once.
         for (int i = 0; i < 5; ++i)
-            std::ofstream(folder / "save-backups" / "card-a/GM4E01-save.gci.history" /
+            std::ofstream(folder / "save-backups" / "card-a" / "GM4E01-save.gci.history" /
                           ("00007258118400000000-00000" + std::to_string(i) + ".bak"), std::ios::binary) << "from 2200";
         write("after the clock went back");
         check(mkdd::backup_save(folder, save, error), "a backup with the clock set back");
@@ -294,15 +292,15 @@ int main() {
         check(!by_clock.empty() && read(by_clock.front().file) == "after the clock went back" && by_clock.front().label.find("2200-") == std::string::npos,
               "is offered first, under the date it was made at and not the one it is named by");
         // A copy cut short by a crash left its .tmp under the name the set-back clock gives next.
-        std::ofstream(folder / "save-backups" / "card-a/GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp", std::ios::binary) << "cut short";
+        std::ofstream(folder / "save-backups" / "card-a" / "GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp", std::ios::binary) << "cut short";
         write("after a copy was cut short");
         check(mkdd::backup_save(folder, save, error), "a backup where a crash left a copy under its name");
-        check(fs::exists(folder / "save-backups" / "card-a/GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp"), "a new snapshot leaves a recent legacy temporary alone");
+        check(fs::exists(folder / "save-backups" / "card-a" / "GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp"), "a new snapshot leaves a recent legacy temporary alone");
     }
     {
         // A backup's staging directory left by a run that ended inside it goes at a later save once
         // it is an hour old; a newer one (a copy perhaps still being made) stays.
-        const fs::path history = folder / "save-backups/card-a/GM4E01-save.gci.history";
+        const fs::path history = folder / "save-backups" / "card-a" / "GM4E01-save.gci.history";
         const fs::path stale = history / ".qilin-backup-1-0", fresh = history / ".qilin-backup-2-0";
         fs::create_directories(stale), fs::create_directories(fresh);
         std::ofstream(stale / "save", std::ios::binary) << "left by a crash";
@@ -317,8 +315,8 @@ int main() {
     {
         const fs::path before = folder / "card-a" / "GM4E01-merge-before.gci";
         const fs::path after = folder / "card-a" / "GM4E01-merge-after.gci";
-        const fs::path old_history = folder / "save-backups/card-a/GM4E01-merge-before.gci.history";
-        const fs::path new_history = folder / "save-backups/card-a/GM4E01-merge-after.gci.history";
+        const fs::path old_history = folder / "save-backups" / "card-a" / "GM4E01-merge-before.gci.history";
+        const fs::path new_history = folder / "save-backups" / "card-a" / "GM4E01-merge-after.gci.history";
         const auto name = "00000000000000000001-000000.bak";
         fs::create_directories(old_history);
         fs::create_directories(new_history);
@@ -341,7 +339,7 @@ int main() {
         check(mkdd::backup_save(folder, before, error), "a copy of the save to be renamed");
         std::ofstream(before, std::ios::binary) << "two";
         check(mkdd::backup_save(folder, before, error), "and a second");
-        const fs::path old_history = folder / "save-backups/card-a/GM4E01-before.gci.history";
+        const fs::path old_history = folder / "save-backups" / "card-a" / "GM4E01-before.gci.history";
         std::vector<fs::path> copies;
         for (const auto& e : fs::directory_iterator(old_history)) copies.push_back(e.path());
         std::sort(copies.begin(), copies.end());
@@ -352,14 +350,14 @@ int main() {
         });
         const bool moved = mkdd::move_save_history(folder, before, after, error);
         release.join();
-        check(copies.size() == 2 && moved && fs::exists(folder / "save-backups/card-a/GM4E01-after.gci.history" / copies.back().filename()) &&
+        check(copies.size() == 2 && moved && fs::exists(folder / "save-backups" / "card-a" / "GM4E01-after.gci.history" / copies.back().filename()) &&
                   !fs::exists(old_history),
               "a renamed save's history moves whole while its newest copy is held for a moment");
     }
 #endif
     {
         // Copies cut short under names that never come round again go at the next start, unless recent.
-        const fs::path history = folder / "save-backups" / "card-a/GM4E01-stale.gci.history";
+        const fs::path history = folder / "save-backups" / "card-a" / "GM4E01-stale.gci.history";
         const fs::path stale = history / "00000000000000000001-000000.bak.tmp", recent = history / "00000000000000000002-000000.bak.tmp";
         const fs::path other = history / "notes.tmp";
         fs::create_directories(history);
@@ -375,8 +373,8 @@ int main() {
     }
     {
         const auto home = folder / "restore-journal";
-        const auto live = home / "card-a/file.gci";
-        const auto history = home / "save-backups/card-a/file.gci.history";
+        const auto live = home / "card-a" / "file.gci";
+        const auto history = home / "save-backups" / "card-a" / "file.gci.history";
         const auto backup = history / "00000000000000000001-000000.bak";
         const auto request = home / "restore-save.applying.txt";
         const auto stage = live.parent_path() / ".qilin-restore-7-1";
@@ -434,10 +432,10 @@ int main() {
     {
         const fs::path home = folder / "destination-types";
         const fs::path history = home / "save-backups";
-        const fs::path backup = history / "card-a/file.gci.history/00000000000000000001-000000.bak";
+        const fs::path backup = history / "card-a" / "file.gci.history" / "00000000000000000001-000000.bak";
         fs::create_directories(backup.parent_path());
         std::ofstream(backup, std::ios::binary) << "backup";
-        const fs::path live = home / "card-a/file.gci";
+        const fs::path live = home / "card-a" / "file.gci";
         fs::create_directories(live);
         std::ofstream(live / "note") << "keep";
         check(mkdd::request_save_restore(home, backup, error) &&
@@ -447,7 +445,7 @@ int main() {
               "restore refuses a non-file destination before staging its data");
 
         const fs::path active = home / "restore-save.applying.txt";
-        const fs::path stale = home / "card-a/.qilin-restore-8-1";
+        const fs::path stale = home / "card-a" / ".qilin-restore-8-1";
         fs::create_directory(stale);
         std::ofstream(stale / "save") << "staged";
         const auto old = fs::file_time_type::clock::now() - std::chrono::hours(1);
@@ -464,10 +462,10 @@ int main() {
     {
         // A read-only save (copied from read-only media, set so by a backup tool) is replaced by a restore too.
         const fs::path home = folder / "read-only";
-        const fs::path backup = home / "save-backups/card-a/file.gci.history/00000000000000000001-000000.bak";
+        const fs::path backup = home / "save-backups" / "card-a" / "file.gci.history" / "00000000000000000001-000000.bak";
         fs::create_directories(backup.parent_path());
         std::ofstream(backup, std::ios::binary) << "earlier";
-        const fs::path live = home / "card-a/file.gci";
+        const fs::path live = home / "card-a" / "file.gci";
         fs::create_directories(live.parent_path());
         std::ofstream(live, std::ios::binary) << "now";
         fs::permissions(live, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
