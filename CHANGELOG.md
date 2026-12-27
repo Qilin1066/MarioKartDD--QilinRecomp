@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Load PNG images with short repeating patterns faster.
 - An interrupted save restoration can finish after its staged file has been moved.
 - On iPad, Low Power Mode can reduce optional frames.
 
