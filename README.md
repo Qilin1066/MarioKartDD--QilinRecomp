@@ -218,13 +218,15 @@ The console's reset button has no key by default (a stray press loses the race b
 
 The menu has three pages, as in the author's other recompilations.
 
-- **Controls:** which controller plays which port, rumble for each, every control's inputs (keys, a pad's buttons, sticks and triggers, the mouse), the console's reset button, the sticks' dead zone, where the triggers click, rumble strength; a test of the connected controllers with their battery; touch controls and their size, strength and places.
+- **Controls:** which controller plays which port, rumble for each, every control's inputs (keys, a pad's buttons, sticks and triggers, the mouse), the console's reset button, a button for the sound off and on, the sticks' dead zone, where the triggers click, rumble strength; a test of the connected controllers with their battery; touch controls and their size, strength and places.
 - **Display:** full screen and on which display; the picture's size (whole multiples, fit, fill); render resolution (following the window, or 1x to 8x of 640x480); MSAA and SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; AMD FSR 3 (native, quality, balanced, performance) and its frame generation; a plain or CRT look; vsync and low latency; anisotropic filtering; texture LOD bias; the graphics device; frame times; texture packs (below). 24-bit colour is enabled by default.
-- **Game:** volume, sound output (stereo, or 5.1 decoded from the game's Dolby Surround) and device; the console's own settings (sound, progressive scan, whether a component cable is plugged in); the disc drive's speed, for shorter loading (the console's own, 2, 4 or 8 times that, or as fast as your device reads); previous saves; the menu's own language.
+- **Game:** volume, sound off, mono, balance and a night mode; sound output (stereo, or 5.1 decoded from the game's Dolby Surround) and device; the console's own settings (sound, progressive scan, whether a component cable is plugged in); the disc drive's speed, for shorter loading (the console's own, 2, 4 or 8 times that, or as fast as your device reads); previous saves; the menu's own language.
 
 Two groups of options go beyond the console: a picture wider than 4:3 (aspect ratio, HUD placement; `docs/enhancements.md`) and frame rates above the game's own 59.94, which are pictures drawn between its frames (`docs/graphics.md`, `docs/runtime.md`).
 
 The settings (`mkdd.ini`, editable by hand), the saves, captures, the pipeline cache and the log live in `qilin/mkdd` in your per-user application data: on Windows `%LOCALAPPDATA%\qilin\mkdd`, on macOS `~/Library/Application Support/qilin/mkdd`, on Linux `~/.local/share/qilin/mkdd` (or under `$XDG_DATA_HOME` when that is set to an absolute path), on an iPad or iPhone `qilin/mkdd` in the app's Documents, on Android in the app's private storage (the app's **Save troubleshooting log** gathers `mkdd.log`; uninstalling the app deletes the saves and settings with it: its **Export saves** button first puts the memory cards (`.gci` files, which Dolphin reads too), previous saves and `mkdd.ini` in a zip wherever you choose). `QILIN_SAVE_DIR` names another folder (the launcher's too), or `MKDD_SAVE_DIR` for the game alone. Send a capture (F9), or `mkdd.log`, with any bug report.
+
+If something doesn't work: [docs/troubleshooting.md](docs/troubleshooting.md) has the launcher's and the game's messages and what helps.
 
 ### Texture packs
 

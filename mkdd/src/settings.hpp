@@ -167,7 +167,11 @@ struct Settings {
     bool pause_asleep = true;         // the settings menu opened over it when the computer has slept
     // [sound]
     unsigned volume = 100;            // 0-100
+    bool muted = false;               // no sound at all, whatever the volume
     bool mute_unfocused = false;
+    bool mono = false;                // both sides alike (one earbud, hearing on one side)
+    int balance = 0;                  // -100 (left only) to 100 (right only)
+    bool night = false;               // loud moments quieter, quiet ones louder
     qilin::host::SoundOutput sound_output = qilin::host::SoundOutput::stereo;
     std::string sound_device;         // the playback device by its name; empty: the system's default
     unsigned sound_latency_ms = qilin::host::AudioOut::kDefaultLatencyMs;  // queued ahead of the device, 10-200 (raised to what it can be kept fed with)
@@ -179,6 +183,7 @@ struct Settings {
     // The console's reset button, held while one of these is (a pad's input on any controller).
     // None by default: a stray press throws away the race or cup being played.
     std::vector<Binding> reset;
+    std::vector<Binding> mute;        // the sound off and on again, at each press (any controller's; none by default)
     bool pause_on_disconnect = false; // the settings menu opened when a controller being played with goes
     // Touch controls drawn over the game, for the first player (the Android app has its own, and its own settings).
     TouchControls touch = TouchControls::automatic;  // automatic: on an iPad or iPhone without a controller
@@ -214,9 +219,11 @@ Settings default_settings();
 // every player, the keyboard's for the first.
 void default_controls(Settings& s, unsigned player);
 void set_original_display(Settings& s, bool original);
-// The menu's presets: low_end the console's own picture (1x, its shape and frame rate, 24-bit colour), else a
-// desktop GPU's (the window's resolution, 16x filtering, 4x MSAA, the screen's shape, the display's frame rate).
-void apply_preset(Settings& s, bool low_end);
+// The menu's presets: low_end the console's own picture (1x, its shape and frame rate, 24-bit colour), balanced the
+// screen's shape and the display's frame rate at 2x, 4x filtering and 2x MSAA, desktop a desktop GPU's (the window's
+// resolution, 16x filtering, 4x MSAA, the shape and frame rate as balanced).
+enum class Preset { low_end, balanced, desktop };
+void apply_preset(Settings& s, Preset preset);
 // The least time from a press to the picture that shows it; how the picture looks stays.
 void least_delay(Settings& s);
 // Every setting of the picture itself back to its default; the window, the display and its refresh, the

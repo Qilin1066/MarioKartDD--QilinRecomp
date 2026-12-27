@@ -365,8 +365,10 @@ static bool read_legacy_preset(Settings& s, const std::string& name) {
     return true;
 }
 
-void apply_preset(Settings& s, bool low_end) {
+void apply_preset(Settings& s, Preset preset) {
+    const bool low_end = preset == Preset::low_end;
     read_legacy_preset(s, low_end ? "low-end" : "desktop");
+    if (preset == Preset::balanced) s.scale = 2, s.anisotropy = 4, s.msaa = 2;
     s.fsr3 = Fsr3::off;
     s.aspect_w = low_end ? 4 : 0, s.aspect_h = low_end ? 3 : 0;
     s.frame_rate = low_end ? FrameRate::original : FrameRate::display;
@@ -794,6 +796,20 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             unsigned pick = 0;
             if (name == "volume") {
                 if (!number(s.volume, 0, 100, "%")) return false;
+            } else if (name == "muted") {
+                if (!boolean(s.muted)) return false;
+            } else if (name == "mono") {
+                if (!boolean(s.mono)) return false;
+            } else if (name == "night") {
+                if (!boolean(s.night)) return false;
+            } else if (name == "balance") {
+                const bool negative = !value.empty() && value.front() == '-';
+                const std::string digits = negative ? value.substr(1) : value;
+                bool good = !digits.empty() && digits.size() <= 3;
+                int x = 0;
+                for (char ch : digits) good = good && settings_digit(ch), x = x * 10 + (ch - '0');
+                if (!good || x > 100) return fail("balance is a whole number from -100 (left only) to 100 (right only)");
+                s.balance = negative ? -x : x;
             } else if (name == "mute_unfocused") {
                 if (!boolean(s.mute_unfocused)) return false;
             } else if (name == "output") {
@@ -804,7 +820,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             } else if (name == "latency") {
                 if (!number(s.sound_latency_ms, host::AudioOut::kLeastLatencyMs, host::AudioOut::kMostLatencyMs, "ms")) return false;
             } else {
-                return fail("[sound] has no '" + name + "' (volume mute_unfocused output device latency)");
+                return fail("[sound] has no '" + name + "' (volume muted mute_unfocused mono balance night output device latency)");
             }
             return true;
         }
@@ -871,6 +887,9 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             } else if (name == "reset") {
                 std::string why;
                 if (!parse_bindings(value, s.reset, why)) return fail(why);
+            } else if (name == "mute") {
+                std::string why;
+                if (!parse_bindings(value, s.mute, why)) return fail(why);
             } else if (name == "pause_on_disconnect") {
                 if (!boolean(s.pause_on_disconnect)) return false;
             } else if (name == "touch") {
@@ -886,7 +905,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 s.touch_places = value;
             } else {
                 return fail("[controls] has no '" + name +
-                            "' (stick_deadzone stick_threshold trigger_threshold rumble_strength reset pause_on_disconnect touch touch_size touch_opacity touch_places; a player's controls are in "
+                            "' (stick_deadzone stick_threshold trigger_threshold rumble_strength reset mute pause_on_disconnect touch touch_size touch_opacity touch_places; a player's controls are in "
                             "[player1] to [player4])");
             }
             return true;
@@ -1099,6 +1118,12 @@ std::string settings_text(const Settings& s) {
         "# Playback volume, 0 to 100, and optional muting while another window has the focus.\n"
         "volume = " + std::to_string(s.volume) + "\n"
         "mute_unfocused = " + b(s.mute_unfocused) + "\n"
+        "# muted: no sound at all, the volume kept. mono: the same on both sides. balance: -100 (left only) to\n"
+        "# 100 (right only). night: loud moments quieter and quiet ones louder.\n"
+        "muted = " + b(s.muted) + "\n"
+        "mono = " + b(s.mono) + "\n"
+        "balance = " + std::to_string(s.balance) + "\n"
+        "night = " + b(s.night) + "\n"
         "# output, from the next start: stereo; surround (5.1 from the game's Dolby Surround signal: choose\n"
         "# Surround in the game's own sound options too); or device (surround where the device has six\n"
         "# speakers or more, else stereo). device: the playback device by its name (empty: the system's\n"
@@ -1125,6 +1150,12 @@ std::string settings_text(const Settings& s) {
         "reset =" + [&] {
             std::string list;
             for (size_t i = 0; i < s.reset.size(); ++i) list += (i ? ", " : "") + binding_text(s.reset[i]);
+            return list.empty() ? std::string() : " " + q(list);
+        }() + "\n"
+        "# mute: the sound off, and on again, at each press of one of these inputs (written as reset's). None by default.\n"
+        "mute =" + [&] {
+            std::string list;
+            for (size_t i = 0; i < s.mute.size(); ++i) list += (i ? ", " : "") + binding_text(s.mute[i]);
             return list.empty() ? std::string() : " " + q(list);
         }() + "\n"
         "# pause_on_disconnect: open the settings menu over the paused game when a controller being played with\n"

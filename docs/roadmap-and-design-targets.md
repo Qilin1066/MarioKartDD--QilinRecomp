@@ -83,7 +83,6 @@ Wanted, and not done yet; what each one takes:
 - **Lifted files that include less** (quicker builds): one file's compile measured first.
 - **Changing vsync without a new swapchain**, where the driver has the switchable present modes.
 - **A crash told at the next start** on systems without a message box, and the host's callers listed in a crash report.
-- **Brightness, contrast, gamma, saturation and a colour blindness aid** (one term in the last pass, and its SPIR-V), **night mode, mono and balance** for the sound.
 - **Known good dumps' size and CRC-32** in `recomplauncher.json`: the project's documents hold only `main.dol`'s hashes.
 
 ## Roadmap

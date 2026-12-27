@@ -180,8 +180,8 @@ private:
     uint64_t banner_until_ = 0;
     // Setting a control by pressing it.
     unsigned player_ = 0;        // whose controls the page shows
-    int capture_ = -1;           // the Control being set (kCaptureReset: the reset button), or -1
-    static constexpr int kCaptureReset = int(kControlCount);
+    int capture_ = -1;           // the Control being set (or kCaptureReset, kCaptureMute), or -1
+    static constexpr int kCaptureReset = int(kControlCount), kCaptureMute = kCaptureReset + 1;  // (any controller's, both)
     int capture_pad_ = -1;  // a player with an explicitly assigned controller
     uint64_t capture_until_ = 0;
     uint32_t capture_held_ = 0;  // held inputs to ignore during capture, or wait for after it

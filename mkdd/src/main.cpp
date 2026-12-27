@@ -1101,18 +1101,23 @@ static int run(int argc, char** argv) {
     // Each port's controls, with each key's name looked up once (again when the menu changes them).
     mkdd::BoundControls bound[mkdd::kPlayers];
     uint32_t bound_for[mkdd::kPlayers] = {};  // the controller each is fitted to (fit_controls), by its id
-    std::vector<mkdd::BoundInput> bound_reset;  // the console's reset button
+    std::vector<mkdd::BoundInput> bound_reset, bound_mute;  // the console's reset button; the sound off and on
+    bool mute_was_held = false;
     const auto look_up_controls = [&] {
-        bound_reset.clear();
-        for (const mkdd::Binding& b : settings.reset) {
-            int key = -1;
-            if (b.kind == mkdd::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0) {
-                // (A key this keyboard layout or SDL version doesn't name: left out, not a reason to stop.)
-                rt::log("mkdd.ini: [controls] reset = key:%s, but there's no key called '%s' here: left out", b.key.c_str(), b.key.c_str());
-                continue;
+        const auto look_up = [&](const char* name, const std::vector<mkdd::Binding>& list, std::vector<mkdd::BoundInput>& into) {
+            into.clear();
+            for (const mkdd::Binding& b : list) {
+                int key = -1;
+                if (b.kind == mkdd::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0) {
+                    // (A key this keyboard layout or SDL version doesn't name: left out, not a reason to stop.)
+                    rt::log("mkdd.ini: [controls] %s = key:%s, but there's no key called '%s' here: left out", name, b.key.c_str(), b.key.c_str());
+                    continue;
+                }
+                into.push_back({b.kind, b.pad, key});
             }
-            bound_reset.push_back({b.kind, b.pad, key});
-        }
+        };
+        look_up("reset", settings.reset, bound_reset);
+        look_up("mute", settings.mute, bound_mute);
         for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
             bound[p] = {};
             for (unsigned c = 0; c < mkdd::kControlCount; ++c)
@@ -1509,7 +1514,8 @@ static int run(int argc, char** argv) {
             display->set_rumble_strength(settings.rumble_strength);
         }
         if (audio && look_over) {
-            const bool muted = settings.mute_unfocused && display && display->sdl_window() && !display->focused();
+            audio->set_shape({settings.mono, settings.night, settings.balance});
+            const bool muted = settings.muted || (settings.mute_unfocused && display && display->sdl_window() && !display->focused());
             if (audio_volume != settings.volume || audio_muted != muted) {
                 audio_volume = settings.volume;
                 audio_muted = muted;
@@ -1747,12 +1753,19 @@ static int run(int argc, char** argv) {
             if (display) reset_sources[mkdd::kPlayers] = {true, display->buttons() & ~uint32_t(qilin::host::kPadClick), 0, 0, 0, 0, 0, 0};
             bool reset = mkdd::reset_held(bound_reset, reset_sources, mkdd::kPlayers + 1, keys);
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) reset = reset || mkdd::script_reset(scripts[p], now);
-            any = any || reset;
+            const bool mute_held = mkdd::reset_held(bound_mute, reset_sources, mkdd::kPlayers + 1, keys);
+            any = any || reset || mute_held;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).
             const bool focused = !display || display->focused();
             if (!focused) let_go.ask();
             const bool block_controls = let_go.look(any || !focused, SDL_GetTicks());
             if (block_controls) reset = false;
+            if (mute_held && !std::exchange(mute_was_held, mute_held) && !block_controls) {
+                settings.muted = !settings.muted;
+                if (menu) menu->notify(settings.muted ? "Sound off" : "Sound on");
+                mkdd::save_settings_later(data, settings);
+            }
+            mute_was_held = mute_held;
             if (mkdd::g_reset_button.load(std::memory_order_relaxed) != reset) {
                 if (reset) mkdd::g_reset_presses.fetch_add(1, std::memory_order_relaxed);
                 mkdd::g_reset_button.store(reset, std::memory_order_relaxed);

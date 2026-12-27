@@ -50,7 +50,8 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         a.sound_output != b.sound_output || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.stick_deadzone != b.stick_deadzone ||
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
         a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound || a.progressive != b.progressive ||
-        a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.disc_speed != b.disc_speed || a.reset != b.reset ||
+        a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.disc_speed != b.disc_speed || a.reset != b.reset || a.mute != b.mute ||
+        a.muted != b.muted || a.mono != b.mono || a.balance != b.balance || a.night != b.night ||
         a.lan != b.lan || a.lan_port != b.lan_port || a.lan_multicast != b.lan_multicast || a.lan_peers != b.lan_peers ||
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.window_width != b.window_width ||
         a.window_height != b.window_height || a.window_x != b.window_x || a.window_y != b.window_y || a.window_maximized != b.window_maximized ||
@@ -172,7 +173,8 @@ int main() {
               "the other players have the pad's defaults and no keys");
         check(d.language == 0 && d.sound == 1 && d.progressive && !d.eu_rgb60, "the console's defaults: English, stereo, progressive");
         check(d.component_cable, "a component cable by default (the game offers progressive scan)");
-        check(d.reset.empty(), "the reset button isn't bound by default");
+        check(d.reset.empty() && d.mute.empty(), "the reset button and the mute aren't bound by default");
+        check(!d.muted && !d.mono && !d.night && d.balance == 0, "the sound is the game's own by default");
 #if defined(QILIN_ANDROID)
         check(d.frame_rate == mkdd::FrameRate::original, "Android defaults to the game's frame rate");
 #else
@@ -391,9 +393,11 @@ int main() {
             check(mkdd::parse_settings("[display]\nmenu_scale = 150\n", own, e) && own.menu_scale == 150 &&
                       error_has("[display]\nmenu_scale = 74\n", "from 75 to 200") && error_has("[display]\nmenu_language = klingon\n", "menu_language is auto"),
                   "the menu's size");
-            mkdd::apply_preset(own, true);
+            mkdd::apply_preset(own, mkdd::Preset::low_end);
             check(own.scale == 1 && own.aspect_w == 4 && own.frame_rate == mkdd::FrameRate::original && own.menu_scale == 150, "the low-end preset");
-            mkdd::apply_preset(own, false);
+            mkdd::apply_preset(own, mkdd::Preset::balanced);
+            check(own.scale == 2 && own.anisotropy == 4 && own.msaa == 2 && own.true_color && own.aspect_w == 0 && own.frame_rate == mkdd::FrameRate::display, "the balanced preset");
+            mkdd::apply_preset(own, mkdd::Preset::desktop);
             check(own.scale == 0 && own.anisotropy == 16 && own.msaa == 4 && own.aspect_w == 0 && own.frame_rate == mkdd::FrameRate::display, "the desktop preset");
             own.gpu = "a card";
             mkdd::picture_defaults(own);
@@ -459,6 +463,7 @@ int main() {
     }
     check(error_has("[sound]\nvolume = 101\n", "from 0 to 100") && error_has("[sound]\nvolume = loud\n", "from 0 to 100"), "volume range");
     check(error_has("[sound]\noutput = 7.1\n", "output is stereo, surround or device"), "an unknown output");
+    check(error_has("[sound]\nbalance = 101\n", "from -100") && error_has("[sound]\nbalance = left\n", "from -100"), "the balance is a number in its range");
     check(error_has("[sound]\nmute_unfocused = sometimes\n", "true or false"), "muting is a switch");
     check(error_has("[sound]\nbass = 3\n", "[sound] has no 'bass'"), "an unknown sound setting");
     {
@@ -624,6 +629,7 @@ int main() {
         s.window_width = 1600, s.window_height = 900, s.window_x = -1200, s.window_y = 40, s.window_maximized = true;
         s.pause_unfocused = true, s.pause_asleep = false, s.pause_on_disconnect = true;
         s.touch = mkdd::TouchControls::on, s.touch_size = 140, s.touch_opacity = 35, s.touch_places = "Drift=0.9000,0.7500;Menu=1.0000,0.0000;";
+        s.muted = true, s.mono = true, s.balance = -35, s.night = true, s.mute = {{Binding::kKey, 0, "M"}, {Binding::kPad, host::kPadGuide, {}}};
         s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2";
         s.sound_latency_ms = 15;
         s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;
