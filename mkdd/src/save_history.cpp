@@ -214,7 +214,7 @@ bool read_restore_backup(const fs::path& folder, const fs::path& request, fs::pa
     if (name.empty() || name.size() > kRestoreRequestBytes || name.find('\r') != std::string::npos)
         return fail(error, "invalid restore request");
     try {
-        backup = folder / "save-backups" / qilin::native_path(name);
+        backup = folder / "save-backups" / qilin::native_path(name).make_preferred();
     } catch (const std::system_error& e) {
         return fail(error, "invalid UTF-8 in restore request", e.code());
     } catch (const std::runtime_error&) {
@@ -416,14 +416,30 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snaps
     }
     return fail(error, "no free backup name");
 }
+// Leave room for the card, the backup name and an in-progress copy.
+fs::path history_folder(const fs::path& user) {
+    return qilin::rt::storage_path(user, 120);
+}
+
+fs::path history_path(const fs::path& user, const fs::path& folder, const fs::path& file) {
+    if (user == folder) return file;
+    const fs::path relative = file.lexically_relative(user);
+    if (relative.empty() || *relative.begin() == "..") return file;
+    return (folder / relative).make_preferred();
+}
 }  // namespace
 
-bool backup_save(const fs::path& folder, const fs::path& file, std::string& error) {
+bool backup_save(const fs::path& user, const fs::path& source, std::string& error) {
+    const auto folder = history_folder(user);
+    const auto file = history_path(user, folder, source);
     Snapshot snapshot;
     return make_snapshot(folder, file, snapshot, error) && prune(folder, snapshot.directory, error);
 }
 
-bool move_save_history(const fs::path& folder, const fs::path& from, const fs::path& to, std::string& error) {
+bool move_save_history(const fs::path& user, const fs::path& source_path, const fs::path& destination_path, std::string& error) {
+    const auto folder = history_folder(user);
+    const auto from = history_path(user, folder, source_path);
+    const auto to = history_path(user, folder, destination_path);
     const fs::path old_relative = from.lexically_relative(folder), new_relative = to.lexically_relative(folder);
     if (!on_a_card(old_relative) || !on_a_card(new_relative) || !plain_path(folder, old_relative) || !plain_path(folder, new_relative))
         return fail(error, "invalid save path");
@@ -484,7 +500,8 @@ std::string save_name(const std::string& host) {
     return name;
 }
 
-std::vector<SaveBackup> save_backups(const fs::path& folder) {
+std::vector<SaveBackup> save_backups(const fs::path& user) {
+    const auto folder = history_folder(user);
     std::vector<SaveBackup> out;
     const fs::path root = folder / "save-backups";
     std::error_code ec;
@@ -518,7 +535,8 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
             // (A save deleted since: its copies looked like any other's, and a player looking for it couldn't tell.)
             std::error_code there_ec;
             const bool gone = !fs::exists(target, there_ec) && !there_ec;
-            out.push_back({it->path(), kind + save_name(qilin::utf8_path(target.stem())) + " / " + label + (gone ? " (no longer on the card)" : "")});
+            const auto backup = qilin::rt::storage_path(user / it->path().lexically_relative(folder));
+            out.push_back({backup, kind + save_name(qilin::utf8_path(target.stem())) + " / " + label + (gone ? " (no longer on the card)" : "")});
         }
     }
     std::sort(out.begin(), out.end(), [](const SaveBackup& a, const SaveBackup& b) {
@@ -543,7 +561,9 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
     return out;
 }
 
-bool request_save_restore(const fs::path& folder, const fs::path& backup, std::string& error) {
+bool request_save_restore(const fs::path& user, const fs::path& selected, std::string& error) {
+    const auto folder = history_folder(user);
+    const auto backup = history_path(user, folder, selected);
     std::error_code inspection;
     const auto applying = fs::symlink_status(folder / "restore-save.applying.txt", inspection);
     if (applying.type() != fs::file_type::not_found) {
@@ -807,7 +827,8 @@ bool cancel_save_restore(const fs::path& folder, std::string& error) {
     return true;
 }
 
-bool apply_save_restore(const fs::path& folder, std::string& error) {
+bool apply_save_restore(const fs::path& user, std::string& error) {
+    const auto folder = history_folder(user);
     RestorePreparation preparation;
     std::string inspection;
     std::error_code request_error;

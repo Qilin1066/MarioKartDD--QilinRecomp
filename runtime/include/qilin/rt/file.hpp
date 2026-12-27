@@ -25,7 +25,7 @@ inline bool valid_file_path(const std::filesystem::path& path) {
 
 // Use the Windows extended form when the path or a sibling staging file may
 // run into the Win32 limit. Keep the ordinary path for display.
-inline std::filesystem::path storage_path(const std::filesystem::path& path) {
+inline std::filesystem::path storage_path(const std::filesystem::path& path, size_t suffix_room = 0) {
 #if defined(_WIN32)
     if (path.native().starts_with(L"\\\\?\\") || path.native().starts_with(L"\\\\.\\")) return path;
     std::error_code ec;
@@ -36,10 +36,11 @@ inline std::filesystem::path storage_path(const std::filesystem::path& path) {
     if (absolute.native().starts_with(L"\\\\?\\")) return absolute.make_preferred();
     absolute = absolute.lexically_normal().make_preferred();
     const auto& name = absolute.native();
-    if (name.size() < 248 && absolute.parent_path().native().size() < 196) return path;
+    if (name.size() < 248 && suffix_room < 248 - name.size() && absolute.parent_path().native().size() < 196) return path;
     if (name.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + name.substr(2);
     return L"\\\\?\\" + name;
 #else
+    (void)suffix_room;
     return path;
 #endif
 }

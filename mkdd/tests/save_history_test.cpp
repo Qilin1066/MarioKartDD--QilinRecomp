@@ -1,4 +1,5 @@
 #include "save_history.hpp"
+#include "qilin/rt/file.hpp"
 #include <algorithm>
 #include <chrono>
 #include <fstream>
@@ -16,6 +17,7 @@ namespace fs = std::filesystem;
 int main() {
     fs::path folder = fs::temp_directory_path() / u8"mkdd-history-セーブ-é-";  // a name outside the code page
     folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
+    folder = qilin::rt::storage_path(folder, 120);
     const fs::path save = folder / "card-a" / "GM4E01-save.gci";
     fs::create_directories(save.parent_path());
     int failures = 0;
@@ -489,18 +491,33 @@ int main() {
     }
     {
         // Previous saves by the names the player knows: the game's file, and a ghost (its record uuencoded; docs/saves.md).
-        const fs::path test_folder = folder / "labels";
+        const fs::path test_folder = folder / "labels" / std::string(68, 'a') / std::string(68, 'b');
         const fs::path history = test_folder / "save-backups" / "card-a";
         const fs::path game = history / "GM4E01-MarioKart Double Dash!!.gci.history" / "00000000000000000001-000000.bak";
         const fs::path ghost = history / "GM4E01-5%22QA!%2A%25&%2211!!!O)TG#`+'5%3E%2A2)M!aa.gci.history" / "00000000000000000002-000000.bak";
         for (const fs::path& p : {game, ghost}) {
-            fs::create_directories(p.parent_path());
-            std::ofstream(p, std::ios::binary) << "x";
+            const auto file = qilin::rt::storage_path(p);
+            fs::create_directories(file.parent_path());
+            std::ofstream(file, std::ios::binary) << "x";
         }
         const auto labels = mkdd::save_backups(test_folder);
         check(labels.size() == 2 && labels[0].label.starts_with("Card A: Time trial ghost / ") &&
                   labels[1].label.starts_with("Card A: MarioKart Double Dash!! / "),
               "previous saves are named as the game's save and a time trial ghost, not by their host file names");
+        const fs::path live = test_folder / "card-a" / "GM4E01-long-root.gci";
+        const fs::path on_disk = qilin::rt::storage_path(live);
+        fs::create_directories(on_disk.parent_path());
+        std::ofstream(on_disk, std::ios::binary) << "previous";
+        const bool backed_up = mkdd::backup_save(test_folder, live, error);
+        std::ofstream(on_disk, std::ios::binary) << "current";
+        const auto long_backups = mkdd::save_backups(test_folder);
+        const auto picked = std::ranges::find_if(long_backups, [](const mkdd::SaveBackup& item) {
+            return item.label.starts_with("Card A: long-root / ");
+        });
+        check(backed_up && picked != long_backups.end() && mkdd::request_save_restore(test_folder, picked->file, error) &&
+                  mkdd::apply_save_restore(test_folder, error) && read(on_disk) == "previous",
+              "save history can back up and restore from a long folder");
+        fs::remove_all(qilin::rt::storage_path(test_folder, 120));
     }
     fs::remove_all(folder);
     return failures ? 1 : 0;
