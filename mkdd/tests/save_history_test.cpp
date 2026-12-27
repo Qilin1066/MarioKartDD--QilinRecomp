@@ -230,7 +230,7 @@ int main() {
     check(!mkdd::apply_save_restore(folder, error), "oversized request refused");
 #if !defined(__APPLE__)
     {
-        const fs::path long_root = qilin::rt::storage_path(folder / "long-restore", 120);
+        const fs::path long_root = qilin::rt::storage_path(folder / "long-restore", 1200);
         fs::path history = long_root / "save-backups" / "card-a";
         for (char part = 'a'; part < 'g'; ++part) history /= std::string(190, part);
         history /= "long.gci.history";
