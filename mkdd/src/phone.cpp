@@ -116,7 +116,6 @@ constexpr int64_t kFrame = 16'683'333, kTarget = 8'000'000, kSparingTarget = 12'
 }  // namespace
 void frame_work() {
     static thread_local Hints h;
-    const int64_t wall = clock_ns(CLOCK_MONOTONIC);
     if (!h.asked) {
         h.asked = true;
         const char* option = std::getenv("MKDD_PHONE_HINTS");
@@ -124,11 +123,13 @@ void frame_work() {
         APerformanceHintManager* const manager = APerformanceHint_getManager();
         const int32_t thread = gettid();
         if (manager) h.session = APerformanceHint_createSession(manager, &thread, 1, kTarget);  // (null: a phone without them)
-        h.wall = wall, h.cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+        if (h.session) h.wall = clock_ns(CLOCK_MONOTONIC), h.cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
         return;
     }
+    if (!h.session) return;
+    const int64_t wall = clock_ns(CLOCK_MONOTONIC);
     const int64_t passed = wall - h.wall;
-    if (!h.session || passed < kFrame - 1'000'000) return;
+    if (passed < kFrame - 1'000'000) return;
     const int64_t cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID), worked = cpu - h.cpu;
     h.wall = wall, h.cpu = cpu;
     if (passed > 1'000'000'000) return;  // (parked, or away in the background: nothing to say of it)

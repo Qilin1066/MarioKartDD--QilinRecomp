@@ -374,29 +374,30 @@ static mkdd::FrameRate frame_rate_now(const mkdd::Settings& s) {
     // (At a part of the display's refresh: a number like the player's own, by the clock.)
     return s.frame_rate == mkdd::FrameRate::display && g_gpu_load.share() > 1 ? mkdd::FrameRate::custom : s.frame_rate;
 }
+static void set_gpu_load_policy(const mkdd::Settings& s, bool low_end, bool watched) {
+    // A setting chosen starts afresh, with the low-end GPU limits where applicable.
+    const auto now = std::tuple{s.frame_rate, s.frame_rate_hz, s.scale, low_end};
+    static std::optional<std::tuple<mkdd::FrameRate, unsigned, unsigned, bool>> chosen;
+    if (now == chosen) return;
+    const bool first = !chosen;
+    chosen = now;
+    if (!first) g_gpu_load.reset();
+    if (low_end) g_gpu_load.start_given_up(s.scale == 0);
+    if (low_end && (first || !watched))
+        qilin::rt::log("low-end GPU (low_end_gpu = %s): %sno pictures between frames, from the start%s",
+                       s.low_end_gpu == mkdd::LowEndGpu::on ? "on" : "auto", s.scale == 0 ? "half the wide picture's columns and " : "",
+                       watched ? "; each back when the GPU has room" : "");
+}
 static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned frames, double gpu_ms, unsigned pictures, double picture_ms,
                            mkdd::Menu* menu, bool window) {
     using Change = mkdd::GpuLoad::Change;
-    // A setting chosen starts afresh: a low-end GPU with both given up (low_end_gpu), else with neither.
     const bool low_end = mkdd::low_end_in_effect(s, g_low_end_auto), watched = gpu_load_watched(window);
+    set_gpu_load_policy(s, low_end, watched);
     const auto given_up = [&] {
         if (menu)
             menu->set_given_up(g_gpu_load.between_off(), g_gpu_load.columns_off(), g_gpu_load.scale_for(g_window_scale) < g_window_scale, low_end);
     };
-    const auto asked = [&s, low_end] { return std::tuple{s.frame_rate, s.frame_rate_hz, s.scale, low_end}; };
-    static std::optional<decltype(asked())> chosen;
-    if (const auto now = asked(); now != chosen) {
-        const bool first = !chosen;
-        chosen = now;
-        if (!first) g_gpu_load.reset();  // (at the start it may have been told to begin at 1x: start_at)
-        if (low_end) g_gpu_load.start_given_up(s.scale == 0);
-        if (low_end && (first || !watched))
-            qilin::rt::log("low-end GPU (low_end_gpu = %s): %sno pictures between frames, from the start%s",
-                           s.low_end_gpu == mkdd::LowEndGpu::on ? "on" : "auto", s.scale == 0 ? "half the wide picture's columns and " : "",
-                           watched ? "; each back when the GPU has room" : "");
-        given_up();
-    }
-    if (!watched) return;
+    if (!watched) { given_up(); return; }
     const double field_hz = mkdd::vi_field_hz();
     mkdd::GpuLoad::Second second;
     second.frames = frames, second.gpu_ms = gpu_ms, second.field_hz = field_hz, second.pictures = pictures, second.picture_ms = picture_ms;
@@ -1008,8 +1009,17 @@ static int run(int argc, char** argv) {
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window()))
             if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w)))
                 rt::log("display: %dx%d at %.2f Hz%s", m->w, m->h, double(m->refresh_rate), settings.variable_refresh ? " (variable refresh)" : "");
-        // The render resolution: auto is the smallest whole multiple whose 480 picture lines fill the
-        // window as it is now (full screen: the screen). The renderer keeps it for the run.
+#if defined(QILIN_ANDROID)
+        {
+            const uint64_t memory = mkdd::physical_memory_bytes();
+            g_low_end_auto = mkdd::low_end_gpu(display->device_name(), memory);
+            rt::log("this phone's GPU and %.1f GB of memory: %s (low_end_gpu = auto)", double(memory) / double(uint64_t{1} << 30),
+                    g_low_end_auto ? "a low-end one" : "not a low-end one");
+        }
+#endif
+        const bool watched = gpu_load_watched(display->sdl_window() != nullptr);
+        set_gpu_load_policy(settings, mkdd::low_end_in_effect(settings, g_low_end_auto), watched);
+        // Auto uses 1x on Android. Elsewhere it asks for enough 480-line pictures to fill the window.
         int window_w = 0, window_h = 0;
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &window_w, &window_h);
         unsigned scale = mkdd::render_scale(settings, window_h);
@@ -1018,7 +1028,7 @@ static int run(int argc, char** argv) {
             // given more if they can (gpu_load.hpp); from the window's they were slow for the first ten seconds.
             const qilin::host::Gpu& gpu = display->gpu();
             g_window_scale = scale;
-            if (gpu_load_watched(display->sdl_window() != nullptr) &&
+            if (watched &&
                 (gpu.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || gpu.name.find("V3D") != std::string::npos))
                 g_gpu_load.start_at(1);
             scale = g_gpu_load.scale_for(scale);
@@ -1033,7 +1043,7 @@ static int run(int argc, char** argv) {
             mkdd::hud_insets(settings, across, down);
             mkdd::hud::set_insets(across, down);
         }
-        if (mkdd::enhance::frame_rate_supported()) mkdd::enhance::set_frame_rate(settings.frame_rate, 0);
+        if (mkdd::enhance::frame_rate_supported()) mkdd::enhance::set_frame_rate(frame_rate_now(settings), 0);
         else rt::log("frame rate: the game's own (pictures between frames aren't in this build)");
         if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
         renderer = std::make_unique<mkdd::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
@@ -1046,14 +1056,6 @@ static int run(int argc, char** argv) {
             if (saving) saving->save_now();
         };
         renewed = [&] { saving = renderer.get(); };
-#if defined(QILIN_ANDROID)
-        {
-            const uint64_t memory = mkdd::physical_memory_bytes();
-            g_low_end_auto = mkdd::low_end_gpu(display->device_name(), memory);
-            rt::log("this phone's GPU and %.1f GB of memory: %s (low_end_gpu = auto)", double(memory) / double(uint64_t{1} << 30),
-                    g_low_end_auto ? "a low-end one" : "not a low-end one");
-        }
-#endif
         rt::log("drawing with %s, the EFB at %ux%s%s", display->device_name().c_str(), scale,
                 display->gpu().dynamic_blend ? "; blend state set per draw (no pipeline to build for a new one)" : "",
                 display->gpu().present_wait ? "; waits for each frame to reach the screen" : "");
