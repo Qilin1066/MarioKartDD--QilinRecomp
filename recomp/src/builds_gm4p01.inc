@@ -248,7 +248,6 @@ constexpr Place kGm4p01Places[] = {
     {"createManager__8JUTVideoFPC16_GXRenderModeObj", 0x8002392Cu, true},  // symbols.yml (+0x0, as its neighbours)
     {"sManager__8JUTVideo", 0x803D4B78u, false, "createManager__8JUTVideoFPC16_GXRenderModeObj"},  // symbols.yml (+0x9E38, as its neighbours)
     {"sManager__6JUTXfb", 0x803D4B90u, false, "beginRender__10JFWDisplayFv"},  // symbols.yml (+0x9E38, as its neighbours)
-    {"gGamePad1P", 0x803BE230u, false, "calc__7LogoAppFv"},  // symbols.yml (+0x9E20; neighbours +0x9E40 / +0x9E20)
     {"tstPause__12PauseManagerFv", 0x8012717Cu, true},  // symbols.yml (+0x24, as its neighbours)
     {"mIsPause__12PauseManager", 0x803D551Cu, false, "tstPause__12PauseManagerFv"},  // GM4E01 +0x9E40, its neighbours' shift
     {"setRaceCourse__Q29GameAudio10ParametersF9ECourseID", 0x80119390u, true},  // symbols.yml (+0x30, as its neighbours)

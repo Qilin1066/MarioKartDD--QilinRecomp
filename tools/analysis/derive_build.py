@@ -43,7 +43,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 PAL_RENAMES = {"OSGetProgressiveMode": "OSGetEuRgb60Mode", "OSSetProgressiveMode": "OSSetEuRgb60Mode"}
 # NTSC-only functions the PAL build hasn't: VIGetDTVStatus (0x3C bytes, exactly what VI is
 # shorter by: every VI function after it is 0x3C lower).
-NTSC_ONLY = {"VIGetDTVStatus"}
+# The USA progressive-scan shortcut also reads gGamePad1P from its LogoApp::calc.
+# The PAL calculation does not reference that object and keeps its own 50/60 Hz dialog.
+NTSC_ONLY = {"VIGetDTVStatus", "gGamePad1P"}
 
 
 def linker_places(dol_yml):
@@ -253,7 +255,7 @@ def derive_plan(plan_path, us_funcs, eu, shifts):
                 moved.append(a + shift)
                 problems.append(f"plan boundary {a:08X} ({name or 'unnamed'}): neighbours disagree, took {sign(shift)}")
         if label.startswith("game: LogoApp::calc"):
-            label = "game: LogoApp::calc (50 or 60 Hz without the question)"
+            label = "game: LogoApp::calc (original PAL 50/60 Hz prompt)"
         out.append(f"{moved[0]:08X}\t{moved[1]:08X}\t{kind}\t{label}\n")
     out.insert(1, "# GM4P01 (Europe), unchecked: GM4E01's plan moved by tools/analysis/derive_build.py.\n")
     gcdol.Plan.parse_rows(out, "derived GM4P01 plan")

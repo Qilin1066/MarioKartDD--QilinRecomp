@@ -80,7 +80,7 @@
 801775D0	801B48A8	lift	game: Kaneshige (race, course, movies)
 801B48A8	801CBE60	lift	game: Kawano (drivers, animation)
 801CBE60	801CFA5C	lift	game: Osako (system, applications, network)
-801CFA5C	801CFFF8	wrap	game: LogoApp::calc (50 or 60 Hz without the question)
+801CFA5C	801CFFF8	wrap	game: LogoApp::calc (original PAL 50/60 Hz prompt)
 801CFFF8	801D0EDC	lift	game: Osako (system, applications, network)
 801D0EDC	801D0EF4	replace	game: aspect getters (enhancements)
 801D0EF4	801E7A8C	lift	game: Osako (system, applications, network)

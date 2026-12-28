@@ -118,11 +118,11 @@ void descriptions_consistent() {
     const Build* pal = qilin::build_named("GM4P01");
     check(pal && !pal->checked() && pal->sha1 == "f3bf225dd81cd9eb094fa9f8415f95f6bbcb9d10", "GM4P01: unchecked, by the decomp's SHA-1");
     if (!usa || !pal) return;
-    // GM4P01 has every GM4E01 place but VIGetDTVStatus (NTSC's), with OSGet/SetProgressiveMode as OSGet/SetEuRgb60Mode.
+    // Keep the common places and witnesses, with the PAL SDK's own names for its video mode.
     bool all = true;
     for (const qilin::Place& p : usa->places) {
         std::string_view name = p.name;
-        if (name == "VIGetDTVStatus") continue;
+        if (name == "VIGetDTVStatus" || name == "gGamePad1P") continue;
         if (name == "OSGetProgressiveMode") name = "OSGetEuRgb60Mode";
         if (name == "OSSetProgressiveMode") name = "OSSetEuRgb60Mode";
         const qilin::Place* q = pal->place(name);
@@ -131,8 +131,10 @@ void descriptions_consistent() {
             std::printf("  GM4P01 lacks %s as GM4E01 has it\n", std::string(name).c_str());
         }
     }
-    check(all && pal->places.size() == usa->places.size() - 1, "GM4P01 has GM4E01's places, NTSC's own aside");
+    check(all && pal->places.size() == usa->places.size() - 2, "GM4P01 retains the common places");
     check(!pal->place("VIGetDTVStatus") && !pal->place("OSGetProgressiveMode"), "GM4P01 hasn't NTSC's VIGetDTVStatus and OSGetProgressiveMode");
+    check(!pal->place("gGamePad1P") && pal->place("calc__7LogoAppFv"),
+          "GM4P01 retains its logo calculation without the USA controller witness (#14)");
     check(pal->address("_SDA_BASE_") == 0x803DB240u && pal->address("_SDA2_BASE_") == 0x803DE3E0u, "GM4P01's r13 and r2: the decomp's dol.yml");
     check(pal->address("OSInit") == 0x800E5B50u && pal->address("main") == 0x801CC5BCu, "GM4P01's OSInit and main: the decomp's symbols.yml");
     check(pal->video == qilin::Video::Pal && pal->languages == 0x1Fu, "GM4P01: PAL, five languages (English, German, French, Spanish, Italian)");

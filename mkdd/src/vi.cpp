@@ -525,17 +525,15 @@ void JFWDisplay_endRender(Cpu& c) {
 // saved flag alone becomes 3; holding B at start-up still asks (the way to say no).
 // mShowDialog is first read in mcDolbyFadeIn, seconds later; restart() comes back
 // through the start-up state, which this sees again.
-// The PAL build (the decomp's REGION_EU) sets mShowDialog to 1 at every start and asks
-// "60 Hz?" with SRAM's EuRGB60 flag as the answer offered: here the flag answers it, 3
-// (switch to EuRGB60 without asking) or 0 (stay at 50 Hz), and B held still asks.
-// (UNCHECKED on a PAL disc: mShowDialog's offset is taken to be the USA build's.)
+// On PAL, leave the original 50/60 Hz prompt to the lifted code. Its calculation
+// does not use the USA progressive-scan shortcut's gGamePad1P witness (#14).
 void LogoApp_calc(Cpu& c) {
     const uint32_t self = c.r[3];
     rt::wrapped(build::at("calc__7LogoAppFv"))(c);
+    if (build::current().video != qilin::Video::Ntsc) return;
     constexpr uint32_t kShowDialog = 0x10, kHeldButtons = 0x18, kButtonB = 0x200;  // gGamePad1P's held buttons (801CFBF4)
     if (rt::peek32(self + kShowDialog) != 1 || (rt::peek32(build::at("gGamePad1P") + kHeldButtons) & kButtonB)) return;
-    if (build::current().video == qilin::Video::Ntsc) rt::poke32(self + kShowDialog, 3);
-    else rt::poke32(self + kShowDialog, sram_eurgb60() ? 3 : 0);
+    rt::poke32(self + kShowDialog, 3);
 }
 
 const build::Native kReplacements[] = {
