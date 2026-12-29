@@ -11,7 +11,7 @@ name: Linux downloads
 on:
   push:
     branches: ['**']
-    tags: ['v*']
+    tags: ['v*', '!v0.10.1']
     paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**']   # (text; a tag runs whatever changed)
   workflow_dispatch:
 

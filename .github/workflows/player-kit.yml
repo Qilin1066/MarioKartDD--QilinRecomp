@@ -133,7 +133,7 @@ jobs:
 
   # On a version tag: attached to its release, after the check.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && github.ref_name != 'v0.10.1'
     needs: [package, check]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
