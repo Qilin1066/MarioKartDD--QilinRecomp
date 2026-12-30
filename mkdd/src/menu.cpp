@@ -337,7 +337,7 @@ bool Menu::handle(const void* event) {
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             display_.focused() && !peek_ && !preview_input_.waiting() && capture_ < 0 && !wait_release_,
+                                             display_.focused() && !peek_ && !preview_input_.waiting() && capture_ < 0 && !wait_release_ && !testing_,
                                              SDL_GetTicks());
     }
     if (capture_ >= 0 && lost_focus) {
@@ -609,7 +609,7 @@ void Menu::tick() {
         // in, a note's end); its last drawing stays. Drawn at the display's rate all the time it was open,
         // it kept a phone or handheld as busy as the game does.
         const uint64_t now = SDL_GetTicks();
-        const bool busy = capture_ >= 0 || wait_release_ || quit_ || close_asked_ || frames_wanted_ || focus_next_ || !drawn_ ||
+        const bool busy = testing_ || capture_ >= 0 || wait_release_ || quit_ || close_asked_ || frames_wanted_ || focus_next_ || !drawn_ ||
                           display_.buttons_for_menu() != 0 || SDL_GetMouseState(nullptr, nullptr) != 0;
         if (busy) active_ms_ = now;
         if (now - active_ms_ > kRestAfterMs && now - built_ms_ < kRestingMs) return;
@@ -984,19 +984,32 @@ void Menu::scroll_by_finger() {
 }
 
 // What each player's controller does now: which of the game's controls it presses, its sticks and battery.
+// Meanwhile the controllers don't move in the menu (A closed the test, Start the menu): B held for a second ends it, or
+// the keyboard, the mouse or a finger.
 void Menu::live_input() {
-    if (!ui::TreeNode("Test the controllers")) return;
+    constexpr uint64_t kEndMs = 1000;
+    if (test_end_since_ && SDL_GetTicks() - test_end_since_ >= kEndMs) {
+        ImGui::SetNextItemOpen(false);
+        test_end_since_ = 0;
+    }
+    if (!ui::TreeNode("Test the controllers")) {
+        test_end_since_ = 0;
+        return;
+    }
+    bool ending = false;
     for (unsigned p = 0; p < kPlayers; ++p) {
         if (!display_.pad_connected(int(p))) continue;
         host::PadState pad = display_.pad_state(int(p));
         const uint32_t down = display_.pad_buttons_for_menu(int(p));
+        testing_ = true;
+        ending = ending || (down & host::kPadB);
         int charge = -1;
         SDL_PowerState power = SDL_POWERSTATE_UNKNOWN;
         if (SDL_Gamepad* g = SDL_GetGamepadFromID(pad.id)) power = SDL_GetGamepadPowerInfo(g, &charge);
         ImGui::Text("%s: %s", filled("Player {0}", std::to_string(p + 1)).c_str(), display_.player_controller_name(int(p)).c_str());
         if (charge >= 0 && power != SDL_POWERSTATE_NO_BATTERY) {
             ImGui::SameLine();
-            ui::TextDisabled(power == SDL_POWERSTATE_ON_BATTERY ? "battery %d%%" : "battery %d%%, charging", charge);
+            ui::TextDisabled(power == SDL_POWERSTATE_CHARGING ? "battery %d%%, charging" : "battery %d%%", charge);
         }
         std::string pressed;
         for (unsigned c = 0; c < kControlCount; ++c)
@@ -1023,7 +1036,10 @@ void Menu::live_input() {
         }
         ImGui::Dummy(ImVec2(r * 7.0f, 2 * r));
         ui::TextDisabled("A stick resting outside the inner ring drifts: raise the dead zone.");
+        ImGui::TextUnformatted(filled("Hold {0} for a second to end the test.", input_label({Binding::kPad, host::kPadB, {}}, style_of(pad.id))).c_str());
     }
+    if (!ending) test_end_since_ = 0;
+    else if (!test_end_since_) test_end_since_ = SDL_GetTicks();
     ImGui::TreePop();
 }
 
@@ -1075,10 +1091,11 @@ void Menu::draw_menu() {
     ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
     // LB and RB turn the pages: with a controller the tabs were a whole page's climb away.
     int turn_to = std::exchange(turn_to_, -1);
-    if (capture_ < 0 && !ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+    if (capture_ < 0 && !testing_ && !ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
         const int step = int(ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) - int(ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false));
         if (step) turn_to = (page_ + step + 3) % 3;
     }
+    testing_ = false;  // (live_input says so again)
     const auto turned = [&](int page) { return page == turn_to ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None; };
     if (ImGui::BeginTabBar("pages")) {
         if (ui::BeginTabItem("Controls", turned(0))) {
@@ -1097,6 +1114,10 @@ void Menu::draw_menu() {
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
+    }
+    if (capture_ < 0 && !wait_release_) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.ConfigFlags = testing_ ? io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad : io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad;
     }
     ImGui::PopItemWidth();
     if (!banner_.empty() && SDL_GetTicks() < banner_until_) ui::TextWrapped("%s", banner_.c_str());
@@ -1397,7 +1418,7 @@ void Menu::display_page() {
         ui::TextDisabled("Low-end: 1x, the console's shape and frame rate. Desktop: auto resolution, 16x filtering, 4x MSAA, the screen's shape, "
                             "the display's frame rate.");
         ui::TextDisabled("Balanced: as Desktop, but 2x, 4x filtering and 2x MSAA.");
-        ui::TextDisabled("Least delay: no vsync (may tear), and never more than one frame waiting for the display.");
+        ui::TextDisabled("Least delay: no vsync (may tear), no generated frames, and never more than one frame waiting for the display.");
     }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // mobile: the whole screen, always
     ui::SeparatorText("Window");

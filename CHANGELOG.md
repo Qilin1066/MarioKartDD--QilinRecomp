@@ -8,6 +8,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The European disc: the settings say again what happens at start-up: the game asks 50 or 60 Hz each time, and the setting is the answer it offers.
 - Windows: earlier copies of a save with a very long name can be put back. They were listed and then refused.
 - Android: a touch control dragged onto the Settings button stops beside or under it. The button covered it and took its touches.
+- "Test the controllers": every button can be tested. A closed the test and Start the whole menu. Hold B for a second to end it.
+- The presets leave vsync as it is; they undid "Least delay".
+- A full battery is no longer shown as charging.
+- Android: when you uninstall the app, Android offers to keep its saves and settings.
 - Load PNG images with short repeating patterns faster.
 - An interrupted save restoration can finish after its staged file has been moved.
 - On iPad, Low Power Mode can reduce optional frames.

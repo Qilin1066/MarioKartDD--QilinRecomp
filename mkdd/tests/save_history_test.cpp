@@ -489,6 +489,7 @@ int main() {
         check(copies.size() == 1 && mkdd::request_save_restore(home, copies.front().file, error) && mkdd::apply_save_restore(home, error) &&
                   read(file) == "earlier",
               "and restored");
+        fs::remove_all(qilin::rt::storage_path(home, 512));
     }
     {
         const fs::path test_folder = folder / "ordering";

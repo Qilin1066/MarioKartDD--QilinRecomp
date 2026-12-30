@@ -140,6 +140,8 @@ private:
     void touch_section();
     void scroll_by_finger();
     void live_input();
+    bool testing_ = false;         // the controller test is open: its buttons do nothing in the menu
+    uint64_t test_end_since_ = 0;  // since when its B is held, which ends it
     void draw_frame_times();
     void begin_capture(int control);
     void end_capture(uint32_t release_buttons);

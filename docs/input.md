@@ -128,7 +128,6 @@ top right. The Controls page's *Touch controls* has them automatic (on an iPad
 or iPhone while no controller is connected), on or off, with their size,
 strength and places (`[controls]` `touch`, `touch_size`, `touch_opacity`,
 `touch_places`). In the menu a finger moving up or down scrolls the page.
-Not tried on a device.
 
 `mkdd_touch_test` checks the race-state rules and the merge with a controller
 on a fake race; `tools/tests/android_touch_test.py` runs the layout's

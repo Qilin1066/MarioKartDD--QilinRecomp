@@ -399,6 +399,9 @@ int main() {
             check(own.scale == 2 && own.anisotropy == 4 && own.msaa == 2 && own.true_color && own.aspect_w == 0 && own.frame_rate == mkdd::FrameRate::display, "the balanced preset");
             mkdd::apply_preset(own, mkdd::Preset::desktop);
             check(own.scale == 0 && own.anisotropy == 16 && own.msaa == 4 && own.aspect_w == 0 && own.frame_rate == mkdd::FrameRate::display, "the desktop preset");
+            mkdd::least_delay(own);
+            mkdd::apply_preset(own, mkdd::Preset::balanced);
+            check(!own.vsync && own.low_latency, "a preset leaves the least delay on");
             own.gpu = "a card";
             mkdd::picture_defaults(own);
             const mkdd::Settings usual = mkdd::default_settings();

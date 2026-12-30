@@ -366,8 +366,9 @@ static bool read_legacy_preset(Settings& s, const std::string& name) {
 }
 
 void apply_preset(Settings& s, Preset preset) {
-    const bool low_end = preset == Preset::low_end;
+    const bool low_end = preset == Preset::low_end, vsync = s.vsync;
     read_legacy_preset(s, low_end ? "low-end" : "desktop");
+    s.vsync = vsync;  // (not the picture's: "Least delay" was undone by it without a word)
     if (preset == Preset::balanced) s.scale = 2, s.anisotropy = 4, s.msaa = 2;
     s.fsr3 = Fsr3::off;
     s.aspect_w = low_end ? 4 : 0, s.aspect_h = low_end ? 3 : 0;
