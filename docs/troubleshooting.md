@@ -48,6 +48,8 @@ Anything else: **Build again from scratch** compiles everything anew. If that fa
 
 Your saves, settings and texture packs are in the data folder, which no update touches. The first **Play** after an update builds the game again where its code has changed.
 
+On Android, open **Double Dash** after updating through Quiver. If you see **Build game**, tap it and wait for **Play**. The app reuses your imported game image and keeps your saves and settings. For a fresh install, choose your own supported game image in **Double Dash** before building. If the build fails or **Play** closes the app, use **Save troubleshooting log** on the app's start screen and attach the file to your report.
+
 ## Nothing happens when you open it
 
 - **Linux:** in a terminal in the download's folder, start `./"Play Double Dash"` and read what it says. "Permission denied": `chmod -R u+x .` there, or unpack it on a Linux drive: a USB stick or SD card formatted as FAT doesn't keep which files are programs. A line with `GLIBC_`: the system is older than the download is made for (glibc 2.35: Ubuntu 22.04, Debian 12, SteamOS 3).

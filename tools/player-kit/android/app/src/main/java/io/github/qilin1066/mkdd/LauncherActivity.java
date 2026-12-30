@@ -129,7 +129,7 @@ public final class LauncherActivity extends Activity {
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
         instruction.setText(DeviceBuild.installed(this)
-            ? Say.text("Choose your own USA game image. The app will copy it and build the game on this device.")
+            ? Say.text("Choose your own supported game image. Tap Build game, then tap Play when it finishes.")
             : Say.text("Choose the same USA game image you used on your PC. It is saved on this phone, so allow space for a full copy."));
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
@@ -272,11 +272,17 @@ public final class LauncherActivity extends Activity {
         boolean ready = imported && DeviceBuild.ready(this), away = !imported && storageAway();
         if (away) choose.setEnabled(false);
         status.setText(Say.text(!supported ? Troubleshooting.vulkanMissing(vulkan)
-            : ready ? "Ready to play" : imported ? (DeviceBuild.halfBuilt(this) ? "The build was interrupted: Build game goes on from there" : "Ready to build your game")
+            : ready ? "Ready to play" : imported ? buildStatus()
             : away ? STORAGE_AWAY : "Choose your game to get started"));
         choose.setText(Say.text(imported ? "Change game image" : "Choose game image"));
         play.setText(Say.text(DeviceBuild.installed(this) && !ready ? "Build game" : "Play"));
         play.setEnabled(supported && imported && presentation.canLaunch());
+    }
+
+    private String buildStatus() {
+        if (DeviceBuild.halfBuilt(this)) return "The build was interrupted: Build game goes on from there";
+        if (DeviceBuild.library(this).isFile()) return "Tap Build game to rebuild for this app version. Your saves and settings are kept.";
+        return "Ready to build your game";
     }
     // The image's copy and the build take gigabytes, and only removing the app, with its saves, freed them.
     // The game still running: said, and true.
