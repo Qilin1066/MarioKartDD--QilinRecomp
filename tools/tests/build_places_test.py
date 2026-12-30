@@ -6,7 +6,9 @@ build::at("name") and the natives' tables ({"name", fn, ...}). A name missing
 from a description is fatal only when that build runs, so this checks them
 all here: in GM4E01's and in GM4P01's, but for natives marked one_region (an
 SDK function one region's build has: VIGetDTVStatus, OSGet/SetProgressiveMode
-on NTSC, OSGet/SetEuRgb60Mode on PAL), which must be in at least one.
+on NTSC, OSGet/SetEuRgb60Mode on PAL), which must be in at least one, and for
+places only an NTSC console's code asks for (derive_build.NTSC_ONLY), whose
+functions must have left for any other console before they do.
 """
 import pathlib
 import re
@@ -15,6 +17,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "analysis"))
+import derive_build  # noqa: E402
 import gcdol  # noqa: E402
 
 SOURCES = [ROOT / "mkdd" / "src"]
@@ -53,11 +56,26 @@ class BuildPlacesTest(unittest.TestCase):
         self.assertGreater(len(names), 200, "the runtime's place names were found")
         for name, one_region in sorted(names.items()):
             with self.subTest(name=name):
-                if one_region:
+                if one_region or name in derive_build.NTSC_ONLY:
                     self.assertTrue(name in usa or name in pal, f"{name} is in neither build")
                 else:
                     self.assertTrue(name in usa, f"{name} isn't in GM4E01's description")
                     self.assertTrue(name in pal, f"{name} isn't in GM4P01's description")
+
+    def test_ntsc_places_are_asked_for_on_ntsc_only(self):
+        # build::at of a name the running build hasn't stops the game: such a call comes after the return for a PAL console.
+        usa = gcdol.build_places("kGm4e01Places")
+        pal = gcdol.build_places("kGm4p01Places")
+        leaves = "if (build::current().video != qilin::Video::Ntsc) return;"
+        for name in sorted(derive_build.NTSC_ONLY):
+            self.assertTrue(name in usa and name not in pal, name)
+        for d in SOURCES:
+            for f in sorted(d.glob("*.cpp")):
+                text = f.read_text(encoding="utf-8", errors="replace")
+                for m in AT.finditer(text):
+                    if m.group(1) in derive_build.NTSC_ONLY:
+                        function = text[text.rindex("\n}", 0, m.start()):m.start()]
+                        self.assertIn(leaves, function, f"{f.name}: {m.group(1)} is asked for on a PAL console too")
 
     def test_one_region_natives(self):
         usa = gcdol.build_places("kGm4e01Places")

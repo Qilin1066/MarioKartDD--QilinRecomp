@@ -475,6 +475,22 @@ int main() {
         fs::permissions(live, fs::perms::owner_write, fs::perm_options::add);
     }
     {
+        // A save with a long name in an ordinary folder: its copies' paths pass Windows' limit though the folder's doesn't.
+        const fs::path home = folder / "long-name";
+        const fs::path live = home / "card-a" / (std::string(150, 'n') + ".gci");
+        const auto file = qilin::rt::storage_path(live, 120);
+        fs::create_directories(file.parent_path());
+        std::ofstream(file, std::ios::binary) << "earlier";
+        check(mkdd::backup_save(home, live, error), "a save with a long name is copied");
+        std::ofstream(file, std::ios::binary) << "now";
+        const auto copies = mkdd::save_backups(home);
+        check(copies.size() == 1 && mkdd::request_save_restore(home, copies.front().file, error), "its copy is listed and can be chosen");
+        check(mkdd::save_restore_pending(home) && mkdd::cancel_save_restore(home, error) && !mkdd::save_restore_pending(home), "and the choice taken back");
+        check(copies.size() == 1 && mkdd::request_save_restore(home, copies.front().file, error) && mkdd::apply_save_restore(home, error) &&
+                  read(file) == "earlier",
+              "and restored");
+    }
+    {
         const fs::path test_folder = folder / "ordering";
         const fs::path history = test_folder / "save-backups" / "card-a";
         const fs::path a = history / "a.history" / "00000000000000000001-000000.bak";

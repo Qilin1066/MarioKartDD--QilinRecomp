@@ -1989,7 +1989,7 @@ void Menu::game_page() {
     if (ui::Combo("Sound", &sound, kSound, 2)) s_.sound = unsigned(sound);
     if (disc && disc->video == qilin::Video::Pal) {  // a PAL console: 50 or 60 Hz, no progressive scan
         ui::Checkbox("60 Hz (EuRGB60; off: 50 Hz)", &s_.eu_rgb60);
-        ui::TextDisabled("The game starts at this rate without asking, and saves its own choice here; hold B at start-up to be asked.");
+        ui::TextDisabled("The game asks at every start and offers this as its answer. What is chosen there is saved here.");
     } else {
         ui::Checkbox("Progressive scan (480p; off: interlaced)", &s_.progressive);
         ui::TextDisabled("The game saves its own choice here when it asks at start-up.");

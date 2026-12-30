@@ -7,8 +7,8 @@
 // (480p), which the game offers when a component cable is there (the
 // settings' component_cable) and SRAM's progressive flag or the player says
 // so. PAL: 50 fields a second (PAL 576i, TV format 1), or EuRGB60's 59.94
-// (TV format 5), which the PAL game asks about at every start and SRAM's
-// EuRGB60 flag (the settings' pal60) answers here.
+// (TV format 5), which the PAL game asks about at every start, offering what
+// SRAM's EuRGB60 flag (the settings' pal60) says.
 #include <algorithm>
 #include <chrono>
 #include <cmath>

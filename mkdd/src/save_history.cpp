@@ -416,9 +416,10 @@ bool make_snapshot(const fs::path& folder, const fs::path& file, Snapshot& snaps
     }
     return fail(error, "no free backup name");
 }
-// Leave room for the card, the backup name and an in-progress copy.
+// Room for a save's name of any length, its history and an in-progress copy, so on Windows always the extended form:
+// with room for an ordinary name only, a long one's copies were listed in that form and then refused as outside the folder.
 fs::path history_folder(const fs::path& user) {
-    return qilin::rt::storage_path(user, 120);
+    return qilin::rt::storage_path(user, 512);
 }
 
 fs::path history_path(const fs::path& user, const fs::path& folder, const fs::path& file) {
@@ -802,7 +803,8 @@ bool save_restore_pending(const fs::path& folder) {
            fs::is_regular_file(fs::symlink_status(folder / "restore-save.applying.txt", ec));
 }
 
-bool cancel_save_restore(const fs::path& folder, std::string& error) {
+bool cancel_save_restore(const fs::path& user, std::string& error) {
+    const auto folder = history_folder(user);
     std::error_code ec;
     for (const char* filename : {"restore-save.txt", "restore-save.applying.txt"}) {
         const auto request = folder / filename;
