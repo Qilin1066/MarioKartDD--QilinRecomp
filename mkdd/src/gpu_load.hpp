@@ -5,7 +5,8 @@
 // the GPU took for each. A GPU at work nearly all the time, while the game shows fewer frames than it
 // should, for ten seconds in all, first loses the pictures between the game's
 // frames (they are extra work and nothing of the game's): one at every second refresh, every third or so, by what
-// they cost, or none; the same after four seconds in which the game is on time and they aren't. Then, with render_resolution = auto, as much
+// they cost, or none; the same after four seconds in which the game is on time and they aren't (not with the rate
+// unlimited, where the GPU is always at work: only a late game says that it is too much). Then, with render_resolution = auto, as much
 // of the resolution as its time says is too much (the pixels' work goes with its square: a small GPU on
 // a large screen was left at 3x and half speed), then the doubled columns of a picture
 // wider than 4:3 (request_widening: half the pixels). Neither touches the player's settings: the
@@ -39,6 +40,7 @@ public:
         unsigned pictures = 0;   // pictures shown in it, those between frames too (0: not known)
         double picture_ms = 0;   // the GPU's time for one picture between (0: not known: all of them go at once)
         bool wide = false;       // the EFB has columns to give up (and hasn't yet)
+        bool unlimited = false;  // as many pictures as the GPU can draw: it is always at work, and none are missing
         bool early = false;      // give up before frames are late
         unsigned scale = 0;      // the render resolution the window's size asks for, on auto (0: the player's own)
     };
@@ -50,19 +52,21 @@ public:
         const bool late = double(s.frames) < 0.95 * s.field_hz;
         // (By how busy it is, not by one frame's time: races of three and four players run at 30.)
         const double busy = s.gpu_ms * s.frames;
-        const bool over = timed && (late ? busy > kBusyMs : s.early && busy > kFullMs);
+        // The frame itself, less the pictures drawn beside it.
+        const double drawn = std::max(0.0, double(s.pictures) / double(std::max(s.frames, 1u)) - 1), own = std::max(0.0, s.gpu_ms - drawn * s.picture_ms);
+        // (Unlimited, busy says nothing: a race at 30 is late by the GPU only if a frame and a picture don't fit its time.)
+        const bool room = s.unlimited && s.picture_ms > 0 && s.pictures > 0 && own + s.picture_ms < period;
+        const bool over = timed && !room && (late ? busy > kBusyMs : s.early && !s.unlimited && busy > kFullMs);
         // (A second or two of loading in between only takes a little off the count.)
         slow_ = over ? slow_ + 1 : slow_ > 2 ? slow_ - 2 : 0;
         // The game on time, its GPU always at work, and still a tenth of the pictures between missing: they come
         // when they are done, not when they are due. Fewer, each at its refresh, move more evenly.
-        const bool ragged = s.between && timed && !late && s.picture_ms > 0 && s.pictures > 0 && s.gpu_ms * s.frames > kBusyMs &&
+        const bool ragged = s.between && !s.unlimited && timed && !late && s.picture_ms > 0 && s.pictures > 0 && s.gpu_ms * s.frames > kBusyMs &&
                             s.pictures < 0.9 * s.picture_hz / share_;
         ragged_ = ragged ? ragged_ + 1 : 0;
         if (slow_ >= (s.early ? kEarlySeconds : kSlowSeconds) || ragged_ >= kRaggedSeconds) {
             slow_ = roomy_ = ragged_ = 0;
             if (s.between && !between_off_) {
-                // The frame itself, less the pictures drawn beside it.
-                const double drawn = std::max(0.0, double(s.pictures) / double(std::max(s.frames, 1u)) - 1), own = std::max(0.0, s.gpu_ms - drawn * s.picture_ms);
                 unsigned share = share_ + 1;
                 const auto rate = [&s](unsigned n) { return s.picture_hz / double(std::max(n, 1u)); };
                 while (share < 16 && rate(share) > 1.2 * s.field_hz && own + (rate(share) / s.field_hz - 1) * s.picture_ms > 0.8 * period) ++share;

@@ -10,6 +10,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: a touch control dragged onto the Settings button stops beside or under it. The button covered it and took its touches.
 - "Test the controllers": every button can be tested. A closed the test and Start the whole menu. Hold B for a second to end it.
 - The presets leave vsync as it is; they undid "Least delay".
+- With the frame rate unlimited, the pictures between the game's frames stay on a graphics card that is always at work; they went after a few seconds although the game was on time. The same for a number of your own above the display's rate with vsync.
 - A full battery is no longer shown as charging.
 - Android: the phone itself no longer rumbles unless you choose it. To have it back, tick "The phone rumbles too (playing by touch)" on the settings' Controls page. Controllers rumble as before.
 - Android: when you uninstall the app, Android offers to keep its saves and settings.

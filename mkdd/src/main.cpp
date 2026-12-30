@@ -401,9 +401,11 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
     const double field_hz = mkdd::vi_field_hz();
     mkdd::GpuLoad::Second second;
     second.frames = frames, second.gpu_ms = gpu_ms, second.field_hz = field_hz, second.pictures = pictures, second.picture_ms = picture_ms;
-    // (Unlimited is as many as the GPU can draw: there is no telling how many it would be; taken as twice.)
-    second.picture_hz = s.frame_rate == mkdd::FrameRate::display ? std::max(display_hz * g_gpu_load.share(), field_hz)
-                      : s.frame_rate == mkdd::FrameRate::custom ? double(s.frame_rate_hz) : 2 * field_hz;
+    // (Unlimited is as many as the GPU can draw: there is no telling how many it would be; taken as twice, and none
+    // counted as missing. `display_hz` is the rate shown at, the player's own number too: with vsync no more than
+    // the display's, so that a number above it has no pictures missing either.)
+    second.unlimited = s.frame_rate == mkdd::FrameRate::unlimited;
+    second.picture_hz = second.unlimited ? 2 * field_hz : std::max(display_hz * g_gpu_load.share(), field_hz);
     second.between = !g_gpu_load.between_off() && mkdd::interp::between_frames(field_hz);
     second.wide = s.scale == 0 && !g_gpu_load.columns_off() && mkdd::enhance::widening() > 1.01f;
     second.scale = g_window_scale;

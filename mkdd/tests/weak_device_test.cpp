@@ -88,6 +88,23 @@ int main() {
         g.reset();
         check(g.share() == 1, "a setting chosen starts afresh here too");
     }
+    {   // Unlimited: the GPU always at work, 90 pictures a second from it.
+        const auto play = [](GpuLoad& g, unsigned n, unsigned frames, double gpu_ms, unsigned pictures, bool unlimited, bool early) {
+            for (unsigned i = 1; i <= n; ++i) {
+                GpuLoad::Second s;
+                s.frames = frames, s.gpu_ms = gpu_ms, s.picture_hz = 120, s.picture_ms = 5, s.pictures = pictures;
+                s.between = !g.between_off(), s.unlimited = unlimited, s.early = early;
+                if (const Change c = g.second(s); c != Change::none) return c;
+            }
+            return Change::none;
+        };
+        GpuLoad g, early, asked;
+        check(play(g, 600, 60, 16.5, 90, true, false) == Change::none && !g.between_off(), "unlimited pictures on a GPU always at work are kept while the game is on time");
+        check(play(early, 600, 60, 16.5, 90, true, true) == Change::none, "early too");
+        check(play(asked, 60, 60, 16.5, 90, false, false) == Change::drop_between, "as many missing of a rate asked for are not");
+        check(play(g, 600, 30, 33.0, 180, true, false) == Change::none, "nor in a race of four, which runs at 30, where a frame of 8 ms leaves room for them");
+        check(play(g, 60, 40, 24.0, 60, true, false) == Change::drop_between, "unlimited ones are given up when the game is late");
+    }
     {
         GpuLoad g;
         check(run(g, 60, 35, 25.0, false, false) == Change::none, "a 4:3 picture at the game's rate has nothing to give up");
