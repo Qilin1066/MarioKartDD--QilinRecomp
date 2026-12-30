@@ -11,6 +11,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - "Test the controllers": every button can be tested. A closed the test and Start the whole menu. Hold B for a second to end it.
 - The presets leave vsync as it is; they undid "Least delay".
 - A full battery is no longer shown as charging.
+- Android: the phone itself no longer rumbles unless you choose it. To have it back, tick "The phone rumbles too (playing by touch)" on the settings' Controls page. Controllers rumble as before.
 - Android: when you uninstall the app, Android offers to keep its saves and settings.
 - Load PNG images with short repeating patterns faster.
 - An interrupted save restoration can finish after its staged file has been moved.

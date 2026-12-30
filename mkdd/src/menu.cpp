@@ -1263,6 +1263,9 @@ void Menu::controls_page() {
     percent("Rumble strength", s_.rumble_strength, 0, 100);
     ImGui::SameLine();
     if (ui::Button("Try it")) display_.try_rumble(s_.rumble_strength);
+#if defined(QILIN_ANDROID)
+    ui::Checkbox("The phone rumbles too (playing by touch)", &s_.phone_rumble);
+#endif
     display_.set_input_thresholds(s_.stick_threshold, s_.trigger_threshold);
 
     live_input();

@@ -51,7 +51,7 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         a.stick_threshold != b.stick_threshold || a.trigger_threshold != b.trigger_threshold ||
         a.rumble_strength != b.rumble_strength || a.language != b.language || a.sound != b.sound || a.progressive != b.progressive ||
         a.eu_rgb60 != b.eu_rgb60 || a.component_cable != b.component_cable || a.disc_speed != b.disc_speed || a.reset != b.reset || a.mute != b.mute ||
-        a.muted != b.muted || a.mono != b.mono || a.balance != b.balance || a.night != b.night ||
+        a.muted != b.muted || a.phone_rumble != b.phone_rumble || a.mono != b.mono || a.balance != b.balance || a.night != b.night ||
         a.lan != b.lan || a.lan_port != b.lan_port || a.lan_multicast != b.lan_multicast || a.lan_peers != b.lan_peers ||
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.window_width != b.window_width ||
         a.window_height != b.window_height || a.window_x != b.window_x || a.window_y != b.window_y || a.window_maximized != b.window_maximized ||
@@ -175,6 +175,12 @@ int main() {
         check(d.component_cable, "a component cable by default (the game offers progressive scan)");
         check(d.reset.empty() && d.mute.empty(), "the reset button and the mute aren't bound by default");
         check(!d.muted && !d.mono && !d.night && d.balance == 0, "the sound is the game's own by default");
+        check(!d.phone_rumble && d.players[0].rumble, "the phone's own motor is off by default, the controllers' on");
+        mkdd::Settings old;
+        std::string why;
+        check(mkdd::parse_settings("[controls]\nrumble_strength = 60\n", old, why) && !old.phone_rumble && old.rumble_strength == 60,
+              "a settings file from before the phone's switch: off");
+        check(mkdd::parse_settings("[controls]\nphone_rumble = true\n", old, why) && old.phone_rumble, "and switched on");
 #if defined(QILIN_ANDROID)
         check(d.frame_rate == mkdd::FrameRate::original, "Android defaults to the game's frame rate");
 #else
@@ -632,7 +638,7 @@ int main() {
         s.window_width = 1600, s.window_height = 900, s.window_x = -1200, s.window_y = 40, s.window_maximized = true;
         s.pause_unfocused = true, s.pause_asleep = false, s.pause_on_disconnect = true;
         s.touch = mkdd::TouchControls::on, s.touch_size = 140, s.touch_opacity = 35, s.touch_places = "Drift=0.9000,0.7500;Menu=1.0000,0.0000;";
-        s.muted = true, s.mono = true, s.balance = -35, s.night = true, s.mute = {{Binding::kKey, 0, "M"}, {Binding::kPad, host::kPadGuide, {}}};
+        s.phone_rumble = s.muted = true, s.mono = true, s.balance = -35, s.night = true, s.mute = {{Binding::kKey, 0, "M"}, {Binding::kPad, host::kPadGuide, {}}};
         s.volume = 65, s.mute_unfocused = true, s.sound_output = host::SoundOutput::device, s.sound_device = "Speakers (Realtek Audio) #2";
         s.sound_latency_ms = 15;
         s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;

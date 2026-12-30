@@ -885,6 +885,8 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!number(s.trigger_threshold, 5, 95, "%")) return false;
             } else if (name == "rumble_strength") {
                 if (!number(s.rumble_strength, 0, 100, "%")) return false;
+            } else if (name == "phone_rumble") {
+                if (!boolean(s.phone_rumble)) return false;
             } else if (name == "reset") {
                 std::string why;
                 if (!parse_bindings(value, s.reset, why)) return fail(why);
@@ -906,7 +908,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 s.touch_places = value;
             } else {
                 return fail("[controls] has no '" + name +
-                            "' (stick_deadzone stick_threshold trigger_threshold rumble_strength reset mute pause_on_disconnect touch touch_size touch_opacity touch_places; a player's controls are in "
+                            "' (stick_deadzone stick_threshold trigger_threshold rumble_strength phone_rumble reset mute pause_on_disconnect touch touch_size touch_opacity touch_places; a player's controls are in "
                             "[player1] to [player4])");
             }
             return true;
@@ -1141,10 +1143,12 @@ std::string settings_text(const Settings& s) {
         "# stick_threshold: where a stick's direction counts as pressed when it's bound to a button, 5-95.\n"
         "# trigger_threshold: where L and R click (the press at the end of the GameCube's triggers), 5-95 percent\n"
         "# of a trigger's travel. Releases are 5 points lower to resist jitter. rumble_strength: 0-100.\n"
+        "# phone_rumble (Android): the phone itself rumbles while you play by touch.\n"
         "stick_deadzone = " + std::to_string(s.stick_deadzone) + "\n"
         "stick_threshold = " + std::to_string(s.stick_threshold) + "\n"
         "trigger_threshold = " + std::to_string(s.trigger_threshold) + "\n"
         "rumble_strength = " + std::to_string(s.rumble_strength) + "\n"
+        "phone_rumble = " + b(s.phone_rumble) + "\n"
         "# reset: the console's reset button, held while any of these inputs is (written as a player's controls\n"
         "# are, below; a pad's input on any controller). The game's own reset follows: back to its start. None\n"
         "# by default, as a stray press loses the race or cup being played.\n"

@@ -100,7 +100,8 @@ both count, and of the two sticks the one pushed further wins.
 - **Start**, bottom center, sends the GameCube Start button at the title
   screen and pauses or resumes a race.
 - Fingers reach the game as the screen reports them (unbuffered), not once a
-  refresh; without a controller the phone's own motor plays the rumble.
+  refresh; without a controller the phone's own motor plays the rumble, if
+  **The phone rumbles too** is ticked in the settings (off by default).
   **Arrange the touch controls** on the start screen moves each by finger
   (kept as parts of the screen), **Feel each press** gives a tick at each,
   and the two sliders set their size and strength.

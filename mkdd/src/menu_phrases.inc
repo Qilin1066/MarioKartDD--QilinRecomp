@@ -57,6 +57,7 @@
 {"Stick dead zone", "Totzone des Sticks", "Zone morte du stick", "Zona muerta del stick", "Zona morta dello stick", "Dode zone van de stick", "Zona morta do stick"},
 {"Trigger click (where L and R press)", "Klickpunkt der Trigger (L und R)", "Clic des gâchettes (L et R)", "Clic de los gatillos (L y R)", "Scatto dei grilletti (L e R)", "Klikpunt van de triggers (L en R)", "Clique dos gatilhos (L e R)"},
 {"Stick press threshold (a stick bound to a button)", "Schwelle für den Stick als Taste", "Seuil du stick utilisé comme bouton", "Umbral del stick usado como botón", "Soglia dello stick usato come tasto", "Drempel van een stick als knop", "Limiar do stick usado como botão"},
+{"The phone rumbles too (playing by touch)", "Auch das Handy vibriert (beim Spielen per Touch)", "Le téléphone vibre aussi (en jeu tactile)", "El teléfono también vibra (al jugar táctil)", "Vibra anche il telefono (giocando col tocco)", "Ook de telefoon trilt (bij spelen met aanraking)", "O telemóvel também vibra (ao jogar por toque)"},
 {"Rumble strength", "Stärke der Vibration", "Force de la vibration", "Fuerza de la vibración", "Forza della vibrazione", "Trilsterkte", "Força da vibração"},
 {"Try it", "Testen", "Essayer", "Probar", "Prova", "Proberen", "Testar"},
 {"The GameCube controller's controls", "Die Tasten des GameCube-Controllers", "Les commandes de la manette GameCube", "Los controles del mando de GameCube", "I comandi del controller GameCube", "De knoppen van de GameCube-controller", "Os controlos do comando GameCube"},

@@ -1281,7 +1281,7 @@ static int run(int argc, char** argv) {
         }
         // The menu's changes saved, as its own Close saves them: the window closed with the menu open lost them.
         if (menu) menu->close_now(), menu->finish_pending_capture();
-        if (display) display->rumble_off();  // (a motor told to run outlives the program on some pads)
+        if (display) display->rumble_off(), mkdd::phone::rumble(false, 0);  // (a motor told to run outlives the program on some pads)
         follow_window();
         if (settings.window_x != settings_at_start.window_x || settings.window_y != settings_at_start.window_y ||
             settings.window_width != settings_at_start.window_width || settings.window_height != settings_at_start.window_height ||
@@ -1419,7 +1419,7 @@ static int run(int argc, char** argv) {
         main_doing("waiting for the graphics driver, and making everything again after it stopped");
         rt::flight::begin(stage::renew);
         lost_while_held.reset();
-        display->rumble_off();
+        display->rumble_off(), mkdd::phone::rumble(false, 0);
         if (menu) menu->device_lost();
         // (The game may end on another thread meanwhile: what it saves then mustn't be the renderer going away.)
         if (const auto old = std::move(renderer)) renewed();
@@ -1550,7 +1550,7 @@ static int run(int argc, char** argv) {
             if (act.enter) {  // (the menu's changes are saved already: set_background_step)
                 if (renderer) renderer->save_soon();
                 if (audio) audio->set_paused(true);
-                display->rumble_off();
+                display->rumble_off(), mkdd::phone::rumble(false, 0);
             }
             if (act.go_on) {
                 rt::log("the app is in the background while the game is saving: it finishes first");
@@ -1642,7 +1642,7 @@ static int run(int argc, char** argv) {
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 let_go.ask();
                 let_go_controls();
-                display->rumble_off();
+                display->rumble_off(), mkdd::phone::rumble(false, 0);
                 if (menu->resting()) {  // nothing to show anew: until the next input, or its next look
                     display->rest(100);
                     continue;
@@ -1666,7 +1666,7 @@ static int run(int argc, char** argv) {
             if (focus_paused && mkdd::game_parked()) {  // (until then its frames are taken, below)
                 let_go.ask();
                 let_go_controls();
-                display->rumble_off();
+                display->rumble_off(), mkdd::phone::rumble(false, 0);
                 display->present_again();
                 display->rest(500);  // (a still picture: twice a second, and at once when something comes)
                 continue;
@@ -1794,7 +1794,7 @@ static int run(int argc, char** argv) {
                     const float force = as_wheel && felt ? float(mkdd::gc_wheel_force(int(p))) / 127.0f : 0.0f;
                     const bool turned = states[p].wheel && display->wheel_force(int(p), force) && as_wheel;  // (0: let go)
                     display->rumble_pad(int(p), !turned && felt && asked);
-                    if (p == 0) mkdd::phone::rumble(felt && !states[0].connected && mkdd::android_touch::configured() && asked, settings.rumble_strength);
+                    if (p == 0) mkdd::phone::rumble(settings.phone_rumble && felt && !states[0].connected && mkdd::android_touch::configured() && asked, settings.rumble_strength);
                 }
             }
             mkdd::late_input::publish(late, keys, settings.stick_deadzone, settings.stick_threshold, settings.trigger_threshold);
