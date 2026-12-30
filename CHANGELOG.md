@@ -4,9 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
-- The European disc no longer requires the USA controller reference in its startup logo code when recompiling. It uses the original 50/60 Hz prompt (#14).
-- The European disc no longer stops when the game asks the console for its language. It gets the one chosen in the settings, at first your system's (#14).
-- The European disc: the settings say again what happens at start-up: the game asks 50 or 60 Hz each time, and the setting is the answer it offers.
+- The European disc: the game is told its language when it asks the console for it, and no longer stops there (#14). It gets the one chosen in the settings, at first your system's. The game is built once more for this disc.
+- The European disc: the settings say what happens at start-up: the game asks 50 or 60 Hz each time, and the setting is the answer it offers.
 - Windows: earlier copies of a save with a very long name can be put back. They were listed and then refused.
 - Android: a touch control dragged onto the Settings button stops beside or under it. The button covered it and took its touches.
 - "Test the controllers": every button can be tested. A closed the test and Start the whole menu. Hold B for a second to end it.
@@ -14,16 +13,23 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - With the frame rate unlimited, the pictures between the game's frames stay on a graphics card that is always at work; they went after a few seconds although the game was on time. The same for a number of your own above the display's rate with vsync.
 - A full battery is no longer shown as charging.
 - Android: the phone itself no longer rumbles unless you choose it. To have it back, tick "The phone rumbles too (playing by touch)" on the settings' Controls page. Controllers rumble as before.
+- Android: after an app update the start screen says that the game has to be built once more, and that saves and settings stay.
 - Android: when you uninstall the app, Android offers to keep its saves and settings.
-- Load PNG images with short repeating patterns faster.
-- An interrupted save restoration can finish after its staged file has been moved.
-- On iPad, Low Power Mode can reduce optional frames.
+- iPad: in Low Power Mode the pictures between the game's frames are left out.
 
+## [0.10.1] - 2026-12-29
+
+Windows and Android only. Linux, macOS and iPad get these changes with the next version.
+
+- The European disc can be recompiled again (#14). It uses the original 50/60 Hz prompt.
+- Android: the limits for a slow graphics chip hold from the first picture on, not only after some seconds (#8).
+- Putting an earlier save back that was cut off (a power cut, say) is finished at the next start.
+- Short knocks reach the controller's rumble again: one the game began and ended between two looks was lost.
+- NVIDIA: the graphics driver stays loaded until its own threads have finished, as the game closes or draws again after a lost card. It was unloaded under them, which could crash.
 - Sound: "Sound off" on the settings' Game page, and a key or button of your choice for it (Controls page).
 - Sound for one ear, unequal ears or a quiet evening: the same sound on both sides (mono), a balance, and a night mode that makes loud moments quieter and quiet ones louder. All are off until you choose them.
 - A third preset, "Balanced", between "Low-end" and "Desktop" on the Display page.
-- Short knocks reach the controller's rumble again: one the game began and ended between two looks was lost.
-- NVIDIA: the graphics driver stays loaded until its own threads have finished, as the game closes or draws again after a lost card. It was unloaded under them, which could crash.
+- Texture packs: PNG textures with simple, repeating pictures load faster.
 - A troubleshooting page (docs/troubleshooting.md): what the launcher's and the game's messages mean and what helps.
 
 ## [0.10.0] - 2026-12-27
