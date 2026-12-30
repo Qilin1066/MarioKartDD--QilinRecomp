@@ -91,6 +91,13 @@ public final class TouchLayoutTest {
         TouchLayout.Button drift=button(own,0x20);
         check(Math.abs(drift.x-500) < 1 && Math.abs(drift.y-300) < 1 && drift.radius == button(l,0x20).radius, "a control stays where it was put");
         check(button(own,0x400).x == button(l,0x400).x && own.stick.x == l.stick.x, "the others stay where they were");
+        for (float[] corner : new float[][] {{1919,0},{1919,150},{1500,30},{1700,120}}) for (String name : new String[] {"Drift","Steer","B"}) {
+            own=new TouchLayout(1920,1080,3,40,0,0,24,1,l.placesWith(null,name,corner[0],corner[1]));
+            TouchLayout.Button x=name.equals("Steer") ? own.stick : button(own,name.equals("B") ? 0x200 : 0x20);
+            check((x.x+x.radius <= 1920-108*3+.1f || x.y-x.radius >= 56*3-.1f) && x.x-x.radius >= 40 && x.x+x.radius <= 1920.1f
+                      && x.y-x.radius >= 0 && x.y+x.radius <= 1056, "a control put on the Settings button lands beside or under it: " + name);
+        }
+        places=own.placesWith(null,"Drift",500,300);
         places=own.placesWith(places,"Steer",-500,99999);
         own=new TouchLayout(1920,1080,3,40,0,0,24,1,places);
         check(Math.abs(own.stick.x-own.stick.radius-40) < .1f && Math.abs(own.stick.y+own.stick.radius-1056) < .1f, "off the screen: at its edge");

@@ -28,7 +28,7 @@ final class TouchLayout {
     final Button stick, confirm;
     final Button[] buttons;
     // The part of the screen the controls may take (inside a cut-out and the system's bars).
-    private final float left, top, width, height;
+    private final float left, top, width, height, density;
     boolean menu, enabled, driving;
     int held, stickX, stickY;
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
@@ -47,7 +47,7 @@ final class TouchLayout {
         float u = Math.min(density*size, Math.min(w/340, h/226));
         float usableScale = narrow ? .76f*u : Math.min(density*1.1f, fit) * size;
         scale = Float.isFinite(usableScale) && usableScale > 0 ? usableScale : 0;
-        this.left = left; this.top = top; this.width = w; this.height = h;
+        this.left = left; this.top = top; this.width = w; this.height = h; this.density = density;
         if (narrow) {
             // Each in dp from its corner; Start and Confirm at the top, beside Settings.
             float end = width-right;
@@ -77,12 +77,21 @@ final class TouchLayout {
         }
     }
     // A control at the player's own place: "name=across,down;" each, its centre as parts of the usable
-    // screen, so it fits another screen too. What doesn't read, or isn't there, stays at its usual place.
+    // screen, so it fits another screen too. Beside or under the Settings button, never beneath it: that lies over
+    // the controls and took their touches. What doesn't read, or isn't there, stays at its usual place.
     private Button placed(String places, Button usual) {
         float[] at = scale > 0 ? place(places, usual.name) : null;
         if (at == null) return usual;
-        return new Button(usual.label, usual.name, usual.code, inside(left+at[0]*width, left, width, usual.radius),
-                          inside(top+at[1]*height, top, height, usual.radius), usual.radius);
+        float r = usual.radius, x = inside(left+at[0]*width, left, width, r), y = inside(top+at[1]*height, top, height, r);
+        // (GameActivity's: 96 by 48 dp, 8 dp down and 12 dp in from the top right.)
+        float beside = left+width-108*density-r, under = top+56*density+r;
+        if (x > beside && y < under) {
+            boolean down = under+r <= top+height, across = beside-r >= left;
+            if (!down && !across) return usual;
+            if (down && (!across || under-y <= x-beside)) y = under;
+            else x = beside;
+        }
+        return new Button(usual.label, usual.name, usual.code, x, y, r);
     }
     private static float inside(float at, float from, float length, float radius) {
         return length < 2*radius ? from+length/2 : Math.max(from+radius, Math.min(from+length-radius, at));

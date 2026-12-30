@@ -7,6 +7,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The European disc no longer requires the USA controller reference in its startup logo code when recompiling. It uses the original 50/60 Hz prompt (#14).
 - The European disc: the settings say again what happens at start-up: the game asks 50 or 60 Hz each time, and the setting is the answer it offers.
 - Windows: earlier copies of a save with a very long name can be put back. They were listed and then refused.
+- Android: a touch control dragged onto the Settings button stops beside or under it. The button covered it and took its touches.
 - Load PNG images with short repeating patterns faster.
 - An interrupted save restoration can finish after its staged file has been moved.
 - On iPad, Low Power Mode can reduce optional frames.
