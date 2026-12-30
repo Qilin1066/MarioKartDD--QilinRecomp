@@ -23,7 +23,6 @@ Windows and Android only. Linux, macOS and iPad get these changes with the next 
 
 - The European disc can be recompiled again (#14). It uses the original 50/60 Hz prompt.
 - Android: the limits for a slow graphics chip hold from the first picture on, not only after some seconds (#8).
-- Putting an earlier save back that was cut off (a power cut, say) is finished at the next start.
 - Short knocks reach the controller's rumble again: one the game began and ended between two looks was lost.
 - NVIDIA: the graphics driver stays loaded until its own threads have finished, as the game closes or draws again after a lost card. It was unloaded under them, which could crash.
 - Sound: "Sound off" on the settings' Game page, and a key or button of your choice for it (Controls page).
