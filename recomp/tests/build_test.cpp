@@ -131,7 +131,8 @@ void descriptions_consistent() {
             std::printf("  GM4P01 lacks %s as GM4E01 has it\n", std::string(name).c_str());
         }
     }
-    check(all && pal->places.size() == usa->places.size() - 2, "GM4P01 retains the common places");
+    check(all && pal->places.size() == usa->places.size() - 1, "GM4P01 retains the common places, and has one of its own");
+    check(pal->address("OSGetLanguage") == 0x800EABE0u && !usa->place("OSGetLanguage"), "OSGetLanguage: the PAL SDK's only (#14)");
     check(!pal->place("VIGetDTVStatus") && !pal->place("OSGetProgressiveMode"), "GM4P01 hasn't NTSC's VIGetDTVStatus and OSGetProgressiveMode");
     check(!pal->place("gGamePad1P") && pal->place("calc__7LogoAppFv"),
           "GM4P01 retains its logo calculation without the USA controller witness (#14)");

@@ -749,6 +749,10 @@ target_link_libraries(mkdd_threads_test PRIVATE qilin_dol qilin_rt qilin_warning
 qilin_tool(mkdd_threads_test)
 add_test(NAME mkdd_threads_test COMMAND mkdd_threads_test)
 add_test(NAME mkdd_refused_threads_test COMMAND mkdd_threads_test --refused-threads)
+foreach(language 0 1 4 5)  # the European console's SRAM: English, German, Italian, and one the disc hasn't
+    add_test(NAME mkdd_pal_sram_test_${language} COMMAND mkdd_threads_test --pal-sram ${language})
+    set_tests_properties(mkdd_pal_sram_test_${language} PROPERTIES TIMEOUT 60)
+endforeach()
 set_tests_properties(mkdd_refused_threads_test PROPERTIES TIMEOUT 60)
 # The thread model's tests: 0.3 s on an idle computer, 107 s measured (2026-12-17, Wii Sports) while a
 # parallel build (-j 32 on 16 cores) loaded every core, when each guest thread had a host thread of its own.

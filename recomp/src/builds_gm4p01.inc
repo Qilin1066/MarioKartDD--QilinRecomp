@@ -252,10 +252,15 @@ constexpr Place kGm4p01Places[] = {
     {"mIsPause__12PauseManager", 0x803D551Cu, false, "tstPause__12PauseManagerFv"},  // GM4E01 +0x9E40, its neighbours' shift
     {"setRaceCourse__Q29GameAudio10ParametersF9ECourseID", 0x80119390u, true},  // symbols.yml (+0x30, as its neighbours)
     {"sRaceCourse__Q29GameAudio10Parameters", 0x803D54E8u, false, "setRaceCourse__Q29GameAudio10ParametersF9ECourseID"},  // GM4E01 +0x9E40, its neighbours' shift
+    {"OSGetLanguage", 0x800EABE0u, true},  // symbols.yml (the PAL SDK's own)
 };
 // .init is the same in both builds (symbols.yml: memset, __fill_mem and memcpy where GM4E01
 // has them); the digests are GM4E01's, assumed: a routine whose bytes differ is lifted plainly.
 constexpr MemoryRoutine kGm4p01Memory[] = {
     {0x80003540u, 0x50, "2ae30d938e412adf2364d7d2c9768f1b36c4b0bcefaf934345ec62b428b2a046", "try_native_memcpy_2007"},
     {0x80003488u, 0xB8, "d1f1a1fe917b2c7bb44a8a2f9e7aaccd8c0cd1849e5fb616f027fb22bb86ae12", "try_native_fill_mem"},
+    // PSMTXConcat and J3DPSMtxArrayConcat: symbols.yml has the first, both lie where GM4E01 has them; their (0, 1) by
+    // dol_slices.yml's .sdata. The digests are GM4E01's bytes with that address in them, so one that agrees proves it.
+    {0x800A9774u, 0xCC, "ac063ef705ba1a5aa8843dda75ff5e807a305508795c233f3243f597c8674fc9", "try_native_mtx_concat<>(c, 0x803D3390u)", "qilin/rt/native_math.hpp"},
+    {0x8004F890u, 0xDC, "655355b5e1bb68733bbcf90c6f33113a04a696f2cdf12dc912fd7bcd888ed551", "try_native_mtx_array_concat<>(c, 0x803D32B0u)", "qilin/rt/native_math.hpp"},
 };

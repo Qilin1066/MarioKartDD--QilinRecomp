@@ -6,9 +6,13 @@ build::at("name") and the natives' tables ({"name", fn, ...}). A name missing
 from a description is fatal only when that build runs, so this checks them
 all here: in GM4E01's and in GM4P01's, but for natives marked one_region (an
 SDK function one region's build has: VIGetDTVStatus, OSGet/SetProgressiveMode
-on NTSC, OSGet/SetEuRgb60Mode on PAL), which must be in at least one, and for
+on NTSC, OSGetLanguage and OSGet/SetEuRgb60Mode on PAL), which must be in at least one, and for
 places only an NTSC console's code asks for (derive_build.NTSC_ONLY), whose
 functions must have left for any other console before they do.
+
+The other way about, what the European SDK has and nothing here answers ends
+the game at its first call: every function its symbols name in a replaced
+range has a native or is in data/GM4P01/no-native.tsv (region_natives.py).
 """
 import pathlib
 import re
@@ -19,6 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "analysis"))
 import derive_build  # noqa: E402
 import gcdol  # noqa: E402
+import region_natives  # noqa: E402
 
 SOURCES = [ROOT / "mkdd" / "src"]
 AT = re.compile(r'build::at\("([^"]+)"\)')
@@ -82,8 +87,28 @@ class BuildPlacesTest(unittest.TestCase):
         pal = gcdol.build_places("kGm4p01Places")
         for name in ("VIGetDTVStatus", "OSGetProgressiveMode", "OSSetProgressiveMode"):
             self.assertTrue(name in usa and name not in pal, name)
-        for name in ("OSGetEuRgb60Mode", "OSSetEuRgb60Mode"):
+        for name in ("OSGetLanguage", "OSGetEuRgb60Mode", "OSSetEuRgb60Mode"):
             self.assertTrue(name in pal and name not in usa, name)
+
+    def test_every_replaced_european_function_is_answered(self):
+        _, plan = region_natives.plans()
+        self.assertGreater(len(region_natives.replaced_functions(plan)), 400, "the European symbols were read")
+        known = {a: name for a, (name, _) in region_natives.read_list().items()}
+        found = region_natives.unanswered(plan)
+        self.assertEqual({}, {f"{a:08X}": n for a, n in found.items() if a not in known},
+                         "neither a native nor in no-native.tsv: the first call would end the game")
+        self.assertEqual({}, {f"{a:08X}": n for a, n in known.items() if found.get(a) != n}, "no-native.tsv names what isn't so any more")
+        self.assertFalse(set(known.values()) & set(region_natives.PAL_SIZES), "what only the European SDK has needs a native")
+
+    def test_the_two_sdks_differ_by_known_functions(self):
+        # A function symbols.yml doesn't name would still move all that comes after it.
+        us_plan, eu_plan = region_natives.plans()
+        rows = region_natives.anchors(us_plan, eu_plan)
+        self.assertGreater(len(rows), 150)
+        self.assertEqual(region_natives.shift_changes(rows, eu_plan), [-region_natives.NTSC_SIZES["VIGetDTVStatus"], region_natives.PAL_SIZES["OSGetLanguage"]])
+        names = derive_build.read_eu(region_natives.SYMBOLS)
+        self.assertEqual(names["OSGetEuRgb60Mode"] - names["OSGetLanguage"], region_natives.PAL_SIZES["OSGetLanguage"])
+        self.assertEqual(set(derive_build.PAL_ONLY), set(region_natives.PAL_SIZES))
 
     def test_tables_resolve(self):
         # The analysis tools read the same tables (gcdol.native_tables): one entry per native.

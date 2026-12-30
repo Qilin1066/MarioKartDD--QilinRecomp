@@ -163,6 +163,8 @@ void set_sram_flag(uint32_t address, uint8_t bit, bool on) {
 }
 void OSGetSoundMode(Cpu& c) { c.r[3] = (sram_flags() & 0x04) ? 1 : 0; }  // 0 mono, 1 stereo
 void OSSetSoundMode(Cpu& c) { set_sram_flag(kSramFlags, 0x04, c.r[3] & 1); }
+// (PAL's SDK: OS_LANG_*, 0 English to 4 Italian, one the disc has: set_console.)
+void OSGetLanguage(Cpu& c) { c.r[3] = *rt::guest_ptr(kSram + 0x12); }
 void OSGetProgressiveMode(Cpu& c) { c.r[3] = sram_flags() >> 7; }  // (NTSC's SDK)
 void OSSetProgressiveMode(Cpu& c) { set_sram_flag(kSramFlags, 0x80, c.r[3] & 1); }
 void OSGetEuRgb60Mode(Cpu& c) { c.r[3] = sram_eurgb60(); }
@@ -642,7 +644,8 @@ const build::Native kReplacements[] = {
     {"OSSetSoundMode", OSSetSoundMode},
     {"OSGetProgressiveMode", OSGetProgressiveMode, nullptr, true},  // NTSC's SDK
     {"OSSetProgressiveMode", OSSetProgressiveMode, nullptr, true},
-    {"OSGetEuRgb60Mode", OSGetEuRgb60Mode, nullptr, true},  // PAL's, at the same place
+    {"OSGetLanguage", OSGetLanguage, nullptr, true},  // PAL's
+    {"OSGetEuRgb60Mode", OSGetEuRgb60Mode, nullptr, true},  // PAL's, where NTSC's SDK has the progressive mode's
     {"OSSetEuRgb60Mode", OSSetEuRgb60Mode, nullptr, true},
     {"OSGetWirelessID", OSGetWirelessID},
     {"OSSetWirelessID", OSSetWirelessID},

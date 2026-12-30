@@ -1133,7 +1133,7 @@ void test_sram(Cpu& c) {
     expect("committing extended SRAM also normalizes a reserved Game Boy Player mode", {"0"});
 }
 
-int test_pal_sram() {
+int test_pal_sram(unsigned language) {  // (the player's, which OSInit puts in SRAM once)
     const auto& pal = *qilin::build_named("GM4P01");
     qilin::set_running_build(pal);
     std::vector<rt::FunctionEntry> init_calls;
@@ -1143,7 +1143,7 @@ int test_pal_sram() {
     rt::init({init_calls, {}});
     auto cpu = rt::new_cpu();
     rt::poke32(0x800000F4u, kBi2);
-    mkdd::set_console(0, true, false, true);
+    mkdd::set_console(language, true, false, true);
     const auto native = [&](const char* place, uint32_t value = 0) {
         cpu.r[3] = value;
         for (const auto& entry : mkdd::os_replacements())
@@ -1160,6 +1160,10 @@ int test_pal_sram() {
     note((rt::read8(cpu, sram + 0x11) & 0x40) && !(rt::read8(cpu, sram + 0x13) & 0x40) ? "NTD" : "wrong byte");
     native("__OSUnlockSram");
     expect("PAL60 is initialized in the NTD byte", {"NTD"});
+
+    // The European game asks the console for its language: the player's, and English for one the disc hasn't.
+    note(std::to_string(native("OSGetLanguage")));
+    expect("OSGetLanguage says the language set, or English where the disc hasn't it", {std::to_string(language < 5 ? language : 0)});
 
     native("OSSetEuRgb60Mode", 0);
     note(native("OSGetEuRgb60Mode") == 0 && mkdd::g_game_set_eurgb60.exchange(-1) == 0 && !mkdd::sram_eurgb60() ? "settings updated" : "old mode");
@@ -1252,7 +1256,7 @@ void test_locked_cache_dma(Cpu& c) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--pal-sram") == 0) return test_pal_sram();
+    if (argc >= 2 && std::strcmp(argv[1], "--pal-sram") == 0) return test_pal_sram(argc > 2 ? unsigned(std::atoi(argv[2])) : 0);
     if (argc == 2 && std::strcmp(argv[1], "--refused-threads") == 0) {
         // The system has no thread to give: said to a caller that can do without, asked again for one that can't.
         bool told = false, ran = false;

@@ -193,6 +193,7 @@ Against the devices work's bindings: everything it binds natively is in a replac
 | `tools/analysis/make_plan.py` | `data/GM4E01/plan.tsv`; without `-o` it checks the committed plan against the symbols |
 | `tools/analysis/check_replacements.py` | replaced or dropped functions that lifted code calls or points at |
 | `tools/analysis/audit_natives.py` | the native replacement tables against the plan and the names: wrong addresses, entries in lifted ranges, and which called functions have no native yet |
+| `tools/analysis/region_natives.py` | what the European SDK has in replaced ranges, and that a native or `data/GM4P01/no-native.tsv` accounts for each function |
 | `tools/analysis/boot_path.py` | a static trace from the constructors, `System::init` and `System::run`: the replaced functions and hardware the boot reaches, in order |
 | `tools/analysis/hardware_access.py` | hardware and low-memory access per library |
 | `tools/analysis/gcdol.py` | shared: the DOL, the map, the plan, `qilin`'s output |

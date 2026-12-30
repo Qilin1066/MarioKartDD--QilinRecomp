@@ -46,6 +46,8 @@ PAL_RENAMES = {"OSGetProgressiveMode": "OSGetEuRgb60Mode", "OSSetProgressiveMode
 # The USA progressive-scan shortcut also reads gGamePad1P from its LogoApp::calc.
 # The PAL calculation does not reference that object and keeps its own 50/60 Hz dialog.
 NTSC_ONLY = {"VIGetDTVStatus", "gGamePad1P"}
+# PAL-only functions of the SDK, which GM4E01 has no place for (region_natives.py looks for more).
+PAL_ONLY = ("OSGetLanguage",)
 
 
 def linker_places(dol_yml):
@@ -193,6 +195,11 @@ def derive(places, us, eu, shifts, linker):
             problems.append(f"{name}: its derived PAL address falls outside the 32-bit address space")
             continue
         rows.append((pal_name, pal, code, witness, note))
+    for name in PAL_ONLY:
+        if name in eu:
+            rows.append((name, eu[name], True, None, "symbols.yml (the PAL SDK's own)"))
+        else:
+            problems.append(f"{name}: not in symbols.yml")
     return rows, problems
 
 
@@ -215,6 +222,10 @@ def write_inc(rows, commit):
         "constexpr MemoryRoutine kGm4p01Memory[] = {",
         '    {0x80003540u, 0x50, "2ae30d938e412adf2364d7d2c9768f1b36c4b0bcefaf934345ec62b428b2a046", "try_native_memcpy_2007"},',
         '    {0x80003488u, 0xB8, "d1f1a1fe917b2c7bb44a8a2f9e7aaccd8c0cd1849e5fb616f027fb22bb86ae12", "try_native_fill_mem"},',
+        '    // PSMTXConcat and J3DPSMtxArrayConcat: symbols.yml has the first, both lie where GM4E01 has them; their (0, 1) by',
+        "    // dol_slices.yml's .sdata. The digests are GM4E01's bytes with that address in them, so one that agrees proves it.",
+        '    {0x800A9774u, 0xCC, "ac063ef705ba1a5aa8843dda75ff5e807a305508795c233f3243f597c8674fc9", "try_native_mtx_concat<>(c, 0x803D3390u)", "qilin/rt/native_math.hpp"},',
+        '    {0x8004F890u, 0xDC, "655355b5e1bb68733bbcf90c6f33113a04a696f2cdf12dc912fd7bcd888ed551", "try_native_mtx_array_concat<>(c, 0x803D32B0u)", "qilin/rt/native_math.hpp"},',
         "};",
         "",
     ]
