@@ -476,6 +476,8 @@ void Menu::close() {
     open_ = opening_ = peek_ = arranging_ = false;
     preview_input_.clear();
     capture_ = -1;
+    testing_ = false;  // (left on, it kept a controller from opening the menu again)
+    test_end_since_ = 0;
     drawn_ = false;
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
