@@ -7,6 +7,7 @@
 #include <SDL3/SDL.h>
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <atomic>
@@ -124,6 +125,8 @@ struct MenuProbe {
     static void given_up(Menu& m) { m.between_off_ = m.columns_off_ = m.scale_down_ = true; }
     static void turn(Menu& m, int page) { m.turn_to_ = page; }
     static int page(const Menu& m) { return m.page_; }
+    static bool quits(const Menu& m) { return m.quit_; }
+    static void send(Menu& m, const SDL_Event& e) { (void)m.handle(&e); }
     static const TouchLayout& touch(const Menu& m) { return m.touch_; }
 };
 }  // namespace mkdd
@@ -239,6 +242,62 @@ struct Bench {
     }
 };
 
+// The menu, just opened, and its question answer the first press, the question with its first answer, whatever the
+// mouse did before; a key held since the game presses nothing.
+void first_press(const std::filesystem::path& data) {
+    qilin::host::Display::Options o;
+    o.width = 1280, o.height = 720;
+    qilin::host::Display display(o);
+    mkdd::Settings settings = mkdd::default_settings();
+    settings.menu_language = "en", settings.first_start = false, settings.touch = mkdd::TouchControls::off;
+    mkdd::Menu::forced_scale = 1;
+    mkdd::Menu menu(display, settings, data);
+    const SDL_WindowID window = SDL_GetWindowID(static_cast<SDL_Window*>(display.sdl_window()));
+    const ImGuiContext& g = *ImGui::GetCurrentContext();
+    const auto check = [](bool ok, const char* what) {
+        if (!ok) std::printf("PRESS %s\n", what), ++g_wrong;
+    };
+    const auto frames = [&](int count) {
+        for (; count; --count) mkdd::MenuProbe::again(menu), menu.tick(), textures_made();
+    };
+    const auto enter = [&](bool down, bool repeat) {
+        SDL_Event e{};
+        e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP, e.key.windowID = window;
+        e.key.scancode = SDL_SCANCODE_RETURN, e.key.key = SDLK_RETURN, e.key.down = down, e.key.repeat = repeat;
+        mkdd::MenuProbe::send(menu, e);
+    };
+    const auto move = [&](float x, float y) {
+        SDL_Event e{};
+        e.type = SDL_EVENT_MOUSE_MOTION, e.motion.windowID = window, e.motion.x = x, e.motion.y = y;
+        mkdd::MenuProbe::send(menu, e), frames(2);
+    };
+    const auto click = [&](float x, float y) {
+        move(x, y);
+        for (const bool down : {true, false}) {
+            SDL_Event e{};
+            e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP, e.button.windowID = window;
+            e.button.button = SDL_BUTTON_LEFT, e.button.down = down, e.button.x = x, e.button.y = y;
+            mkdd::MenuProbe::send(menu, e), frames(2);
+        }
+    };
+    ImGui::GetIO().ConfigInputTrickleEventQueue = false;
+    mkdd::MenuProbe::open(menu), frames(4);
+    check(g.NavCursorVisible && g.NavId, "the menu opens with something highlighted");
+    for (int way = 0; way < 3; ++way) {
+        const ImGuiWindow& w = *ImGui::FindWindowByName("Settings");
+        click(w.WorkRect.Max.x - 10, w.WorkRect.Min.y + 10);  // (Quit the game, at the right of the first line)
+        check(g.OpenPopupStack.Size == 1, "a click opens the question");
+        if (way == 1) move(200, 600), move(220, 610);
+        if (way == 2) click(5, 715);
+        for (int i = 0; i < 40; ++i) enter(true, true), frames(1);
+        check(g.OpenPopupStack.Size == 1, "Enter held since the game answers nothing");
+        enter(false, false), frames(2);
+        enter(true, false), frames(2), enter(false, false), frames(2);
+        check(g.OpenPopupStack.Size == 0 && !mkdd::MenuProbe::quits(menu), "the first press of Enter keeps playing");
+    }
+    (void)qilin::host::file_writes().wait(std::chrono::seconds(5));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -323,6 +382,7 @@ int main(int argc, char** argv) {
             (void)qilin::host::file_writes().wait(std::chrono::seconds(5));
         }
     }
+    if (!bench && only.empty()) first_press(data);
     SDL_Quit();
     if (!bench) std::printf(g_wrong ? "%d faults\n" : "all shown whole\n", g_wrong);
     return g_wrong ? 1 : 0;
