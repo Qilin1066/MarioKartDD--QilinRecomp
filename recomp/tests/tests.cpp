@@ -2093,6 +2093,41 @@ void test_cfg_switches() {
             CHECK(lift(lift_input(cfg, f)).ok);
         }
     }
+    // The same where the head is a function that others call; and with a word beside the cases that points to no code, which
+    // is left out alone. Another switch of the function, which can't be read either, gets the same places.
+    for (const bool stray : {false, true}) {
+        Program p;
+        for (const auto& [a, w] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+                 {0x80003260, 0x7C04182E},                            // lwzx r0,r4,r3: the loop's head
+                 {0x80003264, mtctr_r0},
+                 {0x80003268, P::bc(0x80003268, 12, 2, 0x80003270)},  // beq
+                 {0x8000326C, bctr},
+                 {0x80003270, 0x7C05182E},                            // lwzx r0,r5,r3
+                 {0x80003274, mtctr_r0},
+                 {0x80003278, bctr},
+                 {0x8000327C, P::li(3, 4)},
+                 {0x80003280, P::b(0x80003280, 0x80003260)},
+                 {0x80003284, P::li(3, 5)},
+                 {0x80003288, stray ? 0u : blr},                      // (0: no instruction)
+                 {0x8000328C, P::li(3, 9)},
+                 {0x80003290, blr},
+                 {0x800032A0, P::b(0x800032A0, 0x80003260, true)},    // bl to the head
+                 {0x800032A4, blr},
+                 {0x80005040, 0x8000327C}, {0x80005044, 0x80003284}, {0x80005048, 0x8000328C}})
+            p.word(a, w);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (dol) {
+            Cfg cfg(*dol);
+            cfg.run();
+            const Function& f = cfg.functions().at(0x80003260);
+            CHECK(f.origin == Origin::Call && cfg.table_calls().empty() && cfg.unread_switches().size() == 2);
+            CHECK(f.jtabs.size() == 2 && f.jtabs[0].at == 0x8000326C && f.jtabs[1].at == 0x80003278 && f.bad.empty());
+            const std::vector<uint32_t> cases = stray ? std::vector<uint32_t>{0x8000327C, 0x8000328C} : std::vector<uint32_t>{0x8000327C, 0x80003284, 0x8000328C};
+            for (const JumpTable& t : f.jtabs) CHECK(t.guessed && t.targets == cases);
+            CHECK(lift(lift_input(cfg, f)).ok);
+        }
+    }
     // The GameCube SDK's shape (GXSetVtxDescv): the table's whole address in a
     // register set before a loop that is entered by a jump to its condition
     // at the foot, so nothing on the straight line above the switch defines it.
