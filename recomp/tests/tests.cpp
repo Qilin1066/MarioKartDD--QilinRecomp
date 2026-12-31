@@ -2067,6 +2067,32 @@ void test_cfg_switches() {
             CHECK(l.ok == !fault && (fault || l.code.contains("L_80003290:\n")));
         }
     }
+    // A case that goes back to the loop's head, where the function starts (only data points to it): still a switch, not a
+    // table of functions, which would call each other ever deeper.
+    {
+        Program p;
+        for (const auto& [a, w] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+                 {0x80003264, 0x80850000},                       // lwz r4,0(r5): the loop's head
+                 {0x80003268, 0x7C04182E},                       // lwzx r0,r4,r3
+                 {0x8000326C, mtctr_r0},
+                 {0x80003270, bctr},
+                 {0x80003274, P::li(3, 4)},
+                 {0x80003278, P::b(0x80003278, 0x80003264)},
+                 {0x8000327C, P::li(3, 9)},
+                 {0x80003280, blr},
+                 {0x80005040, 0x80003274}, {0x80005044, 0x8000327C}, {0x80005048, 0x80003264}})
+            p.word(a, w);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (dol) {
+            Cfg cfg(*dol);
+            cfg.run();
+            CHECK(cfg.functions().contains(0x80003274) && cfg.table_calls().empty() && !cfg.unread_switches().empty());
+            const Function& f = cfg.functions().at(0x80003264);
+            CHECK(f.jtabs.size() == 1 && f.jtabs[0].targets == (std::vector<uint32_t>{0x80003274, 0x8000327C}));
+            CHECK(lift(lift_input(cfg, f)).ok);
+        }
+    }
     // The GameCube SDK's shape (GXSetVtxDescv): the table's whole address in a
     // register set before a loop that is entered by a jump to its condition
     // at the foot, so nothing on the straight line above the switch defines it.

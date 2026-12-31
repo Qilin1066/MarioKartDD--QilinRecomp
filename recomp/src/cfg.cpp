@@ -1121,16 +1121,34 @@ void Cfg::catch_unread_switches() {
             if (it == tables.begin() || a >= std::prev(it)->second) pointers.insert(v);
         }
     }
-    const auto runs_alone = [&](uint32_t a) {
-        const auto it = funcs_.find(a);
-        return it != funcs_.end() && it->second.bad.empty() && it->second.escapes.empty();
+    // Whether the code at `a` can stand as a function of its own: it runs to its end, and doesn't come back to the
+    // jump (a loop around a switch, whose cases would call each other ever deeper).
+    const auto runs_alone = [&](uint32_t a, uint32_t start, const std::vector<uint32_t>& jumps) {
+        std::set<uint32_t> seen;
+        std::vector<uint32_t> work{a};
+        while (!work.empty()) {
+            const uint32_t x = work.back();
+            work.pop_back();
+            const auto it = funcs_.find(x);
+            if (it == funcs_.end()) {
+                if (x == a) return false;
+                continue;
+            }
+            const Function& f = it->second;
+            if (x == a && (!f.bad.empty() || !f.escapes.empty())) return false;
+            if ((x == start && strong(f.origin)) || !seen.insert(x).second) continue;  // (a method that calls the whole again)
+            if (std::ranges::any_of(f.itails, [&](uint32_t at) { return std::ranges::contains(jumps, at); })) return false;
+            work.insert(work.end(), f.tails.begin(), f.tails.end());
+            if (f.falls_into) work.push_back(f.falls_into);
+        }
+        return true;
     };
     for (auto& [start, jumps] : unread) {
         uint32_t bound = dol_.text_section_at(start)->end();
         for (auto it = starts_.upper_bound(start); it != starts_.end() && it->first < bound; ++it)
             if (strong(it->second) || opens_frame(it->first)) bound = it->first;
         const std::vector<uint32_t> near(pointers.upper_bound(start), pointers.lower_bound(bound));
-        if (std::ranges::all_of(near, runs_alone)) {  // (or there are none)
+        if (std::ranges::all_of(near, [&](uint32_t a) { return runs_alone(a, start, jumps); })) {  // (or there are none)
             table_calls_.insert(table_calls_.end(), jumps.begin(), jumps.end());
             continue;
         }
