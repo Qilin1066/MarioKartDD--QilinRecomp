@@ -139,6 +139,9 @@ if [ "$(uname -s)" = Linux ] && command -v dpkg >/dev/null; then
         dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"
     done
     [ -z "$missing" ] || stop "SDL3 needs these to build:$missing. Install them with: sudo apt install$missing"
+    # (SDL3 is built without a word when these aren't there.)
+    dpkg -s libusb-1.0-0-dev >/dev/null 2>&1 ||
+        echo "Without libusb, Switch 2 controllers and GameCube adapters aren't read by USB. To have them: sudo apt install libusb-1.0-0-dev, then run this again"
 fi
 
 # Parallel compiles: one per core, at most one per 1.5 GB of memory.
