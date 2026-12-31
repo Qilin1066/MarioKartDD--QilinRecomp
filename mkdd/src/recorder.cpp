@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -138,13 +139,24 @@ void note_array(unsigned array, uint32_t offset, uint32_t bytes) {
     g_use_hi[array] = std::max(g_use_hi[array], offset + bytes);
 }
 
+// Whether this is the first time: what a game asks for that isn't there is told once, not every frame.
+bool first_time(std::atomic<bool>& said) { return !said.load(std::memory_order_relaxed) && !said.exchange(true, std::memory_order_relaxed); }
+
+// An element outside MEM1 reads as zeros. The console's GPU reads whatever its bus answers there and goes
+// on: a pointer left over from a scene that is gone ended the game here.
 const uint8_t* array_data(const Registers& r, unsigned array, uint32_t index, uint32_t bytes, uint32_t offset = 0) {
     const uint32_t base = r.cp[0xA0 + array], stride = r.cp[0xB0 + array];
     const uint32_t element = index * stride + offset;
-    if (g_dff_use) [[unlikely]] note_array(array, element, bytes);
     const uint32_t a = (base + element) & 0x03FFFFFFu;
-    if (in_memory(a, bytes)) return rt::guest_ptr(0x80000000u | a);
-    rt::fatal(nullptr, "vertex array %u: element %u (%u bytes at %08X) is outside MEM1", array, index, bytes, base + element);
+    if (in_memory(a, bytes)) {
+        if (g_dff_use) [[unlikely]] note_array(array, element, bytes);
+        return rt::guest_ptr(0x80000000u | a);
+    }
+    static std::atomic<bool> said{false};
+    if (first_time(said))
+        rt::log("gpu: vertex array %u: element %u (%u bytes at %08X) is outside MEM1: read as zeros (said once)", array, index, bytes, base + element);
+    alignas(16) static const uint8_t zeros[64] = {};
+    return zeros;
 }
 
 void read_color(const uint8_t* p, unsigned fmt, uint8_t* out) {
@@ -285,10 +297,11 @@ size_t read_vertex(const Registers& r, const Format& f, const uint8_t* p, Vertex
     // Position.
     {
         const unsigned how = (f.vcd_lo >> 9) & 3;
-        if (how == 0) rt::fatal(nullptr, "a vertex format without a position");
-        const unsigned cs = component_size(f.pos_fmt);
-        const uint8_t* d = source(how, 0, cs * f.pos_n);
-        for (unsigned k = 0; k < f.pos_n; ++k) v.pos[k] = component(d + k * cs, f.pos_fmt, f.pos_scale, f.dequant);
+        if (how) {  // (none: all at the origin, so its triangles are empty; plan_of tells)
+            const unsigned cs = component_size(f.pos_fmt);
+            const uint8_t* d = source(how, 0, cs * f.pos_n);
+            for (unsigned k = 0; k < f.pos_n; ++k) v.pos[k] = component(d + k * cs, f.pos_fmt, f.pos_scale, f.dequant);
+        }
     }
     // Normal, and with NBT the tangent and binormal.
     {
@@ -382,7 +395,12 @@ Plan plan_of(const Registers& r, const Format& f) {
     for (uint8_t i = 0; i < 8; ++i)
         if (f.vcd_lo & (2u << i)) add({Step::kTexMtx, 0, 0, 0, i, 0, 0}), pl.has |= kHasTexMatrix0 << i;
     const unsigned pos_how = (f.vcd_lo >> 9) & 3;
-    if (pos_how == 0) rt::fatal(nullptr, "a vertex format without a position");
+    if (pos_how == 0) {  // the general reader steps over such vertices
+        static std::atomic<bool> said{false};
+        if (first_time(said)) rt::log("gpu: vertices without a position (VCD %08X %08X): nothing to draw (said once)", f.vcd_lo, f.vcd_hi);
+        pl.usable = false;
+        return pl;
+    }
     add({Step::kPos, uint8_t(pos_how), uint8_t(f.pos_fmt), uint8_t(f.pos_n), 0, uint8_t(component_size(f.pos_fmt)), f.pos_scale});
     if (const unsigned how = (f.vcd_lo >> 11) & 3) {
         if (how != 1 && f.nbt && f.nbt3) pl.usable = false;

@@ -109,11 +109,25 @@ bool take_xfb(uint64_t* sequence, unsigned timeout_ms, uint32_t& xfb, uint32_t& 
     return true;
 }
 
+static uint32_t pitch_of(uint32_t width) { return ((width + 15) / 16) * 32; }
+// Whether a frame buffer of at most 65535x65535 lies in MEM1, to its last visible pixel.
+static bool in_mem1(uint32_t xfb, uint32_t width, uint32_t height) {
+    const uint32_t va = (xfb & 0x3FFFFFFFu) | 0x80000000u;
+    return uint64_t{va} + uint64_t{pitch_of(width)} * (height - 1) + ((width + 1) / 2) * 4 <= 0x81800000u;
+}
+
 bool take_frame(uint64_t* sequence, unsigned timeout_ms, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
     uint32_t xfb;
     if (!take_xfb(sequence, timeout_ms, xfb, width, height)) return false;
-    if (width > UINT16_MAX || height > UINT16_MAX)
-        rt::fatal(nullptr, "VI shows an invalid %ux%u frame buffer", width, height);
+    // What isn't in memory is shown black, told once, and the next frame buffer as ever: a stale address or size ended the game.
+    const bool too_large = width > UINT16_MAX || height > UINT16_MAX;
+    if (too_large || (xfb && width && height && !in_mem1(xfb, width, height))) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true, std::memory_order_relaxed))
+            rt::log("video: a %ux%u frame buffer at %08X isn't in MEM1: shown black (said once)", width, height, xfb);
+        xfb = 0;
+        if (too_large) width = height = 0;
+    }
     if (xfb == 0 || width == 0 || height == 0) {  // black
         width = width ? width : 640;
         height = height ? height : 480;
@@ -126,10 +140,7 @@ bool take_frame(uint64_t* sequence, unsigned timeout_ms, std::vector<uint8_t>& r
     const uint32_t va = (xfb & 0x3FFFFFFFu) | 0x80000000u;  // physical or uncached: the cached view
     // VI stores scanlines in 32-byte words. The last visible pixel can share its
     // chroma with a padding pixel, so read a complete pair at the edge.
-    const uint32_t pitch = ((width + 15) / 16) * 32;
-    const uint32_t visible_bytes = ((width + 1) / 2) * 4;
-    if (uint64_t{va} + uint64_t{pitch} * (height - 1) + visible_bytes > 0x81800000u)
-        rt::fatal(nullptr, "VI shows a %ux%u frame buffer at %08X: it runs past the end of MEM1", width, height, xfb);
+    const uint32_t pitch = pitch_of(width);
     rgba.resize(size_t{width} * height * 4);
     const uint8_t* const base = rt::guest_ptr(va);
     if (pitch == width * 2) {

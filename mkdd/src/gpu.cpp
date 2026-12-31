@@ -1939,6 +1939,25 @@ void dff_note_memory(uint32_t physical, uint32_t size) {
     const uint32_t at = uint32_t(g_dl_address != 0 ? g_dl_call_at : d.bytes.size());
     d.updates.push_back({at, a + lo, std::vector<uint8_t>(now + lo, now + hi)});
 }
+
+// The EFB's pixels as the CPU sees them (GXPeekARGB, GXPokeARGB: 0xC8000000 | y << 12 | x << 2; GXPeekZ,
+// GXPokeZ: 0xC8400000 | ...). The picture is the renderer's, a frame or two behind, so a colour reads opaque
+// black, a depth far (nothing in front), and what is written is let go. Unmapped, either ended the game.
+void efb_told(uint32_t a, bool store) {
+    static std::atomic<uint32_t> said{0};
+    const bool depth = a >= 0xC8400000u;
+    const uint32_t bit = 1u << (unsigned(depth) * 2 + unsigned(store));
+    if (said.fetch_or(bit, std::memory_order_relaxed) & bit) return;
+    rt::log("gpu: the game %s the EFB's %s (first at %u,%u): %s (said once)", store ? "writes" : "reads", depth ? "depth" : "colour",
+            (a >> 2) & 0x3FFu, (a >> 12) & 0x3FFu, store ? "let go" : depth ? "far" : "opaque black");
+}
+uint32_t efb_read(Cpu&, uint32_t a, unsigned size) {
+    efb_told(a, false);
+    const uint32_t pixel = a >= 0xC8400000u ? 0x00FFFFFFu : 0xFF000000u;
+    if (size >= 4) return pixel;
+    return (pixel << (8 * (a & 3u))) >> (32 - 8 * size);
+}
+void efb_write(Cpu&, uint32_t a, uint32_t, unsigned) { efb_told(a, true); }
 }  // namespace
 
 void init_gpu() {
@@ -1950,6 +1969,7 @@ void init_gpu() {
     map_mmio({0xCC001000u, 0xCC001080u, "the pixel engine", read_reg, write_reg});
     map_mmio({0xCC003000u, 0xCC003100u, "the processor interface", read_reg, write_reg});
     map_mmio({0xCC008000u, 0xCC008020u, "the write-gather pipe", read_reg, write_reg});
+    map_mmio({0xC8000000u, 0xC8800000u, "the EFB's pixels", efb_read, efb_write});
     rt::g_pipe_write = pipe_write;  // the stores' direct route (cpu.hpp)
     rt::g_pipe_at = g_pipe;
     set_room();

@@ -5097,6 +5097,102 @@ int display_list_copy_test() {
     std::_Exit(g_failures ? 1 : 0);  // (the GPU thread is detached and waiting)
 }
 
+// mkdd_render_test --stale-state-test: what a game asks for that isn't there (a pointer left from a scene that is
+// gone, a format no console has) costs that draw its picture, never the game. Each is sent as commands and followed
+// by a good draw, which has to be recorded as ever. With a number: that case alone (the pixels after the last, then the
+// frame buffers).
+int stale_state_test(int only) {
+    gx::set_rendering(true);
+    constexpr uint32_t kOutside = 0x02000000u;  // past MEM1's 24 MB
+    const auto indexed = [](Stream& s, uint32_t base) {
+        s.cp(0x50, 2u << 9), s.cp(0x60, 0), s.cp(0x70, 1u | (4u << 1)), s.cp(0xA0, base), s.cp(0xB0, 12);
+        s.u8(0x90), s.u16(3), s.u8(0), s.u8(1), s.u8(2);
+    };
+    const auto textured = [](Stream& s) {
+        s.cp(0x50, 1u << 9), s.cp(0x60, 1u), s.cp(0x70, 1u | (4u << 1) | (1u << 21) | (4u << 22));
+        s.u8(0x90), s.u16(3);
+        for (float v : {0.f, 0.f, 0.f, 0.f, 0.f, 9.f, 0.f, 0.f, 1.f, 0.f, 0.f, 9.f, 0.f, 0.f, 1.f}) s.u32(f2u(v));
+    };
+    struct Case {
+        const char* what;
+        std::function<void(Stream&)> bad;
+    };
+    const Case cases[] = {
+        {"a vertex array outside memory", [&](Stream& s) { indexed(s, kOutside); }},
+        {"a vertex array that runs off the end of memory", [&](Stream& s) { indexed(s, 0x01800000u - 12); }},
+        {"a matrix loaded from outside memory", [&](Stream& s) { s.cp(0xAC, kOutside), s.cp(0xBC, 48), s.u8(0x20), s.u32(1u << 16 | 11u << 12); }},
+        {"a display list outside memory", [&](Stream& s) { s.call(kOutside, 64); }},
+        {"a texture outside memory", [&](Stream& s) { s.texture(kOutside, 64, 64, 1), textured(s); }},
+        {"a texture that runs off the end of memory", [&](Stream& s) { s.texture(0x01800000u - 32, 64, 64, 1), textured(s); }},
+        {"a texture format there is none of", [&](Stream& s) { s.texture(kTexI8, 64, 64, 7), textured(s), s.texture(kTexI8, 64, 64, 15), textured(s); }},
+        {"a palette from outside memory", [&](Stream& s) { s.bp(0x64, kOutside >> 5), s.bp(0x65, 1u << 10); }},
+        {"a copy to outside memory, drawn with", [&](Stream& s) {
+             s.bp(0x49, 0), s.bp(0x4A, 63u | (63u << 10)), s.bp(0x4B, kOutside >> 5), s.bp(0x4D, 8), s.bp(0x52, 6u << 3);
+             s.texture(kOutside, 64, 64, 6), textured(s);
+         }},
+        {"vertices without a position", [&](Stream& s) {
+             s.cp(0x50, 1u << 13), s.cp(0x60, 0), s.cp(0x70, 5u << 14);
+             s.u8(0x90), s.u16(3), s.u32(0xFF0000FFu), s.u32(0xFF0000FFu), s.u32(0xFF0000FFu);
+         }},
+    };
+    int number = -1;
+    const auto wanted = [&] { return ++number == only || only < 0; };
+    for (const Case& c : cases)
+        for (unsigned round = 0, rounds = wanted() ? 2 : 0; round < rounds; ++round) {  // (again: what was kept of the first time holds too)
+            Stream s;
+            s.setup();
+            c.bad(s);
+            s.setup();
+            s.cp(0x50, 1u << 9), s.cp(0x60, 0), s.cp(0x70, 1u | (4u << 1));
+            s.u8(0x90), s.u16(3);
+            for (float v : {10.f, 20.f, 0.f, 30.f, 20.f, 0.f, 30.f, 40.f, 0.f}) s.u32(f2u(v));
+            s.end_frame();
+            s.send();
+            auto frame = gx::next_frame(0);
+            bool good = false;
+            if (frame && !frame->draws.empty()) {
+                const auto& d = frame->draws.back();
+                const auto x = [&](uint32_t v) {
+                    return d.pipeline.small_vertices == gx::kLayoutTiny    ? frame->tiny[v].pos[0]
+                           : d.pipeline.small_vertices == gx::kLayoutSmall ? frame->small[v].pos[0]
+                                                                           : frame->vertices[v].pos[0];
+                };
+                good = d.index_count == 3 && d.direct == 1 && x(d.first_index) == 10 && x(d.first_index + 1) == 30;
+            }
+            check(good, std::string(c.what) + (round ? ", again" : "") + ": the draw after it is as ever");
+            if (frame) gx::recycle_frame(std::move(frame));
+        }
+
+    if (wanted()) {  // the EFB's pixels, read and written by lifted code through the hooks
+        mkdd::init_gpu();
+        static const auto at = [](uint32_t a) -> const mkdd::MmioRange& {
+            for (const mkdd::MmioRange& r : mkdd::g_mapped)
+                if (a >= r.begin && a < r.end) return r;
+            rt::fatal(nullptr, "render_test: %08X isn't mapped", a);
+        };
+        rt::set_mmio([](rt::Cpu& c, uint32_t a, unsigned size) { return at(a).read(c, a, size); },
+                     [](rt::Cpu& c, uint32_t a, uint32_t v, unsigned size) { at(a).write(c, a, v, size); });
+        rt::Cpu c = rt::new_cpu();
+        const uint32_t pixel = 100u << 12 | 200u << 2;
+        c.hooks->write(c, 0xC8000000u | pixel, 0x12345678u, 4), c.hooks->write(c, 0xC8400000u | pixel, 0u, 4);
+        check(c.hooks->read(c, 0xC8000000u | pixel, 4) == 0xFF000000u && c.hooks->read(c, 0xC8000000u | pixel, 1) == 0xFFu, "a pixel's colour is opaque black");
+        check(c.hooks->read(c, 0xC8400000u | pixel, 4) == 0x00FFFFFFu && c.hooks->read(c, (0xC8400000u | pixel) + 2, 2) == 0xFFFFu, "a pixel's depth is far");
+    }
+    if (!wanted()) return g_failures ? 1 : 0;
+    // A frame buffer that isn't in memory is black, and the next one is shown.
+    std::vector<uint8_t> rgba;
+    uint64_t sequence = 0;
+    uint32_t w = 0, h = 0;
+    mkdd::show_frame(0x017FFFE0u, 640, 480);
+    check(mkdd::take_frame(&sequence, 0, rgba, w, h) && w == 640 && h == 480 && rgba.size() == 640u * 480 * 4 && rgba[0] == 0 && rgba[3] == 255, "a frame buffer past the end of memory is black");
+    mkdd::show_frame(kXfb, 0x20000, 480);
+    check(mkdd::take_frame(&sequence, 0, rgba, w, h) && w == 640 && h == 480, "a frame buffer of no size there is is black");
+    std::memset(guest(kXfb), 0xEB, 640 * 2 * 480);
+    mkdd::show_frame(kXfb, 640, 480);
+    check(mkdd::take_frame(&sequence, 0, rgba, w, h) && rgba[0] > 128, "the frame buffer after it is shown");
+    return g_failures ? 1 : 0;
+}
+
 int vertex_array_test() {
     gx::set_rendering(true);
     constexpr uint32_t positions = 0x00740000, matrices = 0x00742000;
@@ -5618,6 +5714,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--vertex-array-test") == 0) {
         rt::init({kNoFunctions, {}});
         return vertex_array_test();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--stale-state-test") == 0) {  // (no GPU needed)
+        rt::init({kNoFunctions, {}});
+        return stale_state_test(argc >= 3 ? std::atoi(argv[2]) : -1);
     }
     if (argc >= 2 && std::strcmp(argv[1], "--cpu-copy-test") == 0) {  // (no GPU needed)
         rt::init({kNoFunctions, {}});
