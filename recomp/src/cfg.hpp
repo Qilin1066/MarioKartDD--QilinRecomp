@@ -49,6 +49,7 @@ struct JumpTable {
     std::vector<uint32_t> entries;  // table contents in index order
     std::vector<uint32_t> targets;  // unique, sorted
     bool proven = false;            // size from a cmplwi/bgt bound on the index; else read while plausible
+    bool guessed = false;           // no table was found: `targets` are only the places it may go to (catch_unread_switches)
     uint32_t end() const { return table + 4 * static_cast<uint32_t>(entries.size()); }
 };
 
@@ -113,6 +114,10 @@ public:
 
     const std::map<uint32_t, Function>& functions() const { return funcs_; }
     const std::vector<Suspect>& suspects() const { return suspects_; }
+    // Switches whose table wasn't found, by function: lifted by guess (catch_unread_switches).
+    const std::vector<Suspect>& unread_switches() const { return unread_; }
+    // The bctrs that jump by an index with no table found and only functions to go to: tail calls through a table of functions.
+    const std::vector<uint32_t>& table_calls() const { return table_calls_; }
     const std::vector<uint32_t>& rejected() const { return rejected_; }
     std::vector<Coverage> coverage() const;
     std::string summary() const;
@@ -127,7 +132,8 @@ public:
 
 private:
     struct Explored;
-    Explored explore(uint32_t start, uint32_t bound) const;
+    // `guesses`: where each bctr whose table can't be found may go to (catch_unread_switches).
+    Explored explore(uint32_t start, uint32_t bound, const std::map<uint32_t, std::vector<uint32_t>>* guesses = nullptr) const;
     // `fend`: where the function most likely ends (the bound when exploring;
     // the next frame set-up in the linear scan), for the region checks.
     // `check_pointers` false skips the check that no data points into a region the proof relies on:
@@ -157,6 +163,9 @@ private:
     void seed_data_pointers();
     void seed_gaps();
     void validate();
+    bool jumps_by_index(uint32_t start, uint32_t at) const;
+    bool opens_frame(uint32_t a) const;
+    void catch_unread_switches();
     std::vector<bool> owned_words() const;
 
     const Dol& dol_;
@@ -169,6 +178,8 @@ private:
     std::map<uint32_t, Function> funcs_;
     std::set<uint32_t> not_calls_;         // `bl` to the next instruction: reads the PC, isn't a call
     std::vector<Suspect> suspects_;
+    std::vector<Suspect> unread_;
+    std::vector<uint32_t> table_calls_;
     std::vector<uint32_t> rejected_;
     std::set<uint32_t> dropped_;           // rejected starts, never re-seeded
 };

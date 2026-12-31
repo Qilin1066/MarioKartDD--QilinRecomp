@@ -28,6 +28,11 @@
 // out to a part at a side, inside that part's height, carries the part with it
 // (the end-of-race menu's stars, each at the outer end of its trail from the
 // menu: on their own they went to the screen's edges, far from the text).
+// And except for twins: two parts of one size, level, at the two sides of a
+// wide part midway between them, go with it, whatever else is drawn there. The
+// menu's trails shrink and grow for seven frames each time the cursor moves,
+// while the stars travel between two lines: the trail reaches no star then,
+// and at every move of the cursor the stars went out to the edges and back.
 //
 // The HUD moved in from the screen's edges (the settings' custom placement,
 // as Simpsons Road Rage QilinRecomp has it): in play (a race, at 4:3 or
@@ -59,6 +64,10 @@ std::atomic<float> g_inset_across{0.0f}, g_inset_down{0.0f};  // fractions of th
 constexpr float kFills = 0.9f;     // of the view's width: not a part of the HUD
 constexpr float kLineGap = 0.03f;  // of the view's width: pieces of one line
 constexpr float kReaches = 0.05f;  // of the view's width: a part this near the middle reaches it
+constexpr float kTwinsApart = 0.5f;    // of the view's width, at least: two twins' centres
+constexpr float kTwinsAlike = 0.005f;  // of the view's width: how far their sizes and levels may differ
+constexpr float kTwinsEven = 0.01f;    // of the view's width: how far from midway the part between them may be
+constexpr float kTwinsHold = 0.25f;    // of the view's width, at least: that part's own
 constexpr float kPort = 0.45f;     // of the viewport, both ways: a scissor this large bounds a view (a quarter is 0.498)
 
 struct Box {
@@ -89,6 +98,8 @@ struct Flat {
     bool follows;
     bool clip;             // its scissor clips a pane: squeezed with it
     int lane;              // left, centre or right anchor; overlays cannot join another lane
+    bool twin;             // one of two alike beside a part midway between them: goes with that part alone
+    bool twins_trail;      // a trail (below) that ends at a twin: carries nothing else
 };
 
 // Whether `t` is the trail of `h`, a part at a side of the same view: a line under half h's height,
@@ -102,6 +113,24 @@ bool trails_to(const Flat& t, const Flat& h) {
     const float width = t.right - t.left, middle = 0.5f * (t.left + t.right), reach = kReaches * width, gap = kLineGap * width;
     const float inner = h.lane < 0 ? t.x1 : t.x0, outer = h.lane < 0 ? t.x0 : t.x1;
     return std::abs(inner - middle) <= reach && h.x0 - gap <= outer && outer <= h.x1 + gap;
+}
+
+bool same_view(const Flat& a, const Flat& b) { return a.left == b.left && a.right == b.right && a.top == b.top && a.bottom == b.bottom; }
+
+// Whether `a` and `b`, in one view, are alike, level, and far apart (Twins, above). The end-of-race
+// and pause menus' stars: 36 to 47 pixels across (they pulse), their centres 407 or 408 of 608 apart.
+bool twins(const Flat& a, const Flat& b) {
+    const float width = a.right - a.left, alike = kTwinsAlike * width;
+    return std::abs((a.x0 + a.x1) - (b.x0 + b.x1)) >= 2 * kTwinsApart * width && std::abs((a.x1 - a.x0) - (b.x1 - b.x0)) <= alike &&
+           std::abs(a.y0 - b.y0) <= alike && std::abs(a.y1 - b.y1) <= alike;
+}
+// Whether `m` is the wide part midway between the twins `a` and `b`, some of it at their level (the
+// menu's lines are 40 pixels apart and 32 high: a star on its way from one to the next meets both).
+// Midway between the twins, not in the view: the menu slides in from a side with its stars.
+bool between(const Flat& m, const Flat& a, const Flat& b) {
+    const float width = m.right - m.left, one = 0.5f * (a.x0 + a.x1), other = 0.5f * (b.x0 + b.x1);
+    return m.x1 - m.x0 >= kTwinsHold * width && m.x0 > std::min(one, other) && m.x1 < std::max(one, other) &&
+           std::abs(0.5f * (m.x0 + m.x1) - 0.5f * (one + other)) <= kTwinsEven * width && std::min(m.y1, a.y1) > std::max(m.y0, a.y0);
 }
 
 // The extent of a draw's vertices as the vertex shader places them.
@@ -299,14 +328,35 @@ void place(gx::Frame& f) {
         while (part[i] != i) i = part[i] = part[part[i]];
         return i;
     };
+    // Twins first: with the part between them they are one, and with nothing they happen to cover
+    // (the right star of a pause menu lies on the map, which stays at its edge).
+    for (uint32_t i = 0; i < flats.size(); ++i)
+        for (uint32_t j = i + 1; j < flats.size(); ++j) {
+            Flat& a = flats[i];
+            Flat& b = flats[j];
+            if (a.follows || b.follows || !same_view(a, b) || !twins(a, b)) continue;
+            for (uint32_t m = 0; m < flats.size(); ++m) {
+                if (m == i || m == j || flats[m].follows || !same_view(flats[m], a) || !between(flats[m], a, b)) continue;
+                a.twin = b.twin = true;
+                part[root(i)] = root(m), part[root(j)] = root(m);
+            }
+        }
+    // Their trails are theirs: one at its full length ends on that map too, and would carry it to the menu.
+    for (uint32_t i = 0; i < flats.size(); ++i)
+        for (uint32_t t = 0; t < flats.size() && flats[i].twin; ++t) {
+            if (flats[t].twin || flats[t].follows || !same_view(flats[t], flats[i]) || !trails_to(flats[t], flats[i])) continue;
+            flats[t].twins_trail = true;
+            part[root(t)] = root(i);
+        }
+    const auto carries = [](const Flat& t, const Flat& h) { return !t.twins_trail && trails_to(t, h); };
     for (uint32_t i = 0; i < flats.size(); ++i)
         for (uint32_t j = i + 1; j < flats.size(); ++j) {
             const Flat& a = flats[i];
             const Flat& b = flats[j];
-            if (a.left != b.left || a.right != b.right || a.top != b.top || a.bottom != b.bottom || a.follows || b.follows) continue;
+            if (!same_view(a, b) || a.follows || b.follows || a.twin || b.twin) continue;
             const float gap = std::max(a.x0, b.x0) - std::min(a.x1, b.x1);
             const float ha = a.y1 - a.y0, hb = b.y1 - b.y0;
-            if (a.lane != b.lane && (gap < 0 || std::max(ha, hb) > 2 * std::min(ha, hb)) && !trails_to(a, b) && !trails_to(b, a)) continue;
+            if (a.lane != b.lane && (gap < 0 || std::max(ha, hb) > 2 * std::min(ha, hb)) && !carries(a, b) && !carries(b, a)) continue;
             const float shared = std::min(a.y1, b.y1) - std::max(a.y0, b.y0);
             if (shared < 0.5f * std::min(a.y1 - a.y0, b.y1 - b.y0) || !(shared > 0)) continue;
             if (gap > kLineGap * (a.right - a.left)) continue;

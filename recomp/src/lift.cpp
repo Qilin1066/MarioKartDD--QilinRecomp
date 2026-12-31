@@ -329,6 +329,7 @@ SingleInfo analyse_single(const LiftInput& f, uint64_t own_floats = 0, std::vect
     info.args = own_floats;
     const size_t n = f.insns.size();
     if (n == 0 || f.insns[0].first != f.start) return info;
+    if (std::ranges::any_of(f.jtabs, &JumpTable::guessed)) return info;  // (rare: doubles do)
     std::map<uint32_t, size_t> index;
     for (size_t k = 0; k < n; ++k) index[f.insns[k].first] = k;
     std::map<uint32_t, const JumpTable*> tables;
@@ -2691,8 +2692,14 @@ private:
             if (auto it = tables_.find(pc); it != tables_.end()) {
                 std::string s = std::format("switch ({}) {{", CTR());
                 for (uint32_t t : it->second->targets) s += std::format(" case {}: goto L_{:08X};", hex(t), t);
-                s += std::format(" default: {} }}", trap(pc, "switch to an address outside its table"));
-                line(s);
+                if (!it->second->guessed) {
+                    s += std::format(" default: {} }}", trap(pc, "switch to an address outside its table"));
+                    line(s);
+                    return true;
+                }
+                // Not found, only guessed (Cfg::catch_unread_switches): any other address is called, as below.
+                flow_[cur_].way = Flow::kTailIndirect, flow_[cur_].maybe = true;
+                line(s + std::format(" default: break; }} {{ {} c.hooks->call(c, {} & ~3u); @RC@ }}", sync_out(kOnward), CTR()));
                 return true;
             }
             std::string pre;
@@ -2891,7 +2898,8 @@ std::optional<std::vector<std::optional<int32_t>>> stack_offsets(const LiftInput
         int32_t n = *at[k];
         if ((in.op == Op::stwu && in.ra() == 1) || (in.op == Op::addi && in.rd() == 1 && in.ra() == 1)) n += in.simm();
         else if (in.op == Op::bclr || in.op == Op::bcctr) {
-            if (!in.lk() && !(in.op == Op::bcctr && succ[k].size() > 1) && n != 0) return {};
+            const bool guessed = std::ranges::any_of(f.jtabs, [at = a](const JumpTable& t) { return t.at == at && t.guessed; });
+            if (!in.lk() && (guessed || !(in.op == Op::bcctr && succ[k].size() > 1)) && n != 0) return {};
         } else if (in.op == Op::b || in.op == Op::bc) {  // (out of the function)
             if (!in.lk() && n != 0 && std::ranges::none_of(f.insns, [t = in.branch_target(a)](const auto& i) { return i.first == t; })) return {};
         }
@@ -3189,7 +3197,7 @@ FloatFacts float_facts(const LiftInput& f) {
         if (in.lk()) continue;
         const bool has = ((info.must[k] | info.def[k]) & F0(1)) != 0;
         if (in.op == Op::bclr && !has) facts.returns_f1 = false;
-        if (in.op == Op::bcctr && std::ranges::none_of(f.jtabs, [a](const JumpTable& t) { return t.at == a; })) facts.returns_f1 = false;
+        if (in.op == Op::bcctr && std::ranges::none_of(f.jtabs, [a](const JumpTable& t) { return t.at == a && !t.guessed; })) facts.returns_f1 = false;
         if ((in.op == Op::b || in.op == Op::bc) && !inside.contains(in.branch_target(a)) &&
             !(info.by_float[k] && f.direct(in.branch_target(a)).float_result)) facts.returns_f1 = false;
     }

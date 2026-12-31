@@ -1077,13 +1077,23 @@ int main(int raw_argc, char** raw_argv) {
         auto dol = qilin::Dol::load(qilin::native_path(input));
         if (!dol) fail(dol.error());
         unsigned found = 0;
+        std::string seen;  // what was there instead, for the message: a player's report must say it
         const qilin::Build* build = qilin::build_for(*dol);
         for (Known k : known()) {
             if (build) k.dol_address = build->address(k.place);  // where this build has it
-            if (!dol->mapped(k.dol_address, k.bytes)) continue;
+            char at[96];
+            if (!dol->mapped(k.dol_address, k.bytes)) {
+                std::snprintf(at, sizeof at, "; %s: %08X is outside its sections", k.name, k.dol_address);
+                seen += at;
+                continue;
+            }
             const auto image = dol->image().subspan(k.dol_address - dol->base(), k.bytes);
             const std::vector<uint8_t> bytes(image.begin(), image.end());
-            if (ector_hash(bytes) != k.hash) continue;
+            if (const uint32_t hash = ector_hash(bytes); hash != k.hash) {
+                std::snprintf(at, sizeof at, "; %s: %08X at %08X, not %08X", k.name, hash, k.dol_address, k.hash);
+                seen += at;
+                continue;
+            }
             std::vector<uint16_t> words(k.bytes / 2);
             for (size_t i = 0; i < words.size(); ++i) words[i] = static_cast<uint16_t>((bytes[2 * i] << 8) | bytes[2 * i + 1]);
             char fn[32];
@@ -1096,7 +1106,7 @@ int main(int raw_argc, char** raw_argv) {
             std::printf("qilin-dsp: microcode %08X (%s) at %08X: %s\n", k.hash, k.name, k.dol_address, summary.c_str());
             ++found;
         }
-        if (!found) fail("no microcode this knows is in " + input + " (is it the supported build?)");
+        if (!found) fail("no microcode this knows is in " + input + " (is it the supported build?" + seen + ")");
     }
     out << "const mkdd::dsp::Program kPrograms[] = {\n" << table << "};\n\n}  // namespace\n\n"
         << "namespace mkdd::dsp {\nconst Program* const g_programs = kPrograms;\n"

@@ -265,6 +265,10 @@ int main() {
         CHECK(revision.ok && !revision.checked && revision.version == "1");
         const Identity mixed = identify(at("europe-mixed.iso", disc_image("GM4J01", 1, 3)), want, builds, described);
         CHECK(mixed.code == 3 && has(mixed.message, "but main.dol belongs to Mario Kart: Double Dash!! (Europe)"));
+        // Japan's disc: refused, with what it is, what to report, and both releases this takes.
+        const Identity japan = identify(at("japan.iso", disc_image("GM4J01", 0, 5)), want, builds, described);
+        CHECK(japan.code == 3 && has(japan.message, "for Japan (GM4J01 revision 0)") && has(japan.message, "Please report it") &&
+              has(japan.message, "disc GM4E01 revision 0") && has(japan.message, "It also takes Mario Kart: Double Dash!! (Europe), disc GM4P01 revision 0."));
         // Another game's download doesn't take it.
         const KnownBuild other_game[] = {{right_sha, "GALE01", 0, "Synthetic Melee (USA)"}};
         CHECK(identify(scratch / "europe.iso", "Synthetic Melee (USA)", other_game, described).code == 3);

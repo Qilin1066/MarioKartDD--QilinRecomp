@@ -482,7 +482,12 @@ bool refers_to(const Dol& dol, uint32_t start, uint32_t target, uint32_t r13, ui
 
 }  // namespace
 
-std::string verify_build(const Build& build, const Dol& dol, const std::function<bool(uint32_t)>& is_function) {
+// JUTXfb's sManager: read only to make a frame's copy before its retrace (vi.cpp). System's display: only to undo
+// LAN play's frame skipping (enhance.cpp), and its witness, System::init, is 0x78 bytes longer in the European build.
+bool does_without(std::string_view place) { return place == "sManager__6JUTXfb" || place == "mspDisplay__6System"; }
+
+std::string verify_build(const Build& build, const Dol& dol, const std::function<bool(uint32_t)>& is_function,
+                         std::vector<std::string_view>* left_out) {
     std::string problems;
     auto line = [&](const std::string& s) { problems += s + "\n"; };
     const uint32_t r13 = build.address("_SDA_BASE_"), r2 = build.address("_SDA2_BASE_");
@@ -556,6 +561,10 @@ std::string verify_build(const Build& build, const Dol& dol, const std::function
             continue;
         }
         if (!refers_to(dol, w->address, p.address, r13, r2, is_function)) {
+            if (left_out && does_without(p.name)) {
+                left_out->push_back(p.name);
+                continue;
+            }
             std::string s = std::string(p.name) + " (";
             hex(s, p.address);
             line(s + ") isn't referred to by " + std::string(p.witness) + "'s code");

@@ -329,13 +329,17 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
             const Build* known = nullptr;  // that release described (unchecked), with another main.dol
             for (const Build& d : described)
                 if (!d.checked() && d.disc_id == id) known = &d;
-            i.message = std::format("This is {} for {} ({} revision {}), main.dol SHA-256 {} (SHA-1 {}).{} Please report it with its SHA-256.{}",
+            std::string also;  // the game's other releases this takes
+            for (const Build& d : described)
+                if (!d.checked() && !d.sha1.empty() && d.disc_id != id && d.disc_id.substr(0, 3) == std::string_view(wanted->disc_id).substr(0, 3))
+                    also += std::format(" It also takes {}, disc {} revision {}.", d.title, d.disc_id, d.revision);
+            i.message = std::format("This is {} for {} ({} revision {}), main.dol SHA-256 {} (SHA-1 {}).{} Please report it with its SHA-256.{}{}",
                                     game_name(*wanted), region.empty() ? "another region" : region, id, h.revision, sha, sha1,
                                     known ? std::format(" This port describes {} revision {} only by its main.dol's SHA-1, {}, which this "
                                                         "one isn't.",
                                                         known->disc_id, known->revision, known->sha1)
                                           : std::string(),
-                                    for_text);
+                                    for_text, also);
         } else {
             i.message = std::format("This is {} ({}), another game.{}", title.empty() ? "a disc" : title, id, for_text);
         }
