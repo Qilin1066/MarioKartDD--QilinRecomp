@@ -5,7 +5,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ## [Unreleased]
 
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
-- The European disc: the game is told its language when it asks the console for it, and no longer stops there (#14). It gets the one chosen in the settings, at first your system's. The game is built once more for this disc.
+- The European disc: the game is told its language when it asks the console for it, and no longer stops there (#14). It gets the one chosen in the settings, at first your system's.
 - The European disc: where the recompiler can't confirm a place in the game that only makes a picture ready a little sooner, or keeps LAN play from leaving pictures out, the game is built and runs without it instead of stopping there (#14).
 - The European disc: a `switch` in the game's code whose table the recompiler can't find is built with every place it may go to, where it used to end the game, and build.log names it (#14).
 - The launcher takes the disc image in a .zip, .7z, .gz, .xz, .zst or .bz2, a .tgc, and one in parts (.001, .part1, .z01), as the README says. It asked you to unpack them first, or refused them.
