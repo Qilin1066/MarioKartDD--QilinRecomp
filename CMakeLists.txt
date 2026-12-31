@@ -772,7 +772,7 @@ set_tests_properties(mkdd_threads_test_poweroff PROPERTIES TIMEOUT 60 ENVIRONMEN
                      FAIL_REGULAR_EXPRESSION "FAIL")
 add_test(NAME mkdd_threads_test_restart COMMAND mkdd_threads_test)
 set_tests_properties(mkdd_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
-                     PASS_REGULAR_EXPRESSION "OSResetSystem started the program again(.|\n)*all passed" FAIL_REGULAR_EXPRESSION "FAIL")
+                     PASS_REGULAR_EXPRESSION "all passed after OSResetSystem started the program again" FAIL_REGULAR_EXPRESSION "FAIL")
 # A guest thread's faults, on a stack of its own (fiber.cpp): the report must come all the same, name the
 # guest thread, and tell an overflow of that stack.
 if(NOT QILIN_SANITIZE)

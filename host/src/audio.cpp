@@ -29,6 +29,14 @@ struct StreamLock {
     ~StreamLock() { if (stream) SDL_UnlockAudioStream(stream); }
     explicit operator bool() const { return stream != nullptr; }
 };
+// The device `stream` plays on, as it is now. While playing only from its own callback, which has the device
+// (playing_device.hpp).
+PlayingDevice::Format device_of(SDL_AudioStream* stream) {
+    SDL_AudioSpec spec{};
+    int frames = 0;
+    if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &spec, &frames)) return {};
+    return {spec.freq, frames, spec.channels};
+}
 // While it lives, the game's thread doesn't wait for the device's lock (AudioOut::leaving_).
 struct Leaving {
     std::atomic<bool>& flag;
@@ -187,12 +195,10 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, u
     rate_ = rate;
     lost_.store(false, std::memory_order_release);
     // A device that takes its sound in large pieces needs more queued than one that takes 10 ms at a time.
-    SDL_AudioSpec device{};
-    int piece = 0;
-    device_period_ms_ = 0;
-    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
-        device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
-    device_rate_ = device.freq > 0 ? static_cast<unsigned>(device.freq) : 0;
+    const PlayingDevice::Format device = device_of(stream_);  // (just opened)
+    device_.set(device);
+    device_period_ms_ = device.known() ? double(device.frames) * 1000.0 / double(device.rate) : 0;
+    device_rate_ = device.rate > 0 ? static_cast<unsigned>(device.rate) : 0;
     band_limit_.set(rate_, device_rate_);
     set_target();
     make_room(frames_of(2.0 * std::max(device_period_ms_, 10.0), rate_) + 1);  // (not on the device's thread, at its first piece)
@@ -403,7 +409,7 @@ std::string AudioOut::keep_playing() {
             if (std::string note = follow_device_format(); !note.empty()) return note;
             return cushion_note();
         }
-        if (stream_ && ++silent_ < 2) return {};
+        if (stream_ && ++silent_ < (device_name_ == "the system's default device" ? kSilentLooksOnDefault : kSilentLooks)) return {};
         if (!stream_ && now - retry_ns_ < 3'000'000'000) return {};
     }
     retry_ns_ = now;
@@ -445,10 +451,8 @@ std::string AudioOut::cushion_note() {
 // read again while the device plays, so a longer one doesn't run it dry until a restart; what is
 // queued stays. Returns what changed, for the log. (The period was read only at open.)
 std::string AudioOut::follow_device_format() {
-    SDL_AudioSpec device{};
-    int piece = 0;
-    if (!stream_ || !SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece))
-        return {};
+    if (!stream_) return {};
+    const PlayingDevice::Format device = device_.get();
 
     std::string layout_note;
     if (options_.output == SoundOutput::device && device.channels > 0) {
@@ -471,12 +475,12 @@ std::string AudioOut::follow_device_format() {
         }
     }
 
-    if (device.freq <= 0 || piece <= 0) return layout_note;
-    if (static_cast<unsigned>(device.freq) != device_rate_) {
+    if (!device.known()) return layout_note;
+    if (static_cast<unsigned>(device.rate) != device_rate_) {
         const StreamLock stream_lock(stream_);
-        device_rate_ = static_cast<unsigned>(device.freq), band_limit_.set(rate_, device_rate_);
+        device_rate_ = static_cast<unsigned>(device.rate), band_limit_.set(rate_, device_rate_);
     }
-    const double period = double(piece) * 1000.0 / double(device.freq), was = device_period_ms_;
+    const double period = double(device.frames) * 1000.0 / double(device.rate), was = device_period_ms_;
     if (std::fabs(period - was) < 0.5) return layout_note;
     set_device_period(period);
     char note[160];
@@ -528,6 +532,7 @@ void AudioOut::make_room(size_t frames) {
 void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     if (callback_stream_.load(std::memory_order_acquire) != stream) return;
     feeds_.fetch_add(1, std::memory_order_relaxed);  // (alive: keep_playing)
+    device_.set(device_of(stream));
     if (bytes <= 0) return;
     const size_t frame_bytes = size_t{2} * channels_;
     const size_t frames = (static_cast<size_t>(bytes) + frame_bytes - 1) / frame_bytes;

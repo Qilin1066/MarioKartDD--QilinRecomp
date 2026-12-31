@@ -28,6 +28,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: memory only kept for later is given back when the phone runs short of it.
 - When the graphics driver stops, the log says the reason the driver gives, where it gives one.
 - A model, texture, palette or picture the game looks for outside the console's memory is left out and noted in the log. It ended the game. The same for reading or writing the picture's own pixels.
+- Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
+- Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, F11 leaves the game over the whole screen, and the screen's refresh rate is left to game mode.
 
 ## [0.10.1] - 2026-12-29
 

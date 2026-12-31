@@ -31,6 +31,7 @@
 #include "save_history.hpp"
 #include "video.hpp"
 #include "qilin/host/capture.hpp"
+#include "qilin/host/game_mode.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/host/pacing.hpp"
@@ -310,7 +311,7 @@ bool Menu::take_reload_textures() {
 // Written on the file thread: this one reads input and presents the picture, and the write's sync
 // (10-150 ms on a hard disk) stopped the game each time F3 or closing the menu saved.
 void Menu::save() {
-    s_.fullscreen = display_.fullscreen();
+    if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
     save_settings_later(folder_, s_);
 }
 
@@ -1434,9 +1435,9 @@ void Menu::display_page() {
     }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // mobile: the whole screen, always
     ui::SeparatorText("Window");
-    bool full = display_.fullscreen();
+    bool full = qilin::host::steam_game_mode() ? s_.fullscreen : display_.fullscreen();
     if (ui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
-        display_.set_fullscreen(full);
+        if (!qilin::host::steam_game_mode()) display_.set_fullscreen(full);  // (there for the desktop only: a window would be blurred)
         s_.fullscreen = full;
     }
     {
@@ -1944,7 +1945,7 @@ void Menu::cards_section() {
         if (ui::Button("Restart the game")) {
             // (The settings first, so the restart keeps them; as for a restore.)
             std::string why;
-            s_.fullscreen = display_.fullscreen();
+            if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
             if (s_.save_allowed && !save_settings_after_others(folder_, s_, &why)) card_note_ = filled("Settings could not be saved ({0}): not restarted.", why);
             else restart_game();
         }
@@ -2087,7 +2088,7 @@ void Menu::game_page() {
             ImGui::PushID(int(i));
             ui::TextWrapped("%s", backups[i].label.c_str());
             if (ui::Button("Restore and restart")) {
-                s_.fullscreen = display_.fullscreen();
+                if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
                 // The settings are saved first so the restart keeps them; with saving off this run (mkdd.ini
                 // couldn't be read, and is kept as it was) there is nothing to keep, and the restore, which
                 // doesn't need them, goes ahead.

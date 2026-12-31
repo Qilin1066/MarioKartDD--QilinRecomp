@@ -1411,7 +1411,10 @@ int main(int argc, char** argv) {
     test_calendar(c);
     test_memory_map(c);
     test_locked_cache_dma(c);
-    std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+    // (In one line: ctest's expression for it, reaching over all the lines in between, hung when the test failed.)
+    const char* const left = std::getenv("THREADS_TEST_LEAVE");
+    const bool restarted = left && std::strcmp(left, "restarted") == 0;
+    std::printf("%s%s\n", g_failures ? "FAILED" : "all passed", restarted ? " after OSResetSystem started the program again" : "");
     std::fflush(nullptr);
     qilin::rt::flush_log();
     std::_Exit(g_failures ? 1 : 0);

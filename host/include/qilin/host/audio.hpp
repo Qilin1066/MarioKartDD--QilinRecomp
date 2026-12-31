@@ -38,6 +38,7 @@
 
 #include "qilin/host/audio_band_limit.hpp"
 #include "qilin/host/audio_cushion.hpp"
+#include "qilin/host/playing_device.hpp"
 
 struct SDL_AudioStream;
 
@@ -643,6 +644,7 @@ private:
     // taking the sound and dropping it (SDL's zombie device), so its callback never stops: SDL says so only
     // by an event (audio.cpp's removal_watch).
     std::atomic<uint32_t> stream_device_{0};
+    PlayingDevice device_;  // its format, as its callbacks last had it (feed)
     std::atomic<SDL_AudioStream*> callback_stream_{nullptr};
     uint64_t preferred_probe_ns_ = 0;
     // Times in a row a listed preferred device failed to open, or opened and then went quiet (keep_playing's
