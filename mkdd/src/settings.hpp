@@ -244,6 +244,9 @@ void hud_insets(const Settings& s, float& across, float& down);
 inline bool low_end_in_effect(const Settings& s, bool automatic) {
     return s.low_end_gpu == LowEndGpu::on || (s.low_end_gpu == LowEndGpu::automatic && automatic);
 }
+// Whether a phone's 120 Hz screen is asked to run at that for the game's own 60 frames a second: each is seen up to
+// 8 ms sooner, but the screen is put together twice as often, which a low-end GPU needs for the game (#8).
+inline bool quick_screen(const Settings& s, bool automatic) { return s.low_latency && !low_end_in_effect(s, automatic); }
 // The render resolution for a window `height_pixels` high: the setting, or
 // for auto the smallest whole multiple whose 480 lines fill it (1-8).
 unsigned render_scale(const Settings& s, int height_pixels);

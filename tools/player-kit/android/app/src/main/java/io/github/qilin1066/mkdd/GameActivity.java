@@ -295,6 +295,7 @@ public final class GameActivity extends SDLActivity {
     // handles gestures. Keep physical Back keys that SDL would otherwise
     // consume, while gamepad and mouse buttons still reach SDL.
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) playedHere();
         if (controls != null && event.getAction() == KeyEvent.ACTION_DOWN && fromController(event.getSource())) controls.controllerUsed();
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && resumed && controls != null && !isFinishing() && navigationBack(event)) {
             if (event.getAction() == KeyEvent.ACTION_DOWN) backPress.press(event.getDeviceId(), event.getRepeatCount() != 0);
@@ -310,8 +311,24 @@ public final class GameActivity extends SDLActivity {
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
         if (controls != null && event.getActionMasked() == MotionEvent.ACTION_MOVE && fromController(event.getSource()))
             for (int axis : CONTROLLER_AXES)
-                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { controls.controllerUsed(); break; }
+                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { playedHere(); controls.controllerUsed(); break; }
         return super.dispatchGenericMotionEvent(event);
+    }
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) playedHere();
+        return super.dispatchTouchEvent(event);
+    }
+    private final PhoneRules.Focus focus = new PhoneRules.Focus();
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focus.system(hasFocus);
+        if (controls != null) AppLog.event(this, hasFocus ? "the game is in front again" : "another window is in front of the game");
+    }
+    private void playedHere() {
+        if (controls == null || !resumed || !focus.input()) return;
+        AppLog.event(this, "played while another window has the focus: the game goes on");
+        nativeFocusChanged(true);
     }
     // A gamepad or a joystick (not a keyboard: a phone's own volume keys are one).
     private static boolean fromController(int source) {

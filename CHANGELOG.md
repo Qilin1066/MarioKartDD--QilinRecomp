@@ -13,9 +13,15 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - With the frame rate unlimited, the pictures between the game's frames stay on a graphics card that is always at work; they went after a few seconds although the game was on time. The same for a number of your own above the display's rate with vsync.
 - A full battery is no longer shown as charging.
 - Android: the phone itself no longer rumbles unless you choose it. To have it back, tick "The phone rumbles too (playing by touch)" on the settings' Controls page. Controllers rumble as before.
+- Android: with another app's window or a floating panel in front, a touch or a button press on the game makes it go on. It stood still or took no control for as long as the other window was there (new in 0.10.0). A game paused like that now says so on the picture, and it no longer pauses on a black screen before its first picture.
+- Android: phones with a slow graphics chip and a 120 Hz screen show the game at 60 Hz, which leaves the chip more for the game (#8).
 - Android: after an app update the start screen says that the game has to be built once more, and that saves and settings stay.
 - Android: when you uninstall the app, Android offers to keep its saves and settings.
 - iPad: in Low Power Mode the pictures between the game's frames are left out.
+- Android: the status and navigation bars no longer lie over the game.
+- Android: memory only kept for later is given back when the phone runs short of it.
+- When the graphics driver stops, the log says the reason the driver gives, where it gives one.
+- A model, texture, palette or picture the game looks for outside the console's memory is left out and noted in the log. It ended the game. The same for reading or writing the picture's own pixels.
 
 ## [0.10.1] - 2026-12-29
 

@@ -23,6 +23,19 @@ final class PhoneRules {
         float even = pictures ? even(rates, number, .6f, false) : even(rates, fifty ? 50 : 60, 1.5f, quick && !sparing);
         return pictures && even == 0 ? highest(rates) : even;
     }
+    // Whether the game has been told that it is in front. Another window can keep Android's focus while the player
+    // plays (a handheld's floating panel, a chat bubble, the other half of a split screen): the game was then paused,
+    // or took no control, for as long. What a player does reaches a window only when it is meant for it, so a touch
+    // or a press that arrives puts the game in front again.
+    static final class Focus {
+        private boolean told = true;
+        void system(boolean has) { told = has; }
+        // A touch or a press came: true if the game must be told that it is in front.
+        boolean input() {
+            if (told) return false;
+            return told = true;
+        }
+    }
     private static boolean known(float rate) { return rate > 0 && rate <= 1000; }
     private static float highest(float[] rates) {
         float highest = 0;

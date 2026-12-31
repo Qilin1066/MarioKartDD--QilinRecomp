@@ -621,6 +621,12 @@ int main() {
               "low_end_gpu = on, whatever the device");
         check(mkdd::parse_settings("[display]\nlow_end_gpu = auto\n", s, e) && mkdd::low_end_in_effect(s, true) && !mkdd::low_end_in_effect(s, false),
               "low_end_gpu = auto follows the device");
+        s = {}, s.low_latency = true;
+        check(mkdd::quick_screen(s, false) && !mkdd::quick_screen(s, true), "a low-end GPU isn't given a 120 Hz screen for 60 frames a second");
+        s.low_end_gpu = mkdd::LowEndGpu::off;
+        check(mkdd::quick_screen(s, true), "... unless the player says that it is none");
+        s.low_latency = false;
+        check(!mkdd::quick_screen(s, false), "... nor is any without low latency");
         check(error_has("[display]\nlow_end_gpu = maybe\n", "low_end_gpu is auto, on or off"), "low_end_gpu's choices");
     }
     check(error_has("[display]\nfullscreen\n", "expected name = value"), "a line that isn't a setting");

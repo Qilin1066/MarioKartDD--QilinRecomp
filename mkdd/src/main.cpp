@@ -20,6 +20,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#if defined(__ANDROID__)
+#include <malloc.h>
+#endif
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -1540,6 +1543,13 @@ static int run(int argc, char** argv) {
         }
         if (quit_by) leave("");  // (gone once the save is)
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+        // (Android asks at each way into the background too, where the apps that keep the most are ended first.)
+        if (display && display->take_low_memory()) {
+            if (renderer) renderer->give_back_memory();
+#if defined(QILIN_ANDROID)
+            (void)mallopt(M_PURGE, 0);  // (what the game's own allocations left free)
+#endif
+        }
         // The app in the background (the display saw it at its poll): its sound
         // pauses, nothing is drawn (the system allows no GPU work there), and the
         // game parks at its next retrace with its time stopped (os.hpp), once a
@@ -1658,11 +1668,17 @@ static int run(int argc, char** argv) {
         // [display] pause_unfocused: another window (Android: another app) has the focus, the game parks (its time stopped, its
         // sound paused) as for the menu, the last picture kept on screen; back when it has the focus again.
         if (display && display->sdl_window()) {
-            const bool away = settings.pause_unfocused && !lan_on && !quit_by && !display->focused();
+            // (Not before the first picture: it would stand on a black screen, with nothing to say why.)
+            const bool away = settings.pause_unfocused && !lan_on && !quit_by && !display->focused() && (focus_paused || g_pictures_shown);
             if (away != focus_paused) {
                 focus_paused = away;
                 mkdd::request_focus_pause(away);
                 if (audio) audio->set_paused(away);
+#if defined(QILIN_ANDROID)
+                if (menu) menu->notify(away ? "Paused: another app is in front. Touch the picture to go on." : "", away ? uint64_t{1} << 40 : 0);
+#else
+                if (menu) menu->notify(away ? "Paused: another window is in front." : "", away ? uint64_t{1} << 40 : 0);
+#endif
                 rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");
             }
             if (focus_paused && mkdd::game_parked()) {  // (until then its frames are taken, below)
@@ -1842,7 +1858,7 @@ static int run(int argc, char** argv) {
         const double field_hz = mkdd::vi_field_hz();
         const bool between = mkdd::interp::between_frames(field_hz);
 #if defined(QILIN_ANDROID)
-        mkdd::android_touch::set_wishes(frame_rate_now(settings) != mkdd::FrameRate::original, settings.low_latency, mkdd::phone::hot(), lan_on,
+        mkdd::android_touch::set_wishes(frame_rate_now(settings) != mkdd::FrameRate::original, mkdd::quick_screen(settings, g_low_end_auto), mkdd::phone::hot(), lan_on,
                                         mkdd::vi_field_hz() < 55, settings.frame_rate == mkdd::FrameRate::custom ? settings.frame_rate_hz : 0u);
 #endif
         bool frames_made = false;  // (FSR 3's frame generation runs)

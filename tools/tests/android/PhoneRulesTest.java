@@ -49,6 +49,16 @@ public final class PhoneRulesTest {
         check(PhoneRules.number(PhoneRules.BETWEEN | PhoneRules.FIFTY | 144 << 8) == 144 && PhoneRules.number(127) == 0
               && PhoneRules.number(1000 << 8 | 63) == 1000, "the number among the state's bits");
 
+        // Another window keeps the focus and the game is played all the same: told once that it is in front.
+        PhoneRules.Focus focus = new PhoneRules.Focus();
+        check(!focus.input(), "in front from the start: nothing to tell");
+        focus.system(false);
+        check(focus.input() && !focus.input(), "a touch while a panel has the focus: told, once");
+        focus.system(false);
+        check(focus.input(), "the focus lost again: told again");
+        focus.system(false); focus.system(true);
+        check(!focus.input(), "Android gave the focus back itself");
+
         for (String[] row : Say.TEXTS) {
             check(row.length == Say.LANGUAGES.length, "a text in every language: " + row[0]);
             for (String text : row) {
