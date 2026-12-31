@@ -3,8 +3,10 @@
 #include <string_view>
 #include <algorithm>
 #include <format>
+#include <map>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <tuple>
 
 namespace qilin {
@@ -520,6 +522,60 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
         }
         return std::nullopt;
     };
+    // The one instruction whose value GPR r holds at `before` on every path of the function that comes there
+    // (a loop's head, say, which its last branch reaches too), or none. A switch's cases, which nothing
+    // branches to, come from the bctr above them. What was walked becomes a region: every other switch in it
+    // is walked back from as well (one of its cases may also be fallen into), and no table outside it may
+    // point there.
+    auto reaching = [&](unsigned r, uint32_t before) -> std::optional<uint32_t> {
+        std::map<uint32_t, std::vector<uint32_t>> branches_to;
+        std::vector<uint32_t> switches;
+        for (uint32_t q = start; q < fend && in_text(q); q += 4) {
+            const Insn b = insn(q);
+            if ((b.op == Op::b || b.op == Op::bc) && !b.lk()) branches_to[b.branch_target(q)].push_back(q);
+            if (b.op == Op::bcctr && !b.lk()) switches.push_back(q);
+        }
+        std::optional<uint32_t> found;
+        std::set<uint32_t> seen;
+        std::vector<uint32_t> work{before};
+        // Instruction q ran before one walked: it wrote the register, or what is before q did.
+        const auto from = [&](uint32_t q) {
+            if (!insn(q).valid()) return false;
+            if (!writes_gpr(insn(q), r)) return work.push_back(q), true;
+            if (found && *found != q) return false;
+            found = q;
+            return true;
+        };
+        while (true) {
+            while (!work.empty()) {
+                const uint32_t p = work.back();
+                work.pop_back();
+                if (!seen.insert(p).second) continue;
+                if (p <= start) return std::nullopt;  // as the caller left it
+                const bool falls = !ends_straight_line(insn(p - 4));
+                if (falls && !from(p - 4)) return std::nullopt;
+                const auto joined = branches_to.find(p);
+                if (joined != branches_to.end()) {
+                    for (const uint32_t q : joined->second)
+                        if (!from(q)) return std::nullopt;
+                } else if (!falls) {
+                    uint32_t q = p - 4;
+                    while (q > start && !(insn(q).op == Op::bcctr && !insn(q).lk())) q -= 4;
+                    if (q <= start) {
+                        // A NOP after a terminating instruction can be alignment padding.
+                        if (insn(p).word == 0x60000000u && !targeted_[(p - text_lo_) / 4]) continue;
+                        return std::nullopt;
+                    }
+                    if (!from(q)) return std::nullopt;
+                }
+            }
+            for (const uint32_t q : switches)
+                if (q >= *seen.begin() && q <= *seen.rbegin() && !seen.contains(q)) work.push_back(q);
+            if (work.empty()) break;
+        }
+        if (found) regions.emplace_back(*seen.begin(), *seen.rbegin());
+        return found;
+    };
     // mtctr rT, with nothing else writing CTR in between.
     std::optional<uint32_t> mt;
     for (uint32_t p = at; p > lo && !mt;) {
@@ -556,6 +612,10 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
             } else {
                 high_value = constant_reg(start, at, high_reg);  // a data-pool base set up earlier
                 if (!high_value) high_value = region_constant(start, fend, at, high_reg, regions);  // ... or at a loop's head
+            }
+            if (!high_value) {  // set more than once in the function, but on all ways here by the same lis
+                const auto hi_def = reaching(high_reg, *base_def);
+                if (hi_def && insn(*hi_def).op == Op::addis && insn(*hi_def).ra() == 0) high_value = insn(*hi_def).uimm() << 16;
             }
             if (!high_value) return false;
             table = base.op == Op::ori ? (*high_value | low) : (*high_value + low);
@@ -684,7 +744,7 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
     return attempt(load.ra(), load.rb()) || (load.rb() != 0 && attempt(load.rb(), load.ra()));
 }
 
-Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
+Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound, const std::map<uint32_t, std::vector<uint32_t>>* guesses) const {
     Explored r;
     Function& f = r.f;
     f.start = start;
@@ -769,6 +829,12 @@ Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
                         f.jtabs.push_back(std::move(t));
                     } else {
                         f.itails.push_back(a);
+                        if (guesses && guesses->contains(a)) {
+                            t = JumpTable{};
+                            t.at = a, t.targets = guesses->at(a), t.guessed = true;
+                            for (uint32_t target : t.targets) f.leaders.insert(target), work.push_back(target);
+                            f.jtabs.push_back(std::move(t));
+                        }
                     }
                     next = false;
                 } else {
@@ -989,6 +1055,82 @@ void Cfg::run() {
         if (starts_.size() == before) break;
     }
     validate();
+    catch_unread_switches();
+}
+
+// Whether the bctr at `at` jumps to an address read from memory at a sum of registers (lwzx, or add then
+// lwz): a switch does, and a tail call through a table of functions.
+bool Cfg::jumps_by_index(uint32_t start, uint32_t at) const {
+    unsigned wanted = 32;  // the register looked for: none yet (mtctr's)
+    bool summed = false;   // ... by the add that made a plain load's address
+    for (uint32_t p = at; p > start && at - p < 4 * kTableWindow;) {
+        p -= 4;
+        const Insn in = insn(p);
+        if (!in.valid() || ends_straight_line(in)) return false;
+        if (wanted == 32) {
+            if (in.op == Op::mtspr && in.spr() == kCtr) wanted = in.rd();
+            continue;
+        }
+        if (!writes_gpr(in, wanted)) continue;
+        if (summed) return in.op == Op::add;
+        if (in.op == Op::lwzx) return true;
+        if (in.op != Op::lwz) return false;
+        wanted = in.ra(), summed = true;
+    }
+    return false;
+}
+
+// A net under resolve_table: a switch whose table it couldn't prove would be lifted as a call through a
+// register, and the first case taken would end the game ("which isn't the start of a function"). So every
+// word of data that points into the function, up to the next one that is called, may be a case: that code
+// is lifted into the function too, and the jump goes there, or, for any other address, is the call it was.
+// Nothing is taken from any other function, so a wrong guess only makes the program larger.
+void Cfg::catch_unread_switches() {
+    std::vector<std::pair<uint32_t, uint32_t>> unread;  // (function, bctr)
+    for (const auto& [start, f] : funcs_)
+        for (const uint32_t at : f.itails)
+            if (f.bad.empty() && branch_always(insn(at).rd()) && jumps_by_index(start, at)) unread.emplace_back(start, at);
+    if (unread.empty()) return;
+    std::vector<std::pair<uint32_t, uint32_t>> tables;
+    for (const auto& [start, f] : funcs_)
+        for (const JumpTable& t : f.jtabs) tables.emplace_back(t.table, t.end());
+    std::ranges::sort(tables);
+    std::set<uint32_t> pointers;  // the words of data that hold an address of code, but known switches'
+    for (const DolSection& s : dol_.sections) {
+        if (s.text) continue;
+        for (uint32_t a = (s.address + 3) & ~3u; a + 4 <= s.end(); a += 4) {
+            const uint32_t v = dol_.u32(a);
+            if (v % 4 || !in_text(v) || !insn(v).valid()) continue;
+            const auto it = std::ranges::upper_bound(tables, std::pair{a, UINT32_MAX});
+            if (it == tables.begin() || a >= std::prev(it)->second) pointers.insert(v);
+        }
+    }
+    std::map<uint32_t, std::map<uint32_t, std::vector<uint32_t>>> guesses;  // by function, by bctr
+    for (const auto& [start, at] : unread) {
+        uint32_t bound = dol_.text_section_at(start)->end();
+        for (auto it = starts_.upper_bound(start); it != starts_.end() && it->first < bound; ++it)
+            if (strong(it->second)) bound = it->first;
+        const auto sound = [&](const Explored& e) {
+            return e.f.bad.empty() && e.f.escapes.empty() &&
+                   std::ranges::all_of(e.new_tails, [&](const auto& t) { return funcs_.contains(t.second); });
+        };
+        auto& all = guesses[start];
+        auto& mine = all[at];
+        for (auto it = pointers.upper_bound(start); it != pointers.end() && *it < bound; ++it) {
+            mine.push_back(*it);
+            if (!sound(explore(start, bound, &all))) mine.pop_back();  // no code of this function
+        }
+        if (mine.empty()) {  // a call through a table of functions
+            all.erase(at);
+            continue;
+        }
+        Function f = explore(start, bound, &all).f;
+        const auto told = std::ranges::find(f.jtabs, at, &JumpTable::at);
+        if (told == f.jtabs.end()) continue;
+        if (told->guessed)
+            unread_.push_back({start, std::format("the switch at {:08X} has a table that wasn't found: {} places it may go to are lifted", at, mine.size())});
+        funcs_.at(start) = std::move(f);
+    }
 }
 
 std::vector<Coverage> Cfg::coverage() const {
@@ -1066,7 +1208,8 @@ std::string Cfg::summary() const {
         itails += f.itails.size();
         tails += f.tails.size();
         falls += f.falls_into != 0;
-        for (const JumpTable& t : f.jtabs) ++(t.proven ? proven : heuristic);
+        for (const JumpTable& t : f.jtabs)
+            if (!t.guessed) ++(t.proven ? proven : heuristic);
     }
     std::string s = std::format("{} functions:", funcs_.size());
     for (const auto& [o, n] : by_origin) s += std::format(" {} {},", n, origin_name(o));

@@ -328,6 +328,7 @@ int cmd_cfg(const Args& a) {
     Cfg cfg(dol);
     cfg.run();
     std::print("{}", cfg.summary());
+    for (const Suspect& s : cfg.unread_switches()) std::println("function {:08X}: {}", s.start, s.why);
     if (a.json) {
         write_text_file(native_path(*a.json), cfg.to_json());
     }
@@ -648,6 +649,8 @@ int cmd_lift(const Args& a) {
     const Dol dol = load_dol(a.input);
     Cfg cfg(dol);
     cfg.run();
+    // In the player's build.log: what a report of a game that stops needs.
+    for (const Suspect& s : cfg.unread_switches()) std::println(stderr, "qilin: function {:08X}: {}", s.start, s.why);
     const size_t total = cfg.functions().size();
     if (!total) throw Failure{"no functions found to lift"};
     // The build's description (builds.hpp): its fast paths, and with --plans its plan. An
@@ -661,18 +664,29 @@ int cmd_lift(const Args& a) {
         plan_path = utf8_path(std::filesystem::path(native_path(*a.plans)) / std::string(build->disc_id) / "plan.tsv");
     }
     if (build && !build->checked()) {
-        const std::string problems = verify_build(*build, dol, [&](uint32_t at) { return cfg.functions().contains(at); });
+        std::vector<std::string_view> left_out;
+        const std::string problems = verify_build(*build, dol, [&](uint32_t at) { return cfg.functions().contains(at); }, &left_out);
         if (!problems.empty())
             throw Failure{std::format("{} is {} {}, {}; its description disagrees with its code:\n{}", a.input, build->title,
                                       build->disc_id, build->source, problems)};
         std::println(stderr, "qilin: {} ({}), {}: its start-up and places agree with its code", build->title, build->disc_id, build->source);
+        for (const std::string_view place : left_out)
+            std::println(stderr, "qilin: {} isn't where the description has it ({:08X}): the game runs without it", place, build->address(place));
     }
     const std::vector<PlanRange> plan = plan_path ? load_plan(*plan_path) : std::vector<PlanRange>{};
+    // In a pinned build a function outside the plan is a mistake in the plan. In an unchecked one, whose
+    // plan was made without its main.dol, it is lifted as it is: a game that runs, not one that can't be built.
+    static const PlanRange kUnplanned{0, UINT32_MAX, "lift"};
+    if (plan_path && build && !build->checked())
+        for (const auto& [start, f] : cfg.functions())
+            if (std::ranges::none_of(plan, [&](const PlanRange& r) { return start >= r.start && start < r.end; }))
+                std::println(stderr, "qilin: function {:08X} is in no range of the plan: lifted as it is", start);
     auto plan_of = [&](uint32_t start) -> const PlanRange* {
         if (!plan_path) return nullptr;
         const PlanRange* best = nullptr;  // the narrowest range holding the function decides
         for (const PlanRange& r : plan)
             if (start >= r.start && start < r.end && (!best || r.end - r.start < best->end - best->start)) best = &r;
+        if (!best && build && !build->checked()) return &kUnplanned;
         if (!best) throw Failure{std::format("function {:08X} is in no range of the plan", start)};
         return best;
     };
