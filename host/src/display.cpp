@@ -325,6 +325,8 @@ struct Display::Impl {
     // iPadOS: the app isn't in front (in the background, or another app's
     // or the system's view over it). Nothing is drawn or submitted then.
     bool background = false;
+    bool surface_stale = false;           // back in front on Android, where the window is another one
+    std::atomic<bool> low_memory{false};  // (take_low_memory)
     // The system's word on the app itself (app_event_watch), and what is done as it goes (set_background_step).
     std::thread::id loop_thread;  // the one that made the window: SDL's events come on it, inside poll
     bool app_watched = false;
@@ -1052,7 +1054,9 @@ struct Display::Impl {
 
     bool build_swapchain() {
         need_rebuild = true;
-        if (!surface) recreate_surface();
+        // (Android gives the window's surface a new one behind it each time the app comes back. Its own loader says that
+        // the old one is lost; a phone maker's may refuse it in other ways, or show nothing.)
+        if (std::exchange(surface_stale, false) || !surface) recreate_surface();
         if (!surface) return false;
         const VkExtent2D had = extent;
         VkSurfaceCapabilitiesKHR caps;
@@ -1520,7 +1524,13 @@ static bool steam_game_mode() {
 }
 
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
+#if defined(QILIN_ANDROID)
+    // The whole screen, always. Without SDL's full screen the phone's status and navigation bars lay over the game (a
+    // player of Ridge Racer 7), and the menu has no switch for it there.
+    const bool full_screen = true;
+#else
     [[maybe_unused]] const bool full_screen = options.fullscreen || (steam_game_mode() && !options.never_shown);
+#endif
     Impl& d = *impl_;
     d.options = options;
     set_picture(options.picture);
@@ -1962,6 +1972,7 @@ bool Display::focused() const { return impl_->window && !impl_->background; }
 bool Display::focused() const { return impl_->window && !impl_->background && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS); }
 #endif
 bool Display::in_background() const { return impl_->background; }
+bool Display::take_low_memory() { return impl_->low_memory.exchange(false, std::memory_order_relaxed); }
 bool Display::hidden() const {
     const Impl& d = *impl_;
     return d.window && !d.options.never_shown && (SDL_GetWindowFlags(d.window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED));
@@ -2680,11 +2691,14 @@ bool Display::Impl::app_event_watch(void* user, SDL_Event* event) {
         // The window's images are made again (they may have changed size, or be out of date).
         if (std::exchange(d.background, false)) {
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
+#if defined(QILIN_ANDROID)
+            d.surface_stale = true;
+#endif
             say("the app is in front again: the game goes on");
         }
         break;
-    case SDL_EVENT_WILL_ENTER_FOREGROUND:
-    case SDL_EVENT_LOW_MEMORY: break;
+    case SDL_EVENT_LOW_MEMORY: d.low_memory.store(true, std::memory_order_relaxed); break;
+    case SDL_EVENT_WILL_ENTER_FOREGROUND: break;
     default: return true;
     }
     // Into the queue, for poll and the menu, in its place among the others. (Not SDL_PushEvent, which would come back here.)

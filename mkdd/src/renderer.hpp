@@ -137,6 +137,8 @@ public:
     void set_racing(bool on);
     // The same as save_now, by the saver's own thread and not waited for (the app goes to the background).
     void save_soon();
+    // The system is short of memory: the images nothing uses just now are given back, rather than kept for the next use.
+    void give_back_memory();
     // Whether draws may use pipelines specialised to their shape (on unless
     // MKDD_UBERSHADER is set); off, everything draws with the ubershader.
     void set_specialization(bool on);

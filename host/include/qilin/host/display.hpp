@@ -88,6 +88,9 @@ public:
     // Nothing is presented meanwhile (the system allows no GPU work there);
     // the caller should stop its own drawing too. Always false elsewhere.
     bool in_background() const;
+    // iPadOS and Android: whether the system has asked its apps to give memory back since the last call. One that
+    // keeps much of it may be ended.
+    bool take_low_memory();
     // Minimised or hidden: nothing presented is seen.
     bool hidden() const;
     // Waits until something happens (a key, the mouse, a controller, the window), `ms` at most: for a still picture.

@@ -1274,8 +1274,8 @@ struct Renderer::Impl {
     }
 
     // No graphics memory left: the spares given back (none is in use).
-    void give_back_spares() {
-        rt::log("render: the graphics memory is full: %zu spare images given back", spares.size());
+    void give_back_spares(const char* why = "the graphics memory is full") {
+        rt::log("render: %s: %zu spare images given back", why, spares.size());
         keeper.finish();
         texture_sets_stale = true;
         std::erase_if(spares, [this](Spare& sp) {
@@ -1289,11 +1289,11 @@ struct Renderer::Impl {
     // off in the menu) go: at 3x the pictures between hold some 60 MB, FSR 3 more. Waits for the GPU, once.
     static constexpr uint64_t kUnusedFrames = 600;
     uint64_t between_used = 0, fsr3_used = 0;  // the frame each last was
-    void give_back_unused() {
+    void give_back_unused(uint64_t after = kUnusedFrames) {
         if (fsr3_ratio > 0.0f) fsr3_used = frames;
         if (keep_replay || held) between_used = frames;
-        const bool fsr3 = scene_depth.image && frames - fsr3_used > kUnusedFrames;
-        const bool pictures = efb_between.image && frames - between_used > kUnusedFrames;
+        const bool fsr3 = scene_depth.image && frames - fsr3_used > after;
+        const bool pictures = efb_between.image && frames - between_used > after;
         if (!fsr3 && !pictures) return;
         vkDeviceWaitIdle(gpu.device);
         const auto drop = [&](Image& im) {
@@ -5309,6 +5309,7 @@ uint64_t Renderer::efb_passes() const { return impl_->passes_begun; }
 unsigned Renderer::max_msaa() const { return impl_->max_samples; }
 void Renderer::set_racing(bool on) { impl_->racing = on; }
 void Renderer::save_soon() { impl_->save_soon(); }
+void Renderer::give_back_memory() { impl_->give_back_spares("the system is short of memory"), impl_->give_back_unused(0); }
 void Renderer::save_now() {
     if (impl_->saves_off.load(std::memory_order_relaxed)) return;
     // The records the saver hasn't taken, and those the drawing thread hasn't handed it yet (the
