@@ -126,6 +126,7 @@ struct MenuProbe {
     static void turn(Menu& m, int page) { m.turn_to_ = page; }
     static int page(const Menu& m) { return m.page_; }
     static bool quits(const Menu& m) { return m.quit_; }
+    static bool closes(const Menu& m) { return m.close_asked_ || !m.open_; }
     static void send(Menu& m, const SDL_Event& e) { (void)m.handle(&e); }
     static const TouchLayout& touch(const Menu& m) { return m.touch_; }
 };
@@ -243,8 +244,14 @@ struct Bench {
 };
 
 // The menu, just opened, and its question answer the first press, the question with its first answer, whatever the
-// mouse did before; a key held since the game presses nothing.
+// mouse did before; a key or a controller's button held since the game presses nothing.
 void first_press(const std::filesystem::path& data) {
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD, desc.naxes = SDL_GAMEPAD_AXIS_COUNT, desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.vendor_id = 0x045e, desc.product_id = 0x0b12, desc.name = "Xbox Wireless Controller";
+    const SDL_JoystickID pad = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick* const joystick = SDL_OpenJoystick(pad);
     qilin::host::Display::Options o;
     o.width = 1280, o.height = 720;
     qilin::host::Display display(o);
@@ -280,8 +287,16 @@ void first_press(const std::filesystem::path& data) {
             mkdd::MenuProbe::send(menu, e), frames(2);
         }
     };
+    const auto a_button = [&](bool down) {
+        SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, down), SDL_UpdateJoysticks(), frames(2);
+    };
     ImGui::GetIO().ConfigInputTrickleEventQueue = false;
-    mkdd::MenuProbe::open(menu), frames(4);
+    check(joystick != nullptr, "a controller is there");
+    a_button(true);
+    mkdd::MenuProbe::open(menu), frames(40);
+    check((ImGui::GetIO().BackendFlags & ImGuiBackendFlags_HasGamepad) && ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown), "the menu reads the controller");
+    check(g.OpenPopupStack.Size == 0 && !mkdd::MenuProbe::closes(menu), "A held since the game presses nothing in the menu");
+    a_button(false);
     check(g.NavCursorVisible && g.NavId, "the menu opens with something highlighted");
     for (int way = 0; way < 3; ++way) {
         const ImGuiWindow& w = *ImGui::FindWindowByName("Settings");
@@ -294,7 +309,17 @@ void first_press(const std::filesystem::path& data) {
         enter(false, false), frames(2);
         enter(true, false), frames(2), enter(false, false), frames(2);
         check(g.OpenPopupStack.Size == 0 && !mkdd::MenuProbe::quits(menu), "the first press of Enter keeps playing");
+        // The same with a controller's A, held as the question comes up, then pressed.
+        a_button(true);
+        click(w.WorkRect.Max.x - 10, w.WorkRect.Min.y + 10);
+        if (way == 1) move(200, 600), move(220, 610);
+        if (way == 2) click(5, 715);
+        frames(40);
+        check(g.OpenPopupStack.Size == 1, "A held since before the question answers nothing");
+        a_button(false), a_button(true), a_button(false);
+        check(g.OpenPopupStack.Size == 0 && !mkdd::MenuProbe::quits(menu), "the first press of A keeps playing");
     }
+    SDL_CloseJoystick(joystick), SDL_DetachVirtualJoystick(pad);
     (void)qilin::host::file_writes().wait(std::chrono::seconds(5));
 }
 
@@ -310,6 +335,7 @@ int main(int argc, char** argv) {
     vkDeviceWaitIdle = [](VkDevice) { return VK_SUCCESS; };  // (the menu waits for the device as it ends)
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) return std::printf("SDL: %s\n", SDL_GetError()), 1;
     for (const Screen& screen : kScreens) {
         for (const char* language : mkdd::kMenuLanguages) {
