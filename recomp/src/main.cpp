@@ -678,7 +678,7 @@ int cmd_lift(const Args& a) {
     const std::vector<PlanRange> plan = plan_path ? load_plan(*plan_path) : std::vector<PlanRange>{};
     // In a pinned build a function outside the plan is a mistake in the plan. In an unchecked one, whose
     // plan was made without its main.dol, it is lifted as it is: a game that runs, not one that can't be built.
-    static const PlanRange kUnplanned{0, UINT32_MAX, "lift"};
+    static const PlanRange kUnplanned{0, UINT32_MAX, "lift", {}};
     if (plan_path && build && !build->checked())
         for (const auto& [start, f] : cfg.functions())
             if (std::ranges::none_of(plan, [&](const PlanRange& r) { return start >= r.start && start < r.end; }))
