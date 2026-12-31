@@ -109,8 +109,8 @@ class GameTxt(unittest.TestCase):
         self.assertEqual(listed, front_end_extensions())
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         line = next(l for l in readme.splitlines() if l.startswith("- **File types:**"))
-        promised = set(re.findall(r"`\.([a-z0-9]+)`", line)) - {"z01"}  # (of a .zip in parts, the .zip is chosen)
-        self.assertIn("7z", promised)
+        promised = set(re.findall(r"`\.([a-z0-9]+)`", line))
+        self.assertLessEqual({"7z", "z01"}, promised)
         self.assertEqual(promised - listed, set())
         pinned = re.search(r"input_extensions=[a-z0-9;]+", text).group(0) + "'"
         for check in (ROOT / "tools/player-kit/smoke-linux.sh", ROOT / ".github/workflows/player-kit.yml"):

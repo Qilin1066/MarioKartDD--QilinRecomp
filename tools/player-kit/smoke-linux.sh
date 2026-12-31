@@ -56,7 +56,7 @@ exe=$(smoke_flag_value exe "$kit/game.txt" || true)
 case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
 grep -qx 'input=either' "$kit/game.txt" || fail "game.txt doesn't accept both images and folders"
-grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia;tgc;zip;7z;gz;xz;zst;bz2;001;part1' "$kit/game.txt" || fail "game.txt's input_extensions aren't the disc images'"
+grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia;tgc;zip;7z;gz;xz;zst;bz2;001;part1;z01' "$kit/game.txt" || fail "game.txt's input_extensions aren't the disc images'"
 for f in "Play $title" README.txt recomplauncher.json kit/qilin kit/qilin-disc kit/qilin-dsp kit/sound/dsp_core.hpp kit/plan.tsv kit/plans/GM4E01/plan.tsv kit/plans/GM4P01/plan.tsv kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
          kit/include/qilin/rt/lifted.hpp; do
     [ -f "$top/$f" ] && [ -s "$top/$f" ] || fail "missing or empty: $f"
