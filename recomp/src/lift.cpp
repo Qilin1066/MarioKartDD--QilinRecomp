@@ -2898,7 +2898,7 @@ std::optional<std::vector<std::optional<int32_t>>> stack_offsets(const LiftInput
         int32_t n = *at[k];
         if ((in.op == Op::stwu && in.ra() == 1) || (in.op == Op::addi && in.rd() == 1 && in.ra() == 1)) n += in.simm();
         else if (in.op == Op::bclr || in.op == Op::bcctr) {
-            const bool guessed = std::ranges::any_of(f.jtabs, [at = a](const JumpTable& t) { return t.at == at && t.guessed; });
+            const bool guessed = std::ranges::any_of(f.jtabs, [pc = a](const JumpTable& t) { return t.at == pc && t.guessed; });
             if (!in.lk() && (guessed || !(in.op == Op::bcctr && succ[k].size() > 1)) && n != 0) return {};
         } else if (in.op == Op::b || in.op == Op::bc) {  // (out of the function)
             if (!in.lk() && n != 0 && std::ranges::none_of(f.insns, [t = in.branch_target(a)](const auto& i) { return i.first == t; })) return {};

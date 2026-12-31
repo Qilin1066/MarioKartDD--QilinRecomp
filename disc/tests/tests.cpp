@@ -1196,9 +1196,9 @@ void test_containers(const fs::path& parent, const Bytes& image, const Disc& iso
         one.resize(image.size() + 400'000);
         const auto raw = [&](uint8_t mark) {
             one[image.size() + 100'000] = mark;
-            Bytes packed = m::pack7(Coder::zstd, one);
-            packed[4] &= 0xFB;  // (no checksum)
-            return packed;
+            Bytes unchecked = m::pack7(Coder::zstd, one);
+            unchecked[4] &= 0xFB;  // (no checksum)
+            return unchecked;
         };
         const auto marked = [&] {
             const auto c = open_container(dir / "same.zst");
