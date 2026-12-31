@@ -585,10 +585,10 @@ if(QILIN_HOST)
     # Which models are the karts' wheels, for the pictures between frames (no GPU needed).
     add_test(NAME mkdd_wheels_test COMMAND mkdd_render_test --wheels)
     set_tests_properties(mkdd_wheels_test PROPERTIES TIMEOUT 60)
-    # The game's read of a copy for the CPU waits for a slow renderer, not a fixed quarter second (no GPU needed).
     # Pointers and formats that aren't there cost a draw, never the game (no GPU needed).
     add_test(NAME mkdd_stale_state_test COMMAND mkdd_render_test --stale-state-test)
     set_tests_properties(mkdd_stale_state_test PROPERTIES TIMEOUT 60)
+    # The game's read of a copy for the CPU waits for a slow renderer, not a fixed quarter second (no GPU needed).
     add_test(NAME mkdd_cpu_copy_test COMMAND mkdd_render_test --cpu-copy-test)
     # Display lists decoded from the copies made as their calls were sent, the GPU thread behind (no GPU needed).
     add_test(NAME mkdd_display_list_copy_test COMMAND mkdd_render_test --display-list-copy-test)

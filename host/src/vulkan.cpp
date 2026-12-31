@@ -116,7 +116,7 @@ std::atomic<VkDevice> g_fault_device{VK_NULL_HANDLE};
 // (From Grabbed by the Ghoulies QilinRecomp.)
 void say_device_fault(const char* what) {
     const VkDevice device = g_fault_device.exchange(VK_NULL_HANDLE);
-    if (!device) return;
+    if (!device || !vkGetDeviceFaultInfoEXT) return;  // (another device's functions loaded since)
     VkDeviceFaultCountsEXT counts{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
     if (vkGetDeviceFaultInfoEXT(device, &counts, nullptr) != VK_SUCCESS) return;
     counts.addressInfoCount = std::min(counts.addressInfoCount, 4u), counts.vendorInfoCount = std::min(counts.vendorInfoCount, 4u);
