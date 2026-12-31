@@ -482,8 +482,9 @@ bool refers_to(const Dol& dol, uint32_t start, uint32_t target, uint32_t r13, ui
 
 }  // namespace
 
-// JUTXfb's sManager: read only to make a frame's copy before its retrace (vi.cpp).
-bool does_without(std::string_view place) { return place == "sManager__6JUTXfb"; }
+// JUTXfb's sManager: read only to make a frame's copy before its retrace (vi.cpp). System's display: only to undo
+// LAN play's frame skipping (enhance.cpp), and its witness, System::init, is 0x78 bytes longer in the European build.
+bool does_without(std::string_view place) { return place == "sManager__6JUTXfb" || place == "mspDisplay__6System"; }
 
 std::string verify_build(const Build& build, const Dol& dol, const std::function<bool(uint32_t)>& is_function,
                          std::vector<std::string_view>* left_out) {

@@ -52,7 +52,7 @@ const Places& places() {
     const auto& selected = build::current();
     if (cached.build != &selected) {
         cached = {&selected, build::at("scAspect__10SystemData"), build::at("scAspectDiv2__10SystemData"),
-                  build::at("mspDisplay__6System"), build::at("sRaceManager__7RaceMgr"), build::at("mCtrl__8KartCtrl")};
+                  build::at_if_sure("mspDisplay__6System"), build::at("sRaceManager__7RaceMgr"), build::at("mCtrl__8KartCtrl")};
     }
     return cached;
 }
@@ -218,7 +218,7 @@ float frame_drawn() {
 // 801CD9A4) to spare the console's GPU; its logic runs on every pass either
 // way.
 void draw_every_tick() {
-    const uint32_t display = rt::peek32(places().display);
+    const uint32_t at = places().display, display = at ? rt::peek32(at) : 0;  // (0: this build's isn't known)
     if (display && rt::peek32(display + kDrawInterval) > 1) rt::poke32(display + kDrawInterval, 1);
 }
 

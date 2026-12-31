@@ -14,8 +14,10 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "build.hpp"
 #include "builds.hpp"
 #include "enhance.hpp"
 #include "gx.hpp"
@@ -206,6 +208,13 @@ void test_game_side() {
     check(rt::peek32(kDisplay + 0x38) == 1, "a draw interval of 2 becomes 1");
     enhance::draw_every_tick();
     check(rt::peek32(kDisplay + 0x38) == 1, "and 1 stays");
+    // A build whose display isn't where the description has it (verify_build's left_out): left alone.
+    // (The places are looked up once a thread.)
+    rt::poke32(kDisplay + 0x38, 2);
+    mkdd::build::left_out().push_back("mspDisplay__6System");
+    std::thread(enhance::draw_every_tick).join();
+    check(rt::peek32(kDisplay + 0x38) == 2, "an unknown display is left alone");
+    mkdd::build::left_out().clear();
 }
 
 // ---- The HUD, through the recorder ----

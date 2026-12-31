@@ -239,6 +239,12 @@ void verifying() {
         check(qilin::verify_build(b, *broken, is_function, &left_out).empty() && left_out == std::vector<std::string_view>{"sManager__6JUTXfb"},
               id + ": a place the game runs without is left out");
         left_out.clear();
+        StandIn longer = d;  // (System::init differs between the builds)
+        longer.put(b.address("init__6SystemFv"), 0x60000000u);
+        check(qilin::verify_build(b, *qilin::Dol::parse(longer.file), is_function, &left_out).empty() &&
+                  left_out == std::vector<std::string_view>{"mspDisplay__6System"},
+              id + ": the display LAN play's frame skipping is undone in is left out too");
+        left_out.clear();
         bad.put(b.address("OSGetArenaHi"), 0x60000000u);
         check(qilin::verify_build(b, *qilin::Dol::parse(bad.file), is_function, &left_out).find("__OSArenaHi (") != std::string::npos,
               id + ": one it needs still stops it");
