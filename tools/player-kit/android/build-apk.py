@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a personal APK from an Android kit, desktop kit, and player's disc."""
 import argparse
+import contextlib
 import json
 import hashlib
 import os
@@ -69,6 +70,29 @@ def fingerprint(kit, disc, tools):
                 modified=stat.st_mtime_ns, tools=str(tools), tool_hashes=tool_hashes)
 
 
+def unpacked_images(tools):
+    """The disc images the kit's readers have unpacked from archives into their cache (qilin-disc unpacked)."""
+    tool = tools / ("qilin-disc.exe" if os.name == "nt" else "qilin-disc")
+    try:
+        listed = subprocess.run([str(tool), "unpacked"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError:  # (an incomplete kit: said where the disc is checked)
+        return set()
+    return {m[1] for line in listed.stdout.splitlines() if (m := re.fullmatch(r"(.+\.image) \(\d+ MB\)", line))}
+
+
+@contextlib.contextmanager
+def without_leftovers(tools):
+    """What is unpacked meanwhile goes again: only the build reads it, and it is 1.4 GB. One that was there stays."""
+    before = unpacked_images(tools)
+    try:
+        yield
+    finally:
+        for image in unpacked_images(tools) - before:
+            with contextlib.suppress(OSError):  # (in use: by the desktop game, say)
+                os.unlink(image)
+
+
 def generated_hash(folder):
     h = hashlib.sha256()
     folder = file_path(folder)
@@ -99,8 +123,6 @@ def select_build_sdk(env, ndk):
 
 
 def main():
-    from android_setup import NDK, valid_ndk
-
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("disc", type=Path, help="your USA GM4E01 revision 0 image, .iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc, also in an archive or in parts (the European GM4P01 revision 0 is experimental)")
     p.add_argument("--tools", required=True, type=Path, help="kit/ from the matching desktop download")
@@ -127,6 +149,13 @@ def main():
     if not version or (tools / "VERSION").read_text(encoding="utf-8").strip() != version:
         p.error("the desktop and Android kits must have the same version")
     version_code = android_version_code(version)
+    with without_leftovers(tools):
+        create(p, a, kit, tools, disc, work, executables, version, version_code)
+
+
+def create(p, a, kit, tools, disc, work, executables, version, version_code):
+    from android_setup import NDK, valid_ndk
+
     # Validate the supported build before lifting or compiling anything.
     identified = subprocess.run([str(executables[0]), "identify", str(disc), "--json", "--build", "Mario Kart: Double Dash!! (USA)"],
                                 capture_output=True, text=True, encoding="utf-8")
