@@ -151,8 +151,10 @@ void load_game(const std::filesystem::path& path) {
                 unsigned(header.revision), chosen->revision);
     if (!chosen->checked()) {
         // Unchecked (builds.hpp): what its own code can confirm of its description, before anything runs.
-        const std::string problems =
-            qilin::verify_build(*chosen, *dol, [](uint32_t a) { return a != 0 && rt::function_containing(a) == a; });
+        const std::string problems = qilin::verify_build(
+            *chosen, *dol, [](uint32_t a) { return a != 0 && rt::function_containing(a) == a; }, &build::left_out());
+        for (const std::string_view place : build::left_out())
+            rt::log("%s isn't where the description has it: the game runs without it", std::string(place).c_str());
         if (!problems.empty())
             rt::fatal(nullptr, "%s: %s (%s) is %s, and its description disagrees with its code:\n%s", qilin::utf8_path(path).c_str(),
                       std::string(chosen->title).c_str(), std::string(chosen->disc_id).c_str(), std::string(chosen->source).c_str(),

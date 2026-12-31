@@ -34,6 +34,19 @@ inline uint32_t at(std::string_view place) {
     return a;
 }
 
+// The places an unchecked build's own code didn't confirm and the game runs without
+// (verify_build's left_out): boot.cpp's load_game fills it before anything runs.
+inline std::vector<std::string_view>& left_out() {
+    static std::vector<std::string_view> names;
+    return names;
+}
+// `at` for such a place (does_without): 0 where it was left out.
+inline uint32_t at_if_sure(std::string_view place) {
+    for (const std::string_view name : left_out())
+        if (name == place) return 0;
+    return at(place);
+}
+
 // A native replacement, by the place it replaces.
 struct Native {
     const char* place;            // the decomp's name (builds.cpp)

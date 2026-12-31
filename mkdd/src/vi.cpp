@@ -466,12 +466,12 @@ Uncertain copy_ahead(uint32_t display, uint32_t video, uint32_t buffers) {
     return kCertain;
 }
 void JFWDisplay_beginRender(Cpu& c) {
-    static const uint32_t video_at = build::at("sManager__8JUTVideo"), buffers_at = build::at("sManager__6JUTXfb");
+    static const uint32_t video_at = build::at("sManager__8JUTVideo"), buffers_at = build::at_if_sure("sManager__6JUTXfb");
     static CopyLook last;           // as the last copy was made with
     static bool last_ok = false;    // ... and it was made
     static uint64_t pass_start = 0;  // the retrace the pass now ending began at
     static uint64_t dropped = 0;
-    const uint32_t display = c.r[3], video = rt::peek32(video_at), buffers = rt::peek32(buffers_at);
+    const uint32_t display = c.r[3], video = rt::peek32(video_at), buffers = buffers_at ? rt::peek32(buffers_at) : 0;  // (0: no copy is made ahead)
     CopyLook look;
     const bool looked = copy_look(display, look);
     Uncertain why = looked ? copy_ahead(display, video, buffers) : kNotSet;

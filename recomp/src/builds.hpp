@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace qilin {
 
@@ -114,7 +115,11 @@ void set_running_build(const Build& build);
 //    lifter's function discovery, or the lifted program's table);
 //  - every data place with a witness is referred to by the witness's code
 //    (a lis/addi, lis/ori or lis/load-store pair, or an r13/r2-relative one).
-// Empty if all agree, else what doesn't, one line each.
-std::string verify_build(const Build& build, const Dol& dol, const std::function<bool(uint32_t)>& is_function);
+// Empty if all agree, else what doesn't, one line each. A place the game runs
+// without, a little slower (does_without), stops nothing: with `left_out` it
+// goes there instead, by name, and the runtime leaves it alone.
+std::string verify_build(const Build& build, const Dol& dol, const std::function<bool(uint32_t)>& is_function,
+                         std::vector<std::string_view>* left_out = nullptr);
+bool does_without(std::string_view place);
 
 }  // namespace qilin
