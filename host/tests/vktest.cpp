@@ -288,6 +288,11 @@ int window_present_test() {
     };
     d.refuse_swapchains_for_test(3);
     if (const int n = shown_within(12); n < 3 || n == 12) std::printf("vktest: after 3 refused swapchains %d pictures weren't shown\n", n), ++failures;
+    // The window has a new surface, said by no event of SDL's, and it is gone again before it was asked anything (an app
+    // left as it comes back), twice: the third is shown.
+    d.lose_surfaces_for_test(2);
+    qilin::host::Display::surface_renewed();
+    if (const int n = shown_within(12); n != 2) std::printf("vktest: after 2 lost surfaces %d pictures weren't shown\n", n), ++failures;
     // The device lost under a window: the same window goes on with a new one.
     void* const window = d.sdl_window();
     qilin::host::throw_lost(true);

@@ -4,6 +4,7 @@
 #include "qilin/rt/system.hpp"
 #if defined(QILIN_ANDROID)
 #include "phone.hpp"
+#include "qilin/host/display.hpp"
 #endif
 #include <algorithm>
 #include <atomic>
@@ -213,6 +214,9 @@ JNIEXPORT void JNICALL Java_io_github_qilin1066_mkdd_GameActivity_nativeWakeUi(J
 }
 JNIEXPORT void JNICALL Java_io_github_qilin1066_mkdd_GameActivity_nativeSparing(JNIEnv*, jclass, jboolean sparing) {
     mkdd::phone::set_saving(sparing);
+}
+JNIEXPORT void JNICALL Java_io_github_qilin1066_mkdd_GameActivity_nativeNewSurface(JNIEnv*, jclass) {
+    qilin::host::Display::surface_renewed();
 }
 JNIEXPORT void JNICALL Java_io_github_qilin1066_mkdd_GameActivity_nativeSettings(JNIEnv*, jclass) {
     mkdd::android_touch::request_menu();

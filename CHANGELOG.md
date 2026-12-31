@@ -19,6 +19,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: when you uninstall the app, Android offers to keep its saves and settings.
 - iPad: in Low Power Mode the pictures between the game's frames are left out.
 - Android: the status and navigation bars no longer lie over the game.
+- Android: after a quick switch to another app and back, the picture goes to the new surface the system gives the game.
 - Android: memory only kept for later is given back when the phone runs short of it.
 - When the graphics driver stops, the log says the reason the driver gives, where it gives one.
 - A model, texture, palette or picture the game looks for outside the console's memory is left out and noted in the log. It ended the game. The same for reading or writing the picture's own pixels.

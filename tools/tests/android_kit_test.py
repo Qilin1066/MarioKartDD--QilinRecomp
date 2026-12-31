@@ -52,7 +52,7 @@ symbols = subprocess.check_output([a.readelf, '--dyn-syms', '--wide', a.library]
 for name in ('JNI_OnLoad', 'SDL_main', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeTouch',
              'Java_io_github_qilin1066_mkdd_GameActivity_nativeConfigure', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeResumed',
              'Java_io_github_qilin1066_mkdd_GameActivity_nativeWaitUiState', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeSettings',
-             'Java_io_github_qilin1066_mkdd_GameActivity_nativeDisplayRefresh'):
+             'Java_io_github_qilin1066_mkdd_GameActivity_nativeDisplayRefresh', 'Java_io_github_qilin1066_mkdd_GameActivity_nativeNewSurface'):
     assert re.search(r'\bGLOBAL\s+DEFAULT\s+(?!UND)\S+\s+' + name + r'\b', symbols), name
 headers = subprocess.check_output([a.readelf, '--program-headers', '--wide', a.library], text=True)
 loads = [fields for line in headers.splitlines() if (fields := line.split()) and fields[0] == 'LOAD']

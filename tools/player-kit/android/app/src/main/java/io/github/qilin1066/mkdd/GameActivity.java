@@ -39,6 +39,7 @@ public final class GameActivity extends SDLActivity {
     static native void nativeWakeUi();
     static native void nativeSparing(boolean sparing);
     static native void nativeSettings();
+    static native void nativeNewSurface();
     static native void nativeDisplayRefresh(float hz);
     private TouchControls controls;
     // The display's refresh, told to the game as it changes (mkdd/src/priority.cpp): the game paces itself by
@@ -141,7 +142,15 @@ public final class GameActivity extends SDLActivity {
         }
     }
     private final android.view.SurfaceHolder.Callback surfaceMade = new android.view.SurfaceHolder.Callback() {
-        @Override public void surfaceCreated(android.view.SurfaceHolder holder) {}
+        // Another one after each time away, SDL's window on it already (its callback was there first). SDL's events don't
+        // say it for sure: a pause and its end within one pass of the game's loop cancel each other out.
+        @Override public void surfaceCreated(android.view.SurfaceHolder holder) {
+            try {
+                nativeNewSurface();
+            } catch (UnsatisfiedLinkError e) {
+                AppLog.event(GameActivity.this, "the game isn't told of a new surface: it was built by an older app");
+            }
+        }
         @Override public void surfaceChanged(android.view.SurfaceHolder holder, int format, int width, int height) { askRefresh(); }
         @Override public void surfaceDestroyed(android.view.SurfaceHolder holder) {}
     };

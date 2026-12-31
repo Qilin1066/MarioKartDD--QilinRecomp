@@ -175,8 +175,13 @@ public:
     };
     void measure_passes(bool on);
     std::vector<PassTime> pass_times();
+    // The window has another surface to draw on (Android, back in front): said by the app itself, from any thread, and taken
+    // up by the next picture. SDL's own events leave a quick way out and back unsaid.
+    static void surface_renewed();
     // (Tests.) The next `n` swapchains are refused, as a driver does while another program has the screen.
     void refuse_swapchains_for_test(int n);
+    // (Tests.) The next `n` surfaces made anew for the window are lost again at once.
+    void lose_surfaces_for_test(int n);
     // Headless: the last frame presented, as RGBA8 at the target's size.
     std::vector<uint8_t> read_back();
     // The last picture as it is shown (through the settings' passes and look,

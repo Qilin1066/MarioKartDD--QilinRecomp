@@ -21,6 +21,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <map>
@@ -104,10 +105,13 @@ bool by_player(const SDL_Event& event) {
 
 constexpr VkFormat kFrameFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
+std::atomic<bool> g_surface_renewed{false};  // (Display::surface_renewed)
+
 #if !defined(QILIN_IOS)
 // (VK_NULL_HANDLE: none to be had.)
 VkSurfaceKHR try_sdl_surface(VkInstance instance, void* window) {
     VkSurfaceKHR s = VK_NULL_HANDLE;
+    g_surface_renewed.store(false);  // (before the window is looked at: one told of later is made anew again)
     return SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(window), instance, nullptr, &s) ? s : VK_NULL_HANDLE;
 }
 VkSurfaceKHR make_sdl_surface(VkInstance instance, void* window) {
@@ -339,6 +343,7 @@ struct Display::Impl {
     unsigned suboptimal_rebuilds = 0;
     SurfaceTries surface_tries;  // the surface lost, without a present between (display.hpp)
     int refuse_swapchains = 0;  // (tests)
+    int lose_surfaces = 0;      // (tests)
     PassStamps stamps;          // measure_passes
     FailingFor swapchain_refused;                  // vkCreateSwapchainKHR's refusals (build_swapchain)
     ShowWatch watch;                               // pictures that don't reach the window, for the log
@@ -976,8 +981,14 @@ struct Display::Impl {
             return;
         }
         VkBool32 can = VK_FALSE;
-        check(vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can),
-              "vkGetPhysicalDeviceSurfaceSupportKHR");
+        const VkResult asked = lose_surfaces > 0 ? (--lose_surfaces, VK_ERROR_SURFACE_LOST_KHR)
+                                                 : vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can);
+        if (asked == VK_ERROR_SURFACE_LOST_KHR) {  // (gone again already: an app left as it comes back)
+            vkDestroySurfaceKHR(gpu.instance, surface, nullptr);
+            surface = VK_NULL_HANDLE;
+            return;
+        }
+        check(asked, "vkGetPhysicalDeviceSurfaceSupportKHR");
         if (!can) die("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
         suboptimal_rebuilds = 0;
         if (surface_tries.count() <= 5) note("the window's surface was lost: made again");
@@ -2141,6 +2152,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             if (!d.background) d.wait_hidden();
             return false;
         }
+        if (g_surface_renewed.exchange(false)) d.need_rebuild = d.surface_stale = true, d.suboptimal_rebuilds = 0;
         if (std::exchange(d.check_size, false) && !d.need_rebuild) d.need_rebuild = !d.size_kept();
         if (d.swapchain && !d.need_rebuild)
             if (const VkPresentModeKHR wanted = d.wanted_mode(); wanted != d.mode_now) {
@@ -2365,6 +2377,8 @@ bool Display::present_image(VkImage image, VkImageView view, uint32_t width, uin
     return shown;
 }
 
+void Display::surface_renewed() { g_surface_renewed.store(true); }
+void Display::lose_surfaces_for_test(int n) { impl_->lose_surfaces = n; }
 void Display::refuse_swapchains_for_test(int n) {
     impl_->refuse_swapchains = n;
     impl_->need_rebuild = true;
