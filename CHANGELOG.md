@@ -8,6 +8,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The European disc: where the recompiler can't confirm a place in the game that only makes a picture ready a little sooner, the game is built and runs without it instead of stopping there (#14).
 - The launcher takes the disc image in a .zip, .7z, .gz, .xz, .zst or .bz2, a .tgc, and one in parts (.001, .part1), as the README says. It asked you to unpack them first, or refused them.
 - A Japanese disc: the message names both discs the game can be built from, the American and the European one.
+- Widescreen: in the pause menu and the menu after a race, the stars beside the chosen line stay beside it while you move from line to line. They jumped out to the screen's edges and back at every move (#3).
 - The European disc: the settings say what happens at start-up: the game asks 50 or 60 Hz each time, and the setting is the answer it offers.
 - Windows: earlier copies of a save with a very long name can be put back. They were listed and then refused.
 - Android: a touch control dragged onto the Settings button stops beside or under it. The button covered it and took its touches.

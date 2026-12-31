@@ -477,9 +477,46 @@ void test_hud() {
         };
         scene("the end-of-race menu, edges", hud::Place::edges, aspect, race_menu,
               {{0, 304, "the left star's trail"}, {3, 304, "the right star's trail"}, {6, 304, "the cursor's line"},
-               {7, 304, "the left star"}, {8, 304, "the right star"}, {9, 305, "the next line"},
+               {7, 304, "the left star"}, {8, 304, "the right star"}, {9, 304, "the next line, which the stars reach down to"},
                {10, 0, "a part with a line short of the middle"}, {11, 0, "that line"}},
               12);
+
+        // The same menu while the cursor goes from its first line to the second, as the game moves it
+        // (Pause2D): the stars travel for 8 frames, their size pulsing between 36 and 47 pixels, while
+        // the first line's trails shrink and the second's grow: no trail reaches a star. The stars stay
+        // with the text all the way; a map the right star lies on stays at its edge.
+        for (int step = 0; step <= 8; ++step) {
+            const float star = 36.0f * (1.0f + 0.3f * float(step) / 8), y = 143.0f + 40.0f * float(step) / 8;
+            const float shrinking = 184.0f * float(std::max(0, 7 - step)) / 7, growing = 184.0f * float(std::min(7, step)) / 7;
+            const auto moving = [&](Gx& g) {
+                g.quad(102 - star / 2, y - star / 2, 102 + star / 2, y + star / 2);  // 0, 1: the stars
+                g.quad(509 - star / 2, y - star / 2, 509 + star / 2, y + star / 2);
+                g.quad(177, 129, 433, 161);  // 2, 3: the two lines' text
+                g.quad(177, 169, 433, 201);
+                g.quad(480, 100, 590, 300);  // 4: the map
+                for (const auto& [line, length] : {std::pair{145.0f, shrinking}, {185.0f, growing}})
+                    if (length > 0) g.quad(304 - length, line, 304, line + 4), g.quad(304, line, 304 + length, line + 4);
+            };
+            const bool one_line = step == 0 || step >= 7;
+            // A line of text is squeezed about the stars' middle while they are beside it, else about its trails'.
+            const auto middle = [&](float top, float trail) { return y + star / 2 > top && y - star / 2 < top + 32 ? 305.5f : trail > 127 ? 304.0f : 305.0f; };
+            scene(("the menu's cursor on its way, step " + std::to_string(step)).c_str(), hud::Place::edges, aspect, moving,
+                  {{0, 305.5f, "the left star"}, {1, 305.5f, "the right star"}, {2, middle(129, shrinking), "the first line's text"},
+                   {3, middle(169, growing), "the second line's text"}, {4, 608, "the map under the right star"}},
+                  one_line ? 7 : 9);
+        }
+        // Two alike at the sides with nothing between them, or with a part that isn't midway, keep their edges.
+        scene("two alike at the sides", hud::Place::edges, aspect,
+              [](Gx& g) {
+                  g.quad(20, 20, 60, 60), g.quad(548, 20, 588, 60);      // 0, 1: nothing between
+                  g.quad(20, 200, 60, 240), g.quad(548, 200, 588, 240);  // 2, 3:
+                  g.quad(150, 200, 330, 240);                            // 4: not midway
+                  g.quad(20, 300, 60, 340), g.quad(548, 300, 588, 340);  // 5, 6:
+                  g.quad(280, 300, 328, 340);                            // 7: midway, but no menu's line
+              },
+              {{0, 0, "the left one"}, {1, 608, "the right one"}, {2, 0, "the left one by a part"}, {3, 608, "the right one by a part"},
+               {5, 0, "the left one by a small part"}, {6, 608, "the right one by a small part"}},
+              8);
 
         // Four views by viewports, each with a 2D box of its own (608 wide, mapped to 303 pixels).
         const auto four_viewports = [](Gx& g) {
