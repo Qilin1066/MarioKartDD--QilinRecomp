@@ -115,6 +115,15 @@ class GameTxt(unittest.TestCase):
         pinned = re.search(r"input_extensions=[a-z0-9;]+", text).group(0) + "'"
         for check in (ROOT / "tools/player-kit/smoke-linux.sh", ROOT / ".github/workflows/player-kit.yml"):
             self.assertIn(pinned, check.read_text(encoding="utf-8"), f"{check.name} checks for another list")
+        # The choosers of the build from source and of the Android builder, and what that one's scripts take.
+        for name, kinds in (("tools/build-mkdd.ps1", r"\)\|((?:\*\.[a-z0-9]+;)+)main\.dol\|All files"),
+                            ("tools/player-kit/android-builder/AndroidBuilder.cs", r"image\|((?:\*\.[a-z0-9]+;?)+)\|All files"),
+                            ("tools/player-kit/android-builder/AndroidBuilder.cs", r"DiscTypes = \{(.*?)\}"),
+                            ("tools/player-kit/android/build-apk.py", r"DISC_TYPES = \((.*?)\)"),
+                            ("tools/player-kit/android/android_setup.py", r"DISC_TYPES = \((.*?)\)")):
+            found = re.findall(kinds, (ROOT / name).read_text(encoding="utf-8"))
+            self.assertEqual(len(found), 1, (name, found))
+            self.assertEqual(promised ^ set(re.findall(r"\.([a-z0-9]+)", found[0])), set(), name)
 
     def test_emitted_platform_settings(self):
         if not self.shell:

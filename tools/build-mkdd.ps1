@@ -6,8 +6,8 @@
 #   powershell -ExecutionPolicy Bypass -File tools\build-mkdd.ps1 [-Disc <image or folder>] [-Run] [-Pull] [-ChooseDisc]
 #
 # The disc is your own copy (USA, GM4E01; the European GM4P01 is taken too,
-# experimental): an image (.iso, .gcm, .ciso, .gcz, .rvz, .wia) as
-# it is, or a folder extracted from one (docs/disc.md).
+# experimental): an image (.iso, .gcm, .ciso, .gcz, .rvz, .wia, .tgc),
+# also in an archive or in parts, or a folder extracted from one (docs/disc.md).
 #
 # On Windows, "Play Double Dash.bat" and "Update Double Dash.bat" in the
 # project's folder run it for you: double-click them. It needs Visual Studio
@@ -162,8 +162,8 @@ if ($Pull) {
 function Select-Disc {
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
-    $dialog.Title = "Choose your Mario Kart: Double Dash!! disc: the image (.iso, .gcm, .ciso, .gcz, .rvz, .wia), or sys\main.dol of an extracted disc"
-    $dialog.Filter = "GameCube discs (*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia;main.dol)|*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia;main.dol|All files (*.*)|*.*"
+    $dialog.Title = "Choose your Mario Kart: Double Dash!! disc: the image (.iso, .gcm, .ciso, .gcz, .rvz, .wia, .tgc, also in an archive or in parts), or sys\main.dol of an extracted disc"
+    $dialog.Filter = "GameCube discs (*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia;*.zip;*.7z;main.dol)|*.iso;*.gcm;*.ciso;*.gcz;*.rvz;*.wia;*.tgc;*.zip;*.7z;*.gz;*.xz;*.zst;*.bz2;*.001;*.part1;*.z01;main.dol|All files (*.*)|*.*"
     if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return "" }
     return $dialog.FileName
 }

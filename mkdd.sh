@@ -9,8 +9,8 @@
 #   ./mkdd.sh --disc <path>      use this disc (remembered for next time)
 #
 # The disc is your own copy of the game (USA, GM4E01; the European GM4P01 is
-# taken too, experimental): an image (.iso, .gcm,
-# .ciso, .gcz, .rvz or .wia) as it is, or a folder extracted from one (the one with sys/ and
+# taken too, experimental): an image (.iso, .gcm, .ciso, .gcz,
+# .rvz, .wia or .tgc), also in an archive or in parts, or a folder extracted from one (the one with sys/ and
 # files/). The build is optimised for this machine's own
 # CPU (QILIN_NATIVE) and runs as many compiles at once as the memory allows
 # (about 1.5 GB each: a 4 GB Pi 4 runs two), so the first build takes 10 to
@@ -65,7 +65,7 @@ if [ -f "$disc_file" ]; then
 fi
 remembered=""
 if [ -z "$disc" ] && [ -n "$last_disc" ]; then disc=$last_disc; remembered=yes; fi
-[ -n "$disc" ] || stop "which disc? Run ./mkdd.sh --disc <your disc image (.iso, .gcm, .ciso, .gcz, .rvz, .wia), or an extracted disc's folder>"
+[ -n "$disc" ] || stop "which disc? Run ./mkdd.sh --disc <your disc image (.iso, .gcm, .ciso, .gcz, .rvz, .wia, .tgc, also in an archive or in parts), or an extracted disc's folder>"
 case "$disc" in /*) ;; *) disc=$PWD/$disc ;; esac
 if [ -d "$disc" ]; then
     disc=$(cd "$disc" && pwd -P) || stop "couldn't resolve the extracted disc folder"

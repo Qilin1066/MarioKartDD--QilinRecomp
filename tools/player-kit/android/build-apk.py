@@ -46,6 +46,9 @@ def update_file_digest(digest, path):
             digest.update(chunk)
 
 
+DISC_TYPES = (".iso", ".gcm", ".ciso", ".gcz", ".rvz", ".wia", ".tgc", ".zip", ".7z", ".gz", ".xz", ".zst", ".bz2", ".001", ".part1", ".z01")
+
+
 def fingerprint(kit, disc, tools):
     kit = file_path(kit)
     h = hashlib.sha256()
@@ -99,7 +102,7 @@ def main():
     from android_setup import NDK, valid_ndk
 
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("disc", type=Path, help="your USA GM4E01 revision 0 .iso/.gcm/.ciso/.gcz/.rvz/.wia (the European GM4P01 revision 0 is experimental)")
+    p.add_argument("disc", type=Path, help="your USA GM4E01 revision 0 image, .iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc, also in an archive or in parts (the European GM4P01 revision 0 is experimental)")
     p.add_argument("--tools", required=True, type=Path, help="kit/ from the matching desktop download")
     p.add_argument("--work", required=True, type=Path, help="a new, writable folder for the Android project")
     p.add_argument("--jobs", type=int, default=2, help="parallel compiles (about 2.4 GB RAM each; default 2)")
@@ -109,8 +112,8 @@ def main():
     kit = Path(__file__).resolve().parent
     tools, disc, work = a.tools.resolve(), a.disc.resolve(), a.work.resolve()
     # The kit's qilin-disc, and the game on the phone, read each of these (by their contents).
-    if not disc.is_file() or disc.suffix.lower() not in (".iso", ".gcm", ".ciso", ".gcz", ".rvz", ".wia"):
-        p.error("choose your disc image (.iso, .gcm, .ciso, .gcz, .rvz or .wia)")
+    if not disc.is_file() or disc.suffix.lower() not in DISC_TYPES:
+        p.error("choose your disc image (.iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc, also in an archive or in parts)")
     if a.jobs < 1:
         p.error("--jobs must be at least 1")
     if work.is_relative_to(kit):

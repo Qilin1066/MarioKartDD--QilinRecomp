@@ -58,8 +58,10 @@ before installing it. It is experimental too.
 1. Download android-setup-windows-x64.zip and extract the WHOLE ZIP.
    Not every release has it: v0.7.0 is the latest one that does. Open
    Set up Double Dash for Android.exe on your Windows PC.
-2. Choose your game image (.iso, .gcm, .ciso, .gcz, .rvz or .wia; releases
-   up to v0.7.0 take .iso, .gcm and .ciso only).
+2. Choose your game image: .iso, .gcm, .ciso, .gcz, .rvz, .wia or .tgc, also in
+   an archive (.zip, .7z) or in parts (.001, .part1, .z01). Releases up to
+   v0.7.0 take .iso, .gcm and .ciso only. For the phone,
+   unpack an archive and put parts together before step 4.
 3. Click Create Android app. Missing tools are installed automatically.
    Review the Android SDK licences when asked. This first setup downloads
    Python, Java and the Android build tools; allow time for it to finish.
