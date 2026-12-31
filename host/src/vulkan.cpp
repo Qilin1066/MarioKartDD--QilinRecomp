@@ -110,6 +110,30 @@ const char* result_name(VkResult r) {
 
 namespace {
 thread_local bool t_throw_lost = false;
+// The device whose driver can say why it was lost (Gpu::device_fault), until it has been asked.
+std::atomic<VkDevice> g_fault_device{VK_NULL_HANDLE};
+// What it says: an address the GPU couldn't read, a shader that hung. ("Lost" at the next call was all a report had.)
+// (From Grabbed by the Ghoulies QilinRecomp.)
+void say_device_fault(const char* what) {
+    const VkDevice device = g_fault_device.exchange(VK_NULL_HANDLE);
+    if (!device) return;
+    VkDeviceFaultCountsEXT counts{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    if (vkGetDeviceFaultInfoEXT(device, &counts, nullptr) != VK_SUCCESS) return;
+    counts.addressInfoCount = std::min(counts.addressInfoCount, 4u), counts.vendorInfoCount = std::min(counts.vendorInfoCount, 4u);
+    counts.vendorBinarySize = 0;
+    VkDeviceFaultAddressInfoEXT addresses[4]{};
+    VkDeviceFaultVendorInfoEXT vendor[4]{};
+    VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+    info.pAddressInfos = addresses, info.pVendorInfos = vendor;
+    const VkResult got = vkGetDeviceFaultInfoEXT(device, &counts, &info);
+    if (got != VK_SUCCESS && got != VK_INCOMPLETE) return;
+    note("Vulkan: the device was lost at %s; the driver's own report: %s", what, info.description[0] ? info.description : "(no words)");
+    for (uint32_t i = 0; i < counts.addressInfoCount; ++i)
+        note("Vulkan:   address %#llx, kind %d", static_cast<unsigned long long>(addresses[i].reportedAddress), static_cast<int>(addresses[i].addressType));
+    for (uint32_t i = 0; i < counts.vendorInfoCount; ++i)
+        note("Vulkan:   %s (code %#llx, data %#llx)", vendor[i].description, static_cast<unsigned long long>(vendor[i].vendorFaultCode),
+             static_cast<unsigned long long>(vendor[i].vendorFaultData));
+}
 std::atomic<unsigned> g_lose_submit{0};  // submissions until the made-up loss, itself included; 0: none
 }  // namespace
 bool throw_lost(bool on) { return std::exchange(t_throw_lost, on); }
@@ -117,6 +141,7 @@ void lose_submit_for_test(unsigned after) { g_lose_submit = after + 1; }
 
 void check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return;
+    if (r == VK_ERROR_DEVICE_LOST) say_device_fault(what);
     if (r == VK_ERROR_DEVICE_LOST && t_throw_lost) throw DeviceLost{what};
     // What a player can do about the commonest: a driver that stopped is the driver's (or the
     // GPU's) failure, not something a restart of this program alone prevents next time.
@@ -155,7 +180,10 @@ void wait_fence(VkDevice device, VkFence fence, const char* what, uint64_t step_
 void queue_submit(const Gpu& gpu, const VkSubmitInfo2& info, VkFence fence, const std::function<void()>& give_back) {
     constexpr int kTries = 60;
     const auto ran_out = [](VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; };
-    if (g_lose_submit.load(std::memory_order_relaxed) && g_lose_submit.fetch_sub(1) == 1) check(VK_ERROR_DEVICE_LOST, "vkQueueSubmit2 (a test)");
+    if (g_lose_submit.load(std::memory_order_relaxed) && g_lose_submit.fetch_sub(1) == 1) {
+        g_fault_device = VK_NULL_HANDLE;  // (only a device that is lost may be asked)
+        check(VK_ERROR_DEVICE_LOST, "vkQueueSubmit2 (a test)");
+    }
     static constexpr rt::flight::Stage kSubmit{"the driver, taking a frame's commands", rt::flight::Kind::work};
     const rt::flight::Scope submitting(kSubmit);
     VkResult r = vkQueueSubmit2(gpu.queue, 1, &info, fence);
@@ -511,6 +539,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     if (g.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
         note("%s is a software renderer: the processor draws everything, slowly. The graphics card's own Vulkan 1.3 driver is missing", g.name.c_str());
     volkLoadDevice(g.device);
+    if (g.device_fault) g_fault_device = g.device;
     vkGetDeviceQueue(g.device, g.family, 0, &g.queue);
     return g;
 }
@@ -757,6 +786,19 @@ VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, SurfaceM
             f13.pNext = &fsm1;
         }
     }
+    VkPhysicalDeviceFaultFeaturesEXT ffault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    if (const char* off = std::getenv("QILIN_NO_DEVICE_FAULT");
+        !(off && *off && *off != '0') && has_extension(selected_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &ffault};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (ffault.deviceFault) {
+            g.device_fault = true;
+            dext.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+            ffault.deviceFaultVendorBinary = VK_FALSE;
+            ffault.pNext = f13.pNext;
+            f13.pNext = &ffault;
+        }
+    }
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR figures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     if (const char* on = std::getenv("QILIN_COUNTERS"); on && *on && *on != '0' && have.pipelineStatisticsQuery && have.occlusionQueryPrecise &&
         has_extension(selected_extensions, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
@@ -882,6 +924,8 @@ void give_back(ImageBlock& b, VkDeviceSize at, VkDeviceSize size) {
 
 void Gpu::destroy() {
     if (device) {
+        VkDevice asked = device;
+        (void)g_fault_device.compare_exchange_strong(asked, VK_NULL_HANDLE);  // (gone: nobody asks it)
         std::unique_ptr<ImagePool> pool;
         {
             const std::lock_guard l(g_pools_lock);

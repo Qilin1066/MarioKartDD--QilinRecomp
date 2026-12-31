@@ -108,6 +108,8 @@ struct Gpu {
     // once the presentation engine is done with what it waits on (the display destroys those only
     // then), and another present mode without another swapchain.
     bool present_fences = false;
+    // VK_EXT_device_fault: what the driver says of a lost device, for the log (check() asks). QILIN_NO_DEVICE_FAULT=1: off.
+    bool device_fault = false;
     // VK_EXT_extended_dynamic_state3's blend enable, equation and write mask:
     // one pipeline serves every blend state, set per draw instead of compiled
     // in (no pipeline to build when the game uses a new one). dynamic_logic:
