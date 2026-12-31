@@ -89,3 +89,7 @@ No space left on device
 GameCube ISO
 CISO holding GameCube ISO
 not a
+the game isn't told of a new surface: it was built by an older app
+the game is in front again
+another window is in front of the game
+played while another window has the focus: the game goes on
