@@ -57,7 +57,43 @@ bool menu_reaches(qilin::host::Display& d, int place, uint32_t want) {
 }
 }  // namespace
 
-int main() {
+// What the system tells the app itself, through SDL's own calls for it.
+static void app_events(qilin::host::Display& d) {
+    // A phone's or tablet's app sent to the background and back: SDL tells only its event watches, which may be all the
+    // app still runs. (Those calls are its own, on every system.)
+    int kept = 0;
+    d.set_background_step([&] { ++kept; });
+    SDL_OnApplicationWillEnterBackground();
+    SDL_OnApplicationDidEnterBackground();
+    check(d.in_background() && kept == 1, "leaving the front: what is only in memory is kept at once, and once");
+    d.poll();
+    check(d.in_background(), "... and it is still away after the next poll");
+    SDL_OnApplicationWillEnterForeground();
+    SDL_OnApplicationDidEnterForeground();
+    check(!d.in_background(), "in front again");
+    d.poll();
+    check(!d.in_background() && kept == 1, "... and after the next poll");
+    d.set_background_step({});
+    // The system's word that memory is short comes the same way, told to watches and never queued.
+    check(!d.take_low_memory(), "no word of memory being short");
+    SDL_OnApplicationDidReceiveMemoryWarning();
+    check(d.take_low_memory() && !d.take_low_memory(), "the system's memory warning reaches the game, once");
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--app-events") == 0) {  // (its window is never shown: no focus asked for)
+        if (!SDL_Init(SDL_INIT_VIDEO) || !SDL_Vulkan_LoadLibrary(nullptr)) {
+            std::printf("padtest: no display or no Vulkan here (%s): skipped\n", SDL_GetError());
+            return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
+        }
+        SDL_Vulkan_UnloadLibrary();
+        qilin::host::Display::Options o;
+        o.width = 320, o.height = 180, o.never_shown = true;
+        qilin::host::Display d(o);
+        app_events(d);
+        std::printf("padtest: %s\n", g_failures ? "FAILED" : "passed");
+        return g_failures ? 1 : 0;
+    }
     // It opens a real window, so it runs only where that is asked for: QILIN_WINDOW_TESTS=1, or
     // QILIN_REQUIRE_GRAPHICS=1 (CI under a virtual display). A plain ctest on somebody's desktop skips it.
     if (!std::getenv("QILIN_WINDOW_TESTS") && !std::getenv("QILIN_REQUIRE_GRAPHICS")) {
@@ -280,23 +316,7 @@ int main() {
     if (gn) SDL_CloseGamepad(gn);
     SDL_CloseJoystick(jn); SDL_DetachVirtualJoystick(nintendo);
 
-    {
-        // A phone's or tablet's app sent to the background and back: SDL tells only its event watches, which may be all the
-        // app still runs. (Those calls are its own, on every system.)
-        int kept = 0;
-        d.set_background_step([&] { ++kept; });
-        SDL_OnApplicationWillEnterBackground();
-        SDL_OnApplicationDidEnterBackground();
-        check(d.in_background() && kept == 1, "leaving the front: what is only in memory is kept at once, and once");
-        d.poll();
-        check(d.in_background(), "... and it is still away after the next poll");
-        SDL_OnApplicationWillEnterForeground();
-        SDL_OnApplicationDidEnterForeground();
-        check(!d.in_background(), "in front again");
-        d.poll();
-        check(!d.in_background() && kept == 1, "... and after the next poll");
-        d.set_background_step({});
-    }
+    app_events(d);
 
 #if defined(QILIN_ANDROID)
     const auto key_tap = [&](SDL_Scancode code, SDL_Keycode key) {

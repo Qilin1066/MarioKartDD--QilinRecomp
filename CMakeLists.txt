@@ -525,6 +525,9 @@ if(QILIN_HOST)
     target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_padtest COMMAND qilin_padtest)
     set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
+    # What the system tells the app (background, foreground, memory short) reaches the game: a window never shown.
+    add_test(NAME qilin_app_events_test COMMAND qilin_padtest --app-events)
+    set_tests_properties(qilin_app_events_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # The game's renderer end to end, without the game: GX register writes through
     # the recorder and renderer, the frame read back (skipped without Vulkan 1.3).
     add_executable(mkdd_render_test mkdd/tests/render_test.cpp mkdd/src/recorder.cpp mkdd/src/latency.cpp mkdd/src/texture.cpp mkdd/src/pack_names.cpp mkdd/src/memory_watch.cpp
