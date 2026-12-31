@@ -97,7 +97,7 @@ jobs:
             { echo "The kit's VERSION does not match the ZIP version $VERSION" >&2; exit 1; }
           tr -d '\r' < "$top/kit/game.txt" | grep -qx "release_asset_prefix=$PACKAGE-"
           tr -d '\r' < "$top/kit/game.txt" | grep -qx 'release_tag_prefix=v'
-          tr -d '\r' < "$top/kit/game.txt" | grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia'
+          tr -d '\r' < "$top/kit/game.txt" | grep -qx 'input_extensions=iso;gcm;ciso;gcz;rvz;wia;tgc;zip;7z;gz;xz;zst;bz2;001;part1'
           (cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$check/present.txt"
           tr -d '\r' < "$top/kit/files.txt" | LC_ALL=C sort > "$check/listed.txt"
           diff "$check/listed.txt" "$check/present.txt"

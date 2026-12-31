@@ -67,6 +67,9 @@ fill() (
 # qilin lifts it with its build's library plan into 64 files, and qilin-dsp lifts
 # the sound processor's microcode in it), what a compile needs, how the game
 # starts (mkdd <disc>), and where releases are published (tags vX.Y.Z).
+# input_extensions: every file the disc reader takes (disc/src/container.cpp;
+# docs/disc.md), archives and first parts too: the launcher refuses the rest.
+# recomplauncher.json lists the same (tools/tests/game_txt_test.py).
 #
 # compile_memory_mb: measured, not guessed. The largest of the 64 files qilin
 # lift writes from the supported main.dol (1.0 to 1.4 MB of C++) peak at 340 MB
@@ -81,7 +84,7 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\ndisc_version=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$DISC_VERSION" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=either\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia\ninput_inside=sys/main.dol\ninput_noun=disc\n'
+        printf 'input=either\ninput_extensions=iso;gcm;ciso;gcz;rvz;wia;tgc;zip;7z;gz;xz;zst;bz2;001;part1\ninput_inside=sys/main.dol\ninput_noun=disc\n'
         printf 'input_hint=Choose your GameCube disc image, its extracted folder, or sys/main.dol inside that folder.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={tool:qilin-disc} dol {input} main.dol\n'

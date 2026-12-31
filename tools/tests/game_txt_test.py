@@ -6,6 +6,7 @@ listed in old_files, the tidy at every start deleted it, and the game was
 rebuilt at every start (Windows and Linux downloads; the same bug was fixed in
 Barbie Horse Adventures QilinRecomp).
 """
+import json
 import os
 import pathlib
 import re
@@ -57,6 +58,26 @@ def portable_path(name):
     return pathlib.PurePosixPath(name.strip().replace("\\", "/")).as_posix().casefold()
 
 
+def front_end_extensions():
+    """What recomplauncher.json lets a player choose as the game's file. (sys/main.dol, the
+    launcher takes as the folder it is in, input_inside: no extension of its own.)"""
+    manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
+    found = []
+
+    def look(node):
+        if isinstance(node, dict):
+            if node.get("role") == "game":
+                found.extend(e for f in node["formats"] for e in f.get("extensions", []))
+            for value in node.values():
+                look(value)
+        elif isinstance(node, list):
+            for value in node:
+                look(value)
+
+    look(manifest)
+    return set(found) - {"dol"}
+
+
 class GameTxt(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -80,6 +101,21 @@ class GameTxt(unittest.TestCase):
         self.assertIn("work/built-with.txt", kept)
         self.assertEqual(sorted(files & kept), [], "old_files names files the launcher keeps")
 
+    def test_archives_the_readme_promises(self):
+        # The launcher refuses a file whose ending game.txt doesn't list: up to v0.10.1 it sent
+        # players with a .zip or .7z away, which the disc reader takes.
+        text = GAMES_SH.read_text(encoding="utf-8")
+        listed = set(re.search(r"input_extensions=([a-z0-9;]+)", text).group(1).split(";"))
+        self.assertEqual(listed, front_end_extensions())
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        line = next(l for l in readme.splitlines() if l.startswith("- **File types:**"))
+        promised = set(re.findall(r"`\.([a-z0-9]+)`", line)) - {"z01"}  # (of a .zip in parts, the .zip is chosen)
+        self.assertIn("7z", promised)
+        self.assertEqual(promised - listed, set())
+        pinned = re.search(r"input_extensions=[a-z0-9;]+", text).group(0) + "'"
+        for check in (ROOT / "tools/player-kit/smoke-linux.sh", ROOT / ".github/workflows/player-kit.yml"):
+            self.assertIn(pinned, check.read_text(encoding="utf-8"), f"{check.name} checks for another list")
+
     def test_emitted_platform_settings(self):
         if not self.shell:
             self.skipTest("no shell is available to run games.sh")
@@ -97,6 +133,7 @@ class GameTxt(unittest.TestCase):
                 self.assertNotIn(b"\n", emitted.replace(line_endings, b""))
                 values = settings(emitted)
                 self.assertEqual(values["exe"], exe)
+                self.assertEqual(set(values["input_extensions"].split(";")), front_end_extensions())
                 self.assertEqual(values["compiler"], compiler)
                 self.assertEqual(values.get("compiler_args"), compiler_args or None)
                 self.assertEqual(values["release_asset_prefix"], values["package"] + "-")
