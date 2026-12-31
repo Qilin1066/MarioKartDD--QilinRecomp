@@ -111,19 +111,25 @@ void begin_render(rt::Cpu&) {
     rt::poke16(kBuffers + 0x14, uint16_t(rt::peek16(kBuffers + 0x14) ^ 1));
 }
 void end_render(rt::Cpu&) {}
+// LogoApp::calc at its start-up state: the question is to be shown (mShowDialog, +0x10), or not.
+constexpr uint32_t kLogo = 0x80106000u;
+uint32_t logo_dialog = 1;
+void logo_calc(rt::Cpu& c) { rt::poke32(c.r[3] + 0x10, logo_dialog); }
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool pal_boot = argc == 2 && std::strcmp(argv[1], "--pal-boot") == 0;
     const bool uncached_mode = argc == 2 && std::strcmp(argv[1], "--uncached-configure") == 0;
     qilin::set_running_build(*qilin::build_named(pal_boot ? "GM4P01" : "GM4E01"));
-    static constexpr rt::FunctionEntry wrapped[] = {{0x8007A984u, begin_render}, {0x8007AE78u, end_render}};  // (GM4E01's and GM4P01's)
+    const rt::FunctionEntry wrapped[] = {{0x8007A984u, begin_render}, {0x8007AE78u, end_render},  // (GM4E01's and GM4P01's)
+                                         {qilin::running_build()->address("calc__7LogoAppFv"), logo_calc}};
     rt::init({{}, {}, wrapped});
     auto cpu = rt::new_cpu();
     const auto vi = [&](const char* name, uint32_t a = 0) {
         cpu.r[3] = a;
+        const qilin::Place* const place = qilin::running_build()->place(name);  // (a wrapped one's name there says what it does)
         for (const auto& r : mkdd::vi_replacements())
-            if (std::strcmp(name, r.name) == 0) {
+            if (std::strcmp(name, r.name) == 0 || (place && place->address == r.address)) {
                 r.fn(cpu);
                 return cpu.r[3];
             }
@@ -132,6 +138,25 @@ int main(int argc, char** argv) {
         return 0xDEADBEEFu;
     };
     constexpr uint32_t a = 0x80400000u, b = 0x80500000u;
+
+    // The question at start-up: the European game's 50 or 60 Hz is the player's to answer, whatever is held (#14); the USA
+    // game's progressive scan is answered from the saved flag (3), unless B is held.
+    const auto asked = [&](uint32_t dialog) {
+        logo_dialog = dialog;
+        vi("calc__7LogoAppFv", kLogo);
+        return rt::peek32(kLogo + 0x10);
+    };
+    if (pal_boot) {
+        check(asked(1) == 1, "the European game's question of 50 or 60 Hz is left to the player");
+    } else {
+        const uint32_t held = qilin::running_build()->address("gGamePad1P") + 0x18;
+        rt::poke32(held, 0);
+        check(asked(1) == 3, "progressive scan saved on is applied without the question");
+        check(asked(0) == 0, "no question of the game's own, none answered");
+        rt::poke32(held, 0x200);
+        check(asked(1) == 1, "B held at start-up keeps the question");
+        rt::poke32(held, 0);
+    }
 
     // The SDK's VIGetNextFrameBuffer (800B0514) reads NextBufAddr, which only VIFlush
     // (800B0480) sets from the buffer VISetNextFrameBuffer (800B04CC) noted.

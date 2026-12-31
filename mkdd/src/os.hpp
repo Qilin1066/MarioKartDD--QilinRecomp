@@ -86,8 +86,8 @@ inline std::atomic<bool> g_component_cable{true};
 // them (exchange with -1) and writes them to the settings file, as the console
 // keeps them in SRAM.
 inline std::atomic<int> g_game_set_stereo{-1}, g_game_set_progressive{-1}, g_game_set_eurgb60{-1};
-// SRAM's EuRGB60 flag as the game sees it now (a PAL console's 60 Hz): vi.cpp
-// answers the PAL game's "60 Hz?" with it.
+// SRAM's EuRGB60 flag as the game sees it now (a PAL console's 60 Hz): the answer
+// the PAL game's question at start-up offers.
 bool sram_eurgb60();
 // The console's reset switch, held or not: the host sets it; the game reads
 // it through OSGetResetSwitchState.
