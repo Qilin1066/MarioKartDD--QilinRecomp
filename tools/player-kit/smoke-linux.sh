@@ -14,6 +14,9 @@
 # answers identify's contract, and the disc and DSP tools start; and the
 # launcher, the tools and that program need nothing newer than the given
 # glibc, and no C++ or SDL library from the system.
+# QILIN_ARM64_BASELINE_TEST=1 also runs what was compiled under QEMU's Cortex-A53
+# (without SVE/LSE), so an ARM build runner's extensions cannot hide a bad CPU
+# target in the player's compile or link.
 set -eu
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 if [ "$#" -lt 1 ] || [ "$#" -gt 3 ] || [ -z "$1" ] || { [ "$#" -eq 3 ] && [ -z "$3" ]; }; then
@@ -112,6 +115,10 @@ ldflags=$(flag ldflags)
 libs=$(flag libs)
 [ -n "$cxxflags" ] && [ -n "$libs" ] || fail "build-flags.txt has no cxxflags or libs"
 [ -n "$native" ] || fail "build-flags.txt has no native line"
+# The target named, for compiling and linking: not this system's own, whatever it is (CMakeLists.txt).
+for f in "$cxxflags" "$ldflags"; do
+    case $f in *"-target $(uname -m)-linux-gnu.$floor "*) ;; *) fail "build-flags.txt doesn't name the target (glibc $floor): $f" ;; esac
+done
 echo "native: $native"
 
 cat > "$scratch/hello.cpp" <<'EOF'
@@ -126,6 +133,11 @@ static std::expected<int, std::string> half(int n) {
     return n / 2;
 }
 int main() {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+    // The instructions the compiler was told of, used even where this small test's loops would not
+    // be vectorised: no ARM64 player may get them (MetropolisStreetRacer--QilinRecomp#4).
+    asm volatile("cntb x9" ::: "x9");
+#endif
     std::vector<std::thread> pool;
     std::atomic<int> sum{0};
     for (int i = 0; i < 4; ++i) pool.emplace_back([&sum, i] { sum += i; });
@@ -160,7 +172,44 @@ set +e
 code=$?
 set -e
 [ "$code" -eq 2 ] && grep -q '^usage: ' run.txt || { cat run.txt; fail "the stand-in game ended with $code, not its usage"; }
+# SDL3 is built without a word when libusb's headers aren't there, and then reads no Switch 2 controller.
+grep -aq 'libusb-1\.0\.so' "$exe" || fail "SDL3 in $exe was built without libusb (Switch 2 controllers)"
 echo "kit link: ok ($(du -h "$exe" | cut -f1))"
+
+if [ "${QILIN_ARM64_BASELINE_TEST:-0}" = 1 ]; then
+    command -v qemu-aarch64 >/dev/null || fail "ARM64 baseline check needs qemu-aarch64"
+    # A negative control proves that the emulator really rejects the extension
+    # implicated in MetropolisStreetRacer--QilinRecomp#4; merely running on a
+    # modern ARM build runner cannot.
+    cat > sve-control.cpp <<'EOF'
+int main() { asm volatile("cntb x9" ::: "x9"); return 0; }
+EOF
+    # shellcheck disable=SC2086
+    compile_cc "$cxxflags" -mcpu=cortex_x3 -c sve-control.cpp -o sve-control.o
+    # shellcheck disable=SC2086
+    link_cc '' -o sve-control sve-control.o
+    set +e
+    (ulimit -c 0; qemu-aarch64 -cpu cortex-a53 ./sve-control) > sve-control.txt 2>&1
+    code=$?
+    set -e
+    [ "$code" -eq 132 ] || { cat sve-control.txt; fail "SVE negative control ended with $code instead of SIGILL (132)"; }
+    echo "baseline ARM64 negative control: unsupported SVE is rejected"
+    [ "$(qemu-aarch64 -cpu cortex-a53 ./hello)" = "hello 48 odd" ] || fail "compiled C++ program does not run on baseline ARM64"
+    for program in "$exe"; do
+        set +e
+        qemu-aarch64 -cpu cortex-a53 "./$program" > baseline-run.txt 2>&1
+        code=$?
+        set -e
+        [ "$code" -eq 2 ] && grep -q '^usage: ' baseline-run.txt || { cat baseline-run.txt; fail "baseline ARM64: the stand-in $program ended with $code, not its usage"; }
+    done
+    echo "baseline ARM64: what was compiled and linked runs without SVE/LSE"
+fi
+
+# The launcher starts, inside a frontend's AppImage too, and says what it can do (no window).
+"$top/Play $title" --help | grep -q -e '--setup' || fail "the launcher doesn't start"
+APPDIR=/tmp/.mount_smoke LD_LIBRARY_PATH=/tmp/.mount_smoke/usr/lib "$top/Play $title" --help | grep -q -e '--setup' ||
+    fail "the launcher doesn't start from an AppImage"
+echo "launcher: starts"
 
 # The recompiler starts and answers the launcher's identify contract: JSON
 # on standard output, exit 2 for what isn't a disc image (a two-byte file,

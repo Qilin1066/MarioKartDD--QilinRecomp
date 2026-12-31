@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
 - The European disc: the game is told its language when it asks the console for it, and no longer stops there (#14). It gets the one chosen in the settings, at first your system's. The game is built once more for this disc.
 - The European disc: where the recompiler can't confirm a place in the game that only makes a picture ready a little sooner, or keeps LAN play from leaving pictures out, the game is built and runs without it instead of stopping there (#14).
 - The European disc: a `switch` in the game's code whose table the recompiler can't find is built with every place it may go to, where it used to end the game, and build.log names it (#14).
@@ -30,6 +31,16 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A model, texture, palette or picture the game looks for outside the console's memory is left out and noted in the log. It ended the game. The same for reading or writing the picture's own pixels.
 - Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
 - Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, F11 leaves the game over the whole screen, and the screen's refresh rate is left to game mode.
+- Setting the game up in Recomp Launcher, or with `--setup`, says at once, not minutes later, that Vulkan 1.3 or room on the drive is missing. A folder with too long a path is named as the reason when a build fails.
+- Linux: started by a program that is an AppImage, the launcher no longer takes that program's libraries for a missing graphics driver.
+- Linux: the game is compiled for one C library version (2.35) instead of your system's own. It keeps starting after Bazzite, Silverblue or SteamOS go back to an earlier image, and inside a Flatpak's or Steam's container.
+- Linux on ARM64: the game is compiled for every ARM64 processor, not for the one yours is known as. Where the system doesn't offer all that processor's instructions (some Snapdragons), such a game ends with "illegal instruction".
+- The launcher says where the compiled files go as you choose your disc, and lets you pick another folder there.
+- Reports leave out your account name in Windows' short form (`ALICES~1`), where the home folder is reached by a link, and where the name has accents, too.
+- When the game froze and Windows closed it, the launcher says so.
+- "This download is incomplete" is said only when a file is gone. A file that an antivirus holds for a moment is waited for.
+- The launcher starts faster from FAT and exFAT drives (many USB sticks and cards): the game's files are no longer read whole each time.
+- Files that Finder or Explorer leave in the download's folder no longer have the game built again.
 
 ## [0.10.1] - 2026-12-29
 
