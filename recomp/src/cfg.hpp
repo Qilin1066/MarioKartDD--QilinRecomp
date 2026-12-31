@@ -116,6 +116,8 @@ public:
     const std::vector<Suspect>& suspects() const { return suspects_; }
     // Switches whose table wasn't found, by function: lifted by guess (catch_unread_switches).
     const std::vector<Suspect>& unread_switches() const { return unread_; }
+    // The bctrs that jump by an index with no table found and only functions to go to: tail calls through a table of functions.
+    const std::vector<uint32_t>& table_calls() const { return table_calls_; }
     const std::vector<uint32_t>& rejected() const { return rejected_; }
     std::vector<Coverage> coverage() const;
     std::string summary() const;
@@ -162,6 +164,7 @@ private:
     void seed_gaps();
     void validate();
     bool jumps_by_index(uint32_t start, uint32_t at) const;
+    bool opens_frame(uint32_t a) const;
     void catch_unread_switches();
     std::vector<bool> owned_words() const;
 
@@ -176,6 +179,7 @@ private:
     std::set<uint32_t> not_calls_;         // `bl` to the next instruction: reads the PC, isn't a call
     std::vector<Suspect> suspects_;
     std::vector<Suspect> unread_;
+    std::vector<uint32_t> table_calls_;
     std::vector<uint32_t> rejected_;
     std::set<uint32_t> dropped_;           // rejected starts, never re-seeded
 };

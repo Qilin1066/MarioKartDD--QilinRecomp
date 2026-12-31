@@ -329,6 +329,7 @@ int cmd_cfg(const Args& a) {
     cfg.run();
     std::print("{}", cfg.summary());
     for (const Suspect& s : cfg.unread_switches()) std::println("function {:08X}: {}", s.start, s.why);
+    for (const uint32_t at : cfg.table_calls()) std::println("the bctr at {:08X} calls through a table of functions", at);
     if (a.json) {
         write_text_file(native_path(*a.json), cfg.to_json());
     }
@@ -651,6 +652,7 @@ int cmd_lift(const Args& a) {
     cfg.run();
     // In the player's build.log: what a report of a game that stops needs.
     for (const Suspect& s : cfg.unread_switches()) std::println(stderr, "qilin: function {:08X}: {}", s.start, s.why);
+    for (const uint32_t at : cfg.table_calls()) std::println(stderr, "qilin: the bctr at {:08X} calls through a table of functions", at);
     const size_t total = cfg.functions().size();
     if (!total) throw Failure{"no functions found to lift"};
     // The build's description (builds.hpp): its fast paths, and with --plans its plan. An
