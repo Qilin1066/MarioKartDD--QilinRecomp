@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - The European disc: the game is told its language when it asks the console for it, and no longer stops there (#14). It gets the one chosen in the settings, at first your system's. The game is built once more for this disc.
 - The launcher takes the disc image in a .zip, .7z, .gz, .xz, .zst or .bz2, a .tgc, and one in parts (.001, .part1), as the README says. It asked you to unpack them first, or refused them.
+- A Japanese disc: the message names both discs the game can be built from, the American and the European one.
 - The European disc: the settings say what happens at start-up: the game asks 50 or 60 Hz each time, and the setting is the answer it offers.
 - Windows: earlier copies of a save with a very long name can be put back. They were listed and then refused.
 - Android: a touch control dragged onto the Settings button stops beside or under it. The button covered it and took its touches.
