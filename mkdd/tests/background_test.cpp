@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "background.hpp"
+#include "banner.hpp"
 
 namespace {
 int failures = 0;
@@ -118,6 +119,17 @@ int main() {
         w.save_left = 60'000;
         w.away = true, w.run(100), w.ms += 3'600'000, w.pass();
         check(w.take() == "enter go-on park", "stopped by the system for an hour meanwhile: the time is up");
+    }
+    {
+        mkdd::Banner b;
+        check(!b.any(0), "nothing said, nothing shown");
+        b.say("the save wasn't written", 1000, 20'000), b.pause("paused");
+        check(std::string(b.note(5000)) == "the save wasn't written" && std::string(b.paused()) == "paused", "a pause beside another word, which stays");
+        b.pause("");
+        check(std::string(b.note(5000)) == "the save wasn't written" && !*b.paused() && b.any(5000), "the game goes on: the word is still there");
+        check(!b.any(21'000), "... for its time");
+        b.pause("paused");
+        check(b.any(uint64_t{1} << 50), "a pause is said for as long as it lasts");
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

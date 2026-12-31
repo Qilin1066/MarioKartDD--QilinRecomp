@@ -286,9 +286,13 @@ void Menu::device_renewed() {
 }
 
 void Menu::notify(const std::string& text, uint64_t ms) {
-    banner_ = text;
-    banner_until_ = SDL_GetTicks() + ms;
+    banner_.say(text, SDL_GetTicks(), ms);
     built_ms_ = 0;  // (shown at the next tick)
+}
+
+void Menu::pause_note(const std::string& why) {
+    banner_.pause(why);
+    built_ms_ = 0;
 }
 
 bool Menu::take_controls_changed() {
@@ -634,7 +638,7 @@ void Menu::tick() {
         }
         return;
     }
-    const bool hint = SDL_GetTicks() < hint_until_ || SDL_GetTicks() < banner_until_;
+    const bool hint = SDL_GetTicks() < hint_until_ || banner_.any(SDL_GetTicks());
     follow_touch();
     if (hint || s_.performance_overlay || touch_shown_) {
         if (!overlay_due(hint)) return;  // (the last drawing is shown again: display.set_overlay)
@@ -1058,7 +1062,10 @@ void Menu::draw_hint() {
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     // (Wrapped: a file's path is longer than a phone's screen.)
     ImGui::PushTextWrapPos(size.x * (touch_shown_ ? 0.5f : 0.9f));
-    ui::TextUnformatted(SDL_GetTicks() < banner_until_ ? banner_.c_str() : touch_shown_ ? kTouchHint : kHint);
+    const char* const note = banner_.note(SDL_GetTicks());
+    if (*note) ui::TextUnformatted(note);
+    if (*banner_.paused()) ui::TextUnformatted(banner_.paused());
+    else if (!*note) ui::TextUnformatted(touch_shown_ ? kTouchHint : kHint);
     ImGui::PopTextWrapPos();
     ImGui::End();
 }
@@ -1122,7 +1129,7 @@ void Menu::draw_menu() {
         io.ConfigFlags = testing_ ? io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad : io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad;
     }
     ImGui::PopItemWidth();
-    if (!banner_.empty() && SDL_GetTicks() < banner_until_) ui::TextWrapped("%s", banner_.c_str());
+    if (const char* const note = banner_.note(SDL_GetTicks()); *note) ui::TextWrapped("%s", note);
     ImGui::End();
 }
 
