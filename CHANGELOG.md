@@ -15,6 +15,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The frame times can show the frame rate alone.
 - Windows: with the battery saver on, the pictures between the game's frames are left out.
 - When a save can't be written, read, created or deleted, the game says on the screen why: a full drive, a file another program holds. So it does when a file in the card's folder is left out, and when the settings can't be written.
+- What the game says of your memory cards is in the language of the settings menu. It was in English only.
 - What the settings menu has to say stays over the page's lower edge. It was written at the end of the page, where you had to scroll to it.
 - A save file (.gci, .gcs or .sav) can be dragged onto the window: the menu opens at the memory cards with it filled in.
 - Restoring an earlier save is asked about first. One press ended the race and put the old save back.

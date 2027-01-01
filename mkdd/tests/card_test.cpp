@@ -443,6 +443,10 @@ int main(int argc, char** argv) {
         fs::resize_file(save, 64 + 4096);
         const int32_t cut = call("CARDWrite", info, buffer, 0x2000, 0);
         check(cut == -5 && fs::file_size(save) == 64 + 4096 && mkdd::take_card_problem().contains("isn't whole any more"), "a save cut short meanwhile is said, and left as it is");
+        mkdd::set_card_words([](const char* text) { return std::strncmp(text, "Not saved", 9) ? text : "Nicht gespeichert: {0} {2}"; });
+        (void)call("CARDWrite", info, buffer, 0x2000, 0);
+        check(mkdd::take_card_problem() == "Nicht gespeichert: " + qilin::utf8_path(save.filename()) + " " + qilin::utf8_path(save.parent_path()), "and in the player's language");
+        mkdd::set_card_words(nullptr);
         std::ofstream(save, std::ios::binary) << whole;
     }
 

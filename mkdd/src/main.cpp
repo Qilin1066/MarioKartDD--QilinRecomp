@@ -938,6 +938,7 @@ static int run(int argc, char** argv) {
     rt::provide(mkdd::thread_replacements());
     rt::provide(mkdd::pad_replacements());
     mkdd::g_card_off_thread = true;
+    mkdd::set_card_words([](const char* text) { return mkdd::tr(text); });
     rt::provide(mkdd::card_replacements());
     rt::provide(mkdd::exi_replacements());
     rt::provide(mkdd::ar_replacements());
