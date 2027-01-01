@@ -100,7 +100,7 @@ std::vector<std::string> AudioOut::playback_devices() {
 
 // What one opening asks for and gives. The thread that opens it owns it until `done`.
 struct AudioOut::Opening {
-    enum class Why { start, stopped, failed, preferred };
+    enum class Why { start, stopped, failed, preferred, changed };
     Why why = Why::start;
     std::string was;        // the device before
     std::string wanted;     // the settings' device
@@ -226,7 +226,7 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream, unsigned channels, u
 // The settings' device while the default stands in for it: listed again, it is opened (aside), and the
 // sound goes back to it. True: an opening was started, or made at once, with `note` for the log.
 bool AudioOut::look_for_preferred_device(uint64_t now, std::string& note) {
-    if (!stream_ || paused_ || options_.device.empty() || device_name_ != "the system's default device" || now < preferred_probe_ns_) return false;
+    if (!stream_ || paused_ || options_.device.empty() || device_name_ != kDefaultName || now < preferred_probe_ns_) return false;
     preferred_probe_ns_ = now + 1'000'000'000;
     if (playback_candidates(options_.device).empty()) {
         // Gone from the list: the next one listed is a fresh connection, looked for every second.
@@ -236,6 +236,19 @@ bool AudioOut::look_for_preferred_device(uint64_t now, std::string& note) {
     auto o = std::make_unique<Opening>();
     o->why = Opening::Why::preferred;
     note = start_opening(std::move(o));
+    return true;
+}
+
+bool AudioOut::change(const Options& options) {
+    if (opening_) return options == options_;
+    const std::lock_guard lock(device_lock_);
+    if (options == options_) return true;
+    options_ = options;
+    preferred_backoff_ = 0;
+    if (!started_) return true;  // (no sound system: keep_playing's next try takes them)
+    auto o = std::make_unique<Opening>();
+    o->why = Opening::Why::changed;
+    (void)start_opening(std::move(o));
     return true;
 }
 
@@ -270,17 +283,23 @@ std::string AudioOut::finish_opening() {
     }
     if (!o->stream) {
         if (preferred) return {};  // (the default goes on)
+        if (o->why == Opening::Why::changed && stream_) return "sound: nothing opens as chosen (" + o->error + "): " + device_name_ + " goes on";
         device_name_ = "none";
         return o->was == "none" ? std::string() : "sound: " + o->was + " stopped, and there is no other sound device: silent until one is connected";
     }
     const Leaving leaving(leaving_);
-    if (preferred) fade_out();  // (the default is playing: faded out, not cut off)
+    if (preferred || o->why == Opening::Why::changed) fade_out();  // (the old one is playing: faded out, not cut off)
     device_name_ = o->name;  // (a named device's wait is cleared once it has played: keep_playing)
     adopt_shared_stream(o->stream, o->channels, o->rate);
     if (paused_ != o->paused && !(paused_ ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_)))
         lose(lost_, "the device can't be paused or resumed");
     if (preferred) return "sound: returned to the preferred output " + device_name_;
     const std::string now_on = device_name_ + (channels_ == 6 ? ", 5.1" : ", stereo");
+    if (o->why == Opening::Why::changed) {
+        char queued[48];
+        std::snprintf(queued, sizeof queued, ", %.0f ms queued", target_ms_);
+        return "sound: as chosen in the menu: now on " + now_on + queued;
+    }
     if (o->was == "none") return "sound: a device is connected: now on " + now_on;
     return "sound: " + o->was + (o->why == Opening::Why::failed ? " failed" : " stopped (unplugged?)") + ": now on " + now_on;
 }
@@ -297,7 +316,7 @@ bool AudioOut::open_one(Opening& o, bool fallback, bool allow_default) const {
     // The device asked for, if it's there; else the system's default, which SDL
     // moves to the new default device when the system's changes.
     auto choices = fallback || o.wanted.empty() ? std::vector<SDL_AudioDeviceID>{} : playback_candidates(o.wanted);
-    o.name = "the system's default device";
+    o.name = kDefaultName;
     if (choices.empty()) {
         if (!fallback && !o.wanted.empty()) {
             if (!allow_default) return false;
@@ -409,7 +428,7 @@ std::string AudioOut::keep_playing() {
             if (std::string note = follow_device_format(); !note.empty()) return note;
             return cushion_note();
         }
-        if (stream_ && ++silent_ < (device_name_ == "the system's default device" ? kSilentLooksOnDefault : kSilentLooks)) return {};
+        if (stream_ && ++silent_ < (device_name_ == kDefaultName ? kSilentLooksOnDefault : kSilentLooks)) return {};
         if (!stream_ && now - retry_ns_ < 3'000'000'000) return {};
     }
     retry_ns_ = now;

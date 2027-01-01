@@ -328,6 +328,7 @@ void set_original_display(Settings& s, bool original) {
         s.fsr3_frame_generation = false;
         s.true_color = false;
         s.lod_bias = 0;
+        s.draw_distance = 1;
         s.frame_rate = FrameRate::original;
         s.texture_load = false;
         s.aspect_w = 4;
@@ -349,6 +350,7 @@ void set_original_display(Settings& s, bool original) {
     s.fsr3_frame_generation = enhanced->fsr3_frame_generation;
     s.true_color = enhanced->true_color;
     s.lod_bias = enhanced->lod_bias;
+    s.draw_distance = enhanced->draw_distance;
     s.frame_rate = enhanced->frame_rate;
     s.texture_load = enhanced->texture_load;
     s.aspect_w = enhanced->aspect_w;
@@ -1161,13 +1163,13 @@ std::string settings_text(const Settings& s) {
         "mono = " + b(s.mono) + "\n"
         "balance = " + std::to_string(s.balance) + "\n"
         "night = " + b(s.night) + "\n"
-        "# output, from the next start: stereo; surround (5.1 from the game's Dolby Surround signal: choose\n"
+        "# output: stereo; surround (5.1 from the game's Dolby Surround signal: choose\n"
         "# Surround in the game's own sound options too); or device (surround where the device has six\n"
         "# speakers or more, else stereo). device: the playback device by its name (empty: the system's\n"
         "# default, followed when it changes).\n"
         "output = " + kOutputs[unsigned(s.sound_output)] + "\n"
         "device = " + q(s.sound_device) + "\n"
-        "# latency: the sound queued ahead of the device, in milliseconds, 10 to 200 (from the next start).\n"
+        "# latency: the sound queued ahead of the device, in milliseconds, 10 to 200.\n"
         "# Less: sound closer to the picture; too little for the PC: gaps (the log's 5-second report counts\n"
         "# them as \"ran dry\"). A device that can't be kept fed with that little gets what it needs.\n"
         "latency = " + std::to_string(s.sound_latency_ms) + "\n"
@@ -1492,10 +1494,11 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     }
     Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
-    if (std::string why; !save_settings(folder, s, &why))
+    if (std::string why; !save_settings(folder, s, &why)) {
         qilin::rt::log("settings: %s can't be written (%s): playing with the defaults, and changes made in the menu won't be kept",
                        qilin::utf8_path(file).c_str(), why.c_str());
-    else
+        if (problems) problems->push_back("The settings can't be written to " + qilin::utf8_path(file) + " (" + why + "): what you change lasts until the game closes.");
+    } else
         qilin::rt::log("settings: wrote the defaults to %s", qilin::utf8_path(file).c_str());
     s.first_start = true;
     return s;

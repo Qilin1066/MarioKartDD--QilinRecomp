@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #if defined(_WIN32)
@@ -136,16 +137,111 @@ bool parse_peers(const std::string& text, std::vector<std::string>& out, std::st
 struct Link::Impl {
     Socket s = kNoSocket;
     sockaddr_in group{};
-    bool multicast = false;
+    uint16_t port = 0;
+    std::atomic<bool> multicast{false};
+    bool group_missing = false;        // asked for, not joined (look_again's own)
+    std::vector<std::string> missing;  // the peers nobody knew (likewise)
+    std::atomic<bool> incomplete{false};
+    mutable std::mutex lock;           // peers, description: look_again adds to them while the game sends
     std::vector<sockaddr_in> peers;
+    std::string description;
     std::vector<uint8_t> datagram = std::vector<uint8_t>(sizeof kMagic + kMaxFrame + 64);
     GroupRoute route;  // the interface the group is sent on
     ~Impl() {
         if (s != kNoSocket) close_socket(s);
     }
+    bool join_group(std::string& why);
+    bool add_peer(const std::string& peer, std::string& why);
 };
 
-size_t Link::peer_count() const { return impl_ ? impl_->peers.size() : 0; }
+// The local network's group joined: false, with why, where there is none to join.
+bool Link::Impl::join_group(std::string& why) {
+    group.sin_family = AF_INET;
+    group.sin_port = htons(port);
+    inet_pton(AF_INET, kGroup, &group.sin_addr);
+    ip_mreq join{};
+    join.imr_multiaddr = group.sin_addr;
+    join.imr_interface.s_addr = htonl(INADDR_ANY);
+    const unsigned char ttl = 1, loop = 1;  // this network only; and the copies on this computer
+    if (setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof join) != 0) {
+        why = "the local network's group can't be joined (" + socket_error() + "): only the peers are reached";
+        return false;
+    }
+    setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof ttl);
+    setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof loop);
+    // Also on the loopback interface, where the group is sent once there is no network to
+    // send it on (send): copies on a computer with no network still find each other.
+    ip_mreq local = join;
+    local.imr_interface.s_addr = htonl(INADDR_LOOPBACK);
+    setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&local), sizeof local);  // (may be the same one)
+    {
+        const std::lock_guard l(lock);
+        description += std::string(", the local network's group ") + kGroup;
+    }
+    multicast.store(true, std::memory_order_release);
+    return true;
+}
+
+// A peer's address looked up and added: false, with why, for a name nobody knows.
+bool Link::Impl::add_peer(const std::string& peer, std::string& why) {
+    std::string host;
+    uint16_t own = 0;
+    if (!split_peer(peer, host, own, why)) return false;
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    if (const auto resolve = g_resolve_for_test.load()) {
+        uint32_t address = 0;
+        if (!resolve(host, address)) {
+            why = "the peer " + peer + " can't be found";
+            return false;
+        }
+        to.sin_addr.s_addr = address;
+    } else {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* found = nullptr;
+        if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 || !found) {
+            why = "the peer " + peer + " can't be found";
+            return false;
+        }
+        std::memcpy(&to, found->ai_addr, std::min<size_t>(sizeof to, size_t(found->ai_addrlen)));
+        freeaddrinfo(found);
+    }
+    to.sin_port = htons(own ? own : port);
+    char address[INET_ADDRSTRLEN] = {}, text[400];
+    inet_ntop(AF_INET, &to.sin_addr, address, sizeof address);
+    std::snprintf(text, sizeof text, ", peer %s (%s:%u)", peer.c_str(), address, unsigned(ntohs(to.sin_port)));
+    const std::lock_guard l(lock);
+    peers.push_back(to);
+    description += text;
+    return true;
+}
+
+bool Link::incomplete() const { return impl_ && impl_->incomplete.load(std::memory_order_acquire); }
+std::string Link::description() const {
+    const std::lock_guard l(impl_->lock);
+    return impl_->description;
+}
+bool Link::look_again(std::string& found) {
+    found.clear();
+    if (!incomplete()) return false;
+    Impl& d = *impl_;
+    std::string why;
+    if (d.group_missing && d.join_group(why)) d.group_missing = false, found = "the local network's group";
+    std::erase_if(d.missing, [&](const std::string& peer) {
+        if (!d.add_peer(peer, why)) return false;
+        found += (found.empty() ? "" : ", ") + peer;
+        return true;
+    });
+    d.incomplete.store(d.group_missing || !d.missing.empty(), std::memory_order_release);
+    return !found.empty();
+}
+
+size_t Link::peer_count() const {
+    const std::lock_guard l(impl_->lock);
+    return impl_->peers.size();
+}
 
 std::unique_ptr<Link> Link::open(const Options& options, std::string& why) {
     why.clear();
@@ -183,56 +279,16 @@ std::unique_ptr<Link> Link::open(const Options& options, std::string& why) {
         why = "UDP port " + std::to_string(options.port) + " can't be used: " + socket_error();
         return nullptr;
     }
-    char text[160];
-    std::snprintf(text, sizeof text, "UDP port %u", unsigned(options.port));
-    link->description_ = text;
-    if (options.multicast) {
-        d.group.sin_family = AF_INET;
-        d.group.sin_port = htons(options.port);
-        inet_pton(AF_INET, kGroup, &d.group.sin_addr);
-        ip_mreq join{};
-        join.imr_multiaddr = d.group.sin_addr;
-        join.imr_interface.s_addr = htonl(INADDR_ANY);
-        const unsigned char ttl = 1, loop = 1;  // this network only; and the copies on this computer
-        if (setsockopt(d.s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof join) == 0) {
-            setsockopt(d.s, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof ttl);
-            setsockopt(d.s, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof loop);
-            d.multicast = true;
-            link->description_ += std::string(", the local network's group ") + kGroup;
-            // Also on the loopback interface, where the group is sent once there is no network to
-            // send it on (send): copies on a computer with no network still find each other.
-            ip_mreq local = join;
-            local.imr_interface.s_addr = htonl(INADDR_LOOPBACK);
-            setsockopt(d.s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&local), sizeof local);  // (may be the same one)
-        } else {
-            why = "the local network's group can't be joined (" + socket_error() + "): only the peers are reached";
-        }
-    }
+    d.port = options.port;
+    d.description = "UDP port " + std::to_string(options.port);
+    if (options.multicast) d.group_missing = !d.join_group(why);
     for (const std::string& peer : options.peers) {
-        std::string host, error;
-        uint16_t port = 0;
-        if (!split_peer(peer, host, port, error)) {
-            why += (why.empty() ? "" : "; ") + error;
-            continue;
-        }
-        addrinfo hints{};
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_DGRAM;
-        addrinfo* found = nullptr;
-        if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 || !found) {
-            why += (why.empty() ? "" : "; ") + std::string("the peer ") + peer + " can't be found";
-            continue;
-        }
-        sockaddr_in to{};
-        std::memcpy(&to, found->ai_addr, std::min<size_t>(sizeof to, size_t(found->ai_addrlen)));
-        freeaddrinfo(found);
-        to.sin_port = htons(port ? port : options.port);
-        d.peers.push_back(to);
-        char address[INET_ADDRSTRLEN] = {};
-        inet_ntop(AF_INET, &to.sin_addr, address, sizeof address);
-        std::snprintf(text, sizeof text, ", peer %s (%s:%u)", peer.c_str(), address, unsigned(ntohs(to.sin_port)));
-        link->description_ += text;
+        std::string error;
+        if (d.add_peer(peer, error)) continue;
+        why += (why.empty() ? "" : "; ") + error;
+        d.missing.push_back(peer);
     }
+    d.incomplete.store(d.group_missing || !d.missing.empty(), std::memory_order_release);
     if (!d.multicast && d.peers.empty()) {
         if (why.empty()) why = "neither the local network's group nor a peer: no other console can be reached";
         return nullptr;
@@ -272,6 +328,7 @@ bool Link::send(const uint8_t* frame, size_t size) {
             setsockopt(d.s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof join);
         }
     }
+    const std::lock_guard l(d.lock);
     for (const sockaddr_in& peer : d.peers) to(peer);
     return any;
 }

@@ -24,6 +24,7 @@
 #include "device_harness.hpp"
 #include "held_card_cases.hpp"
 #include "later.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 
 namespace rt = qilin::rt;
@@ -336,6 +337,10 @@ int main(int argc, char** argv) {
     { std::ofstream obstruction(folder / "save-backups"); obstruction << "blocked"; }
     std::memset(rt::guest_ptr(buffer), 0x22, 0x2000);
     check(call("CARDWrite", info, buffer, 0x2000, 0) == -5 && bytes(save) == good, "if the old save can't be kept, the write fails and the save stays");
+    {
+        const std::string said = mkdd::take_card_problem();
+        check(said.contains("Not saved") && said.contains("save history") && mkdd::take_card_problem().empty(), "the player is told that nothing was saved, and why");
+    }
     fs::remove(folder / "save-backups");
     fs::rename(folder / "saved-history", folder / "save-backups");
 
@@ -354,6 +359,9 @@ int main(int argc, char** argv) {
     }
     call("CARDUnmount", 0);
     check(call("CARDMount", 0, buffer, 0) == 0 && free_bytes() == 244 * 8192 && free_files() == 124, "files dropped into the folder are on the card; a malformed one isn't");
+    check(mkdd::take_card_problem().contains("broken.gci isn't on the card"), "and the player is told of that one");
+    call("CARDUnmount", 0);
+    check(call("CARDMount", 0, buffer, 0) == 0 && mkdd::take_card_problem().empty(), "once, not at every look at the card");
     // (new files take the free entries in the order of their host names: private.gci entry 1, public.gci entry 2)
     set(name2, "gczelda");
     check(call("CARDOpen", 0, name2, info2) == -4, "another game's file can't be opened by name");
@@ -416,6 +424,20 @@ int main(int argc, char** argv) {
     check(call("CARDCheckExAsync", 1, out, cb) == 0 && callbacks.empty(), "a check with nothing to repair still answers by callback");
     advance(cpu, 1);
     check(callbacks.size() == 1 && callbacks[0].a0 == 1 && callbacks[0].a1 == 0 && rt::peek32(out) == 0, "at the next chance");
+
+    {   // A save that can't be swapped in (a folder stands where its copy is written): the old one stays, and the player is told.
+        (void)mkdd::take_card_problem();
+        const std::string stood = bytes(save);
+        fs::create_directories(tmp_of(save) / "in the way");
+        std::memset(rt::guest_ptr(buffer), 0x55, 0x2000);
+        const int32_t r = call("CARDWrite", info, buffer, 0x2000, 0);
+        fs::remove_all(tmp_of(save));
+        const std::string said = mkdd::take_card_problem();
+        check(r == -5 && bytes(save) == stood && said.contains("Not saved") && said.contains(qilin::utf8_path(save.filename())),
+              "a save that can't be written is said with its name, the one before it kept");
+        std::memset(rt::guest_ptr(buffer), 0x22, 0x2000);
+        check(call("CARDWrite", info, buffer, 0x2000, 0) == 0 && mkdd::take_card_problem().empty(), "and with the way free again the game saves without a word");
+    }
 
     // ---- a card pulled out while it writes: NOCARD, and the file as it was
     const fs::path ghost = folder / "card-b" / "GM4E01-ghost.gci", ghost_out = folder / "card-b-out" / "GM4E01-ghost.gci";
@@ -637,6 +659,7 @@ int main(int argc, char** argv) {
         std::ofstream(card / "dropped.SAV", std::ios::binary) << "DATELGC_SAVE" << std::string(0x80 - 12, '\0') << sav_entry << sav_save.substr(64);
         std::ofstream(card / "short.gcs", std::ios::binary) << std::string(0x110, 'G') << gcs_save.substr(0, 64 + 4096);
         call("CARDUnmount", 0);
+        (void)mkdd::take_card_problem();
         set(name2, "FromGcs");
         check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info2) == 0 && call("CARDRead", info2, buffer2, 0x200, 0) == 0 && *rt::guest_ptr(buffer2) == 0x31,
               "a .gcs dropped into the folder is on the card at the next mount");
@@ -647,6 +670,9 @@ int main(int argc, char** argv) {
                   bytes(card / "GM4E01-FromSav.gci") == sav_save && fs::exists(card / "dropped.SAV.imported"),
               "a .sav's entry is put back in the card's byte order");
         check(fs::exists(card / "short.gcs"), "one cut short is left as it is");
+        const std::string told = mkdd::take_card_problem();
+        check(told.contains("dropped.gcs is now on the card") && told.contains("dropped.SAV is now on the card") && told.contains("short.gcs isn't on the card"),
+              "and the player is told which are on the card and which isn't");
         fs::remove(card / "short.gcs");
 
         // ---- the settings menu's card manager: the saves listed, exported, imported back, deleted

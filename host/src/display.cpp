@@ -721,6 +721,7 @@ struct Display::Impl {
     bool shown_any = false;
     bool headless_pixels_ready = false;
     FrameTimes times;
+    double field_hz = 59.94;  // the game's, which fullscreen's mode is chosen for
     SDL_DisplayID fullscreen_display = 0;  // the one its mode was chosen for
     std::string mode_note;  // what fullscreen chose, and why (even_mode)
     std::chrono::steady_clock::time_point last_new{};  // when the last new picture was presented
@@ -2044,7 +2045,7 @@ uint32_t Display::pad_buttons_for_menu(int place) const {
 }
 
 void Display::try_rumble(unsigned percent) {
-    const auto strength = static_cast<Uint16>(65535u * std::min(percent, 100u) / 100u);
+    const Uint16 strength = rumble_level(true, percent, 100);
     for (const auto& pad : impl_->pads) SDL_RumbleGamepad(pad.pad, strength, strength, 500);
 }
 
@@ -2053,7 +2054,7 @@ void Display::try_rumble(unsigned percent) {
 void Display::rumble_pad(int place, bool on, unsigned percent) {
     auto* pad = impl_->pad_at(place);
     if (!pad) return;
-    const auto strength = static_cast<Uint16>(on && focused() ? 65535u * impl_->rumble_strength / 100u * std::min(percent, 100u) / 100u : 0);
+    const Uint16 strength = rumble_level(on && focused(), impl_->rumble_strength, percent);
     pad->rumble.update(SDL_GetTicks(), strength, strength, [&](Uint16 low, Uint16 high) {
         return SDL_RumbleGamepad(pad->pad, low, high, low || high ? 250 : 0);
     });
@@ -2584,29 +2585,32 @@ bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(i
 // refresh is a whole multiple of the console's 59.94 Hz (or of 60) within
 // half a percent (pacing.hpp), or with variable refresh; else the highest
 // mode at the same size that is, if any. On display `id`.
-static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std::string& why) {
+static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, double field_hz, std::string& why) {
     const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(id);
     if (!desk || p.variable_refresh || !p.match_refresh || !p.vsync) return nullptr;
-    const auto even = [](const SDL_DisplayMode& m) {
-        return even_refresh(display_refresh(m.refresh_rate_numerator, m.refresh_rate_denominator, m.refresh_rate).hz());
+    const auto hz = [](const SDL_DisplayMode& m) {
+        return display_refresh(m.refresh_rate_numerator, m.refresh_rate_denominator, m.refresh_rate).hz();
     };
-    if (even(*desk)) return nullptr;
+    if (even_refresh(hz(*desk), field_hz)) return nullptr;
     int n = 0;
     SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(id, &n);
-    const SDL_DisplayMode* best = nullptr;
+    std::vector<const SDL_DisplayMode*> alike;
+    std::vector<double> rates;
     for (int i = 0; modes && i < n; ++i)
         // (Of the same pixel density too: a Retina desktop's plain mode of the same size has a quarter of the pixels.)
-        if (modes[i]->w == desk->w && modes[i]->h == desk->h && modes[i]->pixel_density == desk->pixel_density && even(*modes[i]) &&
-            (!best || modes[i]->refresh_rate > best->refresh_rate))
-            best = modes[i];
+        if (modes[i]->w == desk->w && modes[i]->h == desk->h && modes[i]->pixel_density == desk->pixel_density)
+            alike.push_back(modes[i]), rates.push_back(hz(*modes[i]));
+    const int at = pick_even_mode(hz(*desk), rates.data(), int(rates.size()), field_hz);
+    const SDL_DisplayMode* best = at < 0 ? nullptr : alike[size_t(at)];
+    const int times = field_hz < 55 ? 50 : 60;
     char line[320];
     if (best)
-        std::snprintf(line, sizeof line, "fullscreen at %dx%d %.2f Hz: the desktop's %.2f Hz isn't a multiple of 60 Hz (frames would be uneven)",
-                      best->w, best->h, double(best->refresh_rate), double(desk->refresh_rate));
+        std::snprintf(line, sizeof line, "fullscreen at %dx%d %.2f Hz: the desktop's %.2f Hz isn't a multiple of %d Hz (frames would be uneven)",
+                      best->w, best->h, double(best->refresh_rate), double(desk->refresh_rate), times);
     else
-        std::snprintf(line, sizeof line, "the desktop's %.2f Hz isn't a multiple of 60 Hz and the display has no mode at %dx%d that is: "
+        std::snprintf(line, sizeof line, "the desktop's %.2f Hz isn't a multiple of %d Hz and the display has no mode at %dx%d that is: "
                       "frames are uneven (variable refresh, if the display has it, shows them evenly)",
-                      double(desk->refresh_rate), desk->w, desk->h);
+                      double(desk->refresh_rate), times, desk->w, desk->h);
     why = line;
     static SDL_DisplayMode chosen;  // SDL keeps a pointer to the mode it's given only for the call
     if (best) chosen = *best;
@@ -2628,11 +2632,20 @@ void Display::set_fullscreen(bool on) {
 void Display::fullscreen_on(bool on, uint32_t display) {
     std::string why;
     // (Steam's game mode has the screen itself and only pretends to change its mode.)
-    const SDL_DisplayMode* mode = on && !steam_game_mode() ? even_mode(display, impl_->picture, why) : nullptr;
+    const SDL_DisplayMode* mode = on && !steam_game_mode() ? even_mode(display, impl_->picture, impl_->field_hz, why) : nullptr;
     impl_->mode_note = why;
     impl_->fullscreen_display = display;
     SDL_SetWindowFullscreenMode(impl_->window, mode);  // nullptr: borderless, at the desktop's mode
     SDL_SetWindowFullscreen(impl_->window, on);
+}
+bool Display::set_field_rate(double hz) {
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+    (void)hz;
+    return false;  // (no modes to choose)
+#endif
+    if (hz == std::exchange(impl_->field_hz, hz) || !fullscreen()) return false;
+    fullscreen_on(true, SDL_GetDisplayForWindow(impl_->window));
+    return true;
 }
 const std::string& Display::mode_note() const { return impl_->mode_note; }
 bool Display::take_fullscreen_changed() { return std::exchange(impl_->fullscreen_changed, false); }

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "menu_text.hpp"
+#include "disc_names.hpp"
 #include "settings.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/pad.hpp"
@@ -80,19 +81,30 @@ bool error_has(const std::string& text, const char* part) { return error_of(text
 }  // namespace
 
 int main() {
+    {   // The disc found by its name in an iPad app's folder.
+        using mkdd::DiscName;
+        using mkdd::disc_name;
+        bool images = true, packed = true, others = true;
+        for (const char* n : {"a.iso", "Double Dash.ISO", "a.gcm", "a.ciso", "a.gcz", "a.wia", "a.rvz", "a.tgc", "a.iso.001", "a.rvz.part1", "a.iso.part01"}) images = images && disc_name(n) == DiscName::image;
+        for (const char* n : {"a.zip", "a.7z", "a.iso.gz", "a.ISO.XZ", "a.zst", "a.bz2", "a.7z.001"}) packed = packed && disc_name(n) == DiscName::packed;
+        for (const char* n : {"", ".iso", "._a.iso", "a.iso.002", "a.part2", "a.z01", "mkdd.ini", "a.gci", "iso", "a.001"}) others = others && disc_name(n) == DiscName::none;
+        check(images && packed && others, "disc images, archives and first parts are told from everything else by their names");
+    }
     {
         mkdd::Settings display;
         display.scale = 3;
         display.anisotropy = 8;
+        display.draw_distance = 4;
         display.scaling = qilin::host::Scaling::stretch;
         const std::string saved = mkdd::settings_text(display);
         mkdd::set_original_display(display, true);
         check(display.scaling == qilin::host::Scaling::fit, "Original keeps the console picture's shape");
         check(display.scale == 1 && display.anisotropy == 1, "Original uses native resolution and filtering");
+        check(display.draw_distance == 1, "Original sees as far as the console");
         check(mkdd::settings_text(display) == saved, "Original does not change the saved picture settings");
         mkdd::set_original_display(display, false);
         check(display.scaling == qilin::host::Scaling::stretch, "leaving Original restores stretch scaling");
-        check(display.scale == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
+        check(display.scale == 3 && display.anisotropy == 8 && display.draw_distance == 4, "leaving Original restores the enhanced settings");
     }
     test_cross_game_settings();
     {

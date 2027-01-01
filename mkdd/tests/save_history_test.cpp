@@ -49,6 +49,17 @@ int main() {
                   std::distance(fs::directory_iterator(history), fs::directory_iterator()) == 5,
               "and goes at the next save");
     }
+#else
+    {   // A drive with no hard links and no rename that refuses to replace: the history is kept there as well.
+        write("where there are no links");
+        mkdd::g_no_links_for_test = true;
+        const bool kept_there = mkdd::backup_save(folder, save, error);
+        mkdd::g_no_links_for_test = false;
+        const auto now = mkdd::save_backups(folder);
+        std::string newest;
+        if (!now.empty()) std::getline(std::ifstream(now.front().file) >> std::ws, newest);
+        check(kept_there && now.size() == 5 && newest == "where there are no links", "a save's history is kept on a drive without links");
+    }
 #endif
     {
         // A read-only save is kept (its copy made writable to flush it), not refused, so the game can

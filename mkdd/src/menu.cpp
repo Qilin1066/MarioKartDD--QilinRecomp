@@ -50,6 +50,7 @@ namespace host = qilin::host;
 namespace {
 
 constexpr uint64_t kHintMs = 10000;    // how long the hint shows at the start
+constexpr uint64_t kPageNoteMs = 6000;  // what a press in the menu came to
 constexpr uint64_t kBannerMs = 6000;   // and a capture's file name
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
 constexpr uint64_t kRestAfterMs = 700, kRestingMs = 250;  // the open menu, untouched (tick)
@@ -347,7 +348,7 @@ bool Menu::handle(const void* event) {
     }
     if (capture_ >= 0 && lost_focus) {
         end_capture(0);
-        note_ = "Binding cancelled: the window lost focus.";
+        notify("Binding cancelled: the window lost focus.", kPageNoteMs);
     }
     if (!display_.focused() && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
         e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
@@ -370,9 +371,10 @@ bool Menu::handle(const void* event) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
                 end_capture(0);
-                note_.clear();
             } else if (name && *name && !key_reserved(name)) {
                 bind({Binding::kKey, 0, name});
+            } else if (name && *name) {
+                notify(filled("{0} belongs to the program: press another key.", name), kPageNoteMs);
             }
         }
         return true;
@@ -506,7 +508,6 @@ void Menu::begin_capture(int control) {
     }
     capture_held_ = capture_buttons();
     wait_release_ = false;
-    note_.clear();
     auto& io = ImGui::GetIO();
     io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
 }
@@ -520,12 +521,12 @@ void Menu::end_capture(uint32_t release_buttons) {
 bool Menu::capture_ready() {
     if (!display_.focused()) {
         end_capture(0);
-        note_ = "Binding cancelled: the window lost focus.";
+        notify("Binding cancelled: the window lost focus.", kPageNoteMs);
         return false;
     }
     if (SDL_GetTicks() >= capture_until_) {
         end_capture(0);
-        note_ = "Nothing was pressed: unchanged.";
+        notify("Nothing was pressed: unchanged.", kPageNoteMs);
         return false;
     }
     return true;
@@ -548,7 +549,6 @@ const char* Menu::shared_label(int which) {
 }
 
 void Menu::bind(const Binding& b) {
-    note_.clear();
     const bool everybodys = capture_ >= kCaptureReset;
     const PadStyle style = style_of(display_.pad_state(int(player_)).id);
     for (unsigned p = 0; p < kPlayers; ++p) {
@@ -558,13 +558,13 @@ void Menu::bind(const Binding& b) {
             if (!std::erase(list, b)) continue;
             if (p != player_ || int(c) != capture_) {
                 const std::string control = tr(control_label(Control(c)));
-                note_ = filled("{0} moved here from {1}.", input_label(b, style), p == player_ ? control : filled("{0} (player {1})", control, std::to_string(p + 1)));
+                notify(filled("{0} moved here from {1}.", input_label(b, style), p == player_ ? control : filled("{0} (player {1})", control, std::to_string(p + 1))), kPageNoteMs);
             }
         }
     }
     for (int which = kCaptureReset; which < kCaptureEnd; ++which)
         if (std::erase(shared_controls(which), b) && capture_ != which)
-            note_ = filled("{0} moved here from {1}.", input_label(b, style), tr(shared_label(which)));
+            notify(filled("{0} moved here from {1}.", input_label(b, style), tr(shared_label(which))), kPageNoteMs);
     (everybodys ? shared_controls(capture_) : s_.players[player_].controls[capture_]).push_back(b);
     controls_changed_ = true;
     uint32_t release_buttons = 0;
@@ -687,6 +687,25 @@ bool Menu::frame_times_shown() const { return s_.performance_overlay && !s_.over
 void Menu::toggle_frame_times() {
     s_.performance_overlay = !s_.performance_overlay, built_ms_ = 0;
     save();  // (with the window's full screen as it is now, not as last saved)
+}
+void Menu::hotkey(unsigned which) {
+    switch (which) {
+        case kHotMenu: return request_toggle();
+        case kHotScreenshot: return request_screenshot();
+        case kHotFrameTimes: return toggle_frame_times();
+        case kHotOriginal:
+            set_original_display(s_, !s_.enhanced_display);
+            notify(s_.enhanced_display ? "The original picture" : "Your own picture settings", 3000);
+            break;
+        case kHotLouder:
+        case kHotQuieter:
+            s_.volume = which == kHotLouder ? std::min(s_.volume + 10, 100u) : s_.volume - std::min(s_.volume, 10u);
+            s_.muted = false;
+            notify_volume(s_.volume);
+            break;
+        default: return;
+    }
+    save_settings_later(folder_, s_);
 }
 void Menu::notify_battery(unsigned player, int percent) {
     notify(filled("Player {0}'s controller: battery {1}%.", std::to_string(player + 1), std::to_string(percent)), 8000);
@@ -1158,8 +1177,27 @@ void Menu::draw_menu() {
         io.ConfigFlags = testing_ ? io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad : io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad;
     }
     ImGui::PopItemWidth();
-    if (const char* const note = banner_.note(SDL_GetTicks()); *note) ui::TextWrapped("%s", note);
     ImGui::End();
+    draw_page_note(at, size);
+}
+
+// What there is to say while the menu is open, over its lower edge: it stood after the page's last line, out of sight
+// below a long page's end, so a key that moved or a file that couldn't be written was never read of.
+void Menu::draw_page_note(const ImVec2& at, const ImVec2& size) {
+    const char* const note = banner_.note(SDL_GetTicks());
+    if (!*note) return;
+    const float pad = ImGui::GetFontSize() * 0.5f;
+    ImGui::SetNextWindowPos(ImVec2(at.x + size.x * 0.5f, at.y + size.y - pad), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(1.0f);
+    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
+    ImGui::Begin("##page note", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_Tooltip);
+    ImGui::PushTextWrapPos(size.x * 0.9f);
+    ui::TextUnformatted(note);
+    ImGui::PopTextWrapPos();
+    ImGui::End();
+    ImGui::PopStyleColor();
 }
 
 // Quit asks first: beside Close, one slip of a click (or a controller's press) ended the race.
@@ -1317,7 +1355,7 @@ void Menu::controls_page() {
         char name[48];
         std::snprintf(name, sizeof name, tr("Player %u"), p + 1);
         ImGui::BeginDisabled(capture_ >= 0);
-        if (ui::RadioButton(name, player_ == p)) player_ = p, note_.clear();
+        if (ui::RadioButton(name, player_ == p)) player_ = p;
         ImGui::EndDisabled();
     }
     if (ui::Checkbox("The D-pad steers", &s_.players[player_].dpad_steers)) controls_changed_ = true;
@@ -1329,7 +1367,7 @@ void Menu::controls_page() {
     // Another player's buttons taken over: those of a controller only, as a key presses one control in all.
     if (ui::BeginCombo("Take the buttons of", "...")) {
         for (unsigned p = 0; p < kPlayers; ++p)
-            if (p != player_ && ImGui::Selectable(filled("Player {0}", std::to_string(p + 1)).c_str())) copy_buttons(s_, p, player_), controls_changed_ = true, note_.clear();
+            if (p != player_ && ImGui::Selectable(filled("Player {0}", std::to_string(p + 1)).c_str())) copy_buttons(s_, p, player_), controls_changed_ = true;
         ImGui::EndCombo();
     }
     auto& controls = s_.players[player_].controls;
@@ -1361,7 +1399,6 @@ void Menu::controls_page() {
                     if (ui::plain_button(input_label(list[i], style).c_str(), true)) {
                         list.erase(list.begin() + std::ptrdiff_t(i));
                         controls_changed_ = true;
-                        note_.clear();
                         ImGui::PopID();
                         break;
                     }
@@ -1402,7 +1439,6 @@ void Menu::controls_page() {
                     if (ui::plain_button(input_label(list[i], style).c_str(), true)) {
                         list.erase(list.begin() + std::ptrdiff_t(i));
                         controls_changed_ = true;
-                        note_.clear();
                         ImGui::PopID();
                         break;
                     }
@@ -1417,7 +1453,6 @@ void Menu::controls_page() {
         }
         ImGui::EndTable();
     }
-    if (!note_.empty()) ui::TextUnformatted(note_.c_str());
     if (ask_defaults("Back to the defaults", "Back to the defaults?", "Put every control of this player back to its default inputs? The ones set are lost.")) {
         // (Keys the first player's defaults name leave whoever had them: a key presses one control.)
         default_controls(s_, player_);
@@ -1437,7 +1472,6 @@ void Menu::controls_page() {
                     return false;
                 });
         controls_changed_ = true;
-        note_.clear();
     }
     ui::TextWrapped("Pad inputs are the player's own controller's, by an Xbox pad's names; by default its buttons are the GameCube's by "
                        "position (pad X is B, pad B is X), a shoulder button is Z and the triggers are L and R. A stick or trigger on the "
@@ -1648,10 +1682,11 @@ void Menu::display_page() {
     ui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync);
     {
         static constexpr const char* kRates[] = {"60 (original)", "The display's refresh rate", "Unlimited", "A number of my own"};
+        static constexpr const char* kRatesAt50[] = {"50 (original)", "The display's refresh rate", "Unlimited", "A number of my own"};
         const bool can = enhance::frame_rate_supported();
         int rate = int(s_.frame_rate);
         ImGui::BeginDisabled(!can);
-        if (ui::Combo("Frame rate", &rate, kRates, 4)) s_.frame_rate = FrameRate(rate);
+        if (ui::Combo("Frame rate", &rate, vi_field_hz() < 55 ? kRatesAt50 : kRates, 4)) s_.frame_rate = FrameRate(rate);
         if (s_.frame_rate == FrameRate::custom) {
             int hz = int(std::clamp(s_.frame_rate_hz, kFrameRateLeast, kFrameRateMost));
             if (ui::SliderInt("Pictures a second", &hz, int(kFrameRateLeast), int(kFrameRateMost), "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic))
@@ -1663,9 +1698,9 @@ void Menu::display_page() {
         // The game computes 59.94 frames a second whatever is chosen; more are pictures drawn between them.
         ui::TextDisabled(!can ? kNeedsFrameRate
                                   : s_.frame_rate == FrameRate::display
-                                      ? "(pictures drawn between the game's 60 frames, one for each refresh of a faster display)"
+                                      ? "(pictures drawn between the game's own, one for each refresh of a faster display)"
                                   : s_.frame_rate == FrameRate::unlimited
-                                      ? "(pictures between the game's 60 frames as fast as they draw, without vsync)"
+                                      ? "(pictures between the game's own as fast as they draw, without vsync)"
                                   : s_.frame_rate == FrameRate::custom
                                       ? "(Ctrl+click to type a number; with vsync, no more than the display's refresh)"
                                       : "(each of the game's frames as it comes, as on the console)");
@@ -1700,7 +1735,8 @@ void Menu::display_page() {
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // mobile: the display's own refresh, no modes to choose
     ui::SeparatorText("Refresh rate");
     const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
-    ui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
+    ui::Checkbox(vi_field_hz() < 55 ? "Fullscreen at a multiple of the game's 50 Hz (100 Hz on a 144 Hz monitor)"
+                                    : "Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
     ui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
     if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh || was_vsync != s_.vsync) && display_.fullscreen()) {
         display_.set_picture(picture_of(s_));
@@ -2030,21 +2066,25 @@ void Menu::game_page() {
     if (s_.lan) ui::TextDisabled("(none of these pauses while LAN play is on: the other players go on)");
     static constexpr const char* kOutputs[] = {"Stereo", "Surround (5.1 from the game's Dolby Surround)", "The device's own (surround where it has six speakers)"};
     int output = int(s_.sound_output);
-    if (ui::Combo("Sound output (from the next start)", &output, kOutputs, 3)) s_.sound_output = host::SoundOutput(output);
+    if (ui::Combo("Sound output", &output, kOutputs, 3)) s_.sound_output = host::SoundOutput(output);
     if (s_.sound_output != host::SoundOutput::stereo)
         ui::TextDisabled("For surround, choose Surround in the game's own sound options too.");
     // The playback device: the system's default (followed when it changes: a
     // controller with a headset socket, a streaming app or a monitor can take
     // the default over while the game runs), or one by name.
-    if (!sound_devices_loaded_) sound_devices_ = host::AudioOut::playback_devices(), sound_devices_loaded_ = true;
-    if (ui::BeginCombo("Sound device (from the next start)", s_.sound_device.empty() ? "The system's default" : s_.sound_device.c_str())) {
+    // (Listed anew each time the list is opened: a headset connected since the page was first seen was missing until a restart.)
+    if (ui::BeginCombo("Sound device", s_.sound_device.empty() ? "The system's default" : s_.sound_device.c_str())) {
+        if (ImGui::IsWindowAppearing()) sound_devices_ = host::AudioOut::playback_devices();
         if (ui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear();
         for (const std::string& name : sound_devices_)
             if (ui::Selectable(name.c_str(), s_.sound_device == name)) s_.sound_device = name;
         ImGui::EndCombo();
     }
+    if (sound_from_ == SoundFrom::none) ui::TextWrapped("No sound device is playing: the game is silent until one is connected.");
+    else if (sound_from_ == SoundFrom::standing_in && !s_.sound_device.empty())
+        ui::TextWrapped("%s", filled("{0} isn't there or won't open: the system's default plays instead.", s_.sound_device).c_str());
     int latency = int(s_.sound_latency_ms);
-    if (ui::SliderInt("Sound latency (from the next start)", &latency, int(host::AudioOut::kLeastLatencyMs), int(host::AudioOut::kMostLatencyMs),
+    if (ui::SliderInt("Sound latency", &latency, int(host::AudioOut::kLeastLatencyMs), int(host::AudioOut::kMostLatencyMs),
                          "%d ms", ImGuiSliderFlags_AlwaysClamp))
         s_.sound_latency_ms = unsigned(latency);
     ui::TextDisabled("Sound queued ahead of the device: less is closer to the picture; too little for the PC, gaps (the log says).");

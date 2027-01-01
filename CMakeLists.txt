@@ -809,7 +809,7 @@ add_test(NAME mkdd_recorder_data_test COMMAND mkdd_recorder_data_test)
 set_tests_properties(mkdd_recorder_data_test PROPERTIES TIMEOUT 30)
 # What a weak phone is given: its GPU's load, its cores (no GPU or phone needed).
 add_executable(mkdd_weak_device_test mkdd/tests/weak_device_test.cpp)
-target_include_directories(mkdd_weak_device_test PRIVATE mkdd/src)
+target_include_directories(mkdd_weak_device_test PRIVATE mkdd/src host/include)
 target_link_libraries(mkdd_weak_device_test PRIVATE qilin_warnings)
 qilin_tool(mkdd_weak_device_test)
 add_test(NAME mkdd_weak_device_test COMMAND mkdd_weak_device_test)

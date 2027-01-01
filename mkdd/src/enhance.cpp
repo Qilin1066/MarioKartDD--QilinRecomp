@@ -142,8 +142,9 @@ void rescale_cameras(float change, unsigned distance) {
     const uint32_t ctrl = rt::peek32(addresses.kart_controller);
     const uint32_t info = in_ram(race) ? rt::peek32(race + kRaceInfo) : 0;
     if (!in_ram(info) || !in_ram(ctrl)) {
+        // (This race keeps its shape, the next one has the new one: no reason to end the game.)
         if (change != 1.0f)
-            rt::fatal(nullptr, "enhance: a race is on (RaceMgr %08X) but KartCtrl is %08X: the cameras can't be widened", race, ctrl);
+            rt::log("enhance: a race is on (RaceMgr %08X) but KartCtrl is %08X: its cameras keep their shape", race, ctrl);
         return;
     }
     const int count = static_cast<int16_t>(rt::peek16(info + kCameraCount));
@@ -152,7 +153,7 @@ void rescale_cameras(float change, unsigned distance) {
         const float now = in_ram(cam) ? peekf(cam + kCameraAspect) : 0.0f;
         if (!(now > 0.5f && now < 16.0f)) {
             if (change != 1.0f)
-                rt::fatal(nullptr, "enhance: camera %d (%08X) has aspect %g: not a KartCam", i, cam, double(now));
+                rt::log("enhance: camera %d (%08X) has aspect %g: not a KartCam, left as it is", i, cam, double(now));
             continue;
         }
         if (change != 1.0f) pokef(cam + kCameraAspect, now * change);

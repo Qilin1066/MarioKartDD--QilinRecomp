@@ -55,6 +55,33 @@ inline bool even_refresh(double hz, double field_hz = 59.94) {
     return false;
 }
 
+// Of a display's modes at the desktop's size (their refresh rates; `count` of them), the one fullscreen takes for even
+// frames: the highest that shows the console's evenly. -1: none does, or the desktop's own (`desk_hz`) does already.
+inline int pick_even_mode(double desk_hz, const double* modes_hz, int count, double field_hz = 59.94) {
+    if (even_refresh(desk_hz, field_hz)) return -1;
+    int best = -1;
+    for (int i = 0; i < count; ++i)
+        if (even_refresh(modes_hz[i], field_hz) && (best < 0 || modes_hz[i] > modes_hz[best])) best = i;
+    return best;
+}
+
+// The field rate fullscreen's mode is chosen for. The European game runs at 50 Hz or 60, and asks which at its start: a
+// new rate counts once it has stood for three seconds, so that the display isn't switched to and fro meanwhile. With
+// pictures drawn between the game's frames every refresh has one of its own, and the choice stays 60 Hz's.
+class ModeRate {
+public:
+    double look(double field_hz, bool between, uint64_t now_ms) {
+        const double wanted = between || field_hz > 55 ? 59.94 : 50.0;
+        if (wanted != asked_) asked_ = wanted, since_ = now_ms;
+        if (now_ms - since_ >= 3000) taken_ = asked_;
+        return taken_;
+    }
+
+private:
+    double asked_ = 59.94, taken_ = 59.94;
+    uint64_t since_ = 0;
+};
+
 // The feedback target is at least `least_ns` (VblankMargin's) where the refresh has room for it.
 // Beyond half a refresh the phase error would wrap to the opposite direction.
 inline double vblank_target_slack(double period_ns, double jitter_ns, double least_ns = 3.0e6) {

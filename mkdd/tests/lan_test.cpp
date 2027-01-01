@@ -4,6 +4,7 @@
 // (its address, broadcast, the frame types asked for), the two receive
 // callbacks, a send reaching the other console and its completion.
 // Exits 77 (skipped) where no UDP socket can be had on the loopback interface.
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <random>
@@ -119,6 +120,25 @@ int main() {
         std::string why;
         check(!mkdd::lan::Link::open(none, why) && !why.empty(), "a link that reaches no one isn't opened, and says why");
     }
+    {   // A second peer nobody knows yet: the first is reached meanwhile, the second once it is known.
+        static bool known = false;
+        mkdd::lan::g_resolve_for_test = +[](const std::string& host, uint32_t& address) {
+            const uint8_t loopback[4] = {127, 0, 0, 1};
+            std::memcpy(&address, loopback, 4);
+            return host != "late" || known;
+        };
+        mkdd::lan::Options two;
+        two.multicast = false, two.peers = {"early:" + std::to_string(port_b), "late:" + std::to_string(port_b)};
+        std::unique_ptr<mkdd::lan::Link> link;
+        std::string why, found;
+        for (int tries = 0; tries < 8 && !link; ++tries) two.port = pick_port(), link = mkdd::lan::Link::open(two, why);
+        check(link && link->incomplete() && link->peer_count() == 1 && why.find("late") != std::string::npos, "a peer that can't be found leaves the link open for the others");
+        check(link && !link->look_again(found) && link->incomplete(), "still unknown, it stays looked for");
+        known = true;
+        check(link && link->look_again(found) && found == "late" && !link->incomplete() && link->peer_count() == 2 && link->description().find("late") != std::string::npos,
+              "known at last, it is sent to as well");
+        mkdd::lan::g_resolve_for_test = nullptr;
+    }
     const uint8_t mac_x[6] = {0x00, 0x09, 0xBF, 1, 2, 3}, mac_y[6] = {0x00, 0x09, 0xBF, 4, 5, 6};
     const auto sent = frame(mac_y, mac_x, 0x0800, 46);
     check(a->send(sent.data(), sent.size()), "a frame goes out to the peer");
@@ -136,7 +156,15 @@ int main() {
     settings.on = true;
     settings.port = port_a;
     settings.multicast = false;
-    settings.peers = {"127.0.0.1:" + std::to_string(port_b)};
+    // The other console's computer isn't on yet as the game starts: its name is known only later.
+    static std::atomic<bool> known{false};
+    mkdd::lan::g_resolve_for_test = +[](const std::string& host, uint32_t& address) {
+        const uint8_t loopback[4] = {127, 0, 0, 1};
+        std::memcpy(&address, loopback, 4);
+        return host == "console-b" && known.load();
+    };
+    mkdd::g_lan_retry_ms = 20;
+    settings.peers = {"console-b:" + std::to_string(port_b)};
     check(mkdd::lan_status() == "off", "before it's fitted the adapter is off");
     mkdd::set_lan(settings);
     check(mkdd::g_bba_fitted.load() && mkdd::eth_replacements().size() == 8, "fitted: serial port 1 holds it, and its eight calls are answered");
@@ -156,7 +184,12 @@ int main() {
     uint8_t mac[6];
     std::memcpy(mac, rt::guest_ptr(kMacAt), 6);
     check(mac[0] == 0x00 && mac[1] == 0x09 && mac[2] == 0xBF, "its address has the adapter maker's prefix");
-    check(call("ETHGetLinkStateAsync", kLink) == 1 && rt::peek32(kLink) == 1, "the link is up");
+    check(call("ETHGetLinkStateAsync", kLink) == 1 && rt::peek32(kLink) == 0, "with nobody to reach yet the cable is out");
+    check(mkdd::take_lan_problem().find("console-b") != std::string::npos && mkdd::take_lan_problem().empty(), "the player is told whom it can't find, once");
+    check(mkdd::lan_status().find("no network") != std::string::npos, "and the status says so");
+    known = true;
+    for (int i = 0; i < 200 && (call("ETHGetLinkStateAsync", kLink), rt::peek32(kLink) != 1); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    check(rt::peek32(kLink) == 1, "the computer on, the link comes up by itself");
     rt::poke16(kTypes, 0x0800), rt::poke16(kTypes + 2, 0x0806);
     call("ETHSetProtoType", kTypes, 2);
     call("ETHSetRecvCallback", kOnHeader, kOnFrame);

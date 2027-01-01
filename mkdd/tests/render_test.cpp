@@ -5656,6 +5656,23 @@ int cpu_copy_test() {
     starved.join();
     gx::cpu_copies_queued(frame);
     read("a renderer that stands still is given up on after a second", false, 900, 2500);
+    // A GPU too slow for its own pictures (CopyPatience): the last answer at once, counted as no wait; then waited for again.
+    {
+        uint64_t waits0 = 0, ns0 = 0, waits1 = 0, ns1 = 0;
+        gx::cpu_copy_waits(waits0, ns0);
+        gx::cpu_copies_queued(frame);
+        gx::set_copies_awaited(false);
+        for (int i = 0; i < 60; ++i) (void)gx::await_cpu_copy(kTile);
+        read("with the waits given up, sixty reads and one more take the last answer at once", false, 0, 50);
+        gx::cpu_copy_waits(waits1, ns1);
+        check(waits1 == waits0 && ns1 == ns0, "... and none of them is counted as a wait");
+        gx::set_copies_awaited(true);
+        std::thread again = run(4, 0, 200);
+        read("taken back, a copy is waited for again", true, 100, 2000);
+        again.join();
+        gx::cpu_copy_waits(waits1, ns1);
+        check(waits1 > waits0 && ns1 > ns0, "... and counted");
+    }
     gx::set_ticket_wait(nullptr, nullptr);  // (and what it never drew forgotten)
     read("... and with no renderer, a read doesn't wait", true, 0, 50);
 

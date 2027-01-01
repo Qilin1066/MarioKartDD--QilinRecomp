@@ -167,6 +167,18 @@ bool first_time(const std::string& what) {
     return true;
 }
 
+// A call on the card that failed for a reason of this computer's: the game says only that the card can't be used, and the
+// player had to find the reason in the log. Each time: what was to be saved is another thing every time.
+void tell_failure(const std::string& what, const fs::path& p, const std::string& why) {
+    tell_player(what + " (" + qilin::utf8_path(p.filename()) + ")" + (why.empty() ? std::string() : ": " + why) + ". The folder: " +
+                qilin::utf8_path(p.parent_path()));
+}
+// One that is on the card's folder and not on the card.
+void tell_left_out(uint32_t slot, const fs::path& p, const std::string& why) {
+    if (first_time("left out " + qilin::utf8_path(p) + why))
+        tell_player("Memory card " + std::string(1, char('A' + slot)) + ": " + qilin::utf8_path(p.filename()) + " isn't on the card: " + why);
+}
+
 // (The files through rt::open_file: UTF-16 names on Windows, and not left open in the copy of
 // the game a reset starts, restart.cpp.)
 bool read_whole(const fs::path& p, std::vector<uint8_t>& out) {
@@ -367,6 +379,8 @@ void scan(uint32_t slot, std::chrono::milliseconds wait = kGameWaits) {
         // game would offer a new save in place of the ones it can't see: the card is kept as last seen.
         rt::log("saves: the card folder %s can't be listed (%s): its saves are kept as last seen", qilin::utf8_path(folder).c_str(),
                 ec.message().c_str());
+        if (first_time("listing " + qilin::utf8_path(folder) + ec.message()))
+            tell_player("Memory card " + std::string(1, char('A' + slot)) + "'s folder can't be read (" + ec.message() + "): " + qilin::utf8_path(folder));
         return;
     }
     std::sort(foreign.begin(), foreign.end());
@@ -399,6 +413,7 @@ void scan(uint32_t slot, std::chrono::milliseconds wait = kGameWaits) {
         if (!f) {
             rt::log("saves: %s isn't a card file (.gci: a 64-byte entry and its 8 KiB blocks; %s): left alone", qilin::utf8_path(p).c_str(),
                     why.c_str());
+            tell_left_out(slot, p, "it is no card file, or a damaged one (" + why + ")");
             continue;
         }
         if (known != k.dir.end()) indexed[known - k.dir.begin()] = std::move(*f);
@@ -424,6 +439,7 @@ void scan(uint32_t slot, std::chrono::milliseconds wait = kGameWaits) {
         }
         if (file_no >= kMaxFiles || used + blocks > kCardBlocks) {
             rt::log("saves: %s doesn't fit on the card in slot %c (251 blocks, 127 files): left out", qilin::utf8_path(p).c_str(), 'A' + slot);
+            tell_left_out(slot, p, "the card is full (251 blocks, 127 files). Delete a save in the settings menu's Memory cards, or put this one on card B");
             return;
         }
         used += blocks;
@@ -540,6 +556,7 @@ bool keep(Entry& f) {
     std::string error;
     if (!backup_save(user(), f.host, error)) {
         rt::log("saves: %s", error.c_str());
+        tell_failure("Not saved: the save before it can't be kept in the save history", f.host, error);
         return false;
     }
     return f.kept = true;
@@ -711,6 +728,7 @@ bool import_dropped(uint32_t slot, const fs::path& p, fs::path& made) {
         said.push_back(line);
         rt::log("saves: %s (another card manager's %s save) can't be put on the card: %s; left as it is", qilin::utf8_path(p).c_str(),
                 extension.c_str() + 1, reason.c_str());
+        tell_left_out(slot, p, reason);
         return false;
     };
     if (!save) return refuse_it(why);
@@ -734,6 +752,7 @@ bool import_dropped(uint32_t slot, const fs::path& p, fs::path& made) {
     }
     rt::log("saves: %s (a %s save from another card manager) is now on the card as %s; the original is kept as %s", qilin::utf8_path(p).c_str(),
             extension.c_str() + 1, qilin::utf8_path(written.filename()).c_str(), qilin::utf8_path(kept.filename()).c_str());
+    tell_player("Memory card " + std::string(1, char('A' + slot)) + ": " + qilin::utf8_path(p.filename()) + " is now on the card.");
     made = written;
     return true;
 }
@@ -743,12 +762,14 @@ bool rewrite(Entry& f, const std::array<uint8_t, kEntrySize>& entry, const uint8
     std::vector<uint8_t> image;
     if (!read_whole(f.host, image) || image.size() != kEntrySize + size_t{blocks_of(f)} * kCardSectorSize) {
         rt::log("saves: %s can't be read back", qilin::utf8_path(f.host).c_str());
+        tell_failure("Not saved: the save on this computer can't be read, or isn't whole any more", f.host, "");
         return false;
     }
     std::memcpy(image.data(), entry.data(), kEntrySize);
     if (length) std::memcpy(image.data() + kEntrySize + offset, data, length);
     if (std::string why; !replace_file(f.host, image, why)) {
         rt::log("saves: %s couldn't be written (%s): the one before it is kept", qilin::utf8_path(f.host).c_str(), why.c_str());
+        tell_failure("Not saved: the file can't be written, and the save before it is kept", f.host, why);
         return false;
     }
     f.e = entry;
@@ -1041,6 +1062,7 @@ Outcome do_create(Cpu& c, uint32_t slot, const std::string& name, uint32_t size,
         std::memcpy(image.data(), f.e.data(), kEntrySize);
         if (std::string why; !replace_file(f.host, image, why)) {
             rt::log("saves: %s couldn't be created (%s)", qilin::utf8_path(f.host).c_str(), why.c_str());
+            tell_failure("Not saved: the file can't be made", f.host, why);
             return kIoError;
         }
         g_cards[slot].dir[no] = f;
@@ -1077,7 +1099,10 @@ Outcome do_read(uint32_t info, uint32_t buffer, uint32_t length, uint32_t offset
         bool ok = in && rt::seek_file(in, static_cast<int64_t>(kEntrySize + offset), SEEK_SET) &&
                   (bytes->empty() || std::fread(bytes->data(), 1, bytes->size(), in) == bytes->size());
         if (in) ok = std::fclose(in) == 0 && ok;
-        if (!ok) rt::log("saves: %s can't be read", qilin::utf8_path(host).c_str());
+        if (!ok) {
+            rt::log("saves: %s can't be read", qilin::utf8_path(host).c_str());
+            tell_failure("A save can't be read", host, "");
+        }
         return ok ? kReady : kIoError;
     };
     return read;
@@ -1120,6 +1145,7 @@ Outcome do_delete(Card& k, uint32_t no) {
         if (!keep(*f) || !rt::remove_file(f->host, ec)) {
             // (No error code: the save history couldn't keep it first, logged above, or it was already gone.)
             rt::log("saves: %s couldn't be deleted%s%s", qilin::utf8_path(f->host).c_str(), ec ? ": " : "", ec ? ec.message().c_str() : "");
+            if (ec) tell_failure("Not deleted", f->host, ec.message());  // (else the history's own word)
             return kIoError;
         }
         g_cards[slot].dir[no].reset();
@@ -1419,9 +1445,12 @@ void CARDInit(Cpu&) {
     fs::create_directories(rt::storage_path(card_folder(0)), ec);
     // A user folder that is read-only or full: the game runs with slot A empty (its own "no memory
     // card" screens), rather than not at all.
-    if (ec)
+    if (ec) {
         rt::log("saves: can't create the memory card's folder %s (%s): the game runs with no card in slot A",
                 qilin::utf8_path(card_folder(0)).c_str(), ec.message().c_str());
+        tell_player("Nothing can be saved: the memory card's folder " + qilin::utf8_path(card_folder(0)) + " can't be made (" + ec.message() +
+                    "). The game runs with no card in slot A.");
+    }
     rt::log("saves: memory card A is %s%s", qilin::utf8_path(card_folder(0)).c_str(),
             card_present(1) ? ", and there is a card B beside it" : "");
     for (uint32_t slot = 0; slot < kSlots; ++slot) look_at_card(slot);

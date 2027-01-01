@@ -550,6 +550,7 @@ public:
         std::string device;  // by its name; empty, or one that isn't there: the system's default
         SoundOutput output = SoundOutput::stereo;
         unsigned latency_ms = kDefaultLatencyMs;
+        bool operator==(const Options&) const = default;
     };
     // The playback devices' names, for the settings: the second of one name is "Name (2)".
     static std::vector<std::string> playback_devices();
@@ -576,6 +577,10 @@ public:
     // left for the system's default; with no device at all, again every 3 s
     // until one is there. Returns what changed, for the log (empty: nothing).
     std::string keep_playing();
+    // Another device, output or latency, while it plays (the main thread's): opened aside, and the sound moves to it once
+    // it is there, as keep_playing says. False while an opening is under way: ask again at the next pass. What is asked
+    // for already is taken as done.
+    bool change(const Options& options);
     // Tests: the device stops asking for sound, as an unplugged one does.
     void stop_device_for_test();
     // SDL removed device `which` (its event watch, any thread): if the stream plays on it, keep_playing opens the
@@ -601,6 +606,8 @@ public:
     // Asked for below what the device can be kept fed with: raised to target_ms() (for the log).
     bool latency_raised() const { return target_ms_ > double(options_.latency_ms); }
     // What was opened, for the log: the device's name, and whether it's given 5.1.
+    bool on_default() const { const std::lock_guard lock(device_lock_); return stream_ && device_name_ == kDefaultName; }
+    bool silent() const { const std::lock_guard lock(device_lock_); return !stream_; }
     std::string device_name() const { const std::lock_guard lock(device_lock_); return device_name_; }
     bool surround() const { const std::lock_guard lock(device_lock_); return channels_ == 6; }
 
@@ -614,6 +621,7 @@ public:
     Stats take_stats();
 
 private:
+    static constexpr const char* kDefaultName = "the system's default device";
     void make_room(size_t frames);
     void feed(SDL_AudioStream* stream, int bytes);
     unsigned output_channels(uint32_t device) const;

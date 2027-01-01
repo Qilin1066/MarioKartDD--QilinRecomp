@@ -57,7 +57,9 @@
 #include "gpu.hpp"
 #include "gpu_load.hpp"
 #include "pad_battery.hpp"
+#include "picture_rate.hpp"
 #include "picture_skip.hpp"
+#include "disc_names.hpp"
 #include "enhance.hpp"
 #include "eth.hpp"
 #include "fiber.hpp"
@@ -68,7 +70,9 @@
 #include "input_map.hpp"
 #include "late_input.hpp"
 #include "latency.hpp"
+#include "hotkeys.hpp"
 #include "menu.hpp"
+#include "menu_text.hpp"
 #include "os.hpp"
 #include "phone.hpp"
 #include "priority.hpp"
@@ -384,7 +388,7 @@ static bool battery_saver() {
     if (const auto t = std::chrono::steady_clock::now(); t >= next) {
         next = t + std::chrono::seconds(1);
         SYSTEM_POWER_STATUS power{};
-        const bool now = GetSystemPowerStatus(&power) && power.SystemStatusFlag == 1;
+        const bool now = mkdd::battery_saver_on(GetSystemPowerStatus(&power) != 0, power.SystemStatusFlag);
         if (now != on) qilin::rt::log("the battery saver is %s", now ? "on: no pictures between the game's frames" : "off");
         on = now;
     }
@@ -395,12 +399,8 @@ static bool battery_saver() {
 }
 static bool g_window_hidden = false;  // minimised: pictures between frames are drawn for nobody
 static mkdd::FrameRate frame_rate_now(const mkdd::Settings& s) {
-    if (g_window_hidden || battery_saver()) return mkdd::FrameRate::original;
-    if (g_gpu_load.between_off() || mkdd::phone::fewer_pictures(mkdd::phone::hot(), mkdd::phone::saving(),
-            s.frame_rate == mkdd::FrameRate::custom ? double(s.frame_rate_hz) : mkdd::g_display_hz.load(std::memory_order_relaxed), mkdd::vi_field_hz()))
-        return mkdd::FrameRate::original;
-    // (At a part of the display's refresh: a number like the player's own, by the clock.)
-    return s.frame_rate == mkdd::FrameRate::display && g_gpu_load.share() > 1 ? mkdd::FrameRate::custom : s.frame_rate;
+    return mkdd::rate_drawn(s.frame_rate, double(s.frame_rate_hz), mkdd::g_display_hz.load(std::memory_order_relaxed), mkdd::vi_field_hz(),
+                            {g_window_hidden, battery_saver(), g_gpu_load.between_off(), mkdd::phone::hot(), mkdd::phone::saving(), unsigned(g_gpu_load.share())});
 }
 static void set_gpu_load_policy(const mkdd::Settings& s, bool low_end, bool watched) {
     // A setting chosen starts afresh, with the low-end GPU limits where applicable.
@@ -702,7 +702,8 @@ static int run(int argc, char** argv) {
     const auto usage = [](int code) {
         std::FILE* out = code ? stderr : stdout;
         std::fprintf(out, "%s\n", rt::build());
-        std::fputs("usage: mkdd [--headless | --offscreen] [--] <disc image (.iso, .gcm, .ciso, .gcz, .wia, .rvz) or extracted folder>\n"
+        std::fputs("usage: mkdd [--headless | --offscreen] [--] <disc image or extracted folder>\n"
+                   "       an image: .iso, .gcm, .ciso, .gcz, .wia, .rvz or .tgc, alone, in parts (.001) or in an archive (.zip, .7z, .gz, .xz, .zst, .bz2)\n"
                    "       mkdd --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n", out);
         return code;
     };
@@ -1124,6 +1125,8 @@ static int run(int argc, char** argv) {
         g_start.renderer = g_start.now();
     }
     std::unique_ptr<qilin::host::AudioOut> audio;
+    qilin::host::AudioOut::Options sound_wanted{settings.sound_device, settings.sound_output, settings.sound_latency_ms};
+    std::chrono::steady_clock::time_point sound_wanted_since{};
     if (with_sound) {
         // (With no window nothing reads SDL's events, so SDL mustn't turn Ctrl+C or a kill into one.)
         if (headless) SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
@@ -1154,7 +1157,14 @@ static int run(int argc, char** argv) {
     uint32_t bound_for[mkdd::kPlayers] = {};  // the controller each is fitted to (fit_controls), by its id
     std::vector<mkdd::BoundInput> bound_reset, bound_mute;  // the console's reset button; the sound off and on
     std::vector<mkdd::BoundInput> bound_hot[mkdd::kHotkeyCount];
-    bool mute_was_held = false, hot_was_held[mkdd::kHotkeyCount] = {};
+    bool mute_was_held = false;
+    mkdd::HotkeyPresses hot_presses;
+    std::vector<std::string> keys_missed;  // (each said on screen once: a control that does nothing otherwise has no reason to be seen)
+    const auto no_such_key = [&](const std::string& key) {
+        if (!menu || std::find(keys_missed.begin(), keys_missed.end(), key) != keys_missed.end()) return;
+        keys_missed.push_back(key);
+        menu->notify(mkdd::filled("This keyboard has no key called {0}: what it was set for is left out (Controls).", key));
+    };
     const auto look_up_controls = [&] {
         const auto look_up = [&](const char* name, const std::vector<mkdd::Binding>& list, std::vector<mkdd::BoundInput>& into) {
             into.clear();
@@ -1163,6 +1173,7 @@ static int run(int argc, char** argv) {
                 if (b.kind == mkdd::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0) {
                     // (A key this keyboard layout or SDL version doesn't name: left out, not a reason to stop.)
                     rt::log("mkdd.ini: [controls] %s = key:%s, but there's no key called '%s' here: left out", name, b.key.c_str(), b.key.c_str());
+                    no_such_key(b.key);
                     continue;
                 }
                 into.push_back({b.kind, b.pad, key});
@@ -1179,6 +1190,7 @@ static int run(int argc, char** argv) {
                     if (b.kind == mkdd::Binding::kKey && display && display->sdl_window() && (key = display->key_code(b.key.c_str())) < 0) {
                         rt::log("mkdd.ini: [player%u] %s = key:%s, but there's no key called '%s' here: left out", p + 1,
                                 mkdd::control_name(static_cast<mkdd::Control>(c)), b.key.c_str(), b.key.c_str());
+                        no_such_key(b.key);
                         continue;
                     }
                     if (b.kind != mkdd::Binding::kPad) bound[p].has_keys = true;
@@ -1579,8 +1591,15 @@ static int run(int argc, char** argv) {
                 audio->set_volume(audio_volume, audio_muted);
             }
         }
-        if (audio && look_over)  // a sound device unplugged: on to the default one
+        if (audio && look_over) {  // a sound device unplugged: on to the default one
             if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());
+            // The menu's device, output and latency, once they have stood for half a second (a slider on its way).
+            const qilin::host::AudioOut::Options wanted{settings.sound_device, settings.sound_output, settings.sound_latency_ms};
+            if (wanted != sound_wanted) sound_wanted = wanted, sound_wanted_since = pass_began;
+            if (pass_began - sound_wanted_since >= std::chrono::milliseconds(500)) (void)audio->change(wanted);
+            if (menu && menu->is_active())
+                menu->set_sound_from(audio->silent() ? mkdd::Menu::SoundFrom::none : audio->on_default() ? mkdd::Menu::SoundFrom::standing_in : mkdd::Menu::SoundFrom::chosen);
+        }
         mkdd::phone::frame_work();
         mkdd::late_input::hold();
         if (display && (window_closed || !display->poll())) {
@@ -1754,8 +1773,11 @@ static int run(int argc, char** argv) {
         }
 #endif
         // A save the card couldn't be given, or two copies of one (card.cpp): on screen, as the game can't say it.
-        if (menu && look_over)
+        if (menu && look_over) {
             if (const std::string note = mkdd::take_card_problem(); !note.empty()) menu->notify(note);
+            if (lan_on)
+                if (const std::string why = mkdd::take_lan_problem(); !why.empty()) menu->notify(mkdd::filled("LAN play: {0}. It is looked for again every few seconds.", why));
+        }
         if (renderer && look_over) {
             if (menu)
                 if (const std::string note = renderer->take_notice(); !note.empty()) menu->notify(note);
@@ -1851,28 +1873,9 @@ static int run(int argc, char** argv) {
                 mkdd::save_settings_later(data, settings);
             }
             mute_was_held = mute_held;
-            for (unsigned h = 0; h < mkdd::kHotkeyCount; ++h) {
-                if (!hot_held[h] || std::exchange(hot_was_held[h], true)) {
-                    if (!hot_held[h]) hot_was_held[h] = false;
-                    continue;
-                }
-                if (block_controls || !menu) continue;
-                switch (h) {
-                    case mkdd::kHotMenu: menu->request_toggle(); break;
-                    case mkdd::kHotScreenshot: menu->request_screenshot(); break;
-                    case mkdd::kHotFrameTimes: menu->toggle_frame_times(); break;
-                    case mkdd::kHotOriginal:
-                        mkdd::set_original_display(settings, !settings.enhanced_display);
-                        menu->notify(settings.enhanced_display ? "The original picture" : "Your own picture settings", 3000);
-                        mkdd::save_settings_later(data, settings);
-                        break;
-                    default:
-                        settings.volume = h == mkdd::kHotLouder ? std::min(settings.volume + 10, 100u) : settings.volume - std::min(settings.volume, 10u);
-                        settings.muted = false;
-                        menu->notify_volume(settings.volume);
-                        mkdd::save_settings_later(data, settings);
-                }
-            }
+            if (const uint32_t pressed = hot_presses.look(hot_held, block_controls); pressed && menu)
+                for (unsigned h = 0; h < mkdd::kHotkeyCount; ++h)
+                    if (pressed >> h & 1) menu->hotkey(h);
             if (mkdd::g_reset_button.load(std::memory_order_relaxed) != reset) {
                 if (reset) mkdd::g_reset_presses.fetch_add(1, std::memory_order_relaxed);
                 mkdd::g_reset_button.store(reset, std::memory_order_relaxed);
@@ -1944,6 +1947,10 @@ static int run(int argc, char** argv) {
         // between: the frames as they come, with no tick of latency added.)
         const double field_hz = mkdd::vi_field_hz();
         const bool between = mkdd::interp::between_frames(field_hz);
+        renderer->set_field_rate(field_hz);
+        if (look_over && display->sdl_window())
+            if (static qilin::host::ModeRate mode_rate; display->set_field_rate(mode_rate.look(field_hz, between, SDL_GetTicks())) && !display->mode_note().empty())
+                rt::log("%s", display->mode_note().c_str());
 #if defined(QILIN_ANDROID)
         mkdd::android_touch::set_wishes(frame_rate_now(settings) != mkdd::FrameRate::original, mkdd::quick_screen(settings, g_low_end_auto), mkdd::phone::hot(), lan_on,
                                         mkdd::vi_field_hz() < 55, settings.frame_rate == mkdd::FrameRate::custom ? settings.frame_rate_hz : 0u);
@@ -2415,27 +2422,24 @@ namespace {
 // "Check again". Empty in the self test.
 std::string disc_in_documents() {
     const std::filesystem::path folder = qilin::host::ios::documents();
-    const auto is_image = [](const std::filesystem::path& p) {
-        std::string ext = qilin::utf8_path(p.extension());
-        for (char& ch : ext) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-        return ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".gcz" || ext == ".wia" || ext == ".rvz";
-    };
     for (;;) {
-        std::vector<std::filesystem::path> found;
+        std::vector<std::filesystem::path> found, packed;
         std::error_code ec;
         for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
             const std::string name = qilin::utf8_path(it->path().filename());
             // (Not "._" files: the Mac's resource forks, made by some copies.)
             if (name.empty() || name[0] == '.') continue;
             std::error_code entry_ec;
-            const bool image = it->is_regular_file(entry_ec) && is_image(it->path());
+            const mkdd::DiscName kind = it->is_regular_file(entry_ec) ? mkdd::disc_name(name) : mkdd::DiscName::none;
+            if (kind == mkdd::DiscName::packed) packed.push_back(it->path());
             bool extracted = false;
             if (it->is_directory(entry_ec)) {
                 if (const auto boot = qilin::disc::extracted_boot_path(it->path()))
                     extracted = std::filesystem::is_regular_file(*boot, entry_ec);
             }
-            if (image || extracted) found.push_back(it->path());
+            if (kind == mkdd::DiscName::image || extracted) found.push_back(it->path());
         }
+        if (found.empty()) found.swap(packed);  // (an archive beside an image is something else, or the same disc again)
         std::sort(found.begin(), found.end());
         if (found.size() == 1) return qilin::utf8_path(found[0]);
         std::string text;

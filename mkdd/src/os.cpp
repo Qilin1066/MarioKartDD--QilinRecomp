@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "boot.hpp"
+#include "guest_text.hpp"
 #include "build.hpp"
 #include "cpu_rest.hpp"
 #include "guest_clock.hpp"
@@ -255,9 +256,8 @@ void WriteUARTN(Cpu& c) {                    // (buffer, count) -> 0
 
 void OSRegisterVersion(Cpu& c) { rt::log("%s", reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]))); }
 
-void OSPanic(Cpu& c) {  // OSPanic(file, line, format, ...): the format isn't expanded
-    rt::fatal(&c, "OSPanic in %s:%u: %s", reinterpret_cast<const char*>(rt::guest_ptr(c.r[3])), c.r[4],
-              reinterpret_cast<const char*>(rt::guest_ptr(c.r[5])));
+void OSPanic(Cpu& c) {  // OSPanic(file, line, format, ...)
+    rt::fatal(&c, "OSPanic in %s:%u: %s", guest_text(c.r[3]).c_str(), c.r[4], guest_format(c, c.r[5], 6).c_str());
 }
 
 void OSGetPhysicalMemSize(Cpu& c) { c.r[3] = rt::peek32(0x80000028u); }

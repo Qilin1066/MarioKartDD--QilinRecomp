@@ -80,8 +80,10 @@ struct Adapter {
     uint32_t on_header = 0, on_frame = 0;  // ETHSetRecvCallback's
     std::vector<uint16_t> types;           // ETHSetProtoType's; empty: every type
     std::vector<Mac> groups;               // ETHAddMulticastAddress's
-    std::unique_ptr<lan::Link> link;
-    std::string link_note;
+    std::unique_ptr<lan::Link> link;        // the opener's, until `wire` has it; then never replaced
+    std::atomic<lan::Link*> wire{nullptr};  // the link once it is there: at the start, or later (keep_looking)
+    std::mutex note_lock;
+    std::string link_note, problem;         // what it is on; what the player is to be told (take_lan_problem)
     std::thread opening;  // opens the link while the game starts (set_lan); joined by ETHInit
     std::string open_note;
     // The receiver thread's side.
@@ -237,6 +239,50 @@ void receive_loop(lan::Link* link) {
     }
 }
 
+// The link is there: its receiver started, and the game sees its cable plugged in.
+bool take_wire(std::string& why) {
+    Adapter& a = adapter();
+    {
+        const std::lock_guard l(a.note_lock);
+        a.link_note = a.link->description();
+    }
+    try {
+        rt::start_thread(receive_loop, a.link.get()).detach();
+    } catch (const std::system_error&) {
+        why = "the system has no thread for it";
+        return false;
+    }
+    a.wire.store(a.link.get(), std::memory_order_release);
+    return true;
+}
+
+// What wasn't there at the start, tried again until it is: no network yet (Wi-Fi still connecting, the port held by a
+// copy just closed), a peer whose computer was off or whose name nobody knew. It was looked for once, and the game had
+// to be started again. On a thread of its own: a name server can take seconds to say no.
+void keep_looking() {
+    Adapter& a = adapter();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(g_lan_retry_ms.load(std::memory_order_relaxed)));
+        if (lan::Link* const link = a.wire.load(std::memory_order_acquire)) {
+            if (!link->incomplete()) return;
+            if (std::string found; link->look_again(found)) {
+                rt::log("LAN: now there: %s", found.c_str());
+                const std::lock_guard l(a.note_lock);
+                a.link_note = link->description();
+            }
+            continue;
+        }
+        open_link();
+        if (!a.link) continue;
+        if (std::string why; !take_wire(why)) {
+            a.link.reset();
+            continue;
+        }
+        const std::lock_guard l(a.note_lock);
+        rt::log("LAN: the network is there now: the Broadband Adapter is on %s", a.link_note.c_str());
+    }
+}
+
 // The time a frame takes on a 100 Mbit/s wire, with its preamble, checksum and gap.
 uint64_t wire_ticks(uint32_t length) {
     const uint64_t bits = (uint64_t{length} + 24) * 8;
@@ -264,20 +310,22 @@ void ETHInit(Cpu& c) {  // (mode) -> 1
         if (a.opening.joinable()) a.opening.join();  // (long done, but for a name server that doesn't answer)
         else open_link();
         std::string why = std::move(a.open_note);
+        if (a.link && !take_wire(why)) a.link.reset();
         if (a.link) {
-            a.link_note = a.link->description();
             rt::log("LAN: the Broadband Adapter is %s, on %s%s%s", mac_text(a.mac).c_str(), a.link_note.c_str(), why.empty() ? "" : "; ",
                     why.c_str());
-            try {
-                rt::start_thread(receive_loop, a.link.get()).detach();
-            } catch (const std::system_error&) {
-                why = "the system has no thread for it";
-                a.link.reset();
-            }
-        }
-        if (!a.link) {
+        } else {
             a.link_note = why;
-            rt::log("LAN: the Broadband Adapter has no network (%s): the game sees its cable unplugged", why.c_str());
+            rt::log("LAN: the Broadband Adapter has no network (%s): the game sees its cable unplugged until there is one", why.c_str());
+        }
+        if (!a.link || a.link->incomplete()) {
+            {
+                const std::lock_guard l(a.note_lock);
+                a.problem = why;
+            }
+            try {
+                rt::start_thread(keep_looking).detach();
+            } catch (const std::system_error&) {}  // (as it is, then)
         }
         add_timer_source(poll_adapter, adapter_deadline);
         g_device_report.store(report_traffic, std::memory_order_release);
@@ -308,7 +356,7 @@ void ETHSetRecvCallback(Cpu& c) {  // (header, frame)
     }
 }
 void ETHGetLinkStateAsync(Cpu& c) {  // (BOOL* up) -> TRUE
-    rt::write32(c, c.r[3], adapter().link ? 1u : 0u);
+    rt::write32(c, c.r[3], adapter().wire.load(std::memory_order_acquire) ? 1u : 0u);
     c.r[3] = 1;
 }
 void ETHSendAsync(Cpu& c) {  // (frame, length, done)
@@ -319,10 +367,10 @@ void ETHSendAsync(Cpu& c) {  // (frame, length, done)
         if (a.refused.fetch_add(1, std::memory_order_relaxed) < 4)
             rt::log("LAN: the game sent a frame of %u bytes at %08X: not one the adapter sends", length, frame);
         status = 0x80;  // (an error, as GoCallback counts them)
-    } else if (a.link) {
+    } else if (lan::Link* const link = a.wire.load(std::memory_order_acquire)) {
         const uint8_t* const bytes = rt::guest_ptr(0x80000000u | (frame & 0x1FFFFFFFu));
         log_frame("out", bytes, length);
-        if (a.link->send(bytes, length)) a.sent.fetch_add(1, std::memory_order_relaxed);
+        if (link->send(bytes, length)) a.sent.fetch_add(1, std::memory_order_relaxed);
     }
     if (done) run_after(wire_ticks(length), [done, status](Cpu& cc) { guest_callback(cc, done, status, 0); });
 }
@@ -361,15 +409,27 @@ void set_lan(const LanSettings& lan) {
 }
 
 std::string lan_status() {
-    const Adapter& a = adapter();
+    Adapter& a = adapter();
     if (!a.fitted) return "off";
     if (!a.ready.load(std::memory_order_acquire)) return "the Broadband Adapter is fitted; the game hasn't started its network yet";
-    char text[320];
+    std::string on;
+    {
+        const std::lock_guard l(a.note_lock);
+        on = a.wire.load(std::memory_order_acquire) ? a.link_note : "no network: " + a.link_note;
+    }
+    char text[700];
     std::snprintf(text, sizeof text, "%s on %s: %llu frames sent, %llu received, %llu given to the game, %llu dropped",
-                  mac_text(a.mac).c_str(), a.link ? a.link_note.c_str() : ("no network: " + a.link_note).c_str(),
+                  mac_text(a.mac).c_str(), on.c_str(),
                   static_cast<unsigned long long>(a.sent.load()), static_cast<unsigned long long>(a.received.load()),
                   static_cast<unsigned long long>(a.delivered.load()), static_cast<unsigned long long>(a.dropped.load()));
     return text;
+}
+
+std::string take_lan_problem() {
+    Adapter& a = adapter();
+    if (!a.ready.load(std::memory_order_acquire)) return {};
+    const std::lock_guard l(a.note_lock);
+    return std::exchange(a.problem, {});
 }
 
 std::span<const rt::Provided> eth_replacements() {

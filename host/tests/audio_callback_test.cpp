@@ -147,6 +147,45 @@ int main(int argc, char** argv) {
     }
     std::puts("concurrent callbacks, format changes, volume and shutdown: passed");
     {
+        // Another latency, output and device from the menu, while the game pushes on: taken without a restart.
+        AudioOut out;
+        std::vector<int16_t> samples(160 * 2, 1000);
+        std::atomic<bool> stop{false};
+        std::thread producer([&] {
+            while (!stop.load()) {
+                out.push(samples.data(), 160, 32000);
+                SDL_Delay(5);
+            }
+        });
+        const auto changed = [&](const AudioOut::Options& o) {  // the note, once it is there
+            std::string note;
+            const uint64_t by = SDL_GetTicks() + 5000;
+            while (!out.change(o) && SDL_GetTicks() < by) (void)out.keep_playing(), SDL_Delay(5);
+            while ((note = out.keep_playing()).empty() && SDL_GetTicks() < by) SDL_Delay(5);
+            return note;
+        };
+        AudioOut::Options o;
+        o.latency_ms = 150;
+        const std::string longer = changed(o);
+        const bool held = out.target_ms() == 150 && longer.contains("as chosen");
+        o.output = qilin::host::SoundOutput::surround;
+        (void)changed(o);
+        const bool wide = out.surround();
+        o.device = "a device that isn't there";
+        (void)changed(o);
+        const bool fell_back = out.on_default() && !out.silent();
+        const auto before = stats_after(out, 1).callbacks;
+        const auto after = stats_after(out, 200);
+        stop = true;
+        producer.join();
+        if (!held || !wide || !fell_back || !after.callbacks || !out.change(o)) {
+            std::printf("FAIL a change from the menu: latency %d, surround %d, default %d, callbacks %u then %u (%s)\n", held, wide, fell_back, before,
+                        after.callbacks, longer.c_str());
+            return 1;
+        }
+        std::puts("another latency, output and device while playing: passed");
+    }
+    {
         // A device that stops asking for sound (unplugged) is left for the default, while the game pushes on.
         AudioOut out;
         std::vector<int16_t> samples(160 * 2, 1000);

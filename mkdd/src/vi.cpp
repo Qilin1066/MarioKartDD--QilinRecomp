@@ -360,21 +360,27 @@ void VIWaitForRetrace(Cpu& c) {
     while (g_retraces == start) wait_on(c, kRetraceQueue);
 }
 
+// The TV format a console shows one of the SDK's six as: NTSC 0; PAL 1 (50 Hz) for the two PAL ones (4: the debug
+// one), EuRGB60 5 for those of 60 Hz (NTSC, MPAL, the debug NTSC one).
+uint32_t console_tv(uint32_t format, bool pal) { return !pal ? 0 : format == 1 || format == 4 ? 1 : 5; }
+
 // VIConfigure(GXRenderModeObj*): the TV mode at +0 (format in the bits above
 // the two of the scan mode: 0 interlaced, 1 double-strike, 2 progressive), the
 // frame buffer's width at +4 and height at +8. An NTSC console takes format 0;
 // a PAL one 1 (PAL, 50 Hz) and 5 (EuRGB60).
 void VIConfigure(Cpu& c) {
     const uint32_t mode = c.r[3], tv = rt::read32(c, mode), format = tv >> 2;
-    if (build::current().video == qilin::Video::Ntsc) {
-        if (format != 0) rt::fatal(&c, "VIConfigure for TV format %u: this is an NTSC console (0)", format);
-    } else if (format != 1 && format != 5) {
-        rt::fatal(&c, "VIConfigure for TV format %u: this is a PAL console (1, or 5 for EuRGB60)", format);
+    const uint32_t taken = console_tv(format, build::current().video == qilin::Video::Pal);
+    if (taken != format) {  // (the picture is the same; only the field rate is the console's: no reason to end the game)
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true, std::memory_order_relaxed))
+            rt::log("VIConfigure for TV format %u on %s console: shown as format %u (said once)", format,
+                    build::current().video == qilin::Video::Pal ? "a PAL" : "an NTSC", taken);
     }
     g_set.width = rt::read16(c, mode + 4);
     g_set.height = rt::read16(c, mode + 8);
     g_set.progressive = (tv & 3) == 2;
-    g_set.tv = format;
+    g_set.tv = taken;
 }
 void VIFlush(Cpu&) {
     g_flushed = g_set;

@@ -4,8 +4,10 @@
 #include "gpu_load.hpp"
 #include "pad_battery.hpp"
 #include "phone.hpp"
+#include "picture_rate.hpp"
 #include "picture_skip.hpp"
 #include "priority.hpp"
+#include "qilin/host/rumble.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +38,26 @@ Change run(GpuLoad& g, unsigned n, unsigned frames, double gpu_ms, bool between,
 }  // namespace
 
 int main() {
+    {   // Which frame rate is drawn, by each reason not to draw what was asked.
+        using mkdd::FrameRate;
+        using mkdd::rate_drawn;
+        check(rate_drawn(FrameRate::display, 120, 144, 59.94, {}) == FrameRate::display && rate_drawn(FrameRate::unlimited, 120, 60, 59.94, {}) == FrameRate::unlimited &&
+                  rate_drawn(FrameRate::custom, 90, 144, 59.94, {}) == FrameRate::custom, "with no reason against it the rate asked for is drawn");
+        mkdd::RateLimits hidden, saver, load, saving, hot, half;
+        hidden.hidden = saver.saver = load.between_off = saving.saving = hot.hot = true, half.share = 2;
+        bool none_between = true;
+        for (const auto* l : {&hidden, &saver, &load, &saving})
+            for (const FrameRate r : {FrameRate::display, FrameRate::unlimited, FrameRate::custom}) none_between = none_between && rate_drawn(r, 120, 144, 59.94, *l) == FrameRate::original;
+        check(none_between, "minimised, on the battery saver, on a GPU that can't or in a phone's battery mode: the game's own pictures only");
+        check(rate_drawn(FrameRate::display, 120, 120, 59.94, hot) == FrameRate::original && rate_drawn(FrameRate::custom, 90, 120, 59.94, hot) == FrameRate::custom, "a hot phone gives up many pictures, not few");
+        check(rate_drawn(FrameRate::display, 120, 240, 59.94, half) == FrameRate::custom && rate_drawn(FrameRate::original, 120, 240, 59.94, half) == FrameRate::original, "half the display's refreshes: by the clock");
+        check(mkdd::battery_saver_on(true, 1) && !mkdd::battery_saver_on(true, 0) && !mkdd::battery_saver_on(false, 1), "the battery saver is Windows' own flag, and nothing else");
+    }
+    {   // The rumble's strength: everybody's and the player's own.
+        using qilin::host::rumble_level;
+        check(rumble_level(true, 100, 100) == 65535 && rumble_level(true, 100, 50) == 32767 && rumble_level(true, 50, 50) == 16383, "a player's own rumble is a part of everybody's");
+        check(rumble_level(true, 100, 0) == 0 && rumble_level(true, 0, 100) == 0 && rumble_level(false, 100, 100) == 0 && rumble_level(true, 300, 100) == 65535, "none of either is none, and no more than all");
+    }
     {   // The game's own pictures, when nothing else is left to give up.
         GpuLoad g;
         const auto second = [&](unsigned frames, unsigned left_out, double gpu_ms, bool may) {

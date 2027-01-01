@@ -575,6 +575,7 @@ struct Renderer::Impl {
     float fsr3_ratio = 0.0f;  // set_fsr3: 0 off, 1 anti-aliasing alone, above 1 upscaling
     bool fsr3_frame_generation = false;
     float fsr3_sharpness = -1.0f;
+    float field_hz = 59.94f;  // the game's ticks a second (set_field_rate)
     // Its pipelines being made (plan_scene), and what came of frame generation's.
     std::future<void> fsr3_warm;
     int fg_warm = -1;
@@ -620,8 +621,6 @@ struct Renderer::Impl {
     Image fg_hudless, fg_with_hud, fg_out, made_picture;
     uint32_t made_for = 0;  // the frame buffer's address it goes before (0: none waiting)
     qilin::gfx::Fsr3UpscaleInput fg_last{};
-
-    static constexpr float kTickMs = 1000.0f / 59.94f;
 
     // FSR 3's plan for a frame (render(), its states resolved): whether it has a scene and where
     // it ends, its render size and jitter, the camera's lens, and last frame's matrices.
@@ -863,7 +862,7 @@ struct Renderer::Impl {
         in.color = efb.view, in.depth = scene_depth.view, in.motion = fsr3_inputs.motion_view(), in.output = fsr3_inputs.output_view();
         in.render_w = w, in.render_h = h, in.out_w = efb.width, in.out_h = efb.height;
         in.jitter_x = scene.jitter_x, in.jitter_y = scene.jitter_y;
-        in.dt_ms = kTickMs;  // (the game's tick: it steps by retraces, not by the clock)
+        in.dt_ms = 1000.0f / field_hz;  // (the game's tick: it steps by retraces, not by the clock)
         in.near_z = scene.near_z, in.far_z = scene.far_z, in.fov_y = scene.fov_y;
         in.reset = scene.reset;
         in.hdr = false;
@@ -5372,6 +5371,7 @@ Renderer::Renderer(host::Gpu& gpu, unsigned scale, unsigned anisotropy, unsigned
     impl_->set_texture_filtering(float(anisotropy), 0.0f);
 }
 void Renderer::set_anisotropy(unsigned level) { set_texture_filtering(level, impl_->lod_bias); }
+void Renderer::set_field_rate(double hz) { impl_->field_hz = float(hz); }
 void Renderer::set_lod_bias(float bias) { impl_->set_texture_filtering(impl_->anisotropy, bias); }
 void Renderer::set_texture_filtering(unsigned level, float bias) { impl_->set_texture_filtering(float(level), bias); }
 void Renderer::set_shown(const host::Image* image) { impl_->shown = image ? image->image : VK_NULL_HANDLE; }

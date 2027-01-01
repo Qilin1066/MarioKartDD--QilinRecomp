@@ -36,6 +36,7 @@
 
 namespace mkdd {
 namespace fs = std::filesystem;
+bool g_no_links_for_test = false;
 namespace {
 constexpr size_t kRestoreRequestBytes = 1024;
 
@@ -307,21 +308,46 @@ void rename_save_exclusively(const fs::path& from, const fs::path& to, std::erro
     bool moved = false;
 #if defined(__linux__) && defined(SYS_renameat2)
     constexpr unsigned rename_noreplace = 1;
-    moved = syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), rename_noreplace) == 0;
+    errno = EINVAL;
+    moved = !g_no_links_for_test && syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), rename_noreplace) == 0;
     if (!moved && errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
         ec.assign(errno, std::generic_category());
         return;
     }
 #elif defined(__APPLE__) && defined(RENAME_EXCL)
-    moved = renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0;
+    errno = EINVAL;
+    moved = !g_no_links_for_test && renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0;
     if (!moved && errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) {
         ec.assign(errno, std::generic_category());
         return;
     }
 #endif
-    if (!moved && (link(from.c_str(), to.c_str()) != 0 || unlink(from.c_str()) != 0)) {
+    if (!moved && !g_no_links_for_test && link(from.c_str(), to.c_str()) == 0) {
+        if (unlink(from.c_str()) != 0) {
+            ec.assign(errno, std::generic_category());
+            return;
+        }
+        moved = true;
+    } else if (!moved && !g_no_links_for_test && errno != EPERM && errno != EOPNOTSUPP && errno != ENOTSUP && errno != ENOSYS && errno != EINVAL &&
+               errno != EACCES && errno != EMLINK) {
         ec.assign(errno, std::generic_category());
         return;
+    }
+    // A drive with neither (exFAT, some network and FUSE folders): no save's history could be kept there, and no
+    // save was written for want of it. The name is taken by an empty file first, which the rename then replaces.
+    if (!moved) {
+        const int held = open(to.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (held < 0) {
+            ec.assign(errno, std::generic_category());
+            return;
+        }
+        close(held);
+        if (rename(from.c_str(), to.c_str()) != 0) {
+            const int why = errno;
+            (void)unlink(to.c_str());
+            ec.assign(why, std::generic_category());
+            return;
+        }
     }
     const int dir = open(to.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir >= 0) {

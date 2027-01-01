@@ -1,8 +1,14 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace qilin::host {
+
+// A motor's strength while the game asks for it: everybody's percent, and of that the player's own.
+inline uint16_t rumble_level(bool on, unsigned all, unsigned own) {
+    return on ? static_cast<uint16_t>(65535u * std::min(all, 100u) / 100u * std::min(own, 100u) / 100u) : uint16_t{0};
+}
 
 // Track the last command the device accepted. A failed command can leave
 // the hardware state uncertain, so a later request must still reach it.

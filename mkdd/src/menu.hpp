@@ -38,6 +38,8 @@
 #include "card.hpp"
 #include "save_history.hpp"
 
+struct ImVec2;
+
 namespace mkdd {
 
 class Menu {
@@ -94,12 +96,16 @@ public:
     void set_given_up(bool between, bool columns, bool scale, bool low_end) {
         between_off_ = between, columns_off_ = columns, scale_down_ = scale, low_end_ = low_end;
     }
+    // What plays the game's sound now (the main loop's word): nothing, the device chosen, or the system's default in its place.
+    enum class SoundFrom : uint8_t { unknown, none, chosen, standing_in };
+    void set_sound_from(SoundFrom from) { sound_from_ = from; }
     // What low_end_gpu = auto makes of this device (main.cpp, phone.hpp).
     void set_low_end_auto(bool low_end) { low_end_auto_ = low_end; }
     bool frame_times_shown() const;
     // What the player's own keys and buttons do (settings.hpp's Hotkey), with the menu closed.
     void toggle_frame_times();
     void request_screenshot() { if (ok_) take_screenshot(); }
+    void hotkey(unsigned which);  // one of them pressed (hotkeys.hpp)
     void notify_volume(unsigned percent);
     void notify_battery(unsigned player, int percent);  // a controller's, nearly empty
 
@@ -138,6 +144,7 @@ private:
     void display_page();
     void game_page();
     void draw_hint();
+    void draw_page_note(const ImVec2& at, const ImVec2& size);
     // Touch controls over the game (touch_layout.hpp): the fingers' events, whether they are shown now, their
     // drawing, and the page that moves them.
     int own_shape_[2] = {16, 9};  // the aspect ratio being typed
@@ -199,7 +206,6 @@ private:
     uint64_t capture_until_ = 0;
     uint32_t capture_held_ = 0;  // held inputs to ignore during capture, or wait for after it
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
-    std::string note_;           // said under the table (what moved where)
     bool restore_pending_ = false;
     std::string restore_note_;   // why a save couldn't be restored (the Game page's own)
     std::string lan_note_;       // why the LAN peers typed in were not kept
@@ -218,7 +224,7 @@ private:
     std::vector<std::string> refused_pads_;                 // the controllers page: host::refused_pads(), and when read
     std::vector<std::string> unknown_pads_;                 // ... and those whose layout isn't known
     std::chrono::steady_clock::time_point refused_read_{};
-    bool sound_devices_loaded_ = false;
+    SoundFrom sound_from_ = SoundFrom::unknown;
     unsigned running_scale_ = 1;
     bool between_off_ = false, columns_off_ = false, scale_down_ = false, low_end_ = false, low_end_auto_ = false;
     // F9: the frames still to take, and those taken (raw, made into PNGs on the file thread).

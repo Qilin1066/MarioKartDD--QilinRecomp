@@ -204,6 +204,13 @@ int main(int argc, char** argv) {
         check(!mkdd::vi_pal50() && mkdd::vi_field_hz() == 60000.0 / 1001.0 &&
                   deadline() - now == mkdd::kTimerHz / 60 && noted_deadline == deadline(),
               "the first EuRGB60 field immediately starts with the host's 60 Hz timing");
+        const auto shown_as = [&](uint32_t format) {  // the tick after VIConfigure and VIFlush
+            rt::poke32(render_mode, format << 2);
+            vi("VIConfigure", render_mode), vi("VIFlush"), tick();
+            return vi("VIGetTvFormat");
+        };
+        check(shown_as(4) == 1 && mkdd::vi_pal50(), "the SDK's other PAL format runs at 50 Hz");
+        check(shown_as(0) == 5 && !mkdd::vi_pal50() && shown_as(1) == 1 && mkdd::vi_pal50(), "an NTSC mode on a PAL console is shown at its 60 Hz, and the game goes on");
         return failures ? 1 : 0;
     }
     if (uncached_mode) {
@@ -216,6 +223,9 @@ int main(int argc, char** argv) {
         check(shown_width == 608 && shown_height == 448, "VIConfigure accepts a descriptor in the uncached MEM1 mirror");
         now = (now + deadline()) / 2;
         check(vi("VIGetCurrentLine") == 262, "the uncached descriptor selects progressive scan");
+        rt::poke32(render_mode, 1u << 2);
+        vi("VIConfigure", render_mode), vi("VIFlush"), tick();
+        check(vi("VIGetTvFormat") == 0 && !mkdd::vi_pal50() && shown_width == 608, "a PAL mode on an NTSC console is shown as its own, and the game goes on");
         return failures ? 1 : 0;
     }
     const auto show_frames = [&](uint32_t frames) {

@@ -258,6 +258,15 @@ int main() {
         check(even_refresh(59.94) && even_refresh(60.0) && even_refresh(119.88) && even_refresh(120.0) && even_refresh(240.0) &&
                   !even_refresh(144.0) && !even_refresh(165.0) && !even_refresh(75.0) && !even_refresh(50.0) && !even_refresh(30.0),
               "the modes fullscreen counts as even");
+        using qilin::host::pick_even_mode;
+        const double modes[] = {60.0, 50.0, 119.88, 100.0, 144.0};
+        check(pick_even_mode(144.0, modes, 5) == 2 && pick_even_mode(60.0, modes, 5) == -1, "fullscreen takes the highest even mode, or stays at the desktop's");
+        check(pick_even_mode(60.0, modes, 5, 50.0) == 3 && pick_even_mode(100.0, modes, 5, 50.0) == -1 && pick_even_mode(144.0, modes, 1, 50.0) == -1,
+              "a game at 50 Hz: 100 Hz of a display that has it, and none where there is none");
+        qilin::host::ModeRate rate;
+        check(rate.look(50, false, 1000) > 59 && rate.look(50, false, 3900) > 59 && rate.look(50, false, 4000) == 50, "a 50 Hz game's own rate counts after three seconds");
+        check(rate.look(59.94, false, 5000) == 50 && rate.look(50, false, 6000) == 50 && rate.look(50, false, 9000) == 50, "the question at its start switches nothing");
+        check(rate.look(50, true, 10000) == 50 && rate.look(50, true, 13000) > 59, "with pictures between the frames: as at 60 Hz");
     }
 
     // When a picture drawn now is seen (pacing.hpp): the first vblank after it.

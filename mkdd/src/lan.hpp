@@ -15,6 +15,7 @@
 // Runtime code: no std::format.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,9 @@ struct Options {
     bool multicast = true;         // join the group (the local network); off: the peers only
     std::vector<std::string> peers;  // "host" or "host:port", each sent every frame
 };
+
+// Tests: names looked up here instead of by the system. True with the address (in network order) of one that is known.
+inline std::atomic<bool (*)(const std::string& host, uint32_t& address)> g_resolve_for_test{nullptr};
 
 // The settings' peer list: names or addresses, each with an optional :port,
 // separated by commas or spaces. False with `error` for one that doesn't read
@@ -93,14 +97,18 @@ public:
     // the frame in `frame`. Other datagrams on the port are skipped.
     bool receive(std::vector<uint8_t>& frame, int timeout_ms);
     // What the log says of it: the port, the group, the peers.
-    const std::string& description() const { return description_; }
+    std::string description() const;
     size_t peer_count() const;
+    // Something asked for isn't there yet: a peer whose name nobody knew, the group that couldn't be joined (no network
+    // as the game started). look_again tries those once more (a name can take seconds to be refused: not on the
+    // receiver's or the game's thread): true, with what was found, if any came.
+    bool incomplete() const;
+    bool look_again(std::string& found);
 
 private:
     Link() = default;
     struct Impl;
     std::unique_ptr<Impl> impl_;
-    std::string description_;
 };
 
 }  // namespace mkdd::lan

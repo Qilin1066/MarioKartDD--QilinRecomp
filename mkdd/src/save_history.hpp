@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 namespace mkdd {
+extern bool g_no_links_for_test;  // as on a drive with no hard links and no rename that refuses to replace (exFAT)
 struct SaveBackup { std::filesystem::path file; std::string label; };
 // Keep the five most recent pre-write copies per card file. `folder` is the
 // user folder, `file` a file in its card-a or card-b.

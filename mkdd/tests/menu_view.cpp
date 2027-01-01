@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "hotkeys.hpp"
+#include "input_map.hpp"
 #include "menu.hpp"
 #include "menu_text.hpp"
 #include "qilin/host/display.hpp"
@@ -127,6 +129,12 @@ struct MenuProbe {
     static int page(const Menu& m) { return m.page_; }
     static bool quits(const Menu& m) { return m.quit_; }
     static bool closes(const Menu& m) { return m.close_asked_ || !m.open_; }
+    static void back(Menu& m) { m.close_now(); }
+    static bool opens(const Menu& m) { return m.opening_; }
+    static void capture(Menu& m, int control) { m.begin_capture(control); }
+    static bool captures(const Menu& m) { return m.capture_ >= 0; }
+    static std::string note(const Menu& m) { return m.banner_.note(SDL_GetTicks()); }
+    static void quiet(Menu& m) { m.notify("", 0); }
     static void send(Menu& m, const SDL_Event& e) { (void)m.handle(&e); }
     static const TouchLayout& touch(const Menu& m) { return m.touch_; }
 };
@@ -323,6 +331,112 @@ void first_press(const std::filesystem::path& data) {
     (void)qilin::host::file_writes().wait(std::chrono::seconds(5));
 }
 
+// The player's own keys and buttons, pressed as main.cpp's loop sees them (input.cpp's reset_held, hotkeys.hpp) and given
+// to the menu; the readout as its first line only; and what the open menu has to say, on the screen.
+void own_keys(const std::filesystem::path& data) {
+    qilin::host::Display::Options o;
+    o.width = 1280, o.height = 720;
+    qilin::host::Display display(o);
+    mkdd::Settings settings = mkdd::default_settings();
+    settings.menu_language = "en", settings.first_start = false, settings.touch = mkdd::TouchControls::off;
+    mkdd::Menu::forced_scale = 1;
+    mkdd::Menu menu(display, settings, data);
+    const auto check = [](bool ok, const char* what) {
+        if (!ok) std::printf("OWN KEYS %s\n", what), ++g_wrong;
+    };
+    const auto frames = [&](int count) {
+        for (; count; --count) mkdd::MenuProbe::again(menu), menu.tick(), textures_made();
+    };
+    std::vector<mkdd::BoundInput> bound[mkdd::kHotkeyCount];
+    for (unsigned h = 0; h < mkdd::kHotkeyCount; ++h) {
+        bound[h].push_back({mkdd::Binding::kKey, 0, int(SDL_SCANCODE_KP_1) + int(h)});
+        if (h == mkdd::kHotLouder) bound[h].push_back({mkdd::Binding::kPad, qilin::host::kPadLB, -1});
+    }
+    bool down[SDL_SCANCODE_COUNT] = {};
+    qilin::host::PadState pads[2];
+    mkdd::HotkeyPresses presses;
+    bool blocked = false;
+    const auto pass = [&] {
+        mkdd::KeySource keys;
+        keys.down = down, keys.count = SDL_SCANCODE_COUNT;
+        bool held[mkdd::kHotkeyCount];
+        for (unsigned h = 0; h < mkdd::kHotkeyCount; ++h) held[h] = mkdd::reset_held(bound[h], pads, 2, keys);
+        const uint32_t fresh = presses.look(held, blocked);
+        for (unsigned h = 0; h < mkdd::kHotkeyCount; ++h)
+            if (fresh >> h & 1) menu.hotkey(h);
+    };
+    const auto press = [&](unsigned h) {  // held for twenty passes, then let go
+        down[int(SDL_SCANCODE_KP_1) + int(h)] = true;
+        for (int i = 0; i < 20; ++i) pass();
+        down[int(SDL_SCANCODE_KP_1) + int(h)] = false;
+        pass();
+    };
+    settings.volume = 50, settings.muted = true;
+    press(mkdd::kHotLouder);
+    check(settings.volume == 60 && !settings.muted && mkdd::MenuProbe::note(menu).find("60") != std::string::npos, "a key held turns the sound up once, on, and says so");
+    pads[1].connected = true, pads[1].buttons = qilin::host::kPadLB;
+    pass(), pass();
+    pads[1].buttons = 0, pass();
+    check(settings.volume == 70, "a button of any controller does too");
+    for (int i = 0; i < 12; ++i) press(mkdd::kHotQuieter);
+    check(settings.volume == 0, "quieter stops at nothing");
+    for (int i = 0; i < 12; ++i) press(mkdd::kHotLouder);
+    check(settings.volume == 100, "louder at all of it");
+    blocked = true, press(mkdd::kHotQuieter), blocked = false, pass();
+    check(settings.volume == 100, "a press that closed the menu does nothing more");
+    settings.performance_overlay = false;
+    press(mkdd::kHotFrameTimes);
+    check(settings.performance_overlay, "the frame times come");
+    press(mkdd::kHotFrameTimes);
+    check(!settings.performance_overlay, "and go");
+    settings.scale = 3, settings.smaa = true;
+    press(mkdd::kHotOriginal);
+    check(settings.enhanced_display && settings.scale == 1 && !settings.smaa, "the original picture");
+    press(mkdd::kHotOriginal);
+    check(!settings.enhanced_display && settings.scale == 3 && settings.smaa, "and the player's own back");
+    press(mkdd::kHotScreenshot);
+    (void)qilin::host::file_writes().wait(std::chrono::seconds(5));
+    frames(2);
+    check(!mkdd::MenuProbe::note(menu).empty(), "a screenshot is answered with a word (where it went, or why not)");
+    check(!mkdd::MenuProbe::opens(menu), "none of these opens the menu");
+    press(mkdd::kHotMenu);
+    check(mkdd::MenuProbe::opens(menu), "the menu's own key does");
+    mkdd::MenuProbe::back(menu);
+
+    // The readout: whole, and as its first line.
+    settings.performance_overlay = true, settings.overlay_short = false;
+    menu.set_frame_details({"processor 6.1 ms, graphics 9.8 ms"});
+    frames(4);
+    const ImGuiWindow* readout = ImGui::FindWindowByName("##frame times");
+    const float whole = readout ? readout->Size.y : 0;
+    settings.overlay_short = true;
+    frames(4);
+    check(readout && readout->Size.y > ImGui::GetFontSize() && readout->Size.y < 3 * ImGui::GetFontSize() && whole > 3 * readout->Size.y, "the frame rate alone is one line");
+    settings.performance_overlay = false;
+
+    // What the open menu says: over the page, wherever that is scrolled to.
+    mkdd::MenuProbe::open(menu);
+    mkdd::MenuProbe::quiet(menu);
+    frames(4);
+    const ImGuiWindow* note = ImGui::FindWindowByName("##page note");
+    check(!note || !note->Active, "nothing to say, nothing shown");
+    const auto key = [&](SDL_Scancode code) {
+        SDL_Event e{};
+        e.type = SDL_EVENT_KEY_DOWN, e.key.windowID = SDL_GetWindowID(static_cast<SDL_Window*>(display.sdl_window()));
+        e.key.scancode = code, e.key.key = SDL_GetKeyFromScancode(code, SDL_KMOD_NONE, false), e.key.down = true;
+        mkdd::MenuProbe::send(menu, e);
+        frames(3);
+    };
+    mkdd::MenuProbe::capture(menu, 0);
+    key(SDL_SCANCODE_F3);
+    note = ImGui::FindWindowByName("##page note");
+    check(mkdd::MenuProbe::captures(menu) && mkdd::MenuProbe::note(menu).find("F3") != std::string::npos, "a key of the program's own is refused with a word, and another waited for");
+    check(note && note->Active && note->Pos.y >= 0 && note->Pos.y + note->Size.y <= 720 && note->Pos.x >= 0 && note->Pos.x + note->Size.x <= 1280, "the word is on the screen");
+    key(SDL_SCANCODE_RETURN);  // (Start's, by default)
+    check(!mkdd::MenuProbe::captures(menu) && mkdd::MenuProbe::note(menu).find("moved here from") != std::string::npos, "a key that leaves another control is said");
+    (void)qilin::host::file_writes().wait(std::chrono::seconds(5));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -377,6 +491,9 @@ int main(int argc, char** argv) {
                 Bench::run("touch", menu);
             } else {
                 look("game", screen.w, screen.h);
+                mkdd::MenuProbe::hint(menu, false);
+                menu.notify(mkdd::filled("{0} isn't there or won't open: the system's default plays instead.", "Speakers (Realtek High Definition Audio)"));
+                look("word", screen.w, screen.h);
             }
             if (screen.inches > 0) {  // a finger's target: 7 mm across at least, and none over another
                 const float mm = screen.inches * 25.4f / std::hypot(float(screen.w), float(screen.h));
@@ -397,6 +514,7 @@ int main(int argc, char** argv) {
                     Bench::run(kPages[page], menu);
                     continue;
                 }
+                if (page == 2) menu.set_sound_from(mkdd::Menu::SoundFrom::standing_in), settings.sound_device = "Speakers (Realtek High Definition Audio)";
                 if (page == 0) look("screen", screen.w, screen.h);
                 // The whole page at that width, as if the screen were tall enough.
                 const int tall = int(2600.0f * screen.scale * float(screen.zoom) / 100.0f);
@@ -408,7 +526,7 @@ int main(int argc, char** argv) {
             (void)qilin::host::file_writes().wait(std::chrono::seconds(5));
         }
     }
-    if (!bench && only.empty()) first_press(data);
+    if (!bench && only.empty()) first_press(data), own_keys(data);
     SDL_Quit();
     if (!bench) std::printf(g_wrong ? "%d faults\n" : "all shown whole\n", g_wrong);
     return g_wrong ? 1 : 0;

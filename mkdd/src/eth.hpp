@@ -31,6 +31,10 @@ void set_lan(const LanSettings& lan);
 // For the settings menu and the report: what the adapter is doing ("off", its
 // address and the wire, frames sent and received).
 std::string lan_status();
+// Once: why the adapter has no network, or whom it can't reach, as the game started; "" for nothing. What is missing is
+// looked for again every g_lan_retry_ms (tests: shorter).
+std::string take_lan_problem();
+inline std::atomic<unsigned> g_lan_retry_ms{5000};
 
 std::span<const qilin::rt::Provided> eth_replacements();
 

@@ -169,6 +169,19 @@ void test_game_side() {
           "live cameras are rescaled (halves)");
     check(frame() == w219 && close(enhance::shown_aspect(), 64.0f / 27.0f, 1e-6f), "the next frame is 21:9");
 
+    // A change of shape with something else where a camera should be: that one is left, the others follow, the game goes on.
+    {
+        pokef(cam(1) + 0x168, 400.0f);
+        enhance::set_aspect(16.0f / 9.0f, mkdd::Hud::edges), frame();
+        check(peekf(cam(1) + 0x168) == 400.0f && close(peekf(cam(0) + 0x168), kWhole * w169, 1e-5f), "what is no camera is left alone as the shape changes");
+        const uint32_t ctrl = rt::peek32(kKartCtrlPtr);
+        rt::poke32(kKartCtrlPtr, 0);
+        enhance::set_aspect(4.0f / 3.0f, mkdd::Hud::edges), frame();
+        check(enhance::widening() == 1.0f, "with no cameras to be found the new shape waits for the next race");
+        rt::poke32(kKartCtrlPtr, ctrl);
+        enhance::set_aspect(64.0f / 27.0f, mkdd::Hud::middle), frame();
+    }
+
     // Two cameras: the others' slots aren't touched.
     race(2, {kHalf * w219, kHalf * w219});
     pokef(cam(2) + 0x168, 123.0f);

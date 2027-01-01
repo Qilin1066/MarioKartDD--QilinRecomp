@@ -24,6 +24,7 @@
 #include "builds.hpp"
 #include "audio.hpp"
 #include "boot.hpp"
+#include "guest_text.hpp"
 #include "os.hpp"
 #include "threads.hpp"
 #include "qilin/rt/report.hpp"
@@ -1303,6 +1304,23 @@ int main(int argc, char** argv) {
         os(c, kResumeThread, kThreadA);
         std::puts("FAIL the thread came back from its crash");
         return 1;
+    }
+
+    {   // What OSPanic says (guest_text.hpp): the game's own text with its numbers and names in it.
+        constexpr uint32_t kText = 0x80190000u, kName = 0x80190200u, kStack = 0x80190400u;
+        const auto put = [](uint32_t at, const char* s) { std::memcpy(rt::guest_ptr(at), s, std::strlen(s) + 1); };
+        Cpu p = rt::new_cpu();
+        const auto said = [&](const char* format) { return put(kText, format), mkdd::guest_format(p, kText, 6); };
+        put(kName, "Baby Park");
+        p.r[1] = kStack, p.r[6] = kName, p.r[7] = uint32_t(-7), p.r[8] = 0xBEEF, p.r[9] = 5, p.r[10] = 'x', p.ps0[1] = 1.5;
+        rt::poke32(kStack + 8, 42), rt::poke32(kStack + 16, 1), rt::poke32(kStack + 20, 2);
+        const bool all = said("%s: %d, %04x %3d%% %c %d %.2f") == "Baby Park: -7, beef   5% x 42 1.50";
+        const bool pair = said("%d %lld") == std::to_string(int32_t(kName)) + " " + std::to_string((uint64_t{0xBEEF} << 32) | 5);
+        p.r[6] = 0x12345678u;
+        const bool wrong = said("%s %y %") == "(no text at 12345678) %y %" && mkdd::guest_format(p, 0, 6) == "(no text at 00000000)";
+        const bool ok = all && pair && wrong;
+        std::printf("the game's last words, expanded: %s (%d %d %d: %s)\n", ok ? "passed" : "FAILED", all, pair, wrong, said("%s").c_str());
+        if (!ok) return 1;
     }
 
     // The game's way out, OSResetSystem: a hot reset to the console's menu
