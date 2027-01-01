@@ -1707,7 +1707,7 @@ void Menu::display_page() {
                                       : "(each of the game's frames as it comes, as on the console)");
         if (between_off_)
             ui::TextDisabled(low_end_ ? "Off for a low-end GPU (Display, Low-end GPU) until the GPU's times show room."
-                                      : "Off for now: this device's GPU couldn't keep up with the game itself. Choose a rate again to retry.");
+                                      : "Off for now: this device couldn't keep up with the game itself. Choose a rate again to retry.");
     }
     ImGui::BeginDisabled(!display_.gpu().present_wait);
     ui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency);

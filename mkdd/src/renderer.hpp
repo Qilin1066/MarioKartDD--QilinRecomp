@@ -66,6 +66,7 @@ public:
     double between_gpu_ms() const;
     uint64_t between_timed() const;   // pictures between timed since the start
     uint64_t between_gpu_ns() const;  // ... and all of it since the start
+    uint64_t between_draw_ns() const, between_drawn() const;  // the drawing thread's time for them, and how many, since the start
     // The EFB's scale from the next frame drawn (1 to 8): it is made again at
     // the new size between two frames, with the picture it held (its depth
     // starts at the far plane, as the game's own clear leaves it). Copies made

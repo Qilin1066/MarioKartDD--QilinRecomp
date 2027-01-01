@@ -160,6 +160,28 @@ int main() {
         g.reset();
         check(g.share() == 1, "a setting chosen starts afresh here too");
     }
+    {   // A weak processor: the thread that draws has 9 ms for a frame and 6 for a picture between, on a 120 Hz display.
+        const auto play = [](GpuLoad& g, unsigned n, unsigned frames, double draw, double picture, double hz, unsigned* took = nullptr) {
+            for (unsigned i = 1; i <= n; ++i) {
+                GpuLoad::Second s;
+                s.frames = frames, s.gpu_ms = 3, s.picture_hz = hz, s.picture_ms = 1, s.draw_ms = draw, s.picture_draw_ms = picture;
+                s.between = !g.between_off(), s.pictures = s.between ? unsigned(hz / g.share()) : frames;
+                if (const Change c = g.second(s); c != Change::none) {
+                    if (took) *took = i;
+                    return c;
+                }
+            }
+            return Change::none;
+        };
+        GpuLoad g, quick, on_time, four;
+        unsigned took = 0;
+        check(play(g, 60, 52, 9.0, 6.0, 120, &took) == Change::drop_between && took == GpuLoad::kSlowSeconds && g.between_off(), "a processor too slow for both: the game's own pictures, after ten seconds");
+        check(play(g, 600, 60, 9.0, 6.0, 120) == Change::none && g.between_off(), "and not to and fro");
+        check(play(quick, 60, 45, 5.0, 3.5, 240) == Change::fewer_between && quick.share() == 2, "as many as it has time for");
+        check(play(on_time, 600, 60, 9.0, 6.0, 120) == Change::none, "none given up while the game is on time");
+        check(play(four, 600, 30, 9.0, 6.0, 120) == Change::none, "nor in a race that runs at 30, where there is time for them");
+        check(play(four, 600, 40, 20.0, 1.0, 60) == Change::none, "nor where they cost next to nothing");
+    }
     {   // Unlimited: the GPU always at work, 90 pictures a second from it.
         const auto play = [](GpuLoad& g, unsigned n, unsigned frames, double gpu_ms, unsigned pictures, bool unlimited, bool early) {
             for (unsigned i = 1; i <= n; ++i) {

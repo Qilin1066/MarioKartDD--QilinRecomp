@@ -25,6 +25,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Controls: a key that this keyboard doesn't have, and a key the program needs itself, is answered with a word. Both did nothing.
 - When the game itself stops with an error, the log has the whole message, with its numbers and names.
 - Android: "Import saves" takes a single save of the game (.gci) as well, such as one from your PC.
+- On a slow processor, the pictures between the game's frames are made fewer, or left out, when the game falls behind because of them. That happened only for a slow graphics chip.
 - Texture packs: the Display page says how many textures the pack has and how many were drawn from it, and when none was found, files were left out or can't be read, or textures can't be saved.
 - Where AMD FSR 3 or its frame generation can't be used, the game says so and smooths edges with the MSAA you chose. The picture was left without either.
 - Linux: saves can be kept on a drive without links (exFAT). No save could be written there.

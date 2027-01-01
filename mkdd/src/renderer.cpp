@@ -1000,6 +1000,7 @@ struct Renderer::Impl {
     Image efb_between, efb_depth_between, between_xfb[3];
     bool between_timed[2] = {};
     uint64_t between_gpu_ns = 0, between_gpu_timed = 0;
+    uint64_t between_draw_ns = 0, between_drawn = 0;  // this thread's time for them, its waits for the GPU not counted
     uint64_t cost_frames = 0, cost_pictures = 0, cost_cpu_ns = 0, cost_gpu_ns = 0, cost_gpu_timed = 0;  // MKDD_INTERP_LOG
     // GPU time per frame: two timestamps a slot, where the queue has them.
     VkQueryPool timestamps = VK_NULL_HANDLE;
@@ -5080,6 +5081,7 @@ struct Renderer::Impl {
         between_slot ^= 1u;
         Slot& s = between[between_slot];
         host::wait_fence(gpu.device, s.fence, "a picture between two frames");
+        const uint64_t fence_ns = gx::now_ns() - cost0;
         recycle(s);  // (a picture made again at a new size left its old image here)
         const unsigned q = 4 + 2 * between_slot;
         if (between_timed[between_slot]) {
@@ -5299,6 +5301,7 @@ struct Renderer::Impl {
         submit(keeps ? std::span<const VkCommandBuffer>(all) : std::span<const VkCommandBuffer>(&first, 1), s.fence);
         drawing_used[kept_drawing][between_slot] = true;
         cost_cpu_ns += gx::now_ns() - cost0;
+        between_draw_ns += gx::now_ns() - cost0 - fence_ns, ++between_drawn;
         return picture.image ? &picture : nullptr;
     }
 
@@ -5457,6 +5460,8 @@ double Renderer::between_gpu_ms() const {
 }
 uint64_t Renderer::between_timed() const { return impl_->between_gpu_timed; }
 uint64_t Renderer::between_gpu_ns() const { return impl_->between_gpu_ns; }
+uint64_t Renderer::between_draw_ns() const { return impl_->between_draw_ns; }
+uint64_t Renderer::between_drawn() const { return impl_->between_drawn; }
 void Renderer::finish_copies() {
     vkDeviceWaitIdle(impl_->gpu.device);
     impl_->poll_readbacks();

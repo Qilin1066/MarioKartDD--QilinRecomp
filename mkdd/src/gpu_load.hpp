@@ -40,6 +40,8 @@ public:
         bool between = false;    // pictures between frames are asked for (and not already given up)
         unsigned pictures = 0;   // pictures shown in it, those between frames too (0: not known)
         double picture_ms = 0;   // the GPU's time for one picture between (0: not known: all of them go at once)
+        double draw_ms = 0;          // the drawing thread's time for a frame, its waits for the GPU not counted (0: not known)
+        double picture_draw_ms = 0;  // ... and for one picture between
         bool wide = false;       // the EFB has columns to give up (and hasn't yet)
         bool unlimited = false;  // as many pictures as the GPU can draw: it is always at work, and none are missing
         bool early = false;      // give up before frames are late
@@ -67,15 +69,22 @@ public:
         const bool ragged = s.between && !s.unlimited && timed && !late && s.picture_ms > 0 && s.pictures > 0 && s.gpu_ms * s.frames > kBusyMs &&
                             s.pictures < 0.9 * s.picture_hz / share_;
         ragged_ = ragged ? ragged_ + 1 : 0;
+        // The processor, not the GPU: the thread that draws both is always at work with the pictures between, and the
+        // game is late. They come from it alone, so fewer or none of them, and not tried again until a rate is chosen.
+        const double between_pictures = s.pictures > drawn_frames ? double(s.pictures - drawn_frames) : 0.0;
+        const bool thread_over = late && s.between && !between_off_ && drawn_frames > 0 && between_pictures > 0 && s.picture_draw_ms > 0 &&
+                                 s.draw_ms * drawn_frames + s.picture_draw_ms * between_pictures > kBusyMs;
+        thread_ = thread_over ? thread_ + 1 : thread_ > 2 ? thread_ - 2 : 0;
+        if (thread_ >= kSlowSeconds) {
+            slow_ = roomy_ = ragged_ = thread_ = 0;
+            kept_share_ = between_back_ = true;
+            return give_up_between(s, s.draw_ms, s.picture_draw_ms, period);
+        }
         if (slow_ >= (s.early ? kEarlySeconds : kSlowSeconds) || ragged_ >= kRaggedSeconds) {
             slow_ = roomy_ = ragged_ = 0;
             if (s.between && !between_off_) {
-                unsigned share = share_ + 1;
-                const auto rate = [&s](unsigned n) { return s.picture_hz / double(std::max(n, 1u)); };
-                while (share < 16 && rate(share) > 1.2 * s.field_hz && own + (rate(share) / s.field_hz - 1) * s.picture_ms > 0.8 * period) ++share;
                 if (share_ == raised_share_) kept_share_ = true;  // (tried again and too much again)
-                if (s.picture_ms > 0 && rate(share) > 1.2 * s.field_hz) return share_ = share, Change::fewer_between;
-                return between_off_ = true, Change::drop_between;
+                return give_up_between(s, own, s.picture_ms, period);
             }
             const unsigned now = scale_for(s.scale);
             if (now > 1) {
@@ -131,7 +140,15 @@ public:
     static constexpr double kFullMs = 930;  // every frame in time still, and the next heavier scene's not
 
 private:
-    unsigned slow_ = 0, roomy_ = 0, ragged_ = 0;
+    // As many pictures between as fit beside a frame of `own` ms at `each` ms, or none.
+    Change give_up_between(const Second& s, double own, double each, double period) {
+        unsigned share = share_ + 1;
+        const auto rate = [&s](unsigned n) { return s.picture_hz / double(std::max(n, 1u)); };
+        while (share < 16 && rate(share) > 1.2 * s.field_hz && own + (rate(share) / s.field_hz - 1) * each > 0.8 * period) ++share;
+        if (each > 0 && rate(share) > 1.2 * s.field_hz) return share_ = share, Change::fewer_between;
+        return between_off_ = true, Change::drop_between;
+    }
+    unsigned slow_ = 0, roomy_ = 0, ragged_ = 0, thread_ = 0;
     unsigned share_ = 1, raised_share_ = 0;  // the pictures between: one in so many, and that last tried again
     bool kept_share_ = false;                // it was too much again: not tried any more
     unsigned most_ = 8, raised_ = 0, never_ = 9;  // the resolution's limit now, the last size tried again, the least that never fits

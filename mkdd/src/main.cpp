@@ -417,7 +417,7 @@ static void set_gpu_load_policy(const mkdd::Settings& s, bool low_end, bool watc
                        watched ? "; each back when the GPU has room" : "");
 }
 static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned frames, unsigned left_out, double gpu_ms, unsigned pictures, double picture_ms,
-                           mkdd::Menu* menu, bool window) {
+                           double draw_ms, double picture_draw_ms, mkdd::Menu* menu, bool window) {
     using Change = mkdd::GpuLoad::Change;
     const bool low_end = mkdd::low_end_in_effect(s, g_low_end_auto), watched = gpu_load_watched(window);
     set_gpu_load_policy(s, low_end, watched);
@@ -430,6 +430,7 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
     mkdd::GpuLoad::Second second;
     second.left_out = left_out, second.can_leave_out = s.keep_speed;
     second.frames = frames, second.gpu_ms = gpu_ms, second.field_hz = field_hz, second.pictures = pictures, second.picture_ms = picture_ms;
+    second.draw_ms = draw_ms, second.picture_draw_ms = picture_draw_ms;
     // (Unlimited is as many as the GPU can draw: there is no telling how many it would be; taken as twice, and none
     // counted as missing. `display_hz` is the rate shown at, the player's own number too: with vsync no more than
     // the display's, so that a number above it has no pictures missing either.)
@@ -455,8 +456,8 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
     given_up();
     if (c == Change::none) return;
     if (c == Change::fewer_between || c == Change::more_between) {
-        qilin::rt::log("GPU load: %u frames and %u pictures in the last second, %.1f ms of GPU a frame, %.1f of them a picture between: %s, at 1 in %u, for now; mkdd.ini is not changed",
-                       frames, pictures, gpu_ms, picture_ms, c == Change::fewer_between ? "fewer pictures between frames" : "more pictures between frames again", g_gpu_load.share());
+        qilin::rt::log("GPU load: %u frames and %u pictures in the last second, %.1f ms of GPU a frame, %.1f of them a picture between (the drawing thread: %.1f and %.1f): %s, at 1 in %u, for now; mkdd.ini is not changed",
+                       frames, pictures, gpu_ms, picture_ms, draw_ms, picture_draw_ms, c == Change::fewer_between ? "fewer pictures between frames" : "more pictures between frames again", g_gpu_load.share());
         return;
     }
     const char* const what = c == Change::drop_between      ? "pictures between frames off (frame_rate)"
@@ -466,7 +467,7 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
                              : c == Change::raise_scale     ? "a higher render resolution again"
                              : c == Change::restore_columns ? "all the wide picture's columns again"
                                                             : "pictures between frames on again";
-    qilin::rt::log("GPU load: %u frames in the last second, %.1f ms of GPU each: %s, for now; mkdd.ini is not changed", frames, gpu_ms, what);
+    qilin::rt::log("GPU load: %u frames in the last second, %.1f ms of GPU and %.1f of the drawing thread each: %s, for now; mkdd.ini is not changed", frames, gpu_ms, draw_ms, what);
 }
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
@@ -482,12 +483,13 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
     // Per frame over the last second: the game's recording, the main thread's
     // drawing, the GPU's own time, and waiting to present.
     struct Totals {
-        uint64_t frames, record, rendered, render, gpu_ns, gpu_timed, between_ns, between_timed, shown, left_out;
+        uint64_t frames, record, rendered, render, gpu_ns, gpu_timed, between_ns, between_timed, shown, left_out, gpu_wait, between_draw, between_drawn;
     };
     const mkdd::gx::RecorderStats& g = mkdd::gx::recorder_stats();
     const auto rd = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
     const Totals now{rd(g.frames), rd(g.record_ns), rd(g.rendered) - rd(g.confirmed), rd(g.render_ns), rd(g.gpu_ns), rd(g.gpu_timed),
-                     renderer ? renderer->between_gpu_ns() : 0, renderer ? renderer->between_timed() : 0, g_pictures_shown, rd(g.left_out)};
+                     renderer ? renderer->between_gpu_ns() : 0, renderer ? renderer->between_timed() : 0, g_pictures_shown, rd(g.left_out),
+                     rd(g.gpu_wait_ns), renderer ? renderer->between_draw_ns() : 0, renderer ? renderer->between_drawn() : 0};
     static Totals last = now;
     const auto per = [](uint64_t a, uint64_t b, uint64_t n) { return n ? double(a - b) / 1e6 / double(n) : 0.0; };
     const double record = per(now.record, last.record, now.frames - last.frames);
@@ -496,7 +498,9 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
     const unsigned left_out = unsigned(now.left_out - last.left_out);  // the game's frames not drawn in this second,
     const unsigned logic_fps = unsigned(now.rendered - last.rendered) + left_out;  // and all of them
     if (settings && renderer) watch_gpu_load(*settings, display_hz, logic_fps, left_out, gpu_ms + per(now.between_ns, last.between_ns, logic_fps),
-                                              unsigned(now.shown - last.shown), per(now.between_ns, last.between_ns, now.between_timed - last.between_timed), menu,
+                                              unsigned(now.shown - last.shown), per(now.between_ns, last.between_ns, now.between_timed - last.between_timed),
+                                              std::max(0.0, draw - per(now.gpu_wait, last.gpu_wait, now.rendered - last.rendered)),
+                                              per(now.between_draw, last.between_draw, now.between_drawn - last.between_drawn), menu,
                                               display && display->sdl_window());
     const auto between_before = last.between_ns;
     last = now;
