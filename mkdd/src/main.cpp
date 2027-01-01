@@ -56,6 +56,7 @@
 #include "gx.hpp"
 #include "gpu.hpp"
 #include "gpu_load.hpp"
+#include "pad_battery.hpp"
 #include "picture_skip.hpp"
 #include "enhance.hpp"
 #include "eth.hpp"
@@ -1516,6 +1517,8 @@ static int run(int argc, char** argv) {
     };
     if (renderer) qilin::host::throw_lost(true);
     // MKDD_TEST_DEVICE_LOST=<seconds>: the device made out to be lost that long after the start (tests).
+    // MKDD_TEST_SLOW_DRAW=<ms>: each picture of the game's takes so much longer, as on a GPU that can't keep up (tests).
+    const double slow_draw = std::clamp(rt::env_finite_real("MKDD_TEST_SLOW_DRAW").value_or(0.0), 0.0, 1000.0);
     double lose_after = rt::env_finite_real("MKDD_TEST_DEVICE_LOST").value_or(0.0);
     for (;;) try {
         g_main_passes.store(++main_pass, std::memory_order_relaxed);
@@ -1651,6 +1654,18 @@ static int run(int argc, char** argv) {
                 menu->notify("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).");
             }
             joined_pads = joined;
+            static auto next_batteries = std::chrono::steady_clock::time_point{};
+            if (const auto t = std::chrono::steady_clock::now(); t >= next_batteries) {
+                next_batteries = t + std::chrono::seconds(10);
+                static mkdd::PadBattery batteries[mkdd::kPlayers];
+                for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
+                    const uint32_t id = display->pad_state(int(p)).id;
+                    int percent = -1;
+                    SDL_Gamepad* const pad = id ? SDL_GetGamepadFromID(id) : nullptr;
+                    const bool draining = pad && SDL_GetGamepadPowerInfo(pad, &percent) == SDL_POWERSTATE_ON_BATTERY;
+                    if (batteries[p].look(id, percent, draining)) menu->notify_battery(p, percent);
+                }
+            }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
             // (A phone or tablet: the app's way into the background does this, above.) The screen gone
             // dark counts too: on many laptops it comes long before the sleep, and nobody plays then.
@@ -2017,6 +2032,7 @@ static int run(int argc, char** argv) {
                     continue;
                 }
                 renderer->render(*f);
+                if (slow_draw > 0 && !f->confirming) qilin::host::sleep_for(std::chrono::microseconds(int64_t(slow_draw * 1000)));
                 if (!f->confirming) frame_drawn_ns = clock_ns();
                 mkdd::latency::frame_drawn(taken);
                 if (mkdd::latency::hashing_frames() && display && !display->sdl_window())  // MKDD_PICTURE_HASHES: each frame's own picture

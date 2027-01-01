@@ -688,6 +688,9 @@ void Menu::toggle_frame_times() {
     s_.performance_overlay = !s_.performance_overlay, built_ms_ = 0;
     save();  // (with the window's full screen as it is now, not as last saved)
 }
+void Menu::notify_battery(unsigned player, int percent) {
+    notify(filled("Player {0}'s controller: battery {1}%.", std::to_string(player + 1), std::to_string(percent)), 8000);
+}
 void Menu::notify_volume(unsigned percent) { notify(filled("Volume {0}%", std::to_string(percent)), 2000); }
 
 void Menu::frame_shown() {

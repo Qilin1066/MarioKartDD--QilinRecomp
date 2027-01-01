@@ -85,6 +85,15 @@ int main() {
             const int full = steer(1.0f, {15});
             check(steer(0.8f, {15}) < full && steer(0.8f, {15, 80}) == full, "a worn stick steers fully with a shorter range");
             check(steer(0.5f, {15, 100, 60}) < steer(0.5f, {15}) && steer(1.0f, {15, 100, 60}) == full, "the curve steers less near the middle, and as far at the edge");
+            {
+                mkdd::BoundControls b = bind_player(usual.players[1], none);
+                b.controls[mkdd::kCtlGentle] = {{mkdd::Binding::kPad, host::kPadLB, -1}};
+                host::PadState p;
+                p.connected = true, p.lx = 1.0f, p.buttons = host::kPadLB;
+                uint8_t clicks = 0;
+                const int held = mkdd::map_gc_pad(b, p, {}, 15, 50, clicks).stick_x;
+                check(held > full * 2 / 5 && held < full * 2 / 3, "with the half-way button held, the stick goes half as far");
+            }
             check(steer(0.8f, {15, 80}, true) == steer(0.8f, {15}, true), "a wheel's range is its own");
         }
         const GcPad gas = play({true, true, true}, false, 0, 1.0f);

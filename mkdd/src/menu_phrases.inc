@@ -419,3 +419,5 @@
 {"Quieter", "Leiser", "Moins fort", "Más bajo", "Più basso", "Zachter geluid", "Mais baixo"},
 {"Louder", "Lauter", "Plus fort", "Más alto", "Più alto", "Harder geluid", "Mais alto"},
 {"Original picture on and off", "Originalbild an und aus", "Image d'origine activée ou non", "Imagen original sí y no", "Immagine originale sì e no", "Origineel beeld aan en uit", "Imagem original ligar e desligar"},
+{"Stick half way (held)", "Stick halb ausgelenkt (gehalten)", "Stick à mi-course (maintenu)", "Stick a medias (mantenido)", "Stick a metà corsa (tenuto)", "Stick half (ingedrukt houden)", "Stick a meio curso (premido)"},
+{"Player {0}'s controller: battery {1}%.", "Controller von Spieler {0}: Akku {1}%.", "Manette du joueur {0} : batterie {1}%.", "Mando del jugador {0}: batería {1}%.", "Controller del giocatore {0}: batteria {1}%.", "Controller van speler {0}: accu {1}%.", "Comando do jogador {0}: bateria {1}%."},

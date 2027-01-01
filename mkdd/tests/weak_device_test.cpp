@@ -2,6 +2,7 @@
 // (gpu_load.hpp), which cores the game's threads and the background ones run on (priority.hpp), and
 // which GPUs start as low-end ones and the refresh asked of a phone's display (phone.hpp).
 #include "gpu_load.hpp"
+#include "pad_battery.hpp"
 #include "phone.hpp"
 #include "picture_skip.hpp"
 #include "priority.hpp"
@@ -54,6 +55,12 @@ int main() {
         check(!g.leaving_out(), "a setting chosen starts afresh there too");
         g.start_given_up(false);
         check(g.leaving_out(), "a low-end GPU starts so");
+    }
+    {
+        mkdd::PadBattery b;
+        check(!b.look(0, 5, true) && !b.look(7, -1, true) && !b.look(7, 40, true) && !b.look(7, 8, false), "no word of a controller that is gone, doesn't say, has enough or is charging");
+        check(b.look(7, 10, true) && !b.look(7, 9, true) && !b.look(7, 11, true), "a battery nearly empty is said once");
+        check(!b.look(7, 30, true) && b.look(7, 10, true) && b.look(8, 5, true), "again after charging, and for another controller");
     }
     {
         mkdd::PictureSkip s;

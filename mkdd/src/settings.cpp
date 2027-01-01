@@ -30,10 +30,11 @@ namespace {
 
 constexpr const char* kControlNames[kControlCount] = {"a", "b", "x", "y", "z", "l", "r", "start", "up", "down", "left", "right",
                                                       "stick_up", "stick_down", "stick_left", "stick_right",
-                                                      "c_up", "c_down", "c_left", "c_right"};
+                                                      "c_up", "c_down", "c_left", "c_right", "stick_half"};
 constexpr const char* kControlLabels[kControlCount] = {
     "A", "B", "X", "Y", "Z", "L (trigger)", "R (trigger)", "Start", "D-pad up", "D-pad down", "D-pad left", "D-pad right",
-    "Stick up", "Stick down", "Stick left", "Stick right", "C-stick up", "C-stick down", "C-stick left", "C-stick right"};
+    "Stick up", "Stick down", "Stick left", "Stick right", "C-stick up", "C-stick down", "C-stick left", "C-stick right",
+    "Stick half way (held)"};
 struct PadName {
     const char* name;   // in the file
     const char* label;  // in the menu
@@ -962,7 +963,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
             return fail("'" + name + "' isn't one of a GameCube controller's controls (a b x y z l r start up down left right "
-                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right), controller, rumble, rumble_strength, device or dpad_steers");
+                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right stick_half), controller, rumble, rumble_strength, device or dpad_steers");
         std::string why;
         if (!parse_bindings(value, p.controls[c], why)) return fail(why);
         return true;
@@ -1242,7 +1243,8 @@ std::string settings_text(const Settings& s) {
         "#   mouse         the mouse's left button\n"
         "# A stick or a trigger bound to the stick's directions, the C-stick's or L and R is analogue; a key or\n"
         "# a button there presses all the way. A port with keys is always connected; the others while their\n"
-        "# controller is.\n";
+        "# controller is.\n"
+        "# stick_half: while held, the stick goes half as far, for gentle turns with keys or a D-pad. None by default.\n";
     for (unsigned p = 0; p < kPlayers; ++p) {
         const Player& pl = s.players[p];
         t += "\n[player" + std::to_string(p + 1) + "]\n";

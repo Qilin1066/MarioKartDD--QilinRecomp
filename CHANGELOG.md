@@ -8,6 +8,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - On a graphics chip that is too slow, a race no longer stands still in every frame until the chip has answered whether a player's mark or the sun is hidden; such a mark may come or go a picture later (#8).
 - Controls: "Stick all the way at" for a worn stick that no longer gets to its edge, and "Gentler near the middle" for finer steering.
 - Controls: a key or any controller's button can open the settings menu, take a screenshot, show the frame times, turn the sound down or up, or switch to the original picture and back. None is set until you choose one.
+- Controls: "Stick half way (held)": a key or button that halves the stick while you hold it, for gentle turns with the keyboard or a D-pad.
+- A controller whose battery is nearly empty is announced once, before it switches off.
 - Controls: each player has a rumble strength of their own, and can take over another player's buttons.
 - Display: any picture shape from 4:3 to 4:1 can be typed in ("Another shape").
 - The frame times can show the frame rate alone.

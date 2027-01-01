@@ -101,6 +101,7 @@ public:
     void toggle_frame_times();
     void request_screenshot() { if (ok_) take_screenshot(); }
     void notify_volume(unsigned percent);
+    void notify_battery(unsigned player, int percent);  // a controller's, nearly empty
 
     // What the game may see of a controller's buttons (host's PadButton bits; `controller` is SDL's id): Back
     // and Start held back while they may be the menu's shortcut (menu_shortcut.hpp).

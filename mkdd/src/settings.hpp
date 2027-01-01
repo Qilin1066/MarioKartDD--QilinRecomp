@@ -32,6 +32,7 @@ enum Control : unsigned {
     kCtlUp, kCtlDown, kCtlLeft, kCtlRight,                      // the D-pad
     kCtlStickUp, kCtlStickDown, kCtlStickLeft, kCtlStickRight,  // the main stick
     kCtlCUp, kCtlCDown, kCtlCLeft, kCtlCRight,                  // the C-stick
+    kCtlGentle,                                                 // not one of them: held, the main stick goes half as far
     kControlCount
 };
 const char* control_name(Control c);   // as the file names it: "stick_up"

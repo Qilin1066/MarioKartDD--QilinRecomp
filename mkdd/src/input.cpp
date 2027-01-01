@@ -244,7 +244,8 @@ GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const Ke
                                                          : keys.held(in.key);
             if (on) out.buttons |= b.bit;
         }
-    gc_stick(amount(kCtlStickRight) - amount(kCtlStickLeft), amount(kCtlStickUp) - amount(kCtlStickDown), out.stick_x, out.stick_y);
+    const float reach = amount(kCtlGentle) > 0.5f ? 0.5f : 1.0f;
+    gc_stick(reach * (amount(kCtlStickRight) - amount(kCtlStickLeft)), reach * (amount(kCtlStickUp) - amount(kCtlStickDown)), out.stick_x, out.stick_y);
     gc_stick(amount(kCtlCRight) - amount(kCtlCLeft), amount(kCtlCUp) - amount(kCtlCDown), out.c_x, out.c_y);
     const float press = float(std::clamp(trigger_threshold, 5u, 95u)) / 100.0f;
     const auto trigger = [&](Control c, uint8_t held, uint16_t bit, uint8_t& value) {
