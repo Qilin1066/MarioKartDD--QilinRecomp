@@ -438,6 +438,12 @@ int main(int argc, char** argv) {
               "a save that can't be written is said with its name, the one before it kept");
         std::memset(rt::guest_ptr(buffer), 0x22, 0x2000);
         check(call("CARDWrite", info, buffer, 0x2000, 0) == 0 && mkdd::take_card_problem().empty(), "and with the way free again the game saves without a word");
+        // One cut short under the game (a sync program, a bad disk): not written over as if it were whole.
+        const std::string whole = bytes(save);
+        fs::resize_file(save, 64 + 4096);
+        const int32_t cut = call("CARDWrite", info, buffer, 0x2000, 0);
+        check(cut == -5 && fs::file_size(save) == 64 + 4096 && mkdd::take_card_problem().contains("isn't whole any more"), "a save cut short meanwhile is said, and left as it is");
+        std::ofstream(save, std::ios::binary) << whole;
     }
 
     // ---- a card pulled out while it writes: NOCARD, and the file as it was
@@ -675,6 +681,18 @@ int main(int argc, char** argv) {
         check(told.contains("dropped.gcs is now on the card") && told.contains("dropped.SAV is now on the card") && told.contains("short.gcs isn't on the card"),
               "and the player is told which are on the card and which isn't");
         fs::remove(card / "short.gcs");
+        {   // One more save than the card has room for.
+            std::string big = gci_of("TooBig", '\x34');
+            big.resize(64 + 250 * 8192, '\x34');
+            big[0x39] = char(250);
+            std::ofstream(card / "zz-too-big.gci", std::ios::binary) << big;
+            call("CARDUnmount", 0);
+            check(call("CARDMount", 0, buffer, 0) == 0 && mkdd::take_card_problem().contains("zz-too-big.gci isn't on the card: the card is full"),
+                  "a save that doesn't fit on the card is said, with what to do");
+            fs::remove(card / "zz-too-big.gci");
+            call("CARDUnmount", 0);
+            check(call("CARDMount", 0, buffer, 0) == 0, "and the card is as it was without it");
+        }
 
         // ---- the settings menu's card manager: the saves listed, exported, imported back, deleted
         const std::vector<mkdd::CardSave> saves = mkdd::card_saves(0);
