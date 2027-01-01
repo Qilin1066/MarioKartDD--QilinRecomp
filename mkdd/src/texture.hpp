@@ -145,7 +145,11 @@ void set_largest_texture(uint32_t pixels);
 void wait_texture_packs();
 // Since start-up, for the log.
 struct PackStats {
+    bool read = false;      // the load folder was looked at
     uint64_t files = 0;     // replacements in the load folder now
+    uint64_t others = 0;    // ... and files there that aren't named as a texture's
+    uint64_t unread = 0;    // replacements asked for that are no picture we can read
+    uint64_t not_dumped = 0;  // textures (or the folder for them) that couldn't be written
     uint64_t hashed = 0;    // textures hashed for their identity, and the time that took
     uint64_t hash_ns = 0;
     uint64_t replaced = 0;  // textures drawn as a replacement

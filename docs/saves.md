@@ -146,7 +146,9 @@ Before the first change to a file after it is opened, and before a delete or
 a format, the file as it was is copied to
 `save-backups/card-a/<file>.gci.history/<time>.bak`: the five most recent
 per file. A save the game writes in several calls is one entry. If the copy
-can't be made the write fails (IOERROR) and the save stays as it was.
+can't be made the write fails (IOERROR) and the save stays as it was. Every such
+failure, and a file left out of the card, is said on the screen with its reason
+(`card.cpp`, `tell_failure`, `tell_left_out`), not in the log alone.
 
 **F1 → Game → Previous saves** lists them with the card, the file and the
 time; **Restore and restart** writes `restore-save.txt`, and the next start

@@ -25,6 +25,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Controls: a key that this keyboard doesn't have, and a key the program needs itself, is answered with a word. Both did nothing.
 - When the game itself stops with an error, the log has the whole message, with its numbers and names.
 - Android: "Import saves" takes a single save of the game (.gci) as well, such as one from your PC.
+- Texture packs: the Display page says how many textures the pack has and how many were drawn from it, and when none was found, files were left out or can't be read, or textures can't be saved.
+- Linux: saves can be kept on a drive without links (exFAT). No save could be written there.
 - iPad: a disc image as .tgc, in parts or in an archive is found in the app's folder.
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
 - The European disc: the game is told its language when it asks the console for it, and no longer stops there (#14). It gets the one chosen in the settings, at first your system's.

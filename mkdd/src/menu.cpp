@@ -29,6 +29,7 @@
 #include "menu_widgets.hpp"
 #include "os.hpp"
 #include "save_history.hpp"
+#include "texture.hpp"
 #include "video.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/host/game_mode.hpp"
@@ -1848,7 +1849,15 @@ void Menu::display_page() {
     if (ui::Button("Reload texture pack")) reload_textures_ = true;
     ImGui::EndDisabled();
     ui::TextDisabled("PNG files in textures/load in the data folder (or folders in it), drawn in place of the textures they are named after; packs with Dolphin's names (tex1_...) work too.");
+    const gx::PackStats pack = gx::texture_pack_stats();
+    if (s_.texture_load && pack.read) {
+        if (pack.files) ui::TextWrapped("The pack has %u textures; %u were drawn from it so far.", unsigned(pack.files), unsigned(pack.replaced));
+        else ui::TextWrapped("No texture of a pack was found in textures/load.");
+        if (pack.others) ui::TextWrapped("%u other files there are left out: only PNG files named after a texture are read (no .dds).", unsigned(pack.others));
+        if (pack.unread) ui::TextWrapped("%u textures of the pack can't be read: the log names them.", unsigned(pack.unread));
+    }
     ui::Checkbox("Dump textures", &s_.texture_dump);
+    if (s_.texture_dump && pack.not_dumped) ui::TextWrapped("Textures can't be saved to textures/dump: the log says why.");
     ui::TextDisabled("Each texture the game draws saved once to textures/dump, named <hash>_<format>_<width>x<height>.png.");
     ui::TextDisabled("Both take effect when the menu closes (loading switched on reads the folder again; Reload reads it again for "
                      "files added, edited or removed while the game runs).");

@@ -4824,6 +4824,7 @@ int pack_test() {
     map_c4(0x40000);
     t = texture(gx::texture_for(bp, 0, frame, w, h));
     check(t && t->width == 8 && gx::texture_pack_stats().files == 1, "packs: a texture with no replacement is itself");
+    check(gx::texture_pack_stats().read && gx::texture_pack_stats().others == 0 && gx::texture_pack_stats().unread == 0, "packs: a good pack has nothing to say but its size");
 
     // The folder read again (the menu's Reload): a file added is drawn, a file edited is read again,
     // a file removed gives the original back, and a texture whose file is unchanged isn't made again.
@@ -4908,6 +4909,7 @@ int pack_test() {
     t = texture(gx::texture_for(bp, 0, frame, w, h));
     check(t && t->width == 16 && t->levels == 5 && std::equal(original.begin(), original.end(), t->pixels().begin()),
           "packs: a file that can't be read leaves the original");
+    check(gx::texture_pack_stats().files == 1 && gx::texture_pack_stats().unread == 1, "packs: ... and is counted for the menu");
 
     // A pack with Dolphin's names (pack_names.hpp), its file added while the game runs: found by the Reload.
     fs::create_directories(root / "load_names", ec);

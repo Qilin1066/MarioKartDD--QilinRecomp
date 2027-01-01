@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <new>
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "input_map.hpp"
 #include "menu.hpp"
 #include "menu_text.hpp"
+#include "texture.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/image.hpp"
@@ -515,6 +517,15 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (page == 2) menu.set_sound_from(mkdd::Menu::SoundFrom::standing_in), settings.sound_device = "Speakers (Realtek High Definition Audio)";
+                if (page == 1 && !settings.texture_load) {  // a pack with a file of it that is left out, and one there
+                    std::error_code pack_ec;
+                    const std::filesystem::path pack = data / "textures" / "load";
+                    std::filesystem::create_directories(pack, pack_ec);
+                    std::ofstream(pack / "readme.dds") << "x";
+                    mkdd::gx::set_texture_packs(pack, {}), mkdd::gx::wait_texture_packs();
+                    settings.texture_load = true;
+                    if (const auto s = mkdd::gx::texture_pack_stats(); !s.read || s.files || s.others != 1) std::printf("PACK %s: the folder isn't told as it is\n", base.c_str()), ++g_wrong;
+                }
                 if (page == 0) look("screen", screen.w, screen.h);
                 // The whole page at that width, as if the screen were tall enough.
                 const int tall = int(2600.0f * screen.scale * float(screen.zoom) / 100.0f);

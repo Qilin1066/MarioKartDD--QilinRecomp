@@ -874,6 +874,8 @@ public:
         std::filesystem::path load;              // the folder they were read from
         std::filesystem::path dump;              // empty: dumping off
         std::vector<PackId> failed_dumps;
+        unsigned others = 0;                     // files in the load folder that aren't a texture's
+        bool dump_refused = false;               // the dump folder can't be made
     };
     struct Loaded {
         uint64_t generation;
@@ -987,6 +989,9 @@ private:
                 l.lock();
                 if (generation == wanted_) {
                     g_pack_files.store(c.files ? c.files->size() : 0, std::memory_order_relaxed);
+                    g_pack_others.store(c.others, std::memory_order_relaxed), g_pack_unread.store(0, std::memory_order_relaxed);
+                    g_pack_read.store(c.files ? 1 : 0, std::memory_order_relaxed);
+                    g_dump_failures.store(c.dump_refused ? 1 : 0, std::memory_order_relaxed);
                     config_ = std::move(c);
                     published_.store(config_.generation, std::memory_order_relaxed);
                 }
@@ -1025,6 +1030,7 @@ private:
             std::filesystem::create_directories(dump, ec);
             if (ec) {  // (a player's folder: said, and the game goes on without dumping)
                 rt::log("texture packs: cannot make the dump folder %s: %s; not dumping", utf8(dump).c_str(), ec.message().c_str());
+                c.dump_refused = true;
             } else {
                 c.dump = dump;
                 rt::log("texture packs: dumping textures to %s", utf8(dump).c_str());
@@ -1075,7 +1081,7 @@ private:
         if (!files->empty() || others)
             rt::log("texture packs: %zu replacements in %s%s", files->size(), utf8(load).c_str(),
                     others ? (", " + std::to_string(others) + " other files there ignored (not named as a texture's)").c_str() : "");
-        c.files = std::move(files), c.load = load;
+        c.files = std::move(files), c.load = load, c.others = others;
         return c;
     }
 
@@ -1085,6 +1091,7 @@ private:
         if (!qilin::host::load_png(job.file, r.width, r.height, r.rgba, error) || r.rgba.empty()) {
             // (No pixels: the game's own texture is drawn; see replace.)
             rt::log("texture packs: cannot read %s: %s; the game's own texture is drawn", utf8(job.file).c_str(), error.c_str());
+            g_pack_unread.fetch_add(1, std::memory_order_relaxed);
             return {};
         }
         // Larger than the GPU's textures may be: halved (as its next level would be) until it fits.
@@ -1124,6 +1131,7 @@ private:
             return true;
         }
         if (result == qilin::host::NewPng::failed) {
+            g_dump_failures.fetch_add(1, std::memory_order_relaxed);
             static std::atomic<unsigned> said{0};  // (a full disk would say it for every texture: the first few)
             if (said.fetch_add(1, std::memory_order_relaxed) < 5) rt::log("texture packs: cannot write %s: %s", utf8(job.file).c_str(), error.c_str());
             return false;
@@ -1133,6 +1141,7 @@ private:
     }
 
 public:
+    static inline std::atomic<uint64_t> g_pack_read{0}, g_pack_others{0}, g_pack_unread{0}, g_dump_failures{0};  // (the first: the folder was looked at)
     static inline std::atomic<uint64_t> g_pack_files{0}, g_pack_dumped{0}, g_pack_kept{0};
 
 private:
@@ -1344,6 +1353,8 @@ void wait_texture_packs() {
 PackStats texture_pack_stats() {
     PackStats s;
     s.files = PackWorker::g_pack_files.load(std::memory_order_relaxed);
+    s.read = PackWorker::g_pack_read.load(std::memory_order_relaxed) != 0, s.others = PackWorker::g_pack_others.load(std::memory_order_relaxed);
+    s.unread = PackWorker::g_pack_unread.load(std::memory_order_relaxed), s.not_dumped = PackWorker::g_dump_failures.load(std::memory_order_relaxed);
     s.hashed = g_pack_hashed.load(std::memory_order_relaxed), s.hash_ns = g_pack_hash_ns.load(std::memory_order_relaxed);
     s.replaced = g_pack_replaced.load(std::memory_order_relaxed);
     s.dumped = PackWorker::g_pack_dumped.load(std::memory_order_relaxed), s.kept = PackWorker::g_pack_kept.load(std::memory_order_relaxed);
