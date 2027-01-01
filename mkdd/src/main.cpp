@@ -1780,7 +1780,7 @@ static int run(int argc, char** argv) {
         }
         if (renderer && look_over) {
             if (menu)
-                if (const std::string note = renderer->take_notice(); !note.empty()) menu->notify(note);
+                if (const std::string note = renderer->take_notice(); !note.empty()) menu->notify(mkdd::tr(note.c_str()));
             renderer->set_texture_filtering(settings.anisotropy, float(settings.lod_bias) / 4.0f);
             renderer->set_true_color(settings.true_color);
         }
@@ -1960,8 +1960,8 @@ static int run(int argc, char** argv) {
             // AMD FSR 3 (renderer.hpp): at the game's own frame rate and a render resolution high
             // enough for its mode (settings.hpp's fsr3_in_effect), in MSAA's place; frame generation
             // with a display of twice the game's rate or more.
-            const mkdd::Fsr3 fsr3 = between ? mkdd::Fsr3::off : mkdd::fsr3_in_effect(settings, renderer->scale());
-            frames_made = fsr3 != mkdd::Fsr3::off && settings.fsr3_frame_generation && present_hz > 90.0;
+            const mkdd::Fsr3 fsr3 = between ? mkdd::Fsr3::off : mkdd::fsr3_in_effect(settings, renderer->scale(), renderer->fsr3_refused());
+            frames_made = fsr3 != mkdd::Fsr3::off && settings.fsr3_frame_generation && present_hz > 90.0 && !renderer->fsr3_frames_refused();
             renderer->set_fsr3(mkdd::fsr3_ratio(fsr3), settings.fsr3_frame_generation && present_hz > 90.0, float(settings.sharpness) / 100.0f);
             renderer->set_msaa(fsr3 != mkdd::Fsr3::off ? 1 : settings.msaa);  // (applied between two frames, when changed)
         }

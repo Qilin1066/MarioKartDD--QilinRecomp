@@ -26,6 +26,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - When the game itself stops with an error, the log has the whole message, with its numbers and names.
 - Android: "Import saves" takes a single save of the game (.gci) as well, such as one from your PC.
 - Texture packs: the Display page says how many textures the pack has and how many were drawn from it, and when none was found, files were left out or can't be read, or textures can't be saved.
+- Where AMD FSR 3 or its frame generation can't be used, the game says so and smooths edges with the MSAA you chose. The picture was left without either.
 - Linux: saves can be kept on a drive without links (exFAT). No save could be written there.
 - iPad: a disc image as .tgc, in parts or in an archive is found in the app's folder.
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.

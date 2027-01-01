@@ -49,6 +49,8 @@ def said():
     main = (SOURCE / "main.cpp").read_text(encoding="utf-8")
     for call in re.finditer(r"\bmenu->(?:notify|pause_note)(?=\()", main):
         found |= {text_of(m[0]) for m in re.finditer(STRING, arguments(main, call.end()))}
+    renderer = (SOURCE / "renderer.cpp").read_text(encoding="utf-8")
+    found |= {text_of(m) for m in re.findall(rf"(?:kNoFsr3\w*|notice) = ({STRING});", renderer)}
     layout = (SOURCE / "touch_layout.hpp").read_text(encoding="utf-8")
     found |= {text_of(m[0]) for m in re.finditer(LITERAL, re.search(r"kNames\[kControls\] = \{([^}]*)\}", layout)[1])}
     settings = (SOURCE / "settings.cpp").read_text(encoding="utf-8")

@@ -276,8 +276,8 @@ float fsr3_ratio(Fsr3 mode);
 // performance 4x.
 unsigned fsr3_min_scale(Fsr3 mode);
 // The FSR 3 mode in effect at render resolution `scale`: the chosen one, or off below its
-// minimum (the anti-aliasing chosen besides, MSAA, is used then).
-Fsr3 fsr3_in_effect(const Settings& s, unsigned scale);
+// minimum (the anti-aliasing chosen besides, MSAA, is used then); off too on a device that can't have it (`refused`).
+Fsr3 fsr3_in_effect(const Settings& s, unsigned scale, bool refused = false);
 
 // Read settings from text. On a problem: false, with `error` saying what
 // and where ("line 12: ...").

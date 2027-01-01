@@ -129,6 +129,10 @@ public:
     // frame made between each two (take_made); `sharpness` RCAS's, 0 to 1 (below 0: none). From
     // the next frame; the caller asks for it at the game's own frame rate, without multisampling.
     void set_fsr3(float ratio, bool frame_generation, float sharpness);
+    // Tried, and not to be had on this device (or it failed): said by take_notice, and MSAA is the one to use.
+    bool fsr3_refused() const;
+    bool fsr3_frames_refused() const;
+    void lose_fsr3_for_test();
     // The frame render() just drew, handed back: kept for FSR 3's motion (the next frame's
     // matrices pair with its) while FSR 3 draws scenes; otherwise it, and the one kept before,
     // go back to the recorder.

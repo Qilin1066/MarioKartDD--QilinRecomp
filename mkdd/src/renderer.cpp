@@ -577,6 +577,10 @@ struct Renderer::Impl {
     float fsr3_sharpness = -1.0f;
     float field_hz = 59.94f;  // the game's ticks a second (set_field_rate)
     // Its pipelines being made (plan_scene), and what came of frame generation's.
+    static constexpr const char* kNoFsr3 = "AMD FSR 3 can't be used here: the anti-aliasing chosen besides it is used. The log says why.";
+    static constexpr const char* kNoFsr3Frames = "FSR 3's frame generation can't be used here: the game's own pictures are shown. The log says why.";
+    void fsr3_lost() { fsr3_ready = 0, notice = kNoFsr3; }
+    void fg_lost() { fg_ready = 0, notice = kNoFsr3Frames; }
     std::future<void> fsr3_warm;
     int fg_warm = -1;
     std::string fg_warm_why;
@@ -585,7 +589,7 @@ struct Renderer::Impl {
         fsr3_warm.get();
         if (fg_warm >= 0 && fg_ready < 0) {
             fg_ready = fg_warm;
-            if (!fg_ready) rt::log("render: FSR 3 frame generation is off: %s", fg_warm_why.c_str());
+            if (!fg_ready) fg_lost(), rt::log("render: FSR 3 frame generation is off: %s", fg_warm_why.c_str());
         }
     }
     int fsr3_ready = -1;  // made (1), not to be had on this device (0), not tried yet (-1)
@@ -639,6 +643,7 @@ struct Renderer::Impl {
             if (!qilin::gfx::fsr3_upscale_available(&why) && why.empty()) why = "no FSR 3 upscaler (its formats or features)";
             fsr3_ready = why.empty() && fsr3_inputs.init(gpu.physical, gpu.device, pipeline_cache, 2, &why) ? 1 : 0;
             if (!fsr3_ready) {
+                fsr3_lost();
                 rt::log("render: FSR 3 is off: this device has %s", why.c_str());
                 fsr3_inputs.destroy();
             }
@@ -843,7 +848,7 @@ struct Renderer::Impl {
             if (scene_depth.image) host::transition(cmd, scene_depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, depth_aspects());
             if (!scene_depth.image || !fsr3_inputs.make_images(cmd, w, h, efb.width, efb.height)) {
                 rt::log("render: FSR 3 is off: its images couldn't be made");
-                fsr3_ready = 0;
+                fsr3_lost();
                 scene.drawing = false;
                 begin_efb(cmd);
                 return;
@@ -870,7 +875,7 @@ struct Renderer::Impl {
         scene.resets += scene.reset;
         if (!qilin::gfx::fsr3_upscale_record(cmd, in)) {
             rt::log("render: FSR 3 is off: the upscaler failed");  // (from the next frame: this one's scene stays as drawn)
-            fsr3_ready = 0;
+            fsr3_lost();
             begin_efb(cmd);
             return;
         }
@@ -902,6 +907,7 @@ struct Renderer::Impl {
             }
             if (fg_ready == 0) {  // no memory for them (those made stay until the end: the commands name them)
                 rt::log("render: FSR 3 frame generation is off: no graphics memory for its images");
+                fg_lost();
                 barrier(cmd);
                 begin_efb(cmd);
                 return;
@@ -927,7 +933,7 @@ struct Renderer::Impl {
         if (fg_ready < 0) {
             std::string why;
             fg_ready = qilin::gfx::fsr3_fg_init(gpu.physical, gpu.device, pipeline_cache, 2, &why) ? 1 : 0;
-            if (!fg_ready) rt::log("render: FSR 3 frame generation is off: %s", why.c_str());
+            if (!fg_ready) fg_lost(), rt::log("render: FSR 3 frame generation is off: %s", why.c_str());
         }
         if (fg_ready != 1 || !fg_hudless.image) return;
         end_efb(cmd);
@@ -953,7 +959,7 @@ struct Renderer::Impl {
         const bool made = qilin::gfx::fsr3_fg_record(cmd, in);
         if (!made) {
             rt::log("render: FSR 3 frame generation is off: it failed");
-            fg_ready = 0;
+            fg_lost();
         }
         barrier(cmd);
         begin_efb(cmd);
@@ -5477,6 +5483,9 @@ void Renderer::set_fsr3(float ratio, bool frame_generation, float sharpness) {
     impl_->fsr3_sharpness = sharpness;
     if (!impl_->fsr3_frame_generation) impl_->made_for = 0;
 }
+bool Renderer::fsr3_refused() const { return impl_->fsr3_ready == 0; }
+bool Renderer::fsr3_frames_refused() const { return impl_->fg_ready == 0; }
+void Renderer::lose_fsr3_for_test() { impl_->fsr3_lost(); }
 void Renderer::keep_for_motion(std::unique_ptr<gx::Frame> frame) { impl_->keep_for_motion(std::move(frame)); }
 const host::Image* Renderer::take_made(uint32_t address) {
     if (!impl_->made_for || impl_->made_for != (address & 0x1FFFFFFFu) || !impl_->made_picture.image) return nullptr;

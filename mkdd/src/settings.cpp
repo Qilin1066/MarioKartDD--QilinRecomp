@@ -487,7 +487,7 @@ float fsr3_ratio(Fsr3 mode) {
 
 unsigned fsr3_min_scale(Fsr3 mode) { return mode == Fsr3::off ? 1u : unsigned(std::ceil(2.0f * fsr3_ratio(mode) - 0.001f)); }
 
-Fsr3 fsr3_in_effect(const Settings& s, unsigned scale) { return scale >= fsr3_min_scale(s.fsr3) ? s.fsr3 : Fsr3::off; }
+Fsr3 fsr3_in_effect(const Settings& s, unsigned scale, bool refused) { return !refused && scale >= fsr3_min_scale(s.fsr3) ? s.fsr3 : Fsr3::off; }
 
 namespace {
 

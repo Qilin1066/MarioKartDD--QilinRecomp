@@ -306,6 +306,7 @@ int main() {
         check(mkdd::fsr3_min_scale(mkdd::Fsr3::native) == 2 && mkdd::fsr3_min_scale(mkdd::Fsr3::quality) == 3 &&
                   mkdd::fsr3_min_scale(mkdd::Fsr3::balanced) == 4 && mkdd::fsr3_min_scale(mkdd::Fsr3::performance) == 4,
               "FSR 3's modes need render resolution 2x (native), 3x (quality), 4x (balanced, performance)");
+        check(mkdd::fsr3_in_effect(s, 3, true) == mkdd::Fsr3::off, "FSR 3 on a device without it leaves the picture to MSAA");
         check(mkdd::fsr3_in_effect(s, 2) == mkdd::Fsr3::off && mkdd::fsr3_in_effect(s, 3) == mkdd::Fsr3::quality,
               "below its render resolution a mode isn't in effect (MSAA is used)");
         check(mkdd::fsr3_ratio(mkdd::Fsr3::off) == 0.0f && mkdd::fsr3_ratio(mkdd::Fsr3::native) == 1.0f &&

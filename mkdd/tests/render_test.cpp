@@ -1713,6 +1713,15 @@ void images_given_back(Target& t, Stream& st) {
     for (int i = 0; i < 3; ++i) frame(0, false);
     t.renderer.set_fsr3(0.0f, false, 0.0f);
     check(frame(0, false) == plain, "FSR 3 goes on and off again after its images went");
+    if (!t.renderer.fsr3_refused()) {  // FSR 3 lost in play: said once, and the game's own picture goes on
+        (void)t.renderer.take_notice();
+        t.renderer.set_fsr3(1.5f, false, 0.0f);
+        t.renderer.lose_fsr3_for_test();
+        frame(0, false);
+        check(t.renderer.fsr3_refused() && t.renderer.take_notice().find("FSR 3") != std::string::npos && t.renderer.take_notice().empty(), "FSR 3 that fails is said, once");
+        check(frame(0, false) == plain, "and the picture is the game's own");
+        t.renderer.set_fsr3(0.0f, false, 0.0f);
+    }
 }
 
 // Four views of one model (one tag, drawn four times): each view's camera is
