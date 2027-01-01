@@ -42,7 +42,12 @@ final class SaveImport {
     // Every entry is unpacked into a staging folder first, so a damaged or foreign file changes
     // nothing; then each file takes the place of the one it replaces, which is kept (BEFORE/`when`).
     // Files the zip doesn't hold are left as they are. Returns how many files were restored.
-    static int read(InputStream in, Path root, String prefix, String when) throws IOException {
+    // A single save (.gci, from a PC's memory card folder or a save site) is taken as well: for card A.
+    static int read(InputStream from, Path root, String prefix, String when) throws IOException {
+        java.io.PushbackInputStream in = new java.io.PushbackInputStream(from, GCI_ENTRY);
+        byte[] head = in.readNBytes(GCI_ENTRY);
+        in.unread(head);
+        if (head.length == GCI_ENTRY && head[0] == 'G' && letters(head, 6)) return readSave(in, head, root, prefix, when);
         Path staging = root.resolve("saves.restoring");
         clear(staging);
         Set<Path> files = new LinkedHashSet<>();  // (a name twice: the last one)
@@ -67,40 +72,78 @@ final class SaveImport {
                 throw new IOException("The saves file can't be read: it is damaged, or wasn't copied whole.", e);
             }
             if (files.isEmpty()) throw new IOException("This saves file holds no saves.");
-            for (Path relative : files)
-                if (Files.isDirectory(base.resolve(relative))) throw new IOException("A folder stands where the file " + relative + " goes.");
-            Path data = base.resolve(prefix), kept = data.resolve(BEFORE).resolve(when);
-            for (Path relative : files) {
-                Path destination = base.resolve(relative);
-                if (!Files.isRegularFile(destination)) continue;
-                Path copy = kept.resolve(data.relativize(destination).toString());
-                Files.createDirectories(copy.getParent());
-                Files.copy(destination, copy, StandardCopyOption.REPLACE_EXISTING);
-            }
-            java.util.ArrayDeque<Path> moved = new java.util.ArrayDeque<>();
-            try {
-                for (Path relative : files) {
-                    Path destination = base.resolve(relative);
-                    Files.createDirectories(destination.getParent());
-                    moved.push(destination);
-                    Files.move(staging.resolve(relative.toString()), destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                }
-            } catch (IOException e) {  // (a full phone: the saves as they were, not half of each)
-                for (Path destination : moved) {
-                    Path copy = kept.resolve(data.relativize(destination).toString());
-                    try {  // (one that can't be put back doesn't keep the others from it; its copy stays)
-                        if (Files.exists(copy)) Files.copy(copy, destination, StandardCopyOption.REPLACE_EXISTING);
-                        else Files.deleteIfExists(destination);
-                    } catch (IOException again) {
-                        e.addSuppressed(again);
-                    }
-                }
-                throw e;
-            }
-            return files.size();
+            return place(files, staging, base, prefix, when);
         } finally {
             clear(staging);
         }
+    }
+
+    private static final int GCI_ENTRY = 0x40, GCI_BLOCK = 0x2000;
+
+    private static boolean letters(byte[] from, int count) {
+        for (int i = 0; i < count; ++i)
+            if (!(from[i] >= 'A' && from[i] <= 'Z' || from[i] >= '0' && from[i] <= '9')) return false;
+        return true;
+    }
+    // The name the game keeps a save under (mkdd/src/card.cpp, host_name), so that it takes the place of the one there.
+    static String saveName(byte[] entry) {
+        StringBuilder name = new StringBuilder(new String(entry, 0, 6, java.nio.charset.StandardCharsets.US_ASCII)).append('-');
+        for (int i = 0x08; i < 0x28 && entry[i] != 0; ++i) {
+            char c = (char) (entry[i] & 0xFF);
+            if (c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || " !#$&'()+,-.;=@[]^_`{}~".indexOf(c) >= 0) name.append(c);
+            else name.append(String.format(java.util.Locale.ROOT, "%%%02X", (int) c));
+        }
+        return name + ".gci";
+    }
+    private static int readSave(InputStream in, byte[] entry, Path root, String prefix, String when) throws IOException {
+        if (entry[1] != 'M' || entry[2] != '4') throw new IOException("This is another game's save. Choose one of Mario Kart: Double Dash!!.");
+        long size = GCI_ENTRY + (long) ((entry[0x38] & 0xFF) << 8 | entry[0x39] & 0xFF) * GCI_BLOCK;
+        Path staging = root.resolve("saves.restoring");
+        clear(staging);
+        try {
+            Path relative = java.nio.file.Paths.get(prefix + "card-a/" + saveName(entry)), staged = staging.resolve(relative.toString());
+            Files.createDirectories(staged.getParent());
+            if (size == GCI_ENTRY || Files.copy(in, staged) != size)
+                throw new IOException("The saves file can't be read: it is damaged, or wasn't copied whole.");
+            return place(Set.of(relative), staging, root.toAbsolutePath().normalize(), prefix, when);
+        } finally {
+            clear(staging);
+        }
+    }
+
+    // Each staged file takes the place of the one it replaces, which is kept.
+    private static int place(Set<Path> files, Path staging, Path base, String prefix, String when) throws IOException {
+        for (Path relative : files)
+            if (Files.isDirectory(base.resolve(relative))) throw new IOException("A folder stands where the file " + relative + " goes.");
+        Path data = base.resolve(prefix), kept = data.resolve(BEFORE).resolve(when);
+        for (Path relative : files) {
+            Path destination = base.resolve(relative);
+            if (!Files.isRegularFile(destination)) continue;
+            Path copy = kept.resolve(data.relativize(destination).toString());
+            Files.createDirectories(copy.getParent());
+            Files.copy(destination, copy, StandardCopyOption.REPLACE_EXISTING);
+        }
+        java.util.ArrayDeque<Path> moved = new java.util.ArrayDeque<>();
+        try {
+            for (Path relative : files) {
+                Path destination = base.resolve(relative);
+                Files.createDirectories(destination.getParent());
+                moved.push(destination);
+                Files.move(staging.resolve(relative.toString()), destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            }
+        } catch (IOException e) {  // (a full phone: the saves as they were, not half of each)
+            for (Path destination : moved) {
+                Path copy = kept.resolve(data.relativize(destination).toString());
+                try {  // (one that can't be put back doesn't keep the others from it; its copy stays)
+                    if (Files.exists(copy)) Files.copy(copy, destination, StandardCopyOption.REPLACE_EXISTING);
+                    else Files.deleteIfExists(destination);
+                } catch (IOException again) {
+                    e.addSuppressed(again);
+                }
+            }
+            throw e;
+        }
+        return files.size();
     }
 
     private static void clear(Path folder) throws IOException {

@@ -14,6 +14,18 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Display: any picture shape from 4:3 to 4:1 can be typed in ("Another shape").
 - The frame times can show the frame rate alone.
 - Windows: with the battery saver on, the pictures between the game's frames are left out.
+- When a save can't be written, read, created or deleted, the game says on the screen why: a full drive, a file another program holds. So it does when a file in the card's folder is left out, and when the settings can't be written.
+- What the settings menu has to say stays over the page's lower edge. It was written at the end of the page, where you had to scroll to it.
+- Sound: another device, output or latency chosen in the menu is used at once, no longer from the next start. The list of devices is the one of this moment, and the page says when the chosen device isn't there and another one plays.
+- LAN play: a player whose name can't be found yet, or a network that isn't there yet at the start, is looked for again every five seconds. The game says what is wrong; it went on alone without a word.
+- The European disc at 50 Hz: full screen picks a screen mode of 50 or 100 Hz where there is one, and the menu names the rates as they are (#14).
+- The European disc: a picture mode of the other television system no longer ends the game (#14).
+- A race whose cameras aren't there yet when the window changes its shape no longer ends the game.
+- "Original picture" sets the draw distance back too.
+- Controls: a key that this keyboard doesn't have, and a key the program needs itself, is answered with a word. Both did nothing.
+- When the game itself stops with an error, the log has the whole message, with its numbers and names.
+- Android: "Import saves" takes a single save of the game (.gci) as well, such as one from your PC.
+- iPad: a disc image as .tgc, in parts or in an archive is found in the app's folder.
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
 - The European disc: the game is told its language when it asks the console for it, and no longer stops there (#14). It gets the one chosen in the settings, at first your system's.
 - The European disc: where the recompiler can't confirm a place in the game that only makes a picture ready a little sooner, or keeps LAN play from leaving pictures out, the game is built and runs without it instead of stopping there (#14).

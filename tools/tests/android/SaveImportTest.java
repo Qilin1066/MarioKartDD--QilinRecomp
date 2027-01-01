@@ -89,6 +89,19 @@ public final class SaveImportTest {
             check(refused(odd, other), "a name in no encoding it knows is refused, not an unexpected error");
             check(restore(zip(PREFIX + "card-a/b.gci", "s", PREFIX + "x.log", "l"), other) == 1 && !Files.exists(to.resolve("x.log")),
                   "a zip with a log restores the rest");
+            // One save, as a PC keeps it: under the game's own name for it, over the one there.
+            byte[] save = new byte[0x40 + 2 * 0x2000];
+            byte[] name = "GM4E01\u00ff\0MarioKart: a/b".getBytes(StandardCharsets.ISO_8859_1);
+            System.arraycopy(name, 0, save, 0, name.length);
+            save[0x39] = 2; save[save.length - 1] = 7;
+            Path one = to.resolve("card-a/GM4E01-MarioKart%3A a%2Fb.gci");
+            put(one, "the old one");
+            check(restore(save, other) == 1 && java.util.Arrays.equals(Files.readAllBytes(one), save)
+                  && read(to.resolve("before-restore/1/card-a/GM4E01-MarioKart%3A a%2Fb.gci")).equals("the old one"), "a single save goes on card A, and the one it replaces is kept");
+            check(refused(java.util.Arrays.copyOf(save, save.length - 1), other) && refused(java.util.Arrays.copyOf(save, save.length + 1), other)
+                  && java.util.Arrays.equals(Files.readAllBytes(one), save), "a save that isn't whole is refused, and nothing changed");
+            save[2] = '5';
+            check(refused(save, other), "another game's save is refused");
         } finally {
             try (var files = Files.walk(dir)) {
                 files.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());

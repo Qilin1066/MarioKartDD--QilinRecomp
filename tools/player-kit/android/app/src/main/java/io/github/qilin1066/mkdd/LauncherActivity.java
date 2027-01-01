@@ -194,8 +194,8 @@ public final class LauncherActivity extends Activity {
                 return;
             }
             new AlertDialog.Builder(this).setTitle(Say.text("Import saves"))
-                .setMessage(Say.text("Choose a zip made by Export saves. Its saves and settings replace the ones here; the replaced files are kept in the app's before-restore folder."))
-                .setPositiveButton(Say.text("Choose the zip"), (dialog, which) -> pick(
+                .setMessage(Say.text("Choose a zip made by Export saves, or one save of the game (.gci). Its saves and settings replace the ones here; the replaced files are kept in the app's before-restore folder."))
+                .setPositiveButton(Say.text("Choose the file"), (dialog, which) -> pick(
                     new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
                 .setNegativeButton(Say.text("Cancel"), null).show();
         });
@@ -544,7 +544,7 @@ public final class LauncherActivity extends Activity {
                             new java.text.SimpleDateFormat("yyyy-MM-dd HH-mm-ss", java.util.Locale.ROOT).format(new java.util.Date()));
                     }
                     AppLog.event(app, "saves imported (" + files + " files)");
-                    finished("Saves imported", files + " files restored. The game uses them the next time you play.");
+                    finished("Saves imported", files == 1 ? "One file restored. The game uses it the next time you play." : files + " files restored. The game uses them the next time you play.");
                     return;
                 } else {
                     try (OutputStream out = app.getContentResolver().openOutputStream(uri, "wt")) {
