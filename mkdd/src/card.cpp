@@ -159,6 +159,19 @@ struct Told {
 };
 std::vector<Told> g_problems;  // under g_problem_lock
 std::atomic<const char* (*)(const char*)> g_words{nullptr};
+// A text in the player's language, its places filled in.
+std::string worded(const char* text, const std::array<std::string, 4>& is) {
+    const auto words = g_words.load(std::memory_order_acquire);
+    std::string out;
+    for (const char* t = words ? words(text) : text; *t;) {
+        if (t[0] == '{' && t[1] >= '0' && t[1] <= '3' && t[2] == '}') out += is[size_t(t[1] - '0')], t += 3;
+        else out += *t++;
+    }
+    return out;
+}
+std::string worded(const char* text, std::string a = {}, std::string b = {}, std::string c = {}) {
+    return worded(text, std::array<std::string, 4>{std::move(a), std::move(b), std::move(c), {}});
+}
 // Added to what is still to be shown, four at most, the newest.
 void tell_player(const char* text, std::string a = {}, std::string b = {}, std::string c = {}, std::string d = {}) {
     Told told{text, {std::move(a), std::move(b), std::move(c), std::move(d)}};
@@ -678,23 +691,23 @@ bool put_on_card(uint32_t slot, const Save& save, bool replace, fs::path& writte
     const std::optional<uint64_t> disk = g_disk_space(folder);
     replaced = false;
     if (const fs::path* p = held_in_place(held, save.entry, false)) {
-        error = qilin::utf8_path(p->filename()) + ", on the card already, can't be opened to see what it is (another program has it open): try again in a moment, or move that file out of the card's folder";
+        error = worded("{0}, on the card already, can't be opened to see what it is (another program has it open): try again in a moment, or move that file out of the card's folder", qilin::utf8_path(p->filename()));
         return false;
     }
     if (same && !replace) {
-        error = "the card has that game's save of that name already (" + qilin::utf8_path(same->host.filename()) + "): export or delete it first";
+        error = worded("the card has that game's save of that name already ({0}): export or delete it first", qilin::utf8_path(same->host.filename()));
         return false;
     }
     if (!same && there.size() >= kMaxFiles) {
-        error = "the card holds 127 files, all it can";
+        error = worded("the card holds 127 files, all it can");
         return false;
     }
     if (used + blocks > kCardBlocks) {
-        error = "it takes " + std::to_string(blocks) + " blocks and the card has " + std::to_string(kCardBlocks - std::min(used, kCardBlocks)) + " free";
+        error = worded("it takes {0} blocks and the card has {1} free", std::to_string(blocks), std::to_string(kCardBlocks - std::min(used, kCardBlocks)));
         return false;
     }
     if (disk && *disk < 2 * uint64_t{save.gci.size()} + kCardSectorSize) {
-        error = "the disk holding " + qilin::utf8_path(folder) + " is full";
+        error = worded("the disk holding {0} is full", qilin::utf8_path(folder));
         return false;
     }
     fs::path target;
@@ -708,7 +721,7 @@ bool put_on_card(uint32_t slot, const Save& save, bool replace, fs::path& writte
         target = free_host_name(folder, host_name(save.entry));
     }
     if (std::string why; !replace_file(target, save.gci, why)) {
-        error = "it couldn't be written to " + qilin::utf8_path(target) + " (" + why + ")";
+        error = worded("it couldn't be written to {0} ({1})", qilin::utf8_path(target), why);
         return false;
     }
     written = target;
@@ -1580,15 +1593,8 @@ bool card_saving(uint64_t quiet_ns) {
 
 std::string take_card_problem() {
     const std::lock_guard l(g_problem_lock);
-    const auto words = g_words.load(std::memory_order_acquire);
     std::string all;
-    for (const Told& told : std::exchange(g_problems, {})) {
-        if (!all.empty()) all += '\n';
-        for (const char* t = words ? words(told.text) : told.text; *t;) {
-            if (t[0] == '{' && t[1] >= '0' && t[1] <= '3' && t[2] == '}') all += told.is[size_t(t[1] - '0')], t += 3;
-            else all += *t++;
-        }
-    }
+    for (const Told& told : std::exchange(g_problems, {})) all += (all.empty() ? "" : "\n") + worded(told.text, told.is);
     return all;
 }
 void set_card_words(const char* (*words)(const char*)) { g_words.store(words, std::memory_order_release); }
@@ -1599,7 +1605,7 @@ namespace {
 // the folder (made when the game's thread runs again), which a change from here would cross.
 bool manager_refuses(uint32_t slot, std::string& error) {
     if (slot >= kSlots) error = "there is no such slot";
-    else if (card_busy()) error = "the game is using the memory card: close the menu a moment, then try again";
+    else if (card_busy()) error = worded("the game is using the memory card: close the menu a moment, then try again");
     else if (!card_present(slot)) error = std::string("there is no card in slot ") + char('A' + slot);
     else return false;
     return true;
@@ -1677,7 +1683,7 @@ bool card_export(const fs::path& file, const fs::path& folder, fs::path& written
     std::error_code ec;
     fs::create_directories(folder, ec);
     if (ec) {
-        error = "the folder " + qilin::utf8_path(folder) + " can't be made (" + ec.message() + ")";
+        error = worded("the folder {0} can't be made ({1})", qilin::utf8_path(folder), ec.message());
         return false;
     }
     // Under its own name, or <name>~2.gci and on: an export never writes over a file already there.
@@ -1689,7 +1695,7 @@ bool card_export(const fs::path& file, const fs::path& folder, fs::path& written
         return false;
     }
     if (!rt::write_file_atomically(target, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), &ec)) {
-        error = "it couldn't be written to " + qilin::utf8_path(target) + (ec ? " (" + ec.message() + ")" : std::string());
+        error = worded("it couldn't be written to {0} ({1})", qilin::utf8_path(target), ec.message());
         return false;
     }
     written = target;
@@ -1701,11 +1707,11 @@ bool card_import(uint32_t slot, const fs::path& from, bool replace, std::string&
     if (manager_refuses(slot, error)) return false;
     const std::string extension = lower_ascii(qilin::utf8_path(from.extension()));
     if (extension != kSuffix && extension != ".gcs" && extension != ".sav") {
-        error = "only .gci, .gcs and .sav saves can be imported";
+        error = worded("only .gci, .gcs and .sav saves can be imported");
         return false;
     }
     if (extension == kSuffix && in_card(slot, from)) {
-        error = qilin::utf8_path(from.filename()) + " is on this card already";
+        error = worded("{0} is on this card already", qilin::utf8_path(from.filename()));
         return false;
     }
     std::vector<uint8_t> bytes;
@@ -1713,18 +1719,18 @@ bool card_import(uint32_t slot, const fs::path& from, bool replace, std::string&
     std::optional<Save> save;
     if (read_save_file(from, bytes, why)) save = as_gci(bytes, extension, why);
     if (!save) {
-        error = qilin::utf8_path(from.filename()) + " isn't a save the card can take: " + why;
+        error = worded("{0} isn't a save the card can take: {1}", qilin::utf8_path(from.filename()), why);
         return false;
     }
     fs::path written;
     bool replaced = false;
     if (!put_on_card(slot, *save, replace, written, replaced, why)) {
-        error = qilin::utf8_path(from.filename()) + " wasn't imported: " + why;
+        error = why;
         return false;
     }
     manager_changed(slot);
-    said = "Imported " + qilin::utf8_path(from.filename()) + " onto card " + char('A' + slot) + " as " + qilin::utf8_path(written.filename()) +
-           (replaced ? " (the save it replaced is in the previous saves)." : ".");
+    said = replaced ? worded("Imported {0} onto card {1} as {2} (the save it replaced is in the previous saves).", qilin::utf8_path(from.filename()), card_letter(slot), qilin::utf8_path(written.filename()))
+                    : worded("Imported {0} onto card {1} as {2}.", qilin::utf8_path(from.filename()), card_letter(slot), qilin::utf8_path(written.filename()));
     rt::log("saves: %s imported onto card %c as %s%s", qilin::utf8_path(from).c_str(), 'A' + slot, qilin::utf8_path(written).c_str(),
             replaced ? " (the save it replaced kept in save-backups)" : "");
     return true;
@@ -1766,7 +1772,7 @@ bool set_card_inserted(uint32_t slot, bool in, std::string& error) {
         return false;
     }
     if (card_busy()) {
-        error = "the game is using the memory card: close the menu a moment, then try again";
+        error = worded("the game is using the memory card: close the menu a moment, then try again");
         return false;
     }
     if (in == card_present(slot)) return true;

@@ -52,7 +52,7 @@ def said():
     renderer = (SOURCE / "renderer.cpp").read_text(encoding="utf-8")
     found |= {text_of(m) for m in re.findall(rf"(?:kNoFsr3\w*|notice) = ({STRING});", renderer)}
     card = (SOURCE / "card.cpp").read_text(encoding="utf-8")
-    found |= {text_of(m) for m in re.findall(rf"\btell_(?:player|failure|left_out)\(({STRING})", card)}
+    found |= {text_of(m) for m in re.findall(rf"\b(?:tell_player|tell_failure|tell_left_out|worded)\(({STRING})", card)}
     layout = (SOURCE / "touch_layout.hpp").read_text(encoding="utf-8")
     found |= {text_of(m[0]) for m in re.finditer(LITERAL, re.search(r"kNames\[kControls\] = \{([^}]*)\}", layout)[1])}
     settings = (SOURCE / "settings.cpp").read_text(encoding="utf-8")

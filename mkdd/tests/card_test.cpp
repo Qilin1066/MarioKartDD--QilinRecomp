@@ -713,6 +713,9 @@ int main(int argc, char** argv) {
         set(name2, "FromGcs");
         check(!mkdd::card_import(0, exported, false, said, error) && error.find("already") != std::string::npos,
               "importing a save of a name the card has is refused");
+        mkdd::set_card_words([](const char* text) { return std::strstr(text, "of that name already") ? "gibt es schon: {0}" : text; });
+        check(!mkdd::card_import(0, exported, false, said, error) && error == "gibt es schon: GM4E01-FromGcs.gci", "and said in the player's language");
+        mkdd::set_card_words(nullptr);
         std::string newer = gcs_save;
         newer[64] = '\x41';
         std::ofstream(exported, std::ios::binary | std::ios::trunc) << newer;
