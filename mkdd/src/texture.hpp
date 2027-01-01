@@ -88,6 +88,8 @@ struct CpuCopiesDrawing {
 // return (false, logged: the renderer drew nothing for a second before reaching it, or it took
 // more than 5 s in all; or nothing renders).
 bool await_cpu_copy(uint32_t dest);
+// Whether those reads wait at all (gpu_load.hpp's CopyPatience): not, they take what memory holds, the copy before.
+void set_copies_awaited(bool on);
 // Waits that found a copy not yet in memory, and their time in all (for the log).
 void cpu_copy_waits(uint64_t& waits, uint64_t& ns);
 

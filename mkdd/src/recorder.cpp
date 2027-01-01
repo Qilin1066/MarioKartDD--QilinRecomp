@@ -1364,8 +1364,23 @@ std::mutex& g_queue_lock = *new std::mutex;
 qilin::rt::FineCondition& g_queue_cv = *new qilin::rt::FineCondition;  // (its waits are of a millisecond and less)
 std::deque<std::unique_ptr<Frame>> g_queue;
 bool g_rendering = false;
+size_t g_frames_ahead = 2;  // (under g_queue_lock)
 
 }  // namespace
+
+void set_frames_ahead(unsigned frames) {
+    bool more = false;
+    {
+        std::lock_guard l(g_queue_lock);
+        more = frames > g_frames_ahead;
+        g_frames_ahead = std::max(frames, 1u);
+    }
+    if (more) g_queue_cv.notify_all();
+}
+unsigned pictures_waiting() {
+    std::lock_guard l(g_queue_lock);
+    return unsigned(std::count_if(g_queue.begin(), g_queue.end(), [](const auto& f) { return !f->confirming; }));
+}
 
 void set_rendering(bool on) {
     {
@@ -1379,12 +1394,12 @@ void submit(std::unique_ptr<Frame> frame) {
     frame->ended_ns = now_ns();
     std::unique_lock l(g_queue_lock);
     if (!g_rendering) return;
-    // Two frames ahead at most: the CPU waits, as it does on a full FIFO.
-    if (g_queue.size() >= 2) {
+    // Two frames ahead at most (set_frames_ahead): the CPU waits, as it does on a full FIFO.
+    if (g_queue.size() >= g_frames_ahead) {
         static constexpr qilin::rt::flight::Stage kTwoAhead{"the main thread, two frames behind", qilin::rt::flight::Kind::wait};
         const qilin::rt::flight::Scope held(kTwoAhead);
         const uint64_t t0 = now_ns();
-        g_queue_cv.wait(l, [] { return g_queue.size() < 2 || !g_rendering; });
+        g_queue_cv.wait(l, [] { return g_queue.size() < g_frames_ahead || !g_rendering; });
         g_stats.wait_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     }
     g_queue.push_back(std::move(frame));

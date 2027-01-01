@@ -113,7 +113,7 @@ public:
     // key_down asks for the window's focus each time.
     const bool* keys_down(int& count) const;
     // Rumble, on or off: on the controller at a place, or off on every one.
-    void rumble_pad(int place, bool on);
+    void rumble_pad(int place, bool on, unsigned percent = 100);  // (`percent` of set_rumble_strength's)
     void rumble_off();
     // A steering wheel's motor at a place: a constant force, -1 (to the left) to 1 (to the
     // right), 0 off, scaled by the rumble strength. False if the controller there is no wheel

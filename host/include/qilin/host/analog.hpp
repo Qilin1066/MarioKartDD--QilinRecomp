@@ -28,7 +28,8 @@ inline int sampled_trigger(int current, int peak, unsigned threshold) {
 // from the centre it reads as the centre, and from there to the edge it runs
 // from 0 to 1 again, in the same direction (a round dead zone, not one per
 // axis: a diagonal isn't pulled towards an axis). Past the edge: the edge.
-inline void stick_deadzone(float& x, float& y, unsigned deadzone) {
+// `range`: the percent of its travel where the edge is taken to be (a worn stick's).
+inline void stick_deadzone(float& x, float& y, unsigned deadzone, unsigned range = 100) {
     if (!std::isfinite(x) || !std::isfinite(y)) {
         x = y = 0.0f;
         return;
@@ -40,7 +41,16 @@ inline void stick_deadzone(float& x, float& y, unsigned deadzone) {
         x = y = 0.0f;
         return;
     }
-    const double k = std::min((r - zone) / (1.0 - zone), 1.0) / r;
+    const double edge = std::max(double(std::clamp(range, 1u, 100u)) / 100.0, zone + 0.05);
+    const double k = std::min((r - zone) / (edge - zone), 1.0) / r;
+    x = static_cast<float>(x * k);
+    y = static_cast<float>(y * k);
+}
+// A stick made gentler near its middle: `curve` 0 leaves it even, 100 is the cube of its travel, between them a share
+// of each. Its direction, the middle and the edge stay.
+inline void stick_curve(float& x, float& y, unsigned curve) {
+    const double r = std::min(std::sqrt(double(x) * x + double(y) * y), 1.0), c = double(std::min(curve, 100u)) / 100.0;
+    const double k = 1.0 - c + c * r * r;
     x = static_cast<float>(x * k);
     y = static_cast<float>(y * k);
 }

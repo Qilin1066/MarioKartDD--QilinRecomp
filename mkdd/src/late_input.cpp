@@ -39,7 +39,8 @@ struct Shared {
     std::mutex lock;  // held by the main thread for its copy, by the game's for a look; the game's only tries
     bool active = false;
     Watched ports[kGcPorts];
-    unsigned stick_deadzone = 0, stick_threshold = 0, trigger_threshold = 0;
+    StickFeel feel;
+    unsigned stick_threshold = 0, trigger_threshold = 0;
     KeySource keys;                               // the published keys (`down` points at `published`)
     std::array<bool, SDL_SCANCODE_COUNT> published{}, system{};  // held for the game; held by the system's word then
 };
@@ -110,7 +111,7 @@ void each_key(const BoundControls& bound, F&& f) {
         if (looked) {
             uint8_t clicks = w.port.clicks;
             const bool connected = pad.connected;
-            pad = map_gc_pad(bound, now, keys, g.stick_deadzone, g.trigger_threshold, clicks);
+            pad = map_gc_pad(bound, now, keys, g.feel, g.trigger_threshold, clicks);
             pad.connected = connected;
         }
     }
@@ -135,9 +136,9 @@ void hold() {
     g.active = false;
 }
 
-void publish(const Port* ports, const KeySource& keys, unsigned stick_deadzone, unsigned stick_threshold, unsigned trigger_threshold) {
+void publish(const Port* ports, const KeySource& keys, StickFeel feel, unsigned stick_threshold, unsigned trigger_threshold) {
     const std::lock_guard lock(g.lock);
-    g.stick_deadzone = stick_deadzone, g.stick_threshold = stick_threshold, g.trigger_threshold = trigger_threshold;
+    g.feel = feel, g.stick_threshold = stick_threshold, g.trigger_threshold = trigger_threshold;
     g.keys = keys;
     const bool have_keys = keys.down != nullptr;
     g.keys.down = have_keys ? g.published.data() : nullptr;

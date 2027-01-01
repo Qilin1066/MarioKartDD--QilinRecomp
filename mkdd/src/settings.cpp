@@ -199,6 +199,11 @@ constexpr const char* kOutputs[] = {"stereo", "surround", "device"};
 
 }  // namespace
 
+constexpr const char* kHotkeyNames[kHotkeyCount] = {"open_menu", "screenshot", "frame_times", "volume_down", "volume_up", "original_picture"};
+constexpr const char* kHotkeyLabels[kHotkeyCount] = {"Settings menu", "Screenshot", "Frame times on and off", "Quieter", "Louder", "Original picture on and off"};
+const char* hotkey_name(unsigned h) { return kHotkeyNames[h]; }
+const char* hotkey_label(unsigned h) { return kHotkeyLabels[h]; }
+
 const char* control_name(Control c) { return kControlNames[c]; }
 const char* control_label(Control c) { return kControlLabels[c]; }
 
@@ -383,6 +388,17 @@ void least_delay(Settings& s) {
     s.low_latency = true;                // (for when vsync is put back)
 }
 
+void copy_buttons(Settings& s, unsigned from, unsigned to) {
+    if (from == to || from >= kPlayers || to >= kPlayers) return;
+    for (unsigned c = 0; c < kControlCount; ++c) {
+        std::vector<Binding>& list = s.players[to].controls[c];
+        std::erase_if(list, [](const Binding& b) { return b.kind == Binding::kPad; });
+        for (const Binding& b : s.players[from].controls[c])
+            if (b.kind == Binding::kPad) list.push_back(b);
+    }
+    s.players[to].dpad_steers = s.players[from].dpad_steers;
+}
+
 void picture_defaults(Settings& s) {
     const Settings d = default_settings();
     s.aspect_w = d.aspect_w, s.aspect_h = d.aspect_h;
@@ -392,7 +408,7 @@ void picture_defaults(Settings& s) {
     s.brightness = d.brightness, s.contrast = d.contrast, s.gamma = d.gamma, s.saturation = d.saturation;
     s.colour_aid = d.colour_aid, s.colour_aid_strength = d.colour_aid_strength;
     s.scale = d.scale, s.anisotropy = d.anisotropy, s.msaa = d.msaa, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
-    s.draw_distance = d.draw_distance, s.lod_bias = d.lod_bias, s.true_color = d.true_color, s.low_end_gpu = d.low_end_gpu;
+    s.draw_distance = d.draw_distance, s.lod_bias = d.lod_bias, s.true_color = d.true_color, s.low_end_gpu = d.low_end_gpu, s.keep_speed = d.keep_speed;
     s.vsync = d.vsync, s.low_latency = d.low_latency, s.frame_rate = d.frame_rate, s.frame_rate_hz = d.frame_rate_hz;
 }
 
@@ -710,6 +726,10 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             } else if (name == "low_end_gpu") {
                 if (!choice(kLowEndGpu, pick)) return false;
                 s.low_end_gpu = LowEndGpu(pick);
+            } else if (name == "keep_speed") {
+                if (!boolean(s.keep_speed)) return false;
+            } else if (name == "performance_overlay_short") {
+                if (!boolean(s.overlay_short)) return false;
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25".
                 int q = 0;
@@ -787,7 +807,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask brightness contrast gamma saturation colour_aid colour_aid_strength "
-                            "render_resolution anisotropy msaa draw_distance low_end_gpu texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay menu_scale menu_language "
+                            "render_resolution anisotropy msaa draw_distance low_end_gpu keep_speed texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay performance_overlay_short menu_scale menu_language "
                             "match_refresh variable_refresh texture_dump texture_load window_width window_height window_x window_y "
                             "window_maximized pause_unfocused pause_asleep)");
             }
@@ -885,6 +905,13 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!number(s.trigger_threshold, 5, 95, "%")) return false;
             } else if (name == "rumble_strength") {
                 if (!number(s.rumble_strength, 0, 100, "%")) return false;
+            } else if (name == "stick_range") {
+                if (!number(s.stick_range, kStickRangeLeast, 100, "%")) return false;
+            } else if (name == "stick_curve") {
+                if (!number(s.stick_curve, 0, 100, "%")) return false;
+            } else if (const auto* const hot = std::find(std::begin(kHotkeyNames), std::end(kHotkeyNames), name); hot != std::end(kHotkeyNames)) {
+                std::string why;
+                if (!parse_bindings(value, s.hotkeys[hot - kHotkeyNames], why)) return fail(why);
             } else if (name == "phone_rumble") {
                 if (!boolean(s.phone_rumble)) return false;
             } else if (name == "reset") {
@@ -908,7 +935,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 s.touch_places = value;
             } else {
                 return fail("[controls] has no '" + name +
-                            "' (stick_deadzone stick_threshold trigger_threshold rumble_strength phone_rumble reset mute pause_on_disconnect touch touch_size touch_opacity touch_places; a player's controls are in "
+                            "' (stick_deadzone stick_range stick_curve stick_threshold trigger_threshold rumble_strength phone_rumble reset mute open_menu screenshot frame_times volume_down volume_up original_picture pause_on_disconnect touch touch_size touch_opacity touch_places; a player's controls are in "
                             "[player1] to [player4])");
             }
             return true;
@@ -923,6 +950,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             if (!boolean(p.rumble)) return false;
             return true;
         }
+        if (name == "rumble_strength") return number(p.rumble_strength, 0, 100, "%");
         if (name == "device") {
             if (v == "controller") p.wheel = false;
             else if (v == "wheel") p.wheel = true;
@@ -934,7 +962,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
             return fail("'" + name + "' isn't one of a GameCube controller's controls (a b x y z l r start up down left right "
-                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right), controller, rumble, device or dpad_steers");
+                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right), controller, rumble, rumble_strength, device or dpad_steers");
         std::string why;
         if (!parse_bindings(value, p.controls[c], why)) return fail(why);
         return true;
@@ -1072,6 +1100,9 @@ std::string settings_text(const Settings& s) {
         "# a wide picture (render_resolution = auto) and without pictures between frames, and takes each back\n"
         "# when the GPU's times show room for it.\n"
         "low_end_gpu = " + kLowEndGpu[unsigned(s.low_end_gpu)] + "\n"
+        "# keep_speed: where the GPU can't draw the game's 60 pictures a second, and nothing else is left to save,\n"
+        "# true: some of them are left out and the game keeps its speed; false: all are drawn, and the game slows.\n"
+        "keep_speed = " + b(s.keep_speed) + "\n"
         "# Colour depth: true, 24-bit colour (smooth gradients); false, the console's 18 bits with its dither\n"
         "# pattern where the game draws that way.\n"
         "true_color = " + b(s.true_color) + "\n"
@@ -1089,6 +1120,8 @@ std::string settings_text(const Settings& s) {
         "gpu = " + q(s.gpu) + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
         "performance_overlay = " + b(s.performance_overlay) + "\n"
+        "# Of it the frame rate alone, in one short line.\n"
+        "performance_overlay_short = " + b(s.overlay_short) + "\n"
         "# The settings menu's and the frame times' size, 75 to 200 percent of the usual.\n"
         "menu_scale = " + std::to_string(s.menu_scale) + "\n"
         "# The menu's language: auto (the system's, where it is one of these), en, de, fr, es, it, nl or pt.\n"
@@ -1145,6 +1178,11 @@ std::string settings_text(const Settings& s) {
         "# of a trigger's travel. Releases are 5 points lower to resist jitter. rumble_strength: 0-100.\n"
         "# phone_rumble (Android): the phone itself rumbles while you play by touch.\n"
         "stick_deadzone = " + std::to_string(s.stick_deadzone) + "\n"
+        "# stick_range: how far a stick goes until it counts as all the way, 50-100 percent of its travel (less for a\n"
+        "# worn stick that doesn't get to its edge any more). stick_curve: how much gentler it is near its middle, for\n"
+        "# finer steering, 0 (even) to 100; the edge stays the edge.\n"
+        "stick_range = " + std::to_string(s.stick_range) + "\n"
+        "stick_curve = " + std::to_string(s.stick_curve) + "\n"
         "stick_threshold = " + std::to_string(s.stick_threshold) + "\n"
         "trigger_threshold = " + std::to_string(s.trigger_threshold) + "\n"
         "rumble_strength = " + std::to_string(s.rumble_strength) + "\n"
@@ -1163,6 +1201,18 @@ std::string settings_text(const Settings& s) {
             for (size_t i = 0; i < s.mute.size(); ++i) list += (i ? ", " : "") + binding_text(s.mute[i]);
             return list.empty() ? std::string() : " " + q(list);
         }() + "\n"
+        "# What else a key or any controller's input may do, each written as reset is and none by default: open_menu (this\n"
+        "# settings menu), screenshot, frame_times (the readout on and off), volume_down and volume_up (by 10), and\n"
+        "# original_picture (the console's picture and back).\n" +
+        [&] {
+            std::string lines;
+            for (unsigned h = 0; h < kHotkeyCount; ++h) {
+                std::string list;
+                for (size_t i = 0; i < s.hotkeys[h].size(); ++i) list += (i ? ", " : "") + binding_text(s.hotkeys[h][i]);
+                lines += std::string(kHotkeyNames[h]) + " =" + (list.empty() ? std::string() : " " + q(list)) + "\n";
+            }
+            return lines;
+        }() +
         "# pause_on_disconnect: open the settings menu over the paused game when a controller being played with\n"
         "# goes (its battery, a cable). Not while LAN play is on.\n"
         "pause_on_disconnect = " + b(s.pause_on_disconnect) + "\n"
@@ -1198,6 +1248,7 @@ std::string settings_text(const Settings& s) {
         t += "\n[player" + std::to_string(p + 1) + "]\n";
         t += "controller = " + q(pl.controller) + "\n";
         t += std::string("rumble = ") + b(pl.rumble) + "\n";
+        t += "rumble_strength = " + std::to_string(pl.rumble_strength) + "\n";
         t += std::string("device = ") + (pl.wheel ? "wheel" : "controller") + "\n";
         t += std::string("dpad_steers = ") + b(pl.dpad_steers) + "\n";
         for (unsigned c = 0; c < kControlCount; ++c) {

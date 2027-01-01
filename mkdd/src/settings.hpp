@@ -57,6 +57,11 @@ const char* pad_button_name(uint32_t bit);  // null if it isn't one
 // (a capture for a report), F11 (full screen).
 bool key_reserved(const std::string& name);
 
+// What a key or any controller's input may do for the program itself, beside the console's reset and the mute.
+enum Hotkey : unsigned { kHotMenu, kHotScreenshot, kHotFrameTimes, kHotQuieter, kHotLouder, kHotOriginal, kHotkeyCount };
+const char* hotkey_name(unsigned h);   // in the file
+const char* hotkey_label(unsigned h);  // in the menu
+
 // One controller port.
 struct Player {
     // The controller that plays it: empty, automatic (the controllers in the
@@ -64,6 +69,7 @@ struct Player {
     // "none", no controller (the port's keys still play it).
     std::string controller;
     bool rumble = true;
+    unsigned rumble_strength = 100;  // percent, of Settings::rumble_strength
     // What the port holds: a standard controller, or the Logitech Speed Force steering wheel
     // (pad.cpp: the game's own wheel support, its force feedback as the controller's rumble). The
     // wheel is played with the same controls: the stick's left and right steer, A and B are the
@@ -82,6 +88,7 @@ struct Player {
 // custom: a number of the player's own, Settings::frame_rate_hz (the file's frame_rate = 144).
 enum class FrameRate : uint8_t { original, display, unlimited, custom };
 inline constexpr unsigned kFrameRateLeast = 31, kFrameRateMost = 1000;  // custom's range
+inline constexpr unsigned kStickRangeLeast = 50;                         // percent (Settings::stick_range)
 inline constexpr unsigned kMenuScaleLeast = 75, kMenuScaleMost = 200;   // percent (Settings::menu_scale)
 // AMD FSR 3 (docs/graphics.md, "FSR 3"): off; native, temporal anti-aliasing of the 3D scene at the
 // render resolution; quality, balanced and performance, the scene drawn 1.5, 1.7 or 2 times
@@ -140,6 +147,9 @@ struct Settings {
     unsigned msaa = 1;                // multisampling, samples a pixel: 1 (off, the console's), 2, 4 or 8
     unsigned draw_distance = 1;     // race camera visibility multiplier
     LowEndGpu low_end_gpu = LowEndGpu::automatic;
+    // Where the GPU can't draw the game's sixty pictures a second: some left out, and the game at its own speed
+    // (picture_skip.hpp); false: every one drawn, and the game slower.
+    bool keep_speed = true;
     int lod_bias = 0;                 // texture_lod_bias in quarters (-8 to 8: -2 to +2), added to each mipmapped texture's own
     bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (Original comparison)
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
@@ -149,6 +159,7 @@ struct Settings {
     unsigned menu_scale = 100;        // the settings menu's and the overlay's size, in percent of the usual
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
     std::string gpu;                  // the graphics device's name (empty: the best one)
+    bool overlay_short = false;       // ... only its first line: the frame rate
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)
     bool match_refresh = true;        // fullscreen: a refresh that's a multiple of 60 Hz when the desktop's isn't
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
@@ -180,6 +191,9 @@ struct Settings {
     unsigned stick_threshold = 50;    // a stick's direction bound to a button presses it past this, 5-95
     unsigned trigger_threshold = 50;  // L and R click (their digital press) past this much of a trigger's travel, 5-95
     unsigned rumble_strength = 100;   // 0-100
+    unsigned stick_range = 100;       // percent of a stick's travel that counts as all the way (a worn one doesn't get to its edge)
+    unsigned stick_curve = 0;         // 0-100: how much gentler a stick is near its middle (host::stick_curve)
+    std::vector<Binding> hotkeys[kHotkeyCount];  // everybody's, as reset and mute; none by default
     bool phone_rumble = false;        // Android: the first player's rumble on the phone itself while playing by touch
     // The console's reset button, held while one of these is (a pad's input on any controller).
     // None by default: a stray press throws away the race or cup being played.
@@ -219,6 +233,10 @@ Settings default_settings();
 // One player's controls back to the defaults (docs/runtime.md): the pad's for
 // every player, the keyboard's for the first.
 void default_controls(Settings& s, unsigned player);
+// `to`'s controller inputs made those of `from`, its keys and mouse kept, and the D-pad's use.
+void copy_buttons(Settings& s, unsigned from, unsigned to);
+// Whether the picture may have that shape: from 4:3 to 4:1.
+constexpr bool good_aspect(int w, int h) { return w > 0 && h > 0 && w < 10000 && h < 10000 && w * 3 >= h * 4 && w <= h * 4; }
 void set_original_display(Settings& s, bool original);
 // The menu's presets: low_end the console's own picture (1x, its shape and frame rate, 24-bit colour), balanced the
 // screen's shape and the display's frame rate at 2x, 4x filtering and 2x MSAA, desktop a desktop GPU's (the window's

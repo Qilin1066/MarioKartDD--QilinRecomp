@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Where the graphics chip can't draw sixty pictures a second, the game keeps its speed: some pictures are left out, where everything ran slow, the sound with it (#8). "Keep the game's speed when the GPU can't keep up" on the Display page switches it off.
+- On a graphics chip that is too slow, a race no longer stands still in every frame until the chip has answered whether a player's mark or the sun is hidden; such a mark may come or go a picture later (#8).
+- Controls: "Stick all the way at" for a worn stick that no longer gets to its edge, and "Gentler near the middle" for finer steering.
+- Controls: a key or any controller's button can open the settings menu, take a screenshot, show the frame times, turn the sound down or up, or switch to the original picture and back. None is set until you choose one.
+- Controls: each player has a rumble strength of their own, and can take over another player's buttons.
+- Display: any picture shape from 4:3 to 4:1 can be typed in ("Another shape").
+- The frame times can show the frame rate alone.
+- Windows: with the battery saver on, the pictures between the game's frames are left out.
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
 - The European disc: the game is told its language when it asks the console for it, and no longer stops there (#14). It gets the one chosen in the settings, at first your system's.
 - The European disc: where the recompiler can't confirm a place in the game that only makes a picture ready a little sooner, or keeps LAN play from leaving pictures out, the game is built and runs without it instead of stopping there (#14).

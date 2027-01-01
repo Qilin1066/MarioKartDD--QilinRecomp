@@ -28,7 +28,7 @@ struct Port {
     uint8_t clicks = 0;                    // map_gc_pad's
 };
 // What sample_input made its pads from; `ports` is kGcPorts long. `bound` must stay until the next hold().
-void publish(const Port* ports, const KeySource& keys, unsigned stick_deadzone, unsigned stick_threshold, unsigned trigger_threshold);
+void publish(const Port* ports, const KeySource& keys, StickFeel feel, unsigned stick_threshold, unsigned trigger_threshold);
 
 // What the controller of that id (PadState::id) has and is (fit_controls). Main thread.
 PadShape pad_shape(uint32_t id);

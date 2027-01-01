@@ -1238,6 +1238,41 @@ void z_on_time(Target& t, Stream& st) {
     check(gx::await_cpu_copy(kZTile), "... and a read with nothing on its way doesn't wait");
 }
 
+// A frame left out (Renderer::leave_out): nothing of it is drawn, the picture before stays, a later frame that samples a
+// texture it copied finds the one copied before at that address, and starts from a cleared EFB.
+void picture_left_out(Target& t, Stream& st) {
+    constexpr uint32_t kCopied = 0x009A0000u;
+    const auto frame = [&](uint32_t colour) {
+        stream_begin(st);
+        stream_quad(st, 0, 0, 640, 528, -0.5f, colour);
+        st.bp(0x49, 100u | (200u << 10)), st.bp(0x4A, 63u | (63u << 10)), st.bp(0x4B, kCopied >> 5), st.bp(0x4D, 8);
+        st.bp(0x52, 12u << 3);  // RGBA8, 64x64
+        st.end_frame();
+        st.send();
+    };
+    frame(0xFF0000FFu);
+    t.shown();
+    frame(0x00FF00FFu);
+    auto f = gx::next_frame(0);
+    const bool left = f && t.renderer.leave_out(*f);
+    if (f && !left) t.renderer.render(*f);
+    if (f) gx::recycle_frame(std::move(f));
+    const auto kept = t.read(t.renderer.xfb(kXfb));
+    stream_begin(st);
+    st.texture(kCopied, 64, 64, 6);
+    stream_quad(st, 0, 0, 320, 264, -0.9f, 0xFFFFFFFFu, true);  // (farther than the frame left out drew)
+    st.end_frame();
+    st.send();
+    const auto px = t.shown();
+    const uint8_t *before = at(kept, 300, 300), *copied = at(px, 100, 100), *rest = at(px, 500, 400);
+    check(left && near(before, 255, 0, 0) && near(copied, 255, 0, 0) && near(rest, 0, 0, 0),
+          std::string("a frame left out: the picture before stays ") + rgb(before) + ", its copy is the one before " + rgb(copied) + ", the next starts cleared " + rgb(rest) +
+              (left ? "" : " (not left out)"));
+    frame(0x0000FFFFu);
+    const auto after = t.shown();
+    check(near(at(after, 300, 300), 0, 0, 255), std::string("... and the next one is drawn as ever ") + rgb(at(after, 300, 300)));
+}
+
 // A copy for the CPU that half scale leaves without a pixel (1x1 halved): nothing to copy back
 // (Vulkan takes no copy of no regions), nothing written, and a read of it doesn't wait.
 void empty_cpu_copy(Target& t, Stream& st) {
@@ -5891,6 +5926,7 @@ int main(int argc, char** argv) {
         clear_by_z_texture(t, st);
         depth_copies(t, st);
         z_on_time(t, st);
+        picture_left_out(t, st);
         empty_cpu_copy(t, st);
         cpu_frame_buffer(t, st);
         if (gpu.dual_src_blend) constant_alpha(t, st, "dual-source blending");

@@ -3,6 +3,7 @@
 // which GPUs start as low-end ones and the refresh asked of a phone's display (phone.hpp).
 #include "gpu_load.hpp"
 #include "phone.hpp"
+#include "picture_skip.hpp"
 #include "priority.hpp"
 
 #include <cstdint>
@@ -34,6 +35,48 @@ Change run(GpuLoad& g, unsigned n, unsigned frames, double gpu_ms, bool between,
 }  // namespace
 
 int main() {
+    {   // The game's own pictures, when nothing else is left to give up.
+        GpuLoad g;
+        const auto second = [&](unsigned frames, unsigned left_out, double gpu_ms, bool may) {
+            GpuLoad::Second s;
+            s.frames = frames, s.left_out = left_out, s.gpu_ms = gpu_ms, s.can_leave_out = may;
+            return g.second(s);
+        };
+        Change c = Change::none;
+        for (int i = 0; i < 60; ++i) c = second(35, 0, 28.0, false);
+        check(c == Change::none && !g.leaving_out(), "pictures aren't left out where the player wants each drawn");
+        unsigned took = 0;
+        while ((c = second(35, 0, 28.0, true)) == Change::none && ++took < 60) {}
+        check(c == Change::leave_out && g.leaving_out() && took <= 10, "with nothing else to give up, pictures are left out");
+        for (int i = 0; i < 600; ++i) c = second(60, 25, 28.0, true);
+        check(c == Change::none && g.leaving_out(), "the game on time so, nothing changes");
+        g.reset();
+        check(!g.leaving_out(), "a setting chosen starts afresh there too");
+        g.start_given_up(false);
+        check(g.leaving_out(), "a low-end GPU starts so");
+    }
+    {
+        mkdd::PictureSkip s;
+        check(!s.leave_out(false, 3) && !s.leave_out(true, 0) && s.leave_out(true, 1), "a picture is left out only where allowed, and with a newer one waiting");
+        for (unsigned i = 0; i < mkdd::PictureSkip::kMostInRow; ++i) s.left_out();
+        check(!s.leave_out(true, 3), "no more than so many in a row");
+        s.drawn();
+        check(s.leave_out(true, 1), "after one drawn, again");
+    }
+    {
+        mkdd::CopyPatience p;
+        check(!p.second(false, 500, 900) && !p.second(true, 50, 900) && !p.second(true, 300, 900) && p.waiting(), "waits that cost nothing are kept");
+        check(p.second(true, 300, 900) && !p.waiting(), "a late game that waits for the GPU two seconds running takes the last answer");
+        bool changed = false;
+        for (int i = 0; i < 59; ++i) changed = p.second(false, 0, 400) || changed;
+        check(!changed && p.second(false, 0, 400) && p.waiting(), "a minute with room: waited for again");
+        p.second(true, 300, 900), p.second(true, 300, 900);
+        for (int i = 0; i < 600; ++i) p.second(false, 0, 400);
+        check(!p.waiting(), "once only");
+        p.reset();
+        for (int i = 0; i < 60; ++i) p.second(true, 300, 300);
+        check(p.waiting(), "a race that runs at 30 on a GPU with time to spare goes on waiting");
+    }
     {
         GpuLoad g;
         check(run(g, 600, 60, 15.0, true, true) == Change::none, "a GPU that keeps up loses nothing");

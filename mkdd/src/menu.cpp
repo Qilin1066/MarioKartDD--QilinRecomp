@@ -388,8 +388,7 @@ bool Menu::handle(const void* event) {
                 return true;
             }
             if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame-time readout, kept in the settings
-                s_.performance_overlay = !s_.performance_overlay, built_ms_ = 0;
-                save();  // (with the window's full screen as it is now, not as last saved)
+                toggle_frame_times();
                 return true;
             }
             if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
@@ -403,6 +402,7 @@ bool Menu::handle(const void* event) {
             if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F12) {
                 const auto f12 = [](const Binding& b) { return b.kind == Binding::kKey && SDL_GetScancodeFromName(b.key.c_str()) == SDL_SCANCODE_F12; };
                 bool bound = std::any_of(s_.reset.begin(), s_.reset.end(), f12) || std::any_of(s_.mute.begin(), s_.mute.end(), f12);
+                for (const auto& list : s_.hotkeys) bound = bound || std::any_of(list.begin(), list.end(), f12);
                 for (const Player& pl : s_.players)
                     for (const auto& list : pl.controls) bound = bound || std::any_of(list.begin(), list.end(), f12);
                 if (!bound) {
@@ -539,6 +539,14 @@ uint32_t Menu::capture_buttons() const {
     return (all & host::kPadClick) | display_.pad_buttons_for_menu(capture_pad_);
 }
 
+std::vector<Binding>& Menu::shared_controls(int which) {
+    return which == kCaptureReset ? s_.reset : which == kCaptureMute ? s_.mute : s_.hotkeys[which - kCaptureHotkey];
+}
+constexpr const char* kSharedControls[] = {"Reset (console button)", "Sound off and on"};
+const char* Menu::shared_label(int which) {
+    return which < kCaptureHotkey ? kSharedControls[which - kCaptureReset] : hotkey_label(unsigned(which - kCaptureHotkey));
+}
+
 void Menu::bind(const Binding& b) {
     note_.clear();
     const bool everybodys = capture_ >= kCaptureReset;
@@ -554,11 +562,10 @@ void Menu::bind(const Binding& b) {
             }
         }
     }
-    if (std::erase(s_.reset, b) && capture_ != kCaptureReset)
-        note_ = filled("{0} moved here from {1}.", input_label(b, style), tr("Reset (console button)"));
-    if (std::erase(s_.mute, b) && capture_ != kCaptureMute)
-        note_ = filled("{0} moved here from {1}.", input_label(b, style), tr("Sound off and on"));
-    (capture_ == kCaptureReset ? s_.reset : capture_ == kCaptureMute ? s_.mute : s_.players[player_].controls[capture_]).push_back(b);
+    for (int which = kCaptureReset; which < kCaptureEnd; ++which)
+        if (std::erase(shared_controls(which), b) && capture_ != which)
+            note_ = filled("{0} moved here from {1}.", input_label(b, style), tr(shared_label(which)));
+    (everybodys ? shared_controls(capture_) : s_.players[player_].controls[capture_]).push_back(b);
     controls_changed_ = true;
     uint32_t release_buttons = 0;
     if (b.kind == Binding::kPad) release_buttons = b.pad;
@@ -676,7 +683,12 @@ bool Menu::overlay_due(bool hint) {
     return true;
 }
 
-bool Menu::frame_times_shown() const { return s_.performance_overlay; }
+bool Menu::frame_times_shown() const { return s_.performance_overlay && !s_.overlay_short; }
+void Menu::toggle_frame_times() {
+    s_.performance_overlay = !s_.performance_overlay, built_ms_ = 0;
+    save();  // (with the window's full screen as it is now, not as last saved)
+}
+void Menu::notify_volume(unsigned percent) { notify(filled("Volume {0}%", std::to_string(percent)), 2000); }
 
 void Menu::frame_shown() {
     if (!ok_ || !frames_wanted_) return;
@@ -825,6 +837,12 @@ void Menu::draw_frame_times() {
         ui::TextUnformatted("frame times: waiting for frames");
     } else {
         ui::Text("%.1f fps  %.2f ms", s.fps, s.average_ms);
+    }
+    if (s_.overlay_short) {
+        ImGui::End();
+        return;
+    }
+    if (s.frames != 0) {
         ui::Text("1%% low %.1f  0.1%% low %.1f", s.low1_fps, s.low01_fps);
         ui::Text("worst %.1f ms", s.worst_ms);
         // The game draws 59.94 frames a second, as on the console; a faster
@@ -1039,6 +1057,7 @@ void Menu::live_input() {
             const ImVec2 centre(at.x + r + float(i) * r * 2.5f, at.y + r);
             list->AddCircle(centre, r, rim);
             list->AddCircle(centre, r * float(s_.stick_deadzone) / 100.0f, rim);
+            if (s_.stick_range < 100) list->AddCircle(centre, r * float(s_.stick_range) / 100.0f, rim);
             list->AddCircleFilled(ImVec2(centre.x + xs[i] * r, centre.y - ys[i] * r), r * 0.12f, mark);
             const ImVec2 low(at.x + r * 5.2f + float(i) * r * 0.7f, at.y + 2 * r);
             list->AddRectFilled(ImVec2(low.x, low.y - 2 * r * ts[i]), ImVec2(low.x + r * 0.45f, low.y), mark);
@@ -1272,6 +1291,10 @@ void Menu::controls_page() {
         if (ui::SliderInt(text, &v, lo, hi, "%d%%", ImGuiSliderFlags_AlwaysClamp)) value = unsigned(v);
     };
     percent("Stick dead zone", s_.stick_deadzone, 0, 50);
+    percent("Stick all the way at", s_.stick_range, int(kStickRangeLeast), 100);
+    if (ImGui::IsItemHovered()) ui::SetTooltip("Less for a worn stick that no longer gets to its edge: the kart then steers fully again.");
+    percent("Gentler near the middle", s_.stick_curve, 0, 100);
+    if (ImGui::IsItemHovered()) ui::SetTooltip("Small movements of a stick steer less, for finer corrections. All the way stays all the way.");
     percent("Trigger click (where L and R press)", s_.trigger_threshold, 5, 95);
     percent("Stick press threshold (a stick bound to a button)", s_.stick_threshold, 5, 95);
     percent("Rumble strength", s_.rumble_strength, 0, 100);
@@ -1296,6 +1319,16 @@ void Menu::controls_page() {
     }
     if (ui::Checkbox("The D-pad steers", &s_.players[player_].dpad_steers)) controls_changed_ = true;
     if (ImGui::IsItemHovered()) ui::SetTooltip("In place of its own buttons. An arcade stick's lever, and the D-pad of a controller without a stick, always do.");
+    {
+        int strength = int(s_.players[player_].rumble_strength);
+        if (ui::SliderInt("This player's rumble", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.players[player_].rumble_strength = unsigned(strength);
+    }
+    // Another player's buttons taken over: those of a controller only, as a key presses one control in all.
+    if (ui::BeginCombo("Take the buttons of", "...")) {
+        for (unsigned p = 0; p < kPlayers; ++p)
+            if (p != player_ && ImGui::Selectable(filled("Player {0}", std::to_string(p + 1)).c_str())) copy_buttons(s_, p, player_), controls_changed_ = true, note_.clear();
+        ImGui::EndCombo();
+    }
     auto& controls = s_.players[player_].controls;
     // (As wide as its button: a share of a narrow window cut it off.)
     const float add_width = ui::CalcTextSize("Add").x + 2 * ImGui::GetStyle().FramePadding.x;
@@ -1342,19 +1375,18 @@ void Menu::controls_page() {
         }
         ImGui::EndTable();
     }
-    // The console's reset button and the mute, everybody's.
+    // The console's reset button, the mute and the program's own, everybody's.
     if (ImGui::BeginTable("console", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
         ui::TableSetupColumn("Console", ImGuiTableColumnFlags_WidthStretch, 0.28f);
         ui::TableSetupColumn("Pressed by", ImGuiTableColumnFlags_WidthStretch, 0.57f);
         ui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, add_width);
-        for (const int which : {kCaptureReset, kCaptureMute}) {
-            std::vector<Binding>& list = which == kCaptureReset ? s_.reset : s_.mute;
+        for (int which = kCaptureReset; which < kCaptureEnd; ++which) {
+            std::vector<Binding>& list = shared_controls(which);
             ImGui::PushID(which);
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
-            if (which == kCaptureReset) ui::TextWrapped("Reset (console button)");
-            else ui::TextWrapped("Sound off and on");
+            ui::TextWrapped("%s", tr(shared_label(which)));
             ImGui::TableNextColumn();
             if (capture_ == which) {
                 const uint64_t left = capture_until_ > SDL_GetTicks() ? (capture_until_ - SDL_GetTicks() + 999) / 1000 : 0;
@@ -1387,8 +1419,8 @@ void Menu::controls_page() {
         // (Keys the first player's defaults name leave whoever had them: a key presses one control.)
         default_controls(s_, player_);
         // The reset button too: a default (Return is Start) left on it as well would reset the game at a press.
-        for (std::vector<Binding>* list : {&s_.reset, &s_.mute})
-            std::erase_if(*list, [&](const Binding& b) {
+        for (int which = kCaptureReset; which < kCaptureEnd; ++which)
+            std::erase_if(shared_controls(which), [&](const Binding& b) {
                 for (unsigned k = 0; k < kControlCount; ++k)
                     if (std::find(controls[k].begin(), controls[k].end(), b) != controls[k].end()) return true;
                 return false;
@@ -1489,11 +1521,20 @@ void Menu::display_page() {
                 if (ui::Selectable(k.name, k.w == s_.aspect_w && k.h == s_.aspect_h)) s_.aspect_w = k.w, s_.aspect_h = k.h;
             ImGui::EndCombo();
         }
+        // A shape of the player's own (taken once it is one the settings know: from 4:3 to 4:1).
+        if (ui::TreeNode("Another shape")) {
+            if (!ImGui::IsAnyItemActive()) own_shape_[0] = int(s_.aspect_w ? s_.aspect_w : 16), own_shape_[1] = int(s_.aspect_h ? s_.aspect_h : 9);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9);
+            if (ui::InputInt2("Width and height", own_shape_) && good_aspect(own_shape_[0], own_shape_[1]))
+                s_.aspect_w = unsigned(own_shape_[0]), s_.aspect_h = unsigned(own_shape_[1]);
+            if (!good_aspect(own_shape_[0], own_shape_[1])) ui::TextDisabled("From 4:3 to 4:1.");
+            ImGui::TreePop();
+        }
         static constexpr const char* kHud[] = {"At the screen's edges", "In the middle 4:3 (as on a 4:3 TV)", "Stretched (as the game draws it)"};
         int hud = int(s_.hud);
         if (ui::Combo("HUD (wider than 4:3)", &hud, kHud, 3)) s_.hud = Hud(hud);
         ImGui::EndDisabled();
-        ui::TextDisabled(can ? "(wider: more at the sides; any width:height in mkdd.ini)" : kNeedsAspect);
+        ui::TextDisabled(can ? "(wider: more at the sides)" : kNeedsAspect);
         // The HUD moved in from the screen's edges (hud.hpp's insets), as in the other Qilin recomps.
         static constexpr const char* kPlacement[] = {"Original", "Custom"};
         int placement = int(s_.hud_placement);
@@ -1538,6 +1579,8 @@ void Menu::display_page() {
         ui::TextDisabled("On: half the columns of a wide picture (with Auto resolution) and no pictures between frames from the start,\n"
                          "each back when the GPU's times show room. Auto is on for small phone GPUs (Mali-G52 and the like) and\n"
                          "phones with 4 GB of memory or less, never on a computer.");
+        ui::Checkbox("Keep the game's speed when the GPU can't keep up", &s_.keep_speed);
+        ui::TextDisabled("Some pictures are left out then, only as many as needed. Off: every picture is drawn, and the game runs slower.");
 #if !defined(QILIN_ANDROID)
         ui::TextDisabled(s_.scale == 0 ? "Auto follows the window's height. The GPU's work grows with the square."
                                           : "The GPU's work grows with the square: 4x is 16 times the pixels of 1x.");
@@ -1635,6 +1678,10 @@ void Menu::display_page() {
         ui::TextDisabled("(this graphics device can't wait for a frame to reach the screen)");
     }
     ui::Checkbox("Frame times (F3)", &s_.performance_overlay);
+    if (s_.performance_overlay) {
+        ImGui::SameLine();
+        ui::Checkbox("Only the frame rate", &s_.overlay_short);
+    }
     {
         // (A list, not a slider: one that grows while it's dragged runs from under the mouse.)
         char size[16];

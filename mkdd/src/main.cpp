@@ -56,6 +56,7 @@
 #include "gx.hpp"
 #include "gpu.hpp"
 #include "gpu_load.hpp"
+#include "picture_skip.hpp"
 #include "enhance.hpp"
 #include "eth.hpp"
 #include "fiber.hpp"
@@ -359,6 +360,12 @@ static uint64_t g_pictures_shown = 0;  // counted and reported on the render thr
 // What the GPU can't keep up with (gpu_load.hpp), with a window (what is drawn offscreen is compared: MKDD_GPU_LOAD=1
 // turns it on there too). On the render thread.
 static mkdd::GpuLoad g_gpu_load;
+static mkdd::CopyPatience g_copy_patience;
+// Whether the game's own pictures may be left out now (picture_skip.hpp). MKDD_LEAVE_OUT=1: always, 0: never (tests).
+static bool may_leave_out(const mkdd::Settings& s) {
+    static const int asked = [] { const char* e = std::getenv("MKDD_LEAVE_OUT"); return !e || !*e ? -1 : *e != '0'; }();
+    return asked >= 0 ? asked == 1 : s.keep_speed && g_gpu_load.leaving_out();
+}
 static unsigned g_window_scale = 0;  // the render resolution the window's size asks for, on auto (0: the player's own)
 // Whether this device's GPU is taken for a low-end one (phone.hpp; Android only), for low_end_gpu = auto.
 static bool g_low_end_auto = false;
@@ -368,9 +375,26 @@ static bool gpu_load_watched(bool window) {
     return on && (window || always);
 }
 // The frame rate asked for, less what the load has taken.
+// The PC's own battery saver is on (Windows; a phone's is phone.hpp's): no pictures between frames, as there.
+static bool battery_saver() {
+#if defined(_WIN32)
+    static auto next = std::chrono::steady_clock::time_point{};
+    static bool on = false;
+    if (const auto t = std::chrono::steady_clock::now(); t >= next) {
+        next = t + std::chrono::seconds(1);
+        SYSTEM_POWER_STATUS power{};
+        const bool now = GetSystemPowerStatus(&power) && power.SystemStatusFlag == 1;
+        if (now != on) qilin::rt::log("the battery saver is %s", now ? "on: no pictures between the game's frames" : "off");
+        on = now;
+    }
+    return on;
+#else
+    return false;
+#endif
+}
 static bool g_window_hidden = false;  // minimised: pictures between frames are drawn for nobody
 static mkdd::FrameRate frame_rate_now(const mkdd::Settings& s) {
-    if (g_window_hidden) return mkdd::FrameRate::original;
+    if (g_window_hidden || battery_saver()) return mkdd::FrameRate::original;
     if (g_gpu_load.between_off() || mkdd::phone::fewer_pictures(mkdd::phone::hot(), mkdd::phone::saving(),
             s.frame_rate == mkdd::FrameRate::custom ? double(s.frame_rate_hz) : mkdd::g_display_hz.load(std::memory_order_relaxed), mkdd::vi_field_hz()))
         return mkdd::FrameRate::original;
@@ -379,19 +403,19 @@ static mkdd::FrameRate frame_rate_now(const mkdd::Settings& s) {
 }
 static void set_gpu_load_policy(const mkdd::Settings& s, bool low_end, bool watched) {
     // A setting chosen starts afresh, with the low-end GPU limits where applicable.
-    const auto now = std::tuple{s.frame_rate, s.frame_rate_hz, s.scale, low_end};
-    static std::optional<std::tuple<mkdd::FrameRate, unsigned, unsigned, bool>> chosen;
+    const auto now = std::tuple{s.frame_rate, s.frame_rate_hz, s.scale, low_end, s.keep_speed};
+    static std::optional<std::tuple<mkdd::FrameRate, unsigned, unsigned, bool, bool>> chosen;
     if (now == chosen) return;
     const bool first = !chosen;
     chosen = now;
-    if (!first) g_gpu_load.reset();
+    if (!first) g_gpu_load.reset(), g_copy_patience.reset(), mkdd::gx::set_copies_awaited(true);
     if (low_end) g_gpu_load.start_given_up(s.scale == 0);
     if (low_end && (first || !watched))
         qilin::rt::log("low-end GPU (low_end_gpu = %s): %sno pictures between frames, from the start%s",
                        s.low_end_gpu == mkdd::LowEndGpu::on ? "on" : "auto", s.scale == 0 ? "half the wide picture's columns and " : "",
                        watched ? "; each back when the GPU has room" : "");
 }
-static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned frames, double gpu_ms, unsigned pictures, double picture_ms,
+static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned frames, unsigned left_out, double gpu_ms, unsigned pictures, double picture_ms,
                            mkdd::Menu* menu, bool window) {
     using Change = mkdd::GpuLoad::Change;
     const bool low_end = mkdd::low_end_in_effect(s, g_low_end_auto), watched = gpu_load_watched(window);
@@ -403,6 +427,7 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
     if (!watched) { given_up(); return; }
     const double field_hz = mkdd::vi_field_hz();
     mkdd::GpuLoad::Second second;
+    second.left_out = left_out, second.can_leave_out = s.keep_speed;
     second.frames = frames, second.gpu_ms = gpu_ms, second.field_hz = field_hz, second.pictures = pictures, second.picture_ms = picture_ms;
     // (Unlimited is as many as the GPU can draw: there is no telling how many it would be; taken as twice, and none
     // counted as missing. `display_hz` is the rate shown at, the player's own number too: with vsync no more than
@@ -414,6 +439,17 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
     second.scale = g_window_scale;
     static const bool early = [] { const char* e = std::getenv("MKDD_GPU_LOAD"); return e && std::strcmp(e, "early") == 0; }();
     second.early = early;
+    {   // The game's waits for a few pixels of the picture before (CopyPatience).
+        static uint64_t waited_before = 0;
+        uint64_t waits = 0, waited = 0;
+        mkdd::gx::cpu_copy_waits(waits, waited);
+        const double ms = double(waited - std::exchange(waited_before, waited)) / 1e6;
+        if (s.keep_speed && g_copy_patience.second(double(frames) < 0.95 * field_hz, ms, gpu_ms * double(frames - std::min(left_out, frames)))) {
+            mkdd::gx::set_copies_awaited(g_copy_patience.waiting());
+            qilin::rt::log("GPU load: %u frames in the last second, %.0f ms of it waiting for the depth the game reads back: %s", frames, ms,
+                           g_copy_patience.waiting() ? "waited for again" : "the last answer is taken instead, for now");
+        }
+    }
     const Change c = g_gpu_load.second(second);
     given_up();
     if (c == Change::none) return;
@@ -424,6 +460,7 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
     }
     const char* const what = c == Change::drop_between      ? "pictures between frames off (frame_rate)"
                              : c == Change::drop_columns    ? "half the columns for the wide picture (render_resolution = auto)"
+                             : c == Change::leave_out       ? "some of the game's own pictures are left out while it is behind, so that the game keeps its speed (keep_speed)"
                              : c == Change::lower_scale     ? "a lower render resolution (render_resolution = auto)"
                              : c == Change::raise_scale     ? "a higher render resolution again"
                              : c == Change::restore_columns ? "all the wide picture's columns again"
@@ -444,19 +481,20 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
     // Per frame over the last second: the game's recording, the main thread's
     // drawing, the GPU's own time, and waiting to present.
     struct Totals {
-        uint64_t frames, record, rendered, render, gpu_ns, gpu_timed, between_ns, between_timed, shown;
+        uint64_t frames, record, rendered, render, gpu_ns, gpu_timed, between_ns, between_timed, shown, left_out;
     };
     const mkdd::gx::RecorderStats& g = mkdd::gx::recorder_stats();
     const auto rd = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
     const Totals now{rd(g.frames), rd(g.record_ns), rd(g.rendered) - rd(g.confirmed), rd(g.render_ns), rd(g.gpu_ns), rd(g.gpu_timed),
-                     renderer ? renderer->between_gpu_ns() : 0, renderer ? renderer->between_timed() : 0, g_pictures_shown};
+                     renderer ? renderer->between_gpu_ns() : 0, renderer ? renderer->between_timed() : 0, g_pictures_shown, rd(g.left_out)};
     static Totals last = now;
     const auto per = [](uint64_t a, uint64_t b, uint64_t n) { return n ? double(a - b) / 1e6 / double(n) : 0.0; };
     const double record = per(now.record, last.record, now.frames - last.frames);
     const double draw = per(now.render, last.render, now.rendered - last.rendered);
     const double gpu_ms = per(now.gpu_ns, last.gpu_ns, now.gpu_timed - last.gpu_timed);
-    const unsigned logic_fps = unsigned(now.rendered - last.rendered);  // the game's frames drawn in this second
-    if (settings && renderer) watch_gpu_load(*settings, display_hz, logic_fps, gpu_ms + per(now.between_ns, last.between_ns, logic_fps),
+    const unsigned left_out = unsigned(now.left_out - last.left_out);  // the game's frames not drawn in this second,
+    const unsigned logic_fps = unsigned(now.rendered - last.rendered) + left_out;  // and all of them
+    if (settings && renderer) watch_gpu_load(*settings, display_hz, logic_fps, left_out, gpu_ms + per(now.between_ns, last.between_ns, logic_fps),
                                               unsigned(now.shown - last.shown), per(now.between_ns, last.between_ns, now.between_timed - last.between_timed), menu,
                                               display && display->sdl_window());
     const auto between_before = last.between_ns;
@@ -496,13 +534,17 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
         else
             std::snprintf(c, sizeof c, "logic %u fps  shown %u fps", logic_fps, shown_fps);
         std::vector<std::string> lines{a, b, c};
+        if (left_out) {
+            std::snprintf(c, sizeof c, "left out %u of %u pictures (the GPU is behind)", left_out, logic_fps);
+            lines.emplace_back(c);
+        }
         if (const auto l = mkdd::what_limits(logic_fps, mkdd::vi_field_hz(), gpu_ms + per(now.between_ns, between_before, logic_fps), record, draw);
             l != mkdd::Limit::none)
             lines.emplace_back(mkdd::limit_text(l));
         menu->set_frame_details(std::move(lines));
     }
-    static unsigned logic_sum = 0, shown_sum = 0;
-    logic_sum += logic_fps, shown_sum += shown_fps;
+    static unsigned logic_sum = 0, shown_sum = 0, left_sum = 0;
+    logic_sum += logic_fps, shown_sum += shown_fps, left_sum += left_out;
     if (++seconds % 5) return;
     const auto ft = display ? display->frame_times().summary() : qilin::host::FrameTimes::Summary{};
     if (ft.frames)
@@ -513,7 +555,8 @@ static void report_timing(qilin::host::Display* display, mkdd::Menu* menu, qilin
                 "%u views, %u cuts; %.2f ms of GPU a picture",
                 logic_sum / 5.0, shown_sum / 5.0, pairs.paired, pairs.loads, pairs.alone, pairs.jumped, pairs.views, pairs.cuts,
                 renderer->between_gpu_ms());
-    logic_sum = shown_sum = 0;
+    if (left_sum) rt::log("  pictures left out: %u of the game's %u frames (the GPU is behind; keep_speed)", left_sum, logic_sum);
+    logic_sum = shown_sum = left_sum = 0;
     {  // The game's thread stopped for a copy it reads back (texture.hpp): a stall the frame times show without the cause.
         static uint64_t waits_last = 0, wait_ns_last = 0;
         uint64_t waits = 0, wait_ns = 0;
@@ -1109,7 +1152,8 @@ static int run(int argc, char** argv) {
     mkdd::BoundControls bound[mkdd::kPlayers];
     uint32_t bound_for[mkdd::kPlayers] = {};  // the controller each is fitted to (fit_controls), by its id
     std::vector<mkdd::BoundInput> bound_reset, bound_mute;  // the console's reset button; the sound off and on
-    bool mute_was_held = false;
+    std::vector<mkdd::BoundInput> bound_hot[mkdd::kHotkeyCount];
+    bool mute_was_held = false, hot_was_held[mkdd::kHotkeyCount] = {};
     const auto look_up_controls = [&] {
         const auto look_up = [&](const char* name, const std::vector<mkdd::Binding>& list, std::vector<mkdd::BoundInput>& into) {
             into.clear();
@@ -1125,6 +1169,7 @@ static int run(int argc, char** argv) {
         };
         look_up("reset", settings.reset, bound_reset);
         look_up("mute", settings.mute, bound_mute);
+        for (unsigned h = 0; h < mkdd::kHotkeyCount; ++h) look_up(mkdd::hotkey_name(h), settings.hotkeys[h], bound_hot[h]);
         for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
             bound[p] = {};
             for (unsigned c = 0; c < mkdd::kControlCount; ++c)
@@ -1225,6 +1270,8 @@ static int run(int argc, char** argv) {
     // for the retrace and the real copy (MKDD_EARLY_SHOW=0: at the retrace, as before it).
     static const bool early_show_on = [] { const char* e = std::getenv("MKDD_EARLY_SHOW"); return !e || *e != '0'; }();
     mkdd::EarlyShow early_show;
+    mkdd::PictureSkip picture_skip;
+    uint64_t left_out_serial = 0;                      // the frame left out whose real copy is still to come
     uint64_t newest_serial = 0, shown_serial = 0;      // the newest frame drawn, and the newest shown (Frame::serial)
     uint64_t shown_early = 0, shown_at_retrace = 0;
     uint64_t frame_drawn_ns = 0;                       // when the newest frame was given to the GPU
@@ -1748,7 +1795,7 @@ static int run(int argc, char** argv) {
                 if (menu && pad.connected) pad.buttons = menu->game_pad_buttons(pad.id, pad.buttons);  // (Back and Start: the menu's shortcut)
                 states[p] = pad;
                 if (pad.connected && pad.id != bound_for[p]) bound_for[p] = pad.id, look_up_controls();
-                pads[p] = mkdd::map_gc_pad(bound[p], pad, keys, settings.stick_deadzone, settings.trigger_threshold, trigger_clicks[p]);
+                pads[p] = mkdd::map_gc_pad(bound[p], pad, keys, {settings.stick_deadzone, settings.stick_range, settings.stick_curve}, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
                 // A PC wheel on a wheel port is the game's wheel itself: its steering the whole way,
                 // its pedals by their travel (input.hpp's GcWheel).
@@ -1774,6 +1821,9 @@ static int run(int argc, char** argv) {
             bool reset = mkdd::reset_held(bound_reset, reset_sources, mkdd::kPlayers + 1, keys);
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) reset = reset || mkdd::script_reset(scripts[p], now);
             const bool mute_held = mkdd::reset_held(bound_mute, reset_sources, mkdd::kPlayers + 1, keys);
+            bool hot_held[mkdd::kHotkeyCount];
+            for (unsigned h = 0; h < mkdd::kHotkeyCount; ++h)
+                any = (hot_held[h] = mkdd::reset_held(bound_hot[h], reset_sources, mkdd::kPlayers + 1, keys)) || any;
             any = any || reset || mute_held;
             // After the menu: nothing reaches the game until everything is let go (the press that closed it).
             const bool focused = !display || display->focused();
@@ -1786,6 +1836,28 @@ static int run(int argc, char** argv) {
                 mkdd::save_settings_later(data, settings);
             }
             mute_was_held = mute_held;
+            for (unsigned h = 0; h < mkdd::kHotkeyCount; ++h) {
+                if (!hot_held[h] || std::exchange(hot_was_held[h], true)) {
+                    if (!hot_held[h]) hot_was_held[h] = false;
+                    continue;
+                }
+                if (block_controls || !menu) continue;
+                switch (h) {
+                    case mkdd::kHotMenu: menu->request_toggle(); break;
+                    case mkdd::kHotScreenshot: menu->request_screenshot(); break;
+                    case mkdd::kHotFrameTimes: menu->toggle_frame_times(); break;
+                    case mkdd::kHotOriginal:
+                        mkdd::set_original_display(settings, !settings.enhanced_display);
+                        menu->notify(settings.enhanced_display ? "The original picture" : "Your own picture settings", 3000);
+                        mkdd::save_settings_later(data, settings);
+                        break;
+                    default:
+                        settings.volume = h == mkdd::kHotLouder ? std::min(settings.volume + 10, 100u) : settings.volume - std::min(settings.volume, 10u);
+                        settings.muted = false;
+                        menu->notify_volume(settings.volume);
+                        mkdd::save_settings_later(data, settings);
+                }
+            }
             if (mkdd::g_reset_button.load(std::memory_order_relaxed) != reset) {
                 if (reset) mkdd::g_reset_presses.fetch_add(1, std::memory_order_relaxed);
                 mkdd::g_reset_button.store(reset, std::memory_order_relaxed);
@@ -1811,11 +1883,11 @@ static int run(int argc, char** argv) {
                     const bool as_wheel = settings.players[p].wheel && states[p].wheel;
                     const float force = as_wheel && felt ? float(mkdd::gc_wheel_force(int(p))) / 127.0f : 0.0f;
                     const bool turned = states[p].wheel && display->wheel_force(int(p), force) && as_wheel;  // (0: let go)
-                    display->rumble_pad(int(p), !turned && felt && asked);
+                    display->rumble_pad(int(p), !turned && felt && asked, settings.players[p].rumble_strength);
                     if (p == 0) mkdd::phone::rumble(settings.phone_rumble && felt && !states[0].connected && mkdd::android_touch::configured() && asked, settings.rumble_strength);
                 }
             }
-            mkdd::late_input::publish(late, keys, settings.stick_deadzone, settings.stick_threshold, settings.trigger_threshold);
+            mkdd::late_input::publish(late, keys, {settings.stick_deadzone, settings.stick_range, settings.stick_curve}, settings.stick_threshold, settings.trigger_threshold);
         };
         sample_input();
         // The input again just before the next retrace, after which the game's pass reads the
@@ -1890,6 +1962,9 @@ static int run(int argc, char** argv) {
             was_unlimited = false;
         }
         bool frame_came = false;
+        // Pictures left out while the GPU is behind (picture_skip.hpp): not where others are made from them.
+        const bool leaving = may_leave_out(settings) && !between && renderer->leaves_out() && mkdd::gx::early_frame_end();
+        mkdd::gx::set_frames_ahead(leaving ? mkdd::PictureSkip::kFramesAhead : 2);
         mkdd::gx::set_copy_kept(!between);  // (the game's own rate: the picture shown is always the real copy's)
         // Draw what the guest recorded, then show what VI shows.
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
@@ -1902,6 +1977,20 @@ static int run(int argc, char** argv) {
                     return input_due > now && input_due - now < 16'000'000 ? (input_due - now) / 1000 : 16'000;
                 }() : 0, vi_ahead)) {
                 if (!f->confirming) ++taken;  // (MKDD_LATENCY numbers the passes' frames)
+                if (f->confirming && left_out_serial && f->serial == left_out_serial + 1) {  // (the real copy of one left out: its clearing)
+                    renderer->render(*f);
+                    mkdd::gx::recycle_frame(std::move(f));
+                    left_out_serial = 0, --i;
+                    continue;
+                }
+                if (!f->confirming && !shown_from && picture_skip.leave_out(leaving, mkdd::gx::pictures_waiting()) && renderer->leave_out(*f)) {
+                    picture_skip.left_out();
+                    left_out_serial = f->foretold ? f->serial : 0;
+                    mkdd::gx::recycle_frame(std::move(f));
+                    --i;
+                    continue;
+                }
+                if (!f->confirming) picture_skip.drawn(), left_out_serial = 0;
                 if (shown_from && f->serial >= mkdd::gx::textures_whole_from()) shown_from = 0;
                 for (const auto& c : f->copies)
                     if (c.to_xfb) {
@@ -2165,7 +2254,9 @@ static int run(int argc, char** argv) {
             // retrace, which VI would show at the next one: a tick sooner, the frame itself drawn
             // already (the early frame end, recorder.hpp). With that off, VI's own.
             const bool cpu_wrote = xfb && renderer->cpu_wrote_xfb(xfb);
-            if (xfb && newest_xfb && !newest_foretold && mkdd::gx::early_frame_end() && !cpu_wrote) xfb = newest_xfb;
+            // (While pictures are left out, always the newest drawn: VI's may be one of those, its frame buffer's picture older
+            // than the one on the screen.)
+            if (xfb && newest_xfb && (!newest_foretold || leaving) && mkdd::gx::early_frame_end() && !cpu_wrote) xfb = newest_xfb;
             if (!between && early_show_on) {
                 if (xfb == newest_xfb) {
                     if (newest_serial != shown_serial) ++(early_now ? shown_early : shown_at_retrace);

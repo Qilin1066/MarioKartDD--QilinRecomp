@@ -31,6 +31,12 @@ public:
 
     // Draw a frame's work (submitted to the GPU on return).
     void render(gx::Frame& frame);
+    // The frame isn't drawn: the GPU is behind and a newer one is waiting (picture_skip.hpp). Its textures and its
+    // releases are taken as ever, what the game copies of its picture stays as the frame before made it, and its
+    // frame buffer keeps its older picture; the real copy of it, when it comes (Frame::confirming), only clears.
+    // False, and nothing done, where that can't be: the frame is to be rendered.
+    bool leave_out(gx::Frame& frame);
+    bool leaves_out() const;  // whether leave_out may say yes at all (not with FSR 3, which needs each picture)
     // The same, and what each of its draws cost, whatever the GPU's clock did meanwhile (waits for the GPU;
     // nothing without QILIN_COUNTERS=1).
     std::vector<DrawCost> draw_costs(gx::Frame& frame);

@@ -56,6 +56,7 @@ def said():
     # A pad's inputs as the menu names them; what is printed on the pad itself, and "Pad A", are the same everywhere.
     pads = "".join(re.search(rf"{table}\[\w*\] = \{{(.*?)\}};", settings, re.S)[1] for table in ("kPadNames", "kPrinted", "kControlLabels"))
     found |= {text for text in (text_of(m) for m in re.findall(LITERAL, pads)) if re.match(r"((Left|Right) |C-)?stick |D-pad |Pad (Up|Down|Left|Right)$|. \(trigger|Cross$|Circle$|Square$|Triangle$", text, re.I)}
+    found |= {text_of(m) for m in re.findall(LITERAL, re.search(r"kHotkeyLabels\[\w*\] = \{(.*?)\};", settings, re.S)[1])}
     found.add("Mouse")
     tuning = (SOURCE / "tuning.hpp").read_text(encoding="utf-8")
     found |= {text_of(m[0]) for m in re.finditer(STRING, tuning.split("limit_text(", 1)[1])}

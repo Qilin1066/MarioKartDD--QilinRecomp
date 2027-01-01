@@ -56,10 +56,11 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.window_width != b.window_width ||
         a.window_height != b.window_height || a.window_x != b.window_x || a.window_y != b.window_y || a.window_maximized != b.window_maximized ||
         a.pause_unfocused != b.pause_unfocused || a.pause_asleep != b.pause_asleep || a.pause_on_disconnect != b.pause_on_disconnect || a.touch != b.touch || a.touch_size != b.touch_size ||
-        a.touch_opacity != b.touch_opacity || a.touch_places != b.touch_places)
+        a.keep_speed != b.keep_speed || a.overlay_short != b.overlay_short || a.stick_range != b.stick_range || a.stick_curve != b.stick_curve ||
+        !std::equal(std::begin(a.hotkeys), std::end(a.hotkeys), std::begin(b.hotkeys)) || a.touch_opacity != b.touch_opacity || a.touch_places != b.touch_places)
         return false;
     for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
-        if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble || a.players[p].wheel != b.players[p].wheel || a.players[p].dpad_steers != b.players[p].dpad_steers) return false;
+        if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble || a.players[p].rumble_strength != b.players[p].rumble_strength || a.players[p].wheel != b.players[p].wheel || a.players[p].dpad_steers != b.players[p].dpad_steers) return false;
         for (unsigned c = 0; c < mkdd::kControlCount; ++c)
             if (a.players[p].controls[c] != b.players[p].controls[c]) return false;
     }
@@ -649,6 +650,9 @@ int main() {
         s.sound_latency_ms = 15;
         s.stick_deadzone = 5, s.stick_threshold = 20, s.trigger_threshold = 30, s.rumble_strength = 45;
         s.lod_bias = -3;
+        s.keep_speed = false, s.overlay_short = true, s.stick_range = 80, s.stick_curve = 35;
+        for (unsigned h = 0; h < mkdd::kHotkeyCount; ++h) s.hotkeys[h] = {{Binding::kKey, 0, "F" + std::to_string(13 + h)}, {Binding::kPad, host::kPadGuide, {}}};
+        for (unsigned p = 0; p < mkdd::kPlayers; ++p) s.players[p].rumble_strength = 20 + p;
         for (unsigned p = 0; p < mkdd::kPlayers; ++p) {  // every control of every player away from its default
             s.players[p].rumble = false;
             s.players[p].wheel = true;
@@ -687,6 +691,17 @@ int main() {
             if (!written.contains(key) || written.at(key) == value) unchanged += " " + key;
         check(!defaults.empty() && unchanged.empty(), ("every key of the file is in that check (unchanged:" + unchanged + ")").c_str());
         check(mkdd::settings_text(back) == mkdd::settings_text(s), "and every one is written back as it was read");
+    }
+    {   // Another player's buttons taken over (the menu's Controls page).
+        mkdd::Settings s;
+        s.players[0].controls[mkdd::kCtlA] = {{Binding::kPad, host::kPadB, {}}, {Binding::kKey, 0, "X"}};
+        s.players[0].dpad_steers = true;
+        s.players[1].controls[mkdd::kCtlA] = {{Binding::kPad, host::kPadA, {}}, {Binding::kKey, 0, "Q"}};
+        mkdd::copy_buttons(s, 0, 1);
+        check(s.players[1].controls[mkdd::kCtlA] == std::vector<Binding>{{Binding::kKey, 0, "Q"}, {Binding::kPad, host::kPadB, {}}} && s.players[1].dpad_steers,
+              "another player's buttons are taken over, this one's keys kept and that one's not");
+        check(mkdd::good_aspect(4, 3) && mkdd::good_aspect(4, 1) && mkdd::good_aspect(37, 18) && !mkdd::good_aspect(1, 1) && !mkdd::good_aspect(5, 1) && !mkdd::good_aspect(0, 9),
+              "a shape typed in is one the settings file takes");
     }
     {
         // Names from drivers can end in a tab: quoted, so reading doesn't trim it (found by fuzzing).

@@ -46,6 +46,17 @@ int main() {
         check(near(std::sqrt(over.first * over.first + over.second * over.second), 1.0f), "past the edge (a square gate's corner) is the edge");
     }
     check(near(stick(0.4f, 0.0f, 0).first, 0.4f), "no dead zone: the stick as it is");
+    {
+        float x = 0.8f, y = 0.0f, h = 0.45f, v = 0.0f;
+        stick_deadzone(x, y, 10, 80), stick_deadzone(h, v, 10, 80);
+        check(near(x, 1.0f) && near(h, 0.5f), "a worn stick that gets to 80% of its travel is all the way there, and half way is half");
+        x = 1.0f, y = 0.0f;
+        stick_deadzone(x, y, 50, 50);
+        check(near(x, 1.0f), "a range no larger than the dead zone still has an edge");
+        float a = 0.5f, b = 0.0f, c = 0.6f, d = 0.8f, e = 0.5f, f = 0.0f;
+        stick_curve(a, b, 100), stick_curve(c, d, 100), stick_curve(e, f, 0);
+        check(near(a, 0.125f) && near(c, 0.6f) && near(d, 0.8f) && near(e, 0.5f), "a curve is gentler near the middle, keeps the edge and the direction, and 0 is none");
+    }
     check(std::isfinite(stick(1.0f, 0.0f, 100).first) && std::isfinite(stick(0.0f, 0.0f, 0).first), "an invalid dead zone, or the centre, cannot divide by zero");
     const float huge = std::numeric_limits<float>::max();
     const auto large = stick(huge, -huge, 20);

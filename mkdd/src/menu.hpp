@@ -97,6 +97,10 @@ public:
     // What low_end_gpu = auto makes of this device (main.cpp, phone.hpp).
     void set_low_end_auto(bool low_end) { low_end_auto_ = low_end; }
     bool frame_times_shown() const;
+    // What the player's own keys and buttons do (settings.hpp's Hotkey), with the menu closed.
+    void toggle_frame_times();
+    void request_screenshot() { if (ok_) take_screenshot(); }
+    void notify_volume(unsigned percent);
 
     // What the game may see of a controller's buttons (host's PadButton bits; `controller` is SDL's id): Back
     // and Start held back while they may be the menu's shortcut (menu_shortcut.hpp).
@@ -135,6 +139,7 @@ private:
     void draw_hint();
     // Touch controls over the game (touch_layout.hpp): the fingers' events, whether they are shown now, their
     // drawing, and the page that moves them.
+    int own_shape_[2] = {16, 9};  // the aspect ratio being typed
     bool finger(const void* sdl_event);
     void follow_touch();
     void lay_out_touch();
@@ -185,7 +190,10 @@ private:
     // Setting a control by pressing it.
     unsigned player_ = 0;        // whose controls the page shows
     int capture_ = -1;           // the Control being set (or kCaptureReset, kCaptureMute), or -1
-    static constexpr int kCaptureReset = int(kControlCount), kCaptureMute = kCaptureReset + 1;  // (any controller's, both)
+    static constexpr int kCaptureReset = int(kControlCount), kCaptureMute = kCaptureReset + 1,  // (any controller's, all)
+                         kCaptureHotkey = kCaptureMute + 1, kCaptureEnd = kCaptureHotkey + int(kHotkeyCount);
+    std::vector<Binding>& shared_controls(int which);
+    static const char* shared_label(int which);
     int capture_pad_ = -1;  // a player with an explicitly assigned controller
     uint64_t capture_until_ = 0;
     uint32_t capture_held_ = 0;  // held inputs to ignore during capture, or wait for after it

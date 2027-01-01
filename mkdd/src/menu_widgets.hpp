@@ -115,6 +115,7 @@ inline bool BeginPopupModal(const char* text, bool* open, ImGuiWindowFlags flags
     return true;
 }
 inline bool BeginTabItem(const char* text, ImGuiTabItemFlags flags) { return ImGui::BeginTabItem(label(text), nullptr, flags); }
+inline bool InputInt2(const char* text, int (&v)[2]) { return ImGui::InputInt2(label(text), v); }
 inline bool TreeNode(const char* text) { return ImGui::TreeNode(label(text)); }
 
 inline void SetTooltip(const char* text) { ImGui::SetTooltip("%s", tr(text)); }

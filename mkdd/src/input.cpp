@@ -205,7 +205,7 @@ void fit_controls(BoundControls& bound, const PadShape& shape, bool dpad_steers)
     if (shape.wheel || !shape.triggers) move(kCtlZ, host::kPadRB, kCtlR);
 }
 
-GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const KeySource& keys, unsigned stick_deadzone,
+GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const KeySource& keys, StickFeel feel,
                  unsigned trigger_threshold, uint8_t& clicks) {
     if (!pad.connected && !keys.down && !keys.mouse) {
         clicks &= 0xFCu;
@@ -213,8 +213,15 @@ GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const Ke
     }
     float lx = pad.lx, ly = pad.ly, rx = pad.rx, ry = pad.ry;
     if (pad.connected) {
-        if (lx != 0.0f || ly != 0.0f) host::stick_deadzone(lx, ly, bound.no_dead_zone ? 0 : stick_deadzone);
-        if (rx != 0.0f || ry != 0.0f) host::stick_deadzone(rx, ry, stick_deadzone);
+        if (lx != 0.0f || ly != 0.0f) {
+            // (A wheel turns as far as it is turned: its own range and no dead zone.)
+            host::stick_deadzone(lx, ly, bound.no_dead_zone ? 0 : feel.deadzone, bound.no_dead_zone ? 100 : feel.range);
+            host::stick_curve(lx, ly, feel.curve);
+        }
+        if (rx != 0.0f || ry != 0.0f) {
+            host::stick_deadzone(rx, ry, feel.deadzone, feel.range);
+            host::stick_curve(rx, ry, feel.curve);
+        }
     }
     // How far a control is pressed: the furthest of its inputs.
     const auto amount = [&](Control c) {

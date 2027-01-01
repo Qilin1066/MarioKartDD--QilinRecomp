@@ -56,10 +56,16 @@ struct KeySource {
     bool held(int code) const { return code >= 0 && code < count && down[code]; }
 };
 
+// How the sticks answer (the settings' stick_deadzone, stick_range and stick_curve), in percent.
+struct StickFeel {
+    constexpr StickFeel(unsigned dead = 0, unsigned edge = 100, unsigned gentle = 0) : deadzone(dead), range(edge), curve(gentle) {}
+    unsigned deadzone, range, curve;
+};
+
 // One port's controller from its bindings. `clicks` keeps the triggers'
 // clicks between calls (bit 0 L, bit 1 R), for their release 5 points below
 // the press. `connected` is the caller's to set.
-GcPad map_gc_pad(const BoundControls& bound, const qilin::host::PadState& pad, const KeySource& keys, unsigned stick_deadzone,
+GcPad map_gc_pad(const BoundControls& bound, const qilin::host::PadState& pad, const KeySource& keys, StickFeel feel,
                  unsigned trigger_threshold, uint8_t& clicks);
 
 // The console's reset button (the settings' [controls] reset): held while any

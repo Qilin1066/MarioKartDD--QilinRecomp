@@ -32,7 +32,8 @@ namespace mkdd {
 class GpuLoad {
 public:
     struct Second {
-        unsigned frames = 0;     // the game's frames drawn in it
+        unsigned frames = 0;     // the game's frames in it, drawn or left out
+        unsigned left_out = 0;   // ... of them, those whose picture was left out
         double gpu_ms = 0;       // the GPU's time for one, with the pictures after it (0: not timed)
         double field_hz = 60;    // the game's own rate
         double picture_hz = 60;  // pictures shown a second with those between frames
@@ -43,17 +44,19 @@ public:
         bool unlimited = false;  // as many pictures as the GPU can draw: it is always at work, and none are missing
         bool early = false;      // give up before frames are late
         unsigned scale = 0;      // the render resolution the window's size asks for, on auto (0: the player's own)
+        bool can_leave_out = false;  // the game's own pictures may be left out (Settings::keep_speed)
     };
-    enum class Change { none, fewer_between, more_between, drop_between, lower_scale, drop_columns, restore_columns, raise_scale, restore_between };
+    enum class Change { none, fewer_between, more_between, drop_between, lower_scale, drop_columns, restore_columns, raise_scale, restore_between, leave_out };
 
     Change second(const Second& s) {
         const double period = 1000.0 / (s.field_hz > 0 ? s.field_hz : 60.0);
-        const bool timed = s.gpu_ms > 0 && s.frames > 0;
+        const unsigned drawn_frames = s.frames - std::min(s.left_out, s.frames);
+        const bool timed = s.gpu_ms > 0 && drawn_frames > 0;
         const bool late = double(s.frames) < 0.95 * s.field_hz;
         // (By how busy it is, not by one frame's time: races of three and four players run at 30.)
-        const double busy = s.gpu_ms * s.frames;
+        const double busy = s.gpu_ms * drawn_frames;
         // The frame itself, less the pictures drawn beside it.
-        const double drawn = std::max(0.0, double(s.pictures) / double(std::max(s.frames, 1u)) - 1), own = std::max(0.0, s.gpu_ms - drawn * s.picture_ms);
+        const double drawn = std::max(0.0, double(s.pictures) / double(std::max(drawn_frames, 1u)) - 1), own = std::max(0.0, s.gpu_ms - drawn * s.picture_ms);
         // (Unlimited, busy says nothing: a race at 30 is late by the GPU only if a frame and a picture don't fit its time.)
         const bool room = s.unlimited && s.picture_ms > 0 && s.pictures > 0 && own + s.picture_ms < period;
         const bool over = timed && !room && (late ? busy > kBusyMs : s.early && !s.unlimited && busy > kFullMs);
@@ -83,6 +86,9 @@ public:
                 return most_ = fits, Change::lower_scale;
             }
             if (s.wide && !columns_off_) return columns_off_ = true, Change::drop_columns;
+            // Nothing else left: the game's own pictures, as many as the GPU has no time for (picture_skip.hpp), so
+            // that the game keeps its speed.
+            if (s.can_leave_out && !leaving_out_) return leaving_out_ = true, Change::leave_out;
         }
         // The fuller picture's time: twice the columns are at most twice the work; a picture between
         // frames is at most another frame.
@@ -111,7 +117,10 @@ public:
     // each taken back as above once its times show room. (A GPU that can't be timed keeps them so.)
     // `columns`: the columns too (only with render_resolution = auto, as for drop_columns). What start_at
     // said stays: a choice in the menu starts afresh by reset, first.
-    void start_given_up(bool columns) { between_off_ = true, columns_off_ = columns; }
+    void start_given_up(bool columns) { between_off_ = true, columns_off_ = columns, leaving_out_ = true; }
+    // Whether the game's own pictures may be left out while the GPU is behind. Once allowed it stays so: none is
+    // left out while the GPU keeps up.
+    bool leaving_out() const { return leaving_out_; }
     bool between_off() const { return between_off_; }
     // Pictures between frames come at every so many-th of the refreshes (or of the player's own number).
     unsigned share() const { return share_; }
@@ -126,8 +135,37 @@ private:
     unsigned share_ = 1, raised_share_ = 0;  // the pictures between: one in so many, and that last tried again
     bool kept_share_ = false;                // it was too much again: not tried any more
     unsigned most_ = 8, raised_ = 0, never_ = 9;  // the resolution's limit now, the last size tried again, the least that never fits
-    bool between_off_ = false, columns_off_ = false;
+    bool between_off_ = false, columns_off_ = false, leaving_out_ = false;
     bool between_back_ = false, columns_back_ = false;  // taken back once already: not again
+};
+
+// The game reads a few pixels of depth of the picture before (is a player's mark, or the sun, behind something?) and
+// stands still until the GPU has drawn them (texture.hpp's await_cpu_copy). With a slow GPU that puts the game's work
+// and the GPU's one after the other instead of side by side. Where the game is late and a tenth of its time goes
+// there, for two seconds running, it takes the last answer there is instead: a mark comes or goes a picture later.
+// Waited for again after a minute in which the game is on time and the GPU has half of its own to spare; once.
+class CopyPatience {
+public:
+    // Each second: whether the game was late, how long it waited for those pixels, and how long the GPU worked
+    // (0: not timed). True when `waiting` has changed.
+    bool second(bool late, double waited_ms, double gpu_busy_ms) {
+        if (waiting_) {
+            // (A race of three or four players runs at 30: late by this count, on a GPU that has time to spare.)
+            costly_ = late && waited_ms >= kCostlyMs && (gpu_busy_ms <= 0 || gpu_busy_ms >= 500) ? costly_ + 1 : 0;
+            if (costly_ < 2) return false;
+            return waiting_ = false, costly_ = roomy_ = 0, true;
+        }
+        roomy_ = !late && gpu_busy_ms > 0 && gpu_busy_ms < 500 && !again_ ? roomy_ + 1 : 0;
+        if (roomy_ < 60) return false;
+        return waiting_ = again_ = true, roomy_ = 0, true;
+    }
+    bool waiting() const { return waiting_; }
+    void reset() { *this = CopyPatience{}; }
+    static constexpr double kCostlyMs = 100;
+
+private:
+    bool waiting_ = true, again_ = false;
+    unsigned costly_ = 0, roomy_ = 0;
 };
 
 // Whether the GPU is what limits this machine, or near it: at work for half of the time, two seconds running. The

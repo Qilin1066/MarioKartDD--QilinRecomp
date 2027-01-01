@@ -64,6 +64,7 @@
 #include <type_traits>
 #include <utility>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "qilin/host/paths.hpp"
@@ -3788,6 +3789,7 @@ struct Renderer::Impl {
         Image* target;
         if (c.to_xfb) {
             if (!picture) watch_xfb(c), std::erase(xfbs_left, c.dest & 0x1FFFFFFFu);
+            if (!picture && !from && c.clear) note_clear(c);  // (a foretold copy clears nothing itself)
             Image& x = picture ? *picture : xfbs[c.dest & 0x1FFFFFFFu];
             if (x.width != w || x.height != h) {
                 if (x.image) s.garbage.push_back({x, kXfb, 0});
@@ -3796,6 +3798,7 @@ struct Renderer::Impl {
             target = &x;
         } else {
             const Spare fresh{obtain(w, h, 1, kCopied), kCopied, 0};  // (drawn into: memory of its own, see host::Image::make)
+            copied_to[c.dest] = c.texture;
             auto it = textures.find(c.texture);
             if (it != textures.end()) {
                 s.garbage.push_back(it->second);
@@ -4364,10 +4367,97 @@ struct Renderer::Impl {
         spec_wake.notify_all();
     }
 
+    // ---- pictures left out (Renderer::leave_out)
+    std::vector<gx::Texture> late_textures;              // made by frames that weren't drawn: uploaded with the next that is
+    std::unordered_set<int32_t> never_made;              // copies such a frame asked for that weren't made: their release is no fault
+    std::unordered_map<uint32_t, int32_t> copied_to;     // the texture of the last copy to each address
+    uint64_t left_serial = 0;                            // the last frame left out (Frame::serial), until its real copy has come
+    bool clears_whole = false;                           // the last real copy to a frame buffer cleared colour and depth
+    void note_clear(const gx::Copy& c) { clears_whole = c.clear && c.clear_color && c.clear_depth; }
+
+    void release_texture(int32_t id, Slot& s) {
+        if (never_made.erase(id)) return;
+        if (!late_textures.empty() && std::erase_if(late_textures, [id](const gx::Texture& t) { return t.id == id; })) return;
+        auto it = textures.find(id);
+        if (it == textures.end()) {
+            if (const auto depth = depth_copies.find(id); depth != depth_copies.end()) {
+                depth_nodes.take(depth_copies, depth);
+                return;
+            }
+            if (after_loss) return;  // (the renderer before had it)
+            rt::fatal(nullptr, "render: texture %d released but never made", id);
+        }
+        s.garbage.push_back(it->second);
+        texture_nodes.take(textures, it);
+    }
+    // What a copy clears, outside any pass: owed to the next one, after what is owed already if it isn't covered.
+    void owe(const gx::Copy& c) {
+        if (owed && !(c.clear && c.clear_color && c.clear_depth && covers(efb_rect(c.src), efb_rect(owed->src))))
+            one_time([&](VkCommandBuffer cmd) { settle(cmd, 0); });
+        clear_after(VK_NULL_HANDLE, c);
+    }
+    bool leave_out(gx::Frame& f) {
+        if (held || keep_replay || f.captured || f.confirming || in_pass || fsr3_ratio > 0 || !frames || f.packets.empty()) return false;
+        if (wanted_scale || wanted_samples != samples || columns(scale) != xscale) return false;  // (a change due: made by render)
+        const gx::Packet& end = f.packets.back();
+        if (end.kind != gx::Packet::kCopy || !f.copies[end.index].to_xfb) return false;
+        const gx::Copy& last = f.copies[end.index];
+        // (The next frame starts from what this one's end cleared: nothing of this one may show in it.)
+        if (!(f.foretold ? clears_whole : last.clear && last.clear_color && last.clear_depth)) return false;
+        // What later frames may sample of it: each copy to an address copied to before at the same size is that one
+        // again, under its new name.
+        std::vector<uint32_t> here;
+        for (const gx::Packet& pk : f.packets) {
+            if (pk.kind != gx::Packet::kCopy) continue;
+            const gx::Copy& c = f.copies[pk.index];
+            if (c.to_xfb) {
+                if (&c != &last) return false;
+                continue;
+            }
+            if (c.to_memory || std::find(here.begin(), here.end(), c.dest) != here.end()) continue;
+            const auto before = copied_to.find(c.dest);
+            const auto it = before == copied_to.end() ? textures.end() : textures.find(before->second);
+            if (it == textures.end() || it->second.usage != kCopied || it->second.image.width != std::max(1u, c.dest_width * xscale) ||
+                it->second.image.height != std::max(1u, c.dest_height * scale))
+                return false;
+            here.push_back(c.dest);
+        }
+        for (const gx::Packet& pk : f.packets) {
+            if (pk.kind != gx::Packet::kCopy || f.copies[pk.index].to_xfb) continue;
+            const gx::Copy& c = f.copies[pk.index];
+            if (c.to_memory) {  // (the game's read finds the last one's answer)
+                never_made.insert(c.texture);
+                continue;
+            }
+            int32_t& id = copied_to[c.dest];
+            if (id == c.texture) continue;
+            const auto it = textures.find(id);
+            const Spare image = it->second;
+            texture_nodes.take(textures, it);
+            never_made.insert(id);
+            texture_nodes.put(textures, c.texture, image);
+            id = c.texture;
+        }
+        gx::frame_dropped(f);
+        for (gx::Texture& t : f.textures) late_textures.push_back(std::move(t));
+        f.textures.clear();
+        for (const int32_t id : f.released) release_texture(id, slots[slot]);
+        f.released.clear();
+        watch_xfb(last);
+        foretold_picture = 0;
+        left_serial = f.foretold ? f.serial : 0;
+        if (!f.foretold) owe(last);
+        return true;
+    }
+
     void render(gx::Frame& f) {
         if (!keep_replay) discard_held();  // returning to real frames ends the old interpolation history
         apply_scale();
         if (confirmed(f)) return;
+        if (!late_textures.empty()) {  // (the first of them may be what this frame's replace)
+            for (gx::Texture& t : f.textures) late_textures.push_back(std::move(t));
+            f.textures = std::exchange(late_textures, {});
+        }
         collect_specialized();
         poll_readbacks();  // the last frame's, if the GPU is done with it
         // Pictures between frames read the slots' buffers, sets and images: none may be left drawing.
@@ -4806,19 +4896,7 @@ struct Renderer::Impl {
         // What the frame released, after drawing it: a texture can be made and
         // released in the same frame (two copies to one address), and draws
         // before the release still use it. Spare once this frame's fence passes.
-        for (int32_t id : f.released) {
-            auto it = textures.find(id);
-            if (it == textures.end()) {
-                if (const auto depth = depth_copies.find(id); depth != depth_copies.end()) {
-                    depth_nodes.take(depth_copies, depth);
-                    continue;
-                }
-            }
-            if (it == textures.end() && after_loss) continue;  // (the renderer before had it)
-            if (it == textures.end()) rt::fatal(nullptr, "render: texture %d released but never made", id);
-            s.garbage.push_back(it->second);
-            texture_nodes.take(textures, it);
-        }
+        for (const int32_t id : f.released) release_texture(id, s);
         gx::recorder_stats().gpu_textures.store(textures.size(), std::memory_order_relaxed);
         gx::recorder_stats().gpu_spares.store(spares.size(), std::memory_order_relaxed);
         // Copies of a new size: a scene draws them anew each frame, and the first frames' are still in use in the
@@ -4852,13 +4930,23 @@ struct Renderer::Impl {
     // picture, and two passes over the whole EFB to begin and end with.)
     uint64_t foretold_picture = 0;  // the frame drawn last, if its last copy was foretold (Frame::serial)
     uint64_t confirmed_frames = 0;
-    bool confirmed(const gx::Frame& f) {
+    bool confirmed(gx::Frame& f) {
         const uint64_t before = std::exchange(foretold_picture, 0);
+        if (const uint64_t left = std::exchange(left_serial, 0); f.confirming && left && f.serial == left + 1 && !f.copies.empty()) {
+            // The copy of a picture left out: there is nothing in the EFB to copy, only the clearing is due.
+            for (gx::Texture& t : f.textures) late_textures.push_back(std::move(t));
+            f.textures.clear();
+            for (const int32_t id : f.released) release_texture(id, slots[slot]);
+            f.released.clear();
+            watch_xfb(f.copies.back()), note_clear(f.copies.back()), owe(f.copies.back());
+            gx::recorder_stats().confirmed.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
         if (!f.confirming || !f.as_foretold || !before || f.serial != before + 1 || samples > 1 || f.captured || keep_replay) return false;
         if (f.packets.size() != 1 || f.copies.size() != 1 || !f.textures.empty() || !f.released.empty()) return false;
         const gx::Copy& c = f.copies[0];
         if (!c.to_xfb || !xfbs.contains(c.dest & 0x1FFFFFFFu)) return false;
-        watch_xfb(c);
+        watch_xfb(c), note_clear(c);
         clear_after(VK_NULL_HANDLE, c);  // (outside a pass: owed)
         ++confirmed_frames;
         gx::recorder_stats().confirmed.fetch_add(1, std::memory_order_relaxed);
@@ -5366,6 +5454,12 @@ uint64_t Renderer::between_gpu_ns() const { return impl_->between_gpu_ns; }
 void Renderer::finish_copies() {
     vkDeviceWaitIdle(impl_->gpu.device);
     impl_->poll_readbacks();
+}
+bool Renderer::leaves_out() const { return impl_->fsr3_ratio <= 0; }
+bool Renderer::leave_out(gx::Frame& frame) {
+    if (!impl_->leave_out(frame)) return false;
+    gx::recorder_stats().left_out.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 void Renderer::render(gx::Frame& frame) {
     const uint64_t t0 = gx::now_ns(), c0 = thread_cpu_ticks();

@@ -1729,7 +1729,10 @@ CpuCopiesDrawing::~CpuCopiesDrawing() {
     --g_cpu_drawing, ++g_cpu_progress;  // (a step: the quiet second begins here)
     g_cpu_cv.notify_all();
 }
+static std::atomic<bool> g_copies_awaited{true};
+void set_copies_awaited(bool on) { g_copies_awaited.store(on, std::memory_order_relaxed); }
 bool await_cpu_copy(uint32_t dest) {
+    if (!g_copies_awaited.load(std::memory_order_relaxed)) return false;
     std::unique_lock l(g_cpu_lock);
     const uint32_t key = cpu_key(dest);
     if (!g_cpu_outstanding.contains(key)) return true;
@@ -1745,6 +1748,7 @@ bool await_cpu_copy(uint32_t dest) {
     uint64_t seen = g_cpu_progress, quiet_from = t0;
     bool ok = true;
     while (generation == g_cpu_generation && g_cpu_outstanding.contains(key)) {
+        if (!g_copies_awaited.load(std::memory_order_relaxed)) return false;  // (given up meanwhile)
         const uint64_t now = now_ns();
         if (g_cpu_progress != seen) seen = g_cpu_progress, quiet_from = now;
         uint64_t ticket = 0;

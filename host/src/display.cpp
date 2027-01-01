@@ -2050,10 +2050,10 @@ void Display::try_rumble(unsigned percent) {
 
 // SDL's rumble runs for a set time: each call asks for a quarter of a second,
 // renewed every 100 ms while it's on, so a program that stops stops the rumble.
-void Display::rumble_pad(int place, bool on) {
+void Display::rumble_pad(int place, bool on, unsigned percent) {
     auto* pad = impl_->pad_at(place);
     if (!pad) return;
-    const auto strength = static_cast<Uint16>(on && focused() ? 65535u * impl_->rumble_strength / 100u : 0);
+    const auto strength = static_cast<Uint16>(on && focused() ? 65535u * impl_->rumble_strength / 100u * std::min(percent, 100u) / 100u : 0);
     pad->rumble.update(SDL_GetTicks(), strength, strength, [&](Uint16 low, Uint16 high) {
         return SDL_RumbleGamepad(pad->pad, low, high, low || high ? 250 : 0);
     });

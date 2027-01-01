@@ -614,6 +614,10 @@ std::unique_ptr<Frame> next_frame(unsigned timeout_ms);
 // on the waiting thread) says so: the main thread waits for a frame or VI's next retrace,
 // whichever comes first (wake_frame_waiter).
 std::unique_ptr<Frame> next_frame_us(uint64_t timeout_us, bool (*stop)() = nullptr);
+// How many frames the recorder may have waiting for the renderer (two; more while pictures are left out: picture_skip.hpp).
+void set_frames_ahead(unsigned frames);
+// The pictures waiting to be drawn (not the real copies of foretold ones).
+unsigned pictures_waiting();
 // Has next_frame_us's waiter look at its `stop` again (VI's retrace: video.cpp).
 void wake_frame_waiter();
 // Give a drawn frame back, so the recorder reuses its memory: a fight frame's

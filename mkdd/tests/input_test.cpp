@@ -73,6 +73,20 @@ int main() {
         check(play({}, false, host::kPadLeft).buttons == mkdd::kGcLeft && play({}, true, host::kPadUp).stick_y >= 100, "a pad's own D-pad only when asked");
         const GcPad half = play({true, false, false}, false, host::kPadRB), item = play({true, false, false}, false, host::kPadLB);
         check((half.buttons & mkdd::kGcR) && half.r > 200 && item.buttons == mkdd::kGcZ, "a single Joy-Con drifts with its right shoulder button");
+        {   // stick_range and stick_curve reach the game's stick; a wheel's own range stays.
+            const auto steer = [&](float x, mkdd::StickFeel feel, bool wheel = false) {
+                mkdd::BoundControls b = bind_player(usual.players[1], none);
+                b.no_dead_zone = wheel;
+                host::PadState p;
+                p.connected = true, p.lx = x;
+                uint8_t clicks = 0;
+                return int(mkdd::map_gc_pad(b, p, {}, feel, 50, clicks).stick_x);
+            };
+            const int full = steer(1.0f, {15});
+            check(steer(0.8f, {15}) < full && steer(0.8f, {15, 80}) == full, "a worn stick steers fully with a shorter range");
+            check(steer(0.5f, {15, 100, 60}) < steer(0.5f, {15}) && steer(1.0f, {15, 100, 60}) == full, "the curve steers less near the middle, and as far at the edge");
+            check(steer(0.8f, {15, 80}, true) == steer(0.8f, {15}, true), "a wheel's range is its own");
+        }
         const GcPad gas = play({true, true, true}, false, 0, 1.0f);
         check(gas.buttons == mkdd::kGcA && gas.r == 0, "a wheel's gas pedal accelerates");
         mkdd::Settings own = usual;
