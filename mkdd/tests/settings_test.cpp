@@ -823,6 +823,12 @@ int main() {
                 check(same(s2, mkdd::default_settings()) && told.size() <= 6 && ms < 5000, "a huge file of nothing: the defaults, soon");
             }
         }
+        {   // A first start that can't keep its settings (a file stands where the data folder goes): said, with the place.
+            check(qilin::rt::write_file_atomically(dir / "not a folder", "x"), "a file in the folder's place");
+            std::vector<std::string> told;
+            const mkdd::Settings s2 = mkdd::load_settings(dir / "not a folder", &told);
+            check(same(s2, mkdd::default_settings()) && told.size() == 1 && told[0].contains("mkdd.ini"), "settings that can't be written are said at the start");
+        }
         {   // The menu's words.
             mkdd::speak("de_AT.UTF-8");
             check(mkdd::spoken() == "de" && std::string(mkdd::tr("Close (Esc)")) == "Schließen (Esc)" && std::string(mkdd::tr("no such text")) == "no such text" &&

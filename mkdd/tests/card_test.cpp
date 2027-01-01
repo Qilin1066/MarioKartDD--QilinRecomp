@@ -178,6 +178,7 @@ int main(int argc, char** argv) {
         check(call("CARDCreate", 0, name2, 8192, info2) == -5 && !fs::exists(blocked) &&
                   std::all_of(info_bytes, info_bytes + 20, [](uint8_t b) { return b == 0xA5; }),
               "a failed create leaves the caller's file info unchanged");
+        check(mkdd::take_card_problem().contains("GM4E01-Blocked.gci"), "and the player is told which save couldn't be made");
         fs::remove(tmp_of(blocked));
     }
     // ---- a host disk nearly full: a full card to the game (free blocks, INSSPACE), not an I/O error
@@ -775,6 +776,7 @@ int main(int argc, char** argv) {
         const fs::path aside = folder / "aside.gci";
         fs::rename(file, aside);
         check(call("CARDRead", info, buffer2, 0x200, 0) == -5, "a file that has gone: an I/O error");
+        check(mkdd::take_card_problem().contains("A save can't be read"), "and the player is told");
         fs::rename(aside, file);
         const auto probed = [&](int32_t wanted) {
             int32_t r = 1;
