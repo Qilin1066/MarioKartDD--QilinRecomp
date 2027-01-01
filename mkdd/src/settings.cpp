@@ -1332,6 +1332,11 @@ std::map<std::string, std::string> setting_lines(const std::string& text) {
 }
 }  // namespace
 
+bool waits_for_start(const Settings& chosen, const Settings& started) {
+    if (chosen.language != started.language || chosen.component_cable != started.component_cable || chosen.lan != started.lan) return true;
+    return chosen.lan && (chosen.lan_port != started.lan_port || chosen.lan_multicast != started.lan_multicast || chosen.lan_peers != started.lan_peers);
+}
+
 std::string changed_settings(const Settings& s) {
     const auto usual = setting_lines(settings_text(default_settings()));
     std::string out;

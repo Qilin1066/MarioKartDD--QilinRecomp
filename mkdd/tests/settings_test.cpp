@@ -922,6 +922,16 @@ int main() {
                       said.find("sound.device = (set)") != std::string::npos,
                   "the changed settings, without a device's name");
         }
+        {
+            mkdd::Settings chosen = d;
+            chosen.volume = 10, chosen.progressive = !d.progressive, chosen.lan_port = d.lan_port + 1;
+            check(!mkdd::waits_for_start(d, d) && !mkdd::waits_for_start(chosen, d), "nothing waits for a start: what is used at once, what the game chose, a port with LAN play off");
+            chosen = d, chosen.language = 2;
+            check(mkdd::waits_for_start(chosen, d), "the game's language does");
+            mkdd::Settings lan = d;
+            lan.lan = true, chosen = lan, chosen.lan_peers = "10.0.0.2";
+            check(mkdd::waits_for_start(lan, d) && mkdd::waits_for_start(chosen, lan) && !mkdd::waits_for_start(lan, lan), "LAN play does, and its players");
+        }
         // A folder nothing can be written in (here: "inside" a file): the defaults, and the game goes on.
         { std::ofstream(dir / "not-a-folder") << "x"; }
         const mkdd::Settings unwritable = mkdd::load_settings(dir / "not-a-folder");

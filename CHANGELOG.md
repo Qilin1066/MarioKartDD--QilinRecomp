@@ -16,6 +16,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Windows: with the battery saver on, the pictures between the game's frames are left out.
 - When a save can't be written, read, created or deleted, the game says on the screen why: a full drive, a file another program holds. So it does when a file in the card's folder is left out, and when the settings can't be written.
 - What the settings menu has to say stays over the page's lower edge. It was written at the end of the page, where you had to scroll to it.
+- A save file (.gci, .gcs or .sav) can be dragged onto the window: the menu opens at the memory cards with it filled in.
+- Restoring an earlier save is asked about first. One press ended the race and put the old save back.
+- Another language, the component cable or LAN play chosen in the menu: a button there restarts the game with them, as they are used from the next start.
 - Sound: another device, output or latency chosen in the menu is used at once, no longer from the next start. The list of devices is the one of this moment, and the page says when the chosen device isn't there and another one plays.
 - LAN play: a player whose name can't be found yet, or a network that isn't there yet at the start, is looked for again every five seconds. The game says what is wrong; it went on alone without a word.
 - The European disc at 50 Hz: full screen picks a screen mode of 50 or 100 Hz where there is one, and the menu names the rates as they are (#14).

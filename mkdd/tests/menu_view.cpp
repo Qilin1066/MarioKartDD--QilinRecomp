@@ -123,6 +123,11 @@ void ImGui_ImplVulkan_CreateMainPipeline(const ImGui_ImplVulkan_PipelineInfo*) {
 namespace mkdd {
 struct MenuProbe {
     static void open(Menu& m) { m.open_ = true, m.opening_ = false, m.focus_next_ = true; }
+    static bool restart_offered(const Menu& m) { return m.s_.save_allowed && waits_for_start(m.s_, m.started_); }
+    static void note_start(Menu& m, std::string note) { m.start_note_ = std::move(note); }
+    static const char* import_path(const Menu& m) { return m.import_path_; }
+    static void ask_restore(Menu& m, const std::filesystem::path& file, std::string label) { m.restore_file_ = file, m.restore_label_ = std::move(label); }
+    static bool asks_restore(const Menu& m) { return !m.restore_file_.empty(); }
     static void arrange(Menu& m) { m.arranging_ = true; }
     static void hint(Menu& m, bool on) { m.hint_until_ = on ? SDL_GetTicks() + 100000 : 0, m.built_ms_ = 0; }
     static void again(Menu& m) { m.active_ms_ = SDL_GetTicks(), m.built_ms_ = 0; }
@@ -329,6 +334,22 @@ void first_press(const std::filesystem::path& data) {
         a_button(false), a_button(true), a_button(false);
         check(g.OpenPopupStack.Size == 0 && !mkdd::MenuProbe::quits(menu), "the first press of A keeps playing");
     }
+    // A save dragged onto the window: the menu is there with it, at the Game page; another file changes nothing.
+    const auto drop = [&](const char* path) {
+        SDL_Event e{};
+        e.type = SDL_EVENT_DROP_FILE, e.drop.windowID = window, e.drop.data = path;
+        mkdd::MenuProbe::send(menu, e), frames(6);
+    };
+    mkdd::MenuProbe::turn(menu, 0), frames(3);
+    drop("C:/Saves/disc.iso");
+    check(mkdd::MenuProbe::page(menu) == 0 && !*mkdd::MenuProbe::import_path(menu), "another file dropped on the window changes nothing");
+    drop("C:/Saves/My kart.GCI");
+    check(mkdd::MenuProbe::page(menu) == 2 && std::string(mkdd::MenuProbe::import_path(menu)) == "C:/Saves/My kart.GCI", "a save dropped on the window is filled in to import");
+    // An earlier save restored: asked first, and the first press of Enter changes nothing.
+    mkdd::MenuProbe::ask_restore(menu, data / "save-backups" / "none.bak", "Card A: MarioKart Double Dash!! / 2026-12-24 20:15:31"), frames(6);
+    check(g.OpenPopupStack.Size == 1, "a restore is asked about");
+    enter(true, false), frames(2), enter(false, false), frames(2);
+    check(g.OpenPopupStack.Size == 0 && !mkdd::MenuProbe::asks_restore(menu) && !mkdd::save_restore_pending(data), "the first press of Enter restores nothing");
     SDL_CloseJoystick(joystick), SDL_DetachVirtualJoystick(pad);
     (void)qilin::host::file_writes().wait(std::chrono::seconds(5));
 }
@@ -517,6 +538,11 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (page == 2) menu.set_sound_from(mkdd::Menu::SoundFrom::standing_in), settings.sound_device = "Speakers (Realtek High Definition Audio)";
+                if (page == 2) {  // (and a language chosen: the restart it waits for is offered)
+                    if (mkdd::MenuProbe::restart_offered(menu)) std::printf("RESTART %s: offered with nothing chosen\n", base.c_str()), ++g_wrong;
+                    settings.language = 1, mkdd::MenuProbe::note_start(menu, mkdd::filled("Settings could not be saved ({0}): not restarted.", "No space left on device"));
+                    if (!mkdd::MenuProbe::restart_offered(menu)) std::printf("RESTART %s: not offered\n", base.c_str()), ++g_wrong;
+                }
                 if (page == 1 && !settings.texture_load) {  // a pack with a file of it that is left out, and one there
                     std::error_code pack_ec;
                     const std::filesystem::path pack = data / "textures" / "load";
@@ -531,6 +557,12 @@ int main(int argc, char** argv) {
                 const int tall = int(2600.0f * screen.scale * float(screen.zoom) / 100.0f);
                 SDL_SetWindowSize(window, screen.w, tall);
                 look(kPages[page], screen.w, tall);
+                if (page == 2) {  // (and its question, in the window as it is)
+                    SDL_SetWindowSize(window, screen.w, screen.h);
+                    mkdd::MenuProbe::ask_restore(menu, data / "none.bak", "Card A: MarioKart Double Dash!! / 2026-12-24 20:15:31");
+                    look("restore", screen.w, screen.h);
+                    mkdd::MenuProbe::ask_restore(menu, {}, "");
+                }
                 SDL_SetWindowSize(window, screen.w, screen.h);
             }
             if (!bench) mkdd::MenuProbe::arrange(menu), look("arrange", screen.w, screen.h);

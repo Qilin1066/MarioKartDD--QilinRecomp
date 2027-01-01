@@ -684,7 +684,7 @@ int main(int argc, char** argv) {
         {   // One more save than the card has room for.
             std::string big = gci_of("TooBig", '\x34');
             big.resize(64 + 250 * 8192, '\x34');
-            big[0x39] = char(250);
+            big[0x39] = '\xFA';
             std::ofstream(card / "zz-too-big.gci", std::ios::binary) << big;
             call("CARDUnmount", 0);
             check(call("CARDMount", 0, buffer, 0) == 0 && mkdd::take_card_problem().contains("zz-too-big.gci isn't on the card: the card is full"),

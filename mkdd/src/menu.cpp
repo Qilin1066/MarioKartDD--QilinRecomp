@@ -186,7 +186,7 @@ bool ask_defaults(const char* button, const char* title, const char* question) {
 }  // namespace
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder)
-    : display_(display), s_(settings), folder_(std::move(folder)) {
+    : display_(display), s_(settings), folder_(std::move(folder)), started_(settings) {
     speak_settings();
     restore_pending_ = save_restore_pending(folder_);
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
@@ -382,6 +382,9 @@ bool Menu::handle(const void* event) {
     }
     const bool shown = open_ || opening_;
     switch (e.type) {
+        case SDL_EVENT_DROP_FILE:
+            if (e.drop.data && drop_save(e.drop.data)) return true;
+            break;
         case SDL_EVENT_KEY_DOWN:
             // Give an active editor or popup the first chance to handle Escape.
             if (e.key.key == SDLK_ESCAPE && open_ &&
@@ -477,8 +480,25 @@ void Menu::toggle() {
         return;
     }
     history_loaded_ = false, cards_loaded_ = false;
+    restore_file_.clear();
     opening_ = true;
     request_pause(true);  // the game parks at its next retrace; tick() opens then
+}
+
+// A save dragged onto the window: the menu comes up at its memory cards with the file filled in, for the player to say
+// which card. (It is not put on one by itself: it may replace a save.)
+bool Menu::drop_save(const char* path) {
+    const std::filesystem::path file = qilin::native_path(path);
+    std::string extension = qilin::utf8_path(file.extension());
+    for (char& c : extension) c = c >= 'A' && c <= 'Z' ? char(c + 32) : c;
+    if ((extension != ".gci" && extension != ".gcs" && extension != ".sav") || std::strlen(path) >= sizeof import_path_) return false;
+    if (capture_ >= 0) end_capture(0);
+    if (!open_ && !opening_) toggle();
+    ImGui::ClearActiveID();  // (a field being typed in writes its own text back)
+    std::snprintf(import_path_, sizeof import_path_, "%s", path);
+    card_note_ = filled("{0} is ready: choose the card to import it onto.", qilin::utf8_path(file.filename()));
+    turn_to_ = 2, show_cards_ = true, arranging_ = false;
+    return true;
 }
 
 void Menu::close() {
@@ -1897,6 +1917,7 @@ void Menu::cards_section_defaults() {
 }
 
 void Menu::cards_section() {
+    if (std::exchange(show_cards_, false)) ImGui::SetScrollHereY(0.0f);
     ui::SeparatorText("Memory cards");
     if (!cards_loaded_) cards_section_defaults();
     const auto changed = [&] { cards_loaded_ = false, history_loaded_ = false; };
@@ -2044,15 +2065,59 @@ void Menu::cards_section() {
         // next save writes that over the change made here: the one written over is in the history.)
         ui::TextWrapped("The game reads its save when it starts: restart it to play the changed save, before the game saves again.");
         if (ui::Button("Restart the game")) {
-            // (The settings first, so the restart keeps them; as for a restore.)
-            std::string why;
-            if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
-            if (s_.save_allowed && !save_settings_after_others(folder_, s_, &why)) card_note_ = filled("Settings could not be saved ({0}): not restarted.", why);
-            else restart_game();
+            (void)save_and_restart(card_note_);
         }
     }
     ui::TextDisabled("Each save is a .gci file in its card's folder, as emulators and card managers keep them. A .gcs or .sav "
                         "put in the folder is made a .gci the next time the game looks at the card (the original kept).");
+}
+
+// The settings first, so the restart keeps them; as for a restore.
+bool Menu::save_and_restart(std::string& note) {
+    std::string why;
+    if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
+    if (s_.save_allowed && !save_settings_after_others(folder_, s_, &why)) {
+        note = filled("Settings could not be saved ({0}): not restarted.", why);
+        return false;
+    }
+    restart_game();
+    return true;
+}
+
+// Asked first, as for a save's deletion: one press in the list ended the race and put an older save back.
+void Menu::restore_question() {
+    if (restore_file_.empty()) return;
+    if (!ui::IsPopupOpen("Restore this save?")) ui::OpenPopup("Restore this save?");
+    if (!ui::BeginPopupModal("Restore this save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) return;
+    ImGui::PushTextWrapPos(std::min(ImGui::GetFontSize() * 32.0f, ImGui::GetIO().DisplaySize.x * 0.85f));
+    ui::Text("%s", restore_label_.c_str());
+    ui::TextUnformatted("The save in use now is kept in the previous saves first. The race you are in ends, and the game restarts.");
+    ImGui::PopTextWrapPos();
+    if (ui::Button("Leave it as it is") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+        ImGui::IsKeyPressed(ImGui::GetIO().ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight, false)) {
+        restore_file_.clear();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SetItemDefaultFocus();
+    const ImGuiStyle& st = ImGui::GetStyle();  // (side by side where the screen has room for both)
+    if (ui::CalcTextSize("Leave it as it is").x + ui::CalcTextSize("Restore and restart").x + 4 * st.FramePadding.x + st.ItemSpacing.x < ImGui::GetIO().DisplaySize.x * 0.85f)
+        ImGui::SameLine();
+    if (ui::Button("Restore and restart")) {
+        if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
+        // The settings are saved first so the restart keeps them; with saving off this run (mkdd.ini
+        // couldn't be read, and is kept as it was) there is nothing to keep, and the restore, which
+        // doesn't need them, goes ahead.
+        std::string why;
+        if (s_.save_allowed && !save_settings_after_others(folder_, s_, &why))
+            restore_note_ = filled("Settings could not be saved ({0}); restore was not queued.", why);
+        else if (request_save_restore(folder_, restore_file_, restore_note_)) {
+            restore_pending_ = true;
+            restart_game();
+        }
+        restore_file_.clear();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void Menu::game_page() {
@@ -2176,6 +2241,14 @@ void Menu::game_page() {
     }
     ImGui::EndDisabled();
     ui::TextWrapped("Now: %s", lan_status().c_str());
+    // (Not where this run's settings aren't kept: the new start would have the old ones.)
+    if (s_.save_allowed && waits_for_start(s_, started_)) {
+        ImGui::PushID("waits for a start");
+        ui::TextWrapped("What you have chosen here is used from the next start. Restarting now ends the race you are in.");
+        if (ui::Button("Restart the game")) (void)save_and_restart(start_note_);
+        if (!start_note_.empty()) ui::TextWrapped("%s", start_note_.c_str());
+        ImGui::PopID();
+    }
 
     cards_section();
 
@@ -2192,19 +2265,7 @@ void Menu::game_page() {
         for (size_t i = 0; i < backups.size(); ++i) {
             ImGui::PushID(int(i));
             ui::TextWrapped("%s", backups[i].label.c_str());
-            if (ui::Button("Restore and restart")) {
-                if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
-                // The settings are saved first so the restart keeps them; with saving off this run (mkdd.ini
-                // couldn't be read, and is kept as it was) there is nothing to keep, and the restore, which
-                // doesn't need them, goes ahead.
-                std::string why;
-                if (s_.save_allowed && !save_settings_after_others(folder_, s_, &why))
-                    restore_note_ = filled("Settings could not be saved ({0}); restore was not queued.", why);
-                else if (request_save_restore(folder_, backups[i].file, restore_note_)) {
-                    restore_pending_ = true;
-                    restart_game();
-                }
-            }
+            if (ui::Button("Restore and restart")) restore_file_ = backups[i].file, restore_label_ = backups[i].label;
             ImGui::PopID();
         }
         ImGui::TreePop();
@@ -2215,6 +2276,7 @@ void Menu::game_page() {
             restore_pending_ = false;
     }
     if (!restore_note_.empty()) ui::TextWrapped("%s", restore_note_.c_str());
+    restore_question();
 
     ui::SeparatorText("Pictures and reports");
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)

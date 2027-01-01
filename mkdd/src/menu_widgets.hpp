@@ -109,6 +109,7 @@ inline bool InputText(const char* text, char* buffer, size_t size) { return ImGu
 inline bool InputInt(const char* text, int* v, int step, int fast) { return ImGui::InputInt(beside(text), v, step, fast); }
 inline void TableSetupColumn(const char* text, ImGuiTableColumnFlags flags, float width) { ImGui::TableSetupColumn(label(text), flags, width); }
 inline void OpenPopup(const char* text) { ImGui::OpenPopup(label(text)); }
+inline bool IsPopupOpen(const char* text) { return ImGui::IsPopupOpen(label(text)); }
 inline bool BeginPopupModal(const char* text, bool* open, ImGuiWindowFlags flags) {
     if (!ImGui::BeginPopupModal(label(text), open, flags)) return false;
     ImGui::SetNavCursorVisible(true);  // (the first answer is highlighted whatever opened it: a hidden highlight takes no key and no button)

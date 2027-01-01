@@ -143,6 +143,9 @@ private:
     void controls_page();
     void display_page();
     void game_page();
+    bool save_and_restart(std::string& note);
+    void restore_question();
+    bool drop_save(const char* path);
     void draw_hint();
     void draw_page_note(const ImVec2& at, const ImVec2& size);
     // Touch controls over the game (touch_layout.hpp): the fingers' events, whether they are shown now, their
@@ -211,11 +214,16 @@ private:
     std::string lan_note_;       // why the LAN peers typed in were not kept
     bool history_loaded_ = false;
     std::vector<SaveBackup> save_history_;
+    std::filesystem::path restore_file_;  // the one asked about (restore_question); empty: none
+    std::string restore_label_;
+    bool show_cards_ = false;             // the Game page comes up at its memory cards (drop_save)
     // The memory cards (cards_section).
     bool cards_loaded_ = false;
     std::vector<CardSave> card_saves_[2];
     std::vector<std::string> card_problems_[2];
     std::string card_note_;          // what the last export, import or delete did, or why it couldn't
+    Settings started_;                   // as the running game took them (waits_for_start)
+    std::string start_note_;
     bool card_restart_offered_ = false;  // this game's save changed: Restart is offered, as the game reads it at its start
     char export_folder_[1024] = {};
     char import_path_[1024] = {};

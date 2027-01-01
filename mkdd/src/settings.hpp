@@ -291,6 +291,9 @@ std::string settings_text(const Settings& s);
 // The settings that aren't the defaults, for the log and a report: "display.vsync = false, ...", or
 // "none". Names of devices, controllers and computers are only said to be set.
 std::string changed_settings(const Settings& s);
+// Whether `chosen` holds something the running game, started with `started`, only takes at its next start (its language,
+// the component cable, LAN play). Not what the game itself writes back: that is in use already.
+bool waits_for_start(const Settings& chosen, const Settings& started);
 
 // mkdd.ini in `folder`: read it, or write the defaults there if it's
 // missing. Lines that don't read are left at their defaults: the file as it
