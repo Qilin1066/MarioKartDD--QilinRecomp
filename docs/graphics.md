@@ -25,13 +25,13 @@ The rest of the PI's block (interrupt cause and mask at `00`/`04`, the reset reg
 What the command stream holds, and how this SDK differs from the Wii's the base met:
 - **No `GXBeginDisplayList`, `GXEndDisplayList` or `GXRedirectWriteGatherPipe`** in the DOL. J3D builds its display lists in its own buffers with the GD library (`J3DDisplayListObj::beginDL`, the `J3DGD*` family), interrupts off, and calls them with `GXCallDisplayList`. Material state (TEV, textures, fog, blending) reaches the GPU only this way, never through the GX API. The pipe is never pointed at memory, though the unlinked path still works.
 - **An unknown command** is logged with its place and no longer fatal: the decoder looks for the next place from which a run of commands makes sense (`command_seek.hpp`), and the scan for lists ahead of it joins it there (`rejoin_scan`).
-- **Display lists don't nest** (23 callers of `GXCallDisplayList`, none inside a list; no raw `0x40` written by code). A nested call is still fatal.
+- **Display lists don't nest** (23 callers of `GXCallDisplayList`, none inside a list; no raw `0x40` written by code). A nested call counts as an unknown command: the rest of that list is left out.
 - **Indexed matrix loads `0x20` and `0x28`** are written raw by J3D (`J3DSys::loadPosMtxIndx`, `loadNrmMtxIndx`); `0x30`, `0x38` aren't used. So are CP loads of the matrix indices (`0x30`, `0x40`), XF `0x1018`, and the array bases `0xA0`-`0xA2`.
 - **No token** (`GXSetDrawSync` is absent), no raw `0x44` or `0x48` from code; `GXInvalidateVtxCache` writes `0x48` and the metrics calls `0x44`, both one byte, skipped.
 - **No TMEM preloads** (`GXPreLoadEntireTexture` is absent; BP `0x63` with a size stays fatal). `J3DFifoLoadTexCached` writes the TMEM image registers `0x8C`/`0x90`, which we don't need.
 - `GXInvalidateTexAll` (BP `0x66`) comes once a frame, from `JFWDisplay::beginRender`: a texture's data is hashed at most once a frame, as on the Wii.
 - No bounding box is read (`GXClearBoundingBox` from `__GXInitGX` only), no `GXAdjustForOverscan`.
-- Memory is MEM1 alone (`gx::in_memory`): a display list, vertex array, texture, palette, copy or FIFO address outside its 24 MB is fatal. `MKDD_DFF` writes a GameCube's log (no MEM2, game id `GM4E01`).
+- Memory is MEM1 alone (`gx::in_memory`): a display list, vertex array, texture, palette or copy outside its 24 MB is left out and logged; a FIFO outside it is fatal. `MKDD_DFF` writes a GameCube's log (no MEM2, game id `GM4E01`).
 
 ## The picture
 
