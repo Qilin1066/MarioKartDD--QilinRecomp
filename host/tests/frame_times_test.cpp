@@ -87,6 +87,14 @@ int main() {
         check(clock.steady(now) && worst < 6e5, "vblanks are known to 0.6 ms from pictures seen half a second apart");
         check(std::fabs(double(clock.period_ns()) - period) < 3000, "... and the display's true period");
         check(!clock.steady(now + 6'000'000'000), "... until nothing is seen for five seconds");
+        const auto sightings = clock.sightings();
+        clock.saw(now, 1e9 / 60);
+        clock.saw(now - 16'000'000, 1e9 / 60);
+        check(clock.sightings() == sightings && clock.last_seen_ns() == now,
+              "duplicate and older presentations cannot move the display clock");
+        clock.forget();
+        clock.saw(now + 1, 1e9 / 144);
+        check(clock.sightings() == 1 && !clock.steady(now + 1), "a display change needs fresh vblank sightings");
         VblankClock lost;
         for (int i = 0; i < 100; ++i) seed = seed * 1103515245 + 12345, lost.saw(uint64_t(i) * 20'000'000 + (seed >> 8) % 16'000'000, 1e9 / 60);
         check(!lost.steady(2'000'000'000), "sightings that don't agree give no clock");
@@ -258,6 +266,9 @@ int main() {
         check(even_refresh(59.94) && even_refresh(60.0) && even_refresh(119.88) && even_refresh(120.0) && even_refresh(240.0) &&
                   !even_refresh(144.0) && !even_refresh(165.0) && !even_refresh(75.0) && !even_refresh(50.0) && !even_refresh(30.0),
               "the modes fullscreen counts as even");
+        check(even_refresh(50.0, 50.0) && even_refresh(100.0, 50.0) && even_refresh(200.0, 50.0) &&
+                  !even_refresh(60.0, 50.0) && !even_refresh(120.0, 50.0),
+              "PAL fullscreen matches multiples of 50 Hz rather than NTSC modes");
     }
 
     // When a picture drawn now is seen (pacing.hpp): the first vblank after it.

@@ -2,6 +2,7 @@
 // setting: how much sound is queued for each, measured with the game's own cadence (5 ms of
 // sound at a time), and that running dry is counted.
 #include "qilin/host/audio.hpp"
+#include "qilin/host/device_names.hpp"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <atomic>
@@ -99,6 +100,20 @@ int main(int argc, char** argv) {
         std::puts("concurrent audio queue snapshots: passed");
         return 0;
     }
+    if (qilin::host::distinct_device_names({"Output", "Output", "", "Output (2)", "Output", "Other", "Other"}) !=
+        std::vector<std::string>{"Output", "Output (3)", "", "Output (2)", "Output (4)", "Other", "Other (2)"}) {
+        std::puts("FAIL duplicate device names should leave the original numbered name available");
+        return 1;
+    }
+    {
+        AudioOut::Options options;
+        options.device = "the system's default device";
+        AudioOut out(options);
+        if (out.device_name() != options.device || out.on_named_device_for_test()) {
+            std::puts("FAIL the fallback display name should not make it a named device");
+            return 1;
+        }
+    }
     // The surround decoder's rear band limit: 3 dB down at 7 kHz, at either of the game's rates.
     for (const unsigned rate : {32000u, 48000u}) {
         const auto rear_peak = [rate](double hz) {
@@ -179,6 +194,42 @@ int main(int argc, char** argv) {
         }
         std::printf("a lost device: %s; then %u callbacks in 300 ms or more\n", note.c_str(), stats.callbacks);
     }
+    {
+        AudioOut out;
+        const auto original = out.stream_device_for_test();
+        if (!original) return 1;
+        out.device_removed(original);
+        for (int i = 0; i < 600 && !out.opening_for_test(); ++i) {
+            (void)out.keep_playing();
+            SDL_Delay(5);
+        }
+        for (int i = 0; i < 600 && !out.opened_device_for_test(); ++i) SDL_Delay(5);
+        const auto pending = out.opened_device_for_test();
+        if (!pending || out.stream_device_for_test()) {
+            std::puts("FAIL the replacement wasn't ready for the handoff");
+            return 1;
+        }
+        out.device_removed(pending);
+        for (int i = 0; i < 600 && out.opening_for_test(); ++i) {
+            (void)out.keep_playing();
+            SDL_Delay(5);
+        }
+        if (out.stream_device_for_test()) {
+            std::puts("FAIL a disconnected replacement was adopted even briefly");
+            return 1;
+        }
+        bool recovered = false;
+        for (int i = 0; i < 800 && !recovered; ++i) {
+            (void)out.keep_playing();
+            const auto active = out.stream_device_for_test();
+            recovered = active && active != original && active != pending;
+            SDL_Delay(5);
+        }
+        if (!recovered) {
+            std::puts("FAIL a replacement disconnected before adoption was still used");
+            return 1;
+        }
+    }
     // A device by name that stays listed and opens but never asks for sound: each time it is taken
     // back it goes quiet again, so it is taken back further apart (2, 4, 8 s... on the default), not every 2-3 s.
     {
@@ -212,6 +263,37 @@ int main(int argc, char** argv) {
         std::printf("a quiet listed device: taken back %d time(s) in 8 s\n", returns);
     }
     {
+        const auto devices = AudioOut::playback_devices();
+        if (devices.empty()) return 1;
+        AudioOut::Options options;
+        options.device = devices.front();
+        AudioOut out(options);
+        const auto original = out.stream_device_for_test();
+        out.device_removed(original);
+        for (int i = 0; i < 600 && out.on_named_device_for_test(); ++i)
+            (void)out.keep_playing(), SDL_Delay(5);
+        for (int i = 0; i < 600 && !out.stream_device_for_test(); ++i)
+            (void)out.keep_playing(), SDL_Delay(5);
+        const auto fallback = out.stream_device_for_test();
+        if (!fallback || fallback == original || out.on_named_device_for_test()) return 1;
+        out.device_added();
+        (void)out.keep_playing();
+        for (int i = 0; i < 600 && !out.opened_device_for_test(); ++i) SDL_Delay(5);
+        const auto pending = out.opened_device_for_test();
+        if (!pending) {
+            std::puts("FAIL a returning preferred device didn't open promptly");
+            return 1;
+        }
+        out.device_removed(pending);
+        for (int i = 0; i < 600 && out.opening_for_test(); ++i)
+            (void)out.keep_playing(), SDL_Delay(5);
+        if (out.opening_for_test() || out.stream_device_for_test() != fallback || out.on_named_device_for_test()) {
+            std::puts("FAIL a preferred output lost before adoption interrupted the working fallback");
+            return 1;
+        }
+        std::puts("a preferred output lost during opening leaves the fallback playing");
+    }
+    {
         // No sound output at start (here no sound system at all: a driver SDL doesn't have) doesn't
         // stop the program: it runs silent, takes what is pushed, and plays once there is a device.
         SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "no-such-driver", SDL_HINT_OVERRIDE);
@@ -224,7 +306,12 @@ int main(int argc, char** argv) {
         out.push(samples.data(), 160, 32000);
         out.set_volume(50);
         SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
-        std::string note;
+        out.device_added();
+        std::string note = device_note(out);
+        if (!out.opening_for_test() && note.empty()) {
+            std::puts("FAIL adding an output didn't wake the retry immediately");
+            return 1;
+        }
         for (int i = 0; i < 800 && note.empty(); ++i) note = device_note(out), SDL_Delay(10);
         if (note.find("now on") == std::string::npos || out.device_name() == "none") {
             std::printf("FAIL sound didn't start once there was a device (%s)\n", note.c_str());

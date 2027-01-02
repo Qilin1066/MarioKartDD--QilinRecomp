@@ -16,7 +16,7 @@ constexpr const char* kPhrases[][kLanguages] = {
 
 std::atomic<unsigned> g_language{0};
 
-// A text's row, by its English. Made at the first need of it (never, in English).
+// A text's row, by its English. Made at the first need of it.
 const char* const* row(std::string_view english) {
     static const std::unordered_map<std::string_view, const char* const*> rows = [] {
         std::unordered_map<std::string_view, const char* const*> made;
@@ -49,11 +49,12 @@ const char* tr(const char* english) {
 
 const char* label(const char* english) {
     const unsigned language = g_language.load(std::memory_order_relaxed);
-    if (!language || !english) return english;
+    if (!english) return english;
     static std::unordered_map<std::string_view, std::string> made[kLanguages];  // (by the table's own texts, which stay)
     const std::string_view whole = english, said = whole.substr(0, whole.find("##"));
     const char* const* found = said.empty() ? nullptr : row(said);
     if (!found) return english;
+    // Give English the same widget identity as the translations, including when the player changes language mid-menu.
     if (said.size() == whole.size()) {
         std::string& text = made[language][found[0]];
         if (text.empty()) text = std::string(found[language]) + "###" + found[0];

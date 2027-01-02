@@ -72,6 +72,24 @@ int main() {
         check(worker.wait(5s), "wait after the release");
         check(written == std::vector<std::string>({"settings 3", "capture"}), "only the newest settings are written, once");
     }
+    {
+        FileWorker worker;
+        constexpr int report = 2;
+        std::atomic<bool> release{false}, visible_while_running{false};
+        worker.post([&]() -> std::string {
+            while (!release) std::this_thread::sleep_for(1ms);
+            return {};
+        });
+        worker.post([&]() -> std::string {
+            visible_while_running = worker.pending_in(report);
+            return {};
+        }, report);
+        check(worker.pending_in(report) && !worker.pending_in(qilin::host::kSettingsFileSlot),
+              "pending jobs are tracked separately for each slot");
+        release = true;
+        check(worker.wait(5s) && visible_while_running && !worker.pending_in(report),
+              "a report slot stays pending while its job runs and becomes free afterward");
+    }
     {  // a throwing job is reported, the next still runs
         FileWorker worker;
         std::atomic<bool> after{false};
@@ -84,6 +102,26 @@ int main() {
         check(after, "the job after a throwing one runs");
         const auto notes = worker.take_notes();
         check(notes.size() == 1 && notes[0].find("disk gone") != std::string::npos, "a throwing job's failure is said");
+    }
+    {
+        FileWorker worker;
+        std::atomic<bool> started{false}, release{false};
+        std::atomic<unsigned> ran{0};
+        const auto write = [&]() -> std::string { ++ran; return {}; };
+        check(worker.post_bounded([&]() -> std::string {
+            started = true;
+            while (!release) std::this_thread::sleep_for(1ms);
+            return write();
+        }, 6, 10), "a write can reserve memory while it runs");
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!started && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
+        check(started && worker.post_bounded(write, 4, 10) && !worker.post_bounded(write, 1, 10),
+              "the write budget includes running and queued buffers");
+        worker.post(write, qilin::host::kSettingsFileSlot);
+        release = true;
+        check(worker.wait(5s) && ran == 3 && !worker.post_bounded(write, 11, 10) &&
+                  worker.post_bounded(write, 10, 10) && worker.wait(5s) && ran == 4,
+              "a finished write frees its memory budget and settings can still be queued");
     }
     {  // wait() from a job returns at once instead of waiting for itself
         FileWorker worker;

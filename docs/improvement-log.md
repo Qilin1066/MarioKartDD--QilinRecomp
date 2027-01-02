@@ -1110,3 +1110,250 @@ The count starts with the first batch after the project improvement target was s
 | 1102 | Timing comparison | Orders unindexed frames by their numeric suffix when they share a filename prefix. |
 | 1103 | Timing comparison | Rejects ambiguous duplicate frame numbers in an unindexed capture. |
 | 1104 | Timing comparison | Reports malformed CSV quoting in a capture's frame index. |
+
+## 600-improvement batch
+
+This count starts from the upstream state at `8d9fc2f`. The 1,104 entries above predate this batch.
+
+| # | Area | Change |
+|---|---|---|
+| 1 | Settings | Validates render resolution safely, including blank values and mistyped `autox`. |
+| 2 | Settings | Rejects oversized signed window coordinates without overflowing during parsing. |
+| 3 | Settings | Rejects oversized signed audio balance values without overflowing during parsing. |
+| 4 | Save restore | Leaves slot B ejected if a player removes the card after queuing a restore. Reinserting the card makes the backup eligible for another restore. |
+| 5 | Android graphics | Matches complete Mali model numbers so newer models such as the G510 and G520 aren't mistaken for the G51 and G52. |
+| 6 | Android graphics | Recognizes driver names such as `Mali G52` that use a space in place of a hyphen. |
+| 7 | Android graphics | Reads core counts written with `MP` when choosing the low-end GPU policy. |
+| 8 | Menu | Keeps the same widget IDs when switching between English and another language. |
+| 9 | Desktop window | Retains centered window coordinates when saving a maximized window before a position has been recorded. |
+| 10 | Benchmark | Preserves argument quoting and backslashes when launching a command. |
+| 11 | Benchmark | Reports malformed measurement patterns and patterns with the wrong capture count before launching either command. |
+| 12 | Benchmark | Reports unusable captured measurements without issuing a performance verdict. |
+| 13 | Benchmark | Rejects negative and nonfinite slowdown tolerances. |
+| 14 | Benchmark | Rejects zero, negative, and nonfinite timeouts before launching either command. |
+| 15 | Benchmark | Applies the deadline even when a descendant process inherits the benchmark's output handle. |
+| 16 | Benchmark | Compares a benchmark's printed measurement without depending on an OS processor-time reading. |
+| 17 | Picture check | Runs scenes that require a save when the profile contains only slot B. |
+| 18 | Picture check | Preserves the previous HTML report and gives a diagnostic if publishing its replacement fails. |
+| 19 | Graphics recovery | Restores interpolation in 4:3 when it fits, even if widescreen columns would cost too much. |
+| 20 | Graphics recovery | Starts a new observation period when the quality setting eligible for recovery changes. |
+| 21 | Graphics menu | Shows the reduced-columns notice only while the picture actually uses widescreen. |
+| 22 | Display selection | Gives identical monitors distinct menu names while preserving any genuine numbered monitor names. |
+| 23 | Sound selection | Gives identical audio outputs distinct menu names while preserving any genuine numbered device names. |
+| 24 | Sound menu | Refreshes the audio outputs when the device picker reopens after a device is connected or removed. |
+| 25 | Sound menu | Keeps the default-output row and any identically named hardware row independently selectable. |
+| 26 | Controller shortcut | Keeps Back and Start as gameplay presses when the second button arrives after the chord deadline. |
+| 27 | Controller shortcut | Expires quick taps of Back and Start separately so one button cannot extend the other's press. |
+| 28 | Memory cards | Reports an unusable ejected-card path and leaves slot B empty. |
+| 29 | Save exports | Publishes each export under an unoccupied name, even when another writer claims the first choice. |
+| 30 | Save exports | Validates the bytes actually exported and refuses a save larger than the emulated card. |
+| 31 | Dropped saves | Keeps the original and existing archives when all archive names are occupied. |
+| 32 | Steering wheels | Maps pedals that rest at the positive end using SDL's inverted axis syntax, so they respond to travel. |
+| 33 | Controller shortcut | Uses the buttons' SDL event times for the chord deadline, while giving delayed quick taps their full time in the game. |
+| 34 | Gameplay saves | Creates new saves without replacing another entry that already holds the candidate filename. |
+| 35 | Save imports | Chooses a new filename without replacing another entry when importing without the replacement option. |
+| 36 | Input focus | Keeps presses queued during a focus loss out of the settings menu and resumes input at focus gain. |
+| 37 | Desktop shortcuts | Stops F11 or Alt+Enter from changing fullscreen when the press was queued while the game lacked focus. |
+| 38 | Report captures | Waits for the previous F9 report to finish saving before accepting another capture and tells the player why. |
+| 39 | Screenshots | Uses extended Windows paths to create the screenshot folder and reports folder creation errors directly. |
+| 40 | Picture check | Keeps the prior comparison images together if publishing the new difference image fails. |
+| 41 | Data folder | Builds an Open the data folder link that handles Windows network shares and extended paths. |
+| 42 | Picture check | Uses Dolphin's first complete frame even if playback is still running and a second frame never appears. |
+| 43 | Texture packs | Retries a failed replacement on Reload even when the repaired file keeps the same timestamp and size. |
+| 44 | Texture packs | Keeps the previous pack index and loaded replacements when the same folder cannot be rescanned. |
+| 45 | Texture packs | Finds replacement files in folders past the usual Windows path limit. |
+| 46 | Texture dumps | Creates dump folders and writes textures past the usual Windows path limit. |
+| 47 | Audio recovery | Uses the actual output route to distinguish a named device from the system default, even when their display names match. |
+| 48 | Audio recovery | Detects a replacement device disconnected before adoption and reopens audio again. |
+| 49 | Low-rate audio | Continues playback without the low-pass filter if its callback cannot allocate scratch memory, then retries filtering on the next callback. |
+| 50 | Low-rate audio | Clears the filter's old waveform after a pause or stream replacement, including when the new stream runs at the same rate. |
+| 51 | Memory-card formatting | Leaves the card alone if a save cannot be inspected, including a locked duplicate outside the in-game directory. |
+| 52 | Memory-card formatting | Finishes backing up every save before erasing the first file, so a later backup failure keeps the whole card intact. |
+| 53 | Save renaming | Keeps an occupied host filename intact while applying the new in-game name. |
+| 54 | Save restoration | Keeps a temporarily unreadable restore request pending so it can run once the file is available. |
+| 55 | Save restoration | Preserves the live save's read-only attribute when Windows refuses to replace it. |
+| 56 | Save restoration | Clears read-only request files on Windows when a restore completes or is cancelled. |
+| 57 | Save restoration | Detects pending restores in Windows profiles beyond the usual path limit. |
+| 58 | Startup recovery | Starts with a localized notice after a failed restore has been safely set aside. |
+| 59 | Startup recovery | Sets aside a superseded restore request before the failed active request so the older choice cannot replay on the next boot. |
+| 60 | Startup recovery | Clears the journal of a completed restore even if the restored save has since been removed or its card ejected. |
+| 61 | Memory-card ejection | Keeps an ejected card offline when its marker is occupied by an unusable file or cannot be inspected. |
+| 62 | Gameplay saves | Mounts card A and finds its saves when the Windows data folder itself exceeds the usual path limit. |
+| 63 | Card management | Inserts, ejects and reinserts card B, and lists, imports and deletes its saves in the same long Windows paths. |
+| 64 | Save validation | Reports a GCI that claims more blocks than a card holds and excludes it from the usable saves. |
+| 65 | Save imports | Counts one copy per save when checking blocks and directory slots, so duplicates cannot block an import that fits. |
+| 66 | Memory-card menu | Reports the save count and free blocks without including unused duplicates, which remain available to export or delete. |
+| 67 | Memory-card ejection | Preserves a dangling link that already occupies the ejected-card path. |
+| 68 | Simulated ejection | Preserves a previously pulled card when the test hook's parking path is occupied. |
+| 69 | Simulated reinsertion | Preserves a card inserted while the test hook was waiting to put the original back. |
+| 70 | Save history | Copies through the source handle it opened, so a file move cannot make the copy reopen a different save. |
+| 71 | Save history | Records the time a backup was made even when a clock rollback forces its filename to carry a later date and the source has an old timestamp. |
+| 72 | Menu input | Keeps the release wait active when it starts at timer tick zero. |
+| 73 | Keyboard input | Preserves a tap already buffered by the main thread when the game takes a later input sample. |
+| 74 | Controller buttons | Preserves buffered gamepad button taps during the game's later input sample. |
+| 75 | Stick bindings | Preserves a quick stick flick bound to a button while still allowing a held direction to release promptly. |
+| 76 | Steering wheels | Includes the wheel's own steering, pedals and paddles in the menu's release wait and publishes only the gated position. |
+| 77 | Controller mappings | Refits controls after an unplug, replacement or SDL remap and clears inherited trigger hysteresis. |
+| 78 | Controller shortcut | Applies Back and Start filtering to the global Reset and Mute bindings as well as the player ports. |
+| 79 | Controller disconnects | Pauses for a controller that was playing on a player port, while a spare pad leaving or a player-order reset leaves play running. |
+| 80 | Controller disconnects | Keeps a player's disconnect visible when a different controller joins in the same poll. |
+| 81 | Rumble test | Lets the menu's rumble preview finish while it is open and cancels it when the menu closes or focus is lost. |
+| 82 | Wheel force feedback | Falls back to vibration when a force command is refused and retries force feedback after a short delay. |
+| 83 | Wheel force feedback | Destroys the running effect if the driver refuses to stop it, so an old force cannot stay active. |
+| 84 | Sound pauses | Keeps audio paused until all active reasons clear, including graphics recovery, backgrounding and an idle menu. |
+| 85 | Window focus | Updates the focus pause even while the settings menu is open, so returning to the window clears that pause immediately. |
+| 86 | Output format changes | Adjusts the low-rate filter in the first callback on the new device, without waiting for the main thread's health poll. |
+| 87 | Surround sound | Applies volume and pause fades after decoding, so the rear channels fade with the fronts. |
+| 88 | Audio queue | Retimes the last callback's requested length when the game changes sample rates, retaining the right amount after a trim. |
+| 89 | Audio recovery | Rejects a replacement that disconnects before adoption and keeps the active fallback playing during a failed return to the preferred output. |
+| 90 | Audio hotplug | Retries as soon as a playback output is added when no device is open. |
+| 91 | Preferred audio output | Checks immediately for a returning preferred output when a device is added. |
+| 92 | Audio latency | Restarts the stability observation when playback resumes, so time paused cannot reduce the audio buffer. |
+| 93 | Audio latency | Starts a replacement device with its own buffer target instead of inheriting the old output's underrun history. |
+| 94 | Audio resume | Schedules device recovery if SDL refuses the stream lock on resume, rather than starting playback with its gain stuck at zero. |
+| 95 | Frame presentation | Counts a frame as displayed only after a successful present, so a failed early present cannot suppress the next retrace. |
+| 96 | Framebuffer selection | Keeps VI's picture when the newer framebuffer has been written by the CPU or has no usable GPU image. |
+| 97 | Graphics recovery | Clears frame predictions and display history tied to the old GPU before drawing on its replacement. |
+| 98 | Live window resize | Waits for the same restored textures as normal play after graphics recovery, preventing incomplete pictures during a drag. |
+| 99 | Display timing | Ignores duplicate or older presentation timestamps instead of feeding them into the display clock. |
+| 100 | Display timing | Rebuilds vblank timing after a monitor or mode change, surface recreation, or graphics-device restart. |
+| 101 | Graphics recovery | Tries selection and recovery again if a recreated window surface cannot be presented by the current adapter. |
+| 102 | Window placement | Restores the window within the monitor's usable area when resolution or desktop margins have changed. |
+| 103 | Fullscreen | Uses borderless fullscreen when the driver refuses a requested exclusive refresh mode. |
+| 104 | Monitor selection | Moves a maximized window by restoring it first and maximizing it again on the destination. |
+| 105 | Window settings | Keeps the saved monitor or fullscreen choice when SDL refuses the requested change, with a display diagnostic. |
+| 106 | PAL fullscreen | Matches 50 Hz output to a compatible refresh rate and follows the console when it switches video rates. |
+| 107 | PAL timing | Returns to 59.94 Hz immediately on leaving PAL 50, even if the current display sample still describes a 50 Hz mode. |
+| 108 | Screenshots | Tries the next numbered filename when a folder or dangling link occupies the first choice, while preserving the existing entry. |
+| 109 | Screenshots | Uses the selected menu language when all filenames for the current second are occupied. |
+| 110 | File notifications | Displays write results in order so a later screenshot or report notice cannot hide an earlier failure. |
+| 111 | Report captures | Includes the current run's log only when one was opened, avoiding a stale log left under the usual name. |
+| 112 | Report captures | Omits configured LAN peers and local audio, controller and monitor identities from the bundled settings. |
+| 113 | Report captures | Encodes and writes one frame at a time, releasing its image buffers before processing the next. |
+| 114 | Report captures | Records the number of images actually saved and any omitted during encoding. |
+| 115 | Graphics recovery | Saves frames collected before a graphics failure as a partial report rather than mixing pictures from both devices. |
+| 116 | Report captures | Explains whether a partial capture timed out because the display stopped receiving new frames or because readback failed. |
+| 117 | Report captures | Treats a screenshot readback allocation failure as a missing frame instead of stopping the game. |
+| 118 | Screen captures | Skips GPU readback while the app is suspended or the graphics device is unavailable. |
+| 119 | Frame dumps | Appends frame records in Windows folders beyond the usual path limit. |
+| 120 | Frame dumps | Publishes PPM files exclusively so an existing file inside the run directory cannot be overwritten. |
+| 121 | PPM captures | Writes RGB rows into the staged file without allocating a second full-resolution image. |
+| 122 | Frame dumps | Caps the pending image queue and reports a stalled writer instead of keeping more frames in memory. |
+| 123 | Frame dump setup | Removes an incomplete index or empty run directory after initialization fails so a later run can reuse it. |
+| 124 | Report filenames | Uses the time of the capture request even when another disk job delays publication. |
+| 125 | Report logs | Limits the attached log to its recent tail even on systems with no profile path to redact. |
+| 126 | External settings edits | Preserves successive edits under numbered names and reuses an identical backup when a save is retried. |
+| 127 | Settings backup failures | Leaves an externally edited settings file in place if the edit cannot be backed up. |
+| 128 | Settings file safety | Uses bounded reads before saving and refuses to replace oversized files, unreadable files, or dangling settings links. |
+| 129 | First-start settings | Creates the settings file exclusively so another program's newly created file stays in place. |
+| 130 | Settings recovery | Updates the recovery copy on a successful save so changes made during the previous session are recoverable. |
+| 131 | Startup checkpoints | Skips a delayed backup job when a newer save or an external edit has changed the live settings. |
+| 132 | Damaged settings | Archives the exact damaged bytes before restoring the recovery copy. |
+| 133 | Blank settings | Recovers UTF-8 and UTF-16 files reduced to an encoding mark and whitespace. |
+| 134 | Hand-edited settings | Accepts removal of the final newline as a complete edit and accepts carriage-return line endings during recovery checks. |
+| 135 | Unreadable settings | Uses the last good copy while keeping the unreadable file intact and disabling saving for that session. |
+| 136 | Startup repairs | Checks that the live settings still match the bytes read at startup before replacing them. |
+| 137 | Settings notices | Shows localized explanations when settings cannot be read, repaired, or created. |
+| 138 | Ordered settings saves | Returns a failure if earlier writes could not be drained before saving for a restart. |
+| 139 | Texture pack reload | Applies a newly added native replacement even when the game is already drawing a Dolphin replacement. |
+| 140 | Palette replacements | Applies a newly added exact palette match when the texture was using a wildcard. |
+| 141 | Damaged replacements | Tries the next matching image when a preferred PNG cannot be decoded. |
+| 142 | Replacement mipmaps | Prepares each sampler level count independently when several textures use one Dolphin filename. |
+| 143 | Graphics recovery | Rebuilds replacements to fit the current GPU's texture limit after the limit changes. |
+| 144 | Replacement queue | Discards work for the previous GPU limit so outdated images do not delay or replace new ones. |
+| 145 | Texture pack switching | Keeps completed replacements with their scan and skips scans superseded by a newer request. |
+| 146 | Pack folder errors | Preserves the previous pack when a rescan fails in a subfolder or cannot inspect a replacement file. |
+| 147 | Texture dumps | Uses the already prepared replacement on the first draw after texture dumping is enabled. |
+| 148 | Texture dumps | Keeps the displayed replacement when texture dumping is switched off. |
+| 149 | Texture pack worker | Allows a later Reload to start a new loader if the system could not start the first one. |
+| 150 | Report captures | Drains the log on the file thread so finishing a report cannot stall play waiting for log output. |
+| 151 | Report captures | Caps each report frame at a 4K pixel budget while preserving window proportions so all four frames fit in the raw capture buffer. |
+| 152 | Screenshots | Caps screenshots at an 8K pixel budget before allocating GPU and CPU buffers. |
+| 153 | Screenshot queue | Counts bytes held by both queued and running screenshots so large images cannot exhaust memory by filling the queue. |
+| 154 | Capture memory | Counts allocated raw buffer capacity against the frame budget, including unused capacity in a readback buffer. |
+| 155 | Screenshot accuracy | Rejects a picture after a failed present so a screenshot cannot show a frame the display never accepted. |
+| 156 | Report accuracy | Leaves a timed-out report without images when no new frame arrived after F9, even if a previous picture is available. |
+| 157 | Generated frames | Includes successfully presented FSR-generated pictures in F9 reports so visual issues between game frames can be captured. |
+| 158 | Report notices | Shows whether a saved report contains all pictures, only some or none. |
+| 159 | Report diagnostics | Records how many frames were requested and how many readbacks failed, alongside the number written. |
+| 160 | Report allocation failures | Releases collected frames and shows a localized notice when there is insufficient memory to assemble or enqueue a report. |
+| 161 | Screenshot allocation failures | Reports insufficient memory separately from having no screen image available. |
+| 162 | Saved controller assignments | Signals a disconnect for an assigned player controller even if no button has been pressed this session. |
+| 163 | Player routing | Clears a queued disconnect when the player deliberately changes that port's assignment or resets its automatic order. |
+| 164 | Automatic joining | Fills the first vacant automatic port when a new controller joins, without moving controllers already in play or masking a disconnect. |
+| 165 | Controller remaps | Keeps menu-owned controls out of gameplay until release when the driver changes the controller layout. |
+| 166 | Player-order reset | Recognizes a release followed by a fresh joining press in the same input poll. |
+| 167 | Controller history | Saves changed port history on the file worker so storage delays do not hold up input polling. |
+| 168 | Controller history | Uses the durable atomic writer to update remembered paths, including retrying transient Windows file locks. |
+| 169 | Steering wheel detection | Retries automatic layout discovery for a wheel whose first open or mapping attempt failed. |
+| 170 | Steering wheel reconnects | Releases stale device identities before opening a newly added wheel so it can reclaim its saved port. |
+| 171 | Wheel force feedback | Retries transient haptic open and effect creation failures while retaining vibration as a fallback. |
+| 172 | Wheel force feedback | Recreates an effect whose update or start failed so the controller can recover from an invalid effect handle. |
+| 173 | Control binding | Cancels an in-progress binding if the explicitly assigned controller is removed, replaced or remapped. |
+| 174 | Controller test | Requires the same controller to hold the exit button for the full second. |
+| 175 | Keyboard and controller routing | Applies the player-one shortcut buttons before drawing or testing the revised assignments. |
+| 176 | Memory card writes | Uses the atomic writer's exclusive temporary names so an existing entry at the old staging filename cannot block or be truncated by a save. |
+| 177 | Memory card mounting | Leaves legacy temporary files alone and excludes them from the playable card directory. |
+| 178 | Memory card reads | Checks the mounted header and file size on the open source before returning payload to the game. |
+| 179 | Memory card updates | Refuses writes, metadata changes and renames when the file no longer matches the mounted entry. |
+| 180 | Memory card deletion | Verifies the mounted entry before allowing a guest deletion, preserving a different save copied to that path. |
+| 181 | Memory card creation | Refuses a duplicate canonical save copied in after mounting and keeps the caller's file information intact. |
+| 182 | Save file input | Checks that readback sources are regular files before opening them so another type of filesystem entry cannot stand in for the data. |
+| 183 | Dropped save imports | Keeps a completed card copy playable when the original cannot be renamed to an archive filename. |
+| 184 | Dropped save imports | Reuses an identical card copy on the next mount and archives the original only when its bytes still match the imported version. |
+| 185 | Restore retry | Keeps a pending request when the selected backup cannot be opened or copied temporarily. |
+| 186 | Restore journal | Retains a prepared journal and its staged files if the expected image or comparison copy temporarily cannot be read. |
+| 187 | Restore timestamps | Stamps a resumed restoration at publication so an older staged timestamp cannot lose to a newer duplicate. |
+| 188 | Restore publication | Verifies the live save again after making its backup and before publishing the replacement. |
+| 189 | Memory card B | Refuses to move linked card directories during ejection or reinsertion. |
+| 190 | Save on exit | Counts only card changes that succeeded when finishing pending writes on shutdown. |
+| 191 | Timing metadata | Rejects malformed audio, frame-folder and index paths before trying to read media. |
+| 192 | Video timing | Supports a video start offset for captures that start after the reference clock. |
+| 193 | Audio timing | Supports an independent audio start offset when sound and video recordings start at different times. |
+| 194 | Manual timing annotations | Requires whole frame numbers for frame-based annotations. |
+| 195 | Indexed annotations | Rejects an annotation that names a retrace outside the captured frames. |
+| 196 | Unindexed video | Detects gaps in numbered images so an omitted frame cannot shorten a measured interval. |
+| 197 | Frame index parsing | Rejects retrace values that contain separators or other nondecimal characters. |
+| 198 | Cue detection | Can require consecutive matching frames or audio windows to confirm a cue while reporting its onset. |
+| 199 | Audio timing | Allows one specified channel to drive onset detection when the other contains unrelated sound. |
+| 200 | Timing reports | Refuses duplicate interval labels so each result can be identified. |
+| 201 | Timing reports | Records individual reference and candidate event timestamps in JSON. |
+| 202 | Paired release publication | Rejects reused staging, destination or backup paths before moving any artifact. |
+| 203 | Release backup safety | Preserves a backup left by a previous publication attempt. |
+| 204 | Staged release files | Refuses two staged names that point to the same file through hard links. |
+| 205 | Release destinations | Refuses directories and symbolic links in place of existing artifacts. |
+| 206 | Release input safety | Detects a release destination hard-linked to a staged input before publication. |
+| 207 | Release filesystem checks | Verifies each staged rename and backup can take place on its destination filesystem before publishing. |
+| 208 | Release cleanup | Reports a retained backup separately after both new artifacts have been published successfully. |
+| 209 | Benchmark measurement | Reports actual process CPU seconds on Windows using kernel and user times. |
+| 210 | Benchmark timeouts | Preserves the last output from a timed-out run so its failure is diagnosable. |
+| 211 | Benchmark output | Keeps only the diagnostic tail in memory for CPU-time runs. |
+| 212 | Benchmark warming | Supports warm-up rounds before timed samples. |
+| 213 | Benchmark reports | Can emit each sample and the regression verdict as JSON. |
+| 214 | Picture logs | Stages logs before publication so an output link cannot overwrite unrelated files. |
+| 215 | Picture capture setup | Keeps unrelated inherited game overrides out of the scene's capture process. |
+| 216 | Picture capture completion | Checks the completed framebuffer record before publishing the frame capture. |
+| 217 | Picture filenames | Rejects additional Windows device-name aliases and aliases followed by spaces. |
+| 218 | Picture scene selection | Lists selected scenes without requiring a disc or renderer executable. |
+| 219 | Picture reports | Publishes machine-readable metrics and failure details alongside the HTML report. |
+| 220 | Dolphin configuration | Updates repeated sections so a later graphics setting cannot override the intended comparison setup. |
+| 221 | Android build cache | Reads typed CMake cache entries without interpreting commented settings as configuration. |
+| 222 | Android SDL discovery | Resolves relative SDL paths from the build folder and ignores an override marked missing by CMake. |
+| 223 | Android licenses | Detects a missing license directory before preparing the Android download. |
+| 224 | Android runtime safety | Refuses a package output that points at its runtime input archive. |
+| 225 | Android version consistency | Rejects packaging a runtime built with a different configured project version. |
+| 226 | Windows Android kit | Validates the version marker before combining the Android kit with desktop tools. |
+| 227 | Windows Android packaging | Refuses a combined package output that aliases one of its source artifacts. |
+| 228 | Memory card filenames | Bounds guest filename reads and rejects strings that run past guest memory without a terminating byte. |
+| 229 | Memory card handles | Validates the file-info structure before reading or writing it and preserves its padding. |
+| 230 | Memory card probing | Checks both probe outputs before either can be written. |
+| 231 | Memory card free space | Checks both free-space outputs before returning either count. |
+| 232 | Memory card checks | Validates the asynchronous check result buffer before storing the transfer count. |
+| 233 | Memory card status | Validates the entire status structure before accessing any of its fields. |
+| 234 | Card metadata updates | Publishes new guest offsets only after the underlying metadata update succeeds. |
+| 235 | Input script files | Loads scripts from bounded UTF-8 files and accepts a leading encoding mark. |
+| 236 | Input script selection | Reports conflicting inline and file-backed scripts for the same controller port. |
+| 237 | Input script layout | Accepts newlines and whitespace around input steps for editable script files. |
+| 238 | Input script comments | Accepts comments without mistaking commas inside them for input steps. |
+| 239 | Scripted chords | Accepts simultaneous button presses such as `A+R` in one timed step. |
+| 240 | Empty input scripts | Leaves a controller port disconnected when its script has no steps and no other input is assigned. |

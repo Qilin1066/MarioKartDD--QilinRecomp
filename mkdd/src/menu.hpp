@@ -43,7 +43,7 @@ namespace mkdd {
 class Menu {
 public:
     // Without a window there is no menu (ok() is false); the game runs as before.
-    Menu(qilin::host::Display& display, Settings& settings, std::filesystem::path folder);
+    Menu(qilin::host::Display& display, Settings& settings, std::filesystem::path folder, std::filesystem::path log_file = {});
     ~Menu();
     // The display's graphics device is lost (device_loss.hpp): what the menu draws with is given back, before the
     // device goes; and made again on the new one. The menu's place, open or not, stays.
@@ -145,6 +145,7 @@ private:
     void live_input();
     bool testing_ = false;         // the controller test is open: its buttons do nothing in the menu
     uint64_t test_end_since_ = 0;  // since when its B is held, which ends it
+    uint32_t test_end_pad_ = 0;
     void draw_frame_times();
     void begin_capture(int control);
     void end_capture(uint32_t release_buttons);
@@ -152,13 +153,15 @@ private:
     uint32_t capture_buttons() const;
     void bind(const Binding& b);
     bool take_capture_frame();
-    void finish_capture(bool exiting = false);
+    enum class CaptureEnd { complete, closing, settings_open, stalled, unreadable, graphics_lost };
+    void finish_capture(CaptureEnd ended = CaptureEnd::complete);
     void take_screenshot();
     std::string report_details() const;
 
     qilin::host::Display& display_;
     Settings& s_;
     std::filesystem::path folder_;
+    std::filesystem::path log_file_;
     bool start_vulkan();
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     uint64_t restart_by_ = 0;  // a restart waiting for the game's save, until these SDL ticks at the latest (0: none)
@@ -187,6 +190,7 @@ private:
     int capture_ = -1;           // the Control being set (or kCaptureReset, kCaptureMute), or -1
     static constexpr int kCaptureReset = int(kControlCount), kCaptureMute = kCaptureReset + 1;  // (any controller's, both)
     int capture_pad_ = -1;  // a player with an explicitly assigned controller
+    uint32_t capture_pad_id_ = 0, capture_pad_revision_ = 0;
     uint64_t capture_until_ = 0;
     uint32_t capture_held_ = 0;  // held inputs to ignore during capture, or wait for after it
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
@@ -209,7 +213,6 @@ private:
     std::vector<std::string> refused_pads_;                 // the controllers page: host::refused_pads(), and when read
     std::vector<std::string> unknown_pads_;                 // ... and those whose layout isn't known
     std::chrono::steady_clock::time_point refused_read_{};
-    bool sound_devices_loaded_ = false;
     unsigned running_scale_ = 1;
     bool between_off_ = false, columns_off_ = false, scale_down_ = false, low_end_ = false, low_end_auto_ = false;
     // F9: the frames still to take, and those taken (raw, made into PNGs on the file thread).
@@ -217,7 +220,8 @@ private:
     qilin::host::CaptureFrames frames_;
     // When F9 was pressed or the most recent frame arrived.
     uint64_t capture_last_frame_ms_ = 0, capture_last_picture_ms_ = 0;
-    bool capture_stuck_ = false;
+    unsigned capture_read_failures_ = 0;
+    std::string capture_name_;
 };
 
 }  // namespace mkdd

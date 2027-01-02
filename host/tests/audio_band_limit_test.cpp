@@ -3,6 +3,21 @@
 #include "qilin/host/audio_band_limit.hpp"
 
 #include <cstdio>
+#include <cstdlib>
+#include <limits>
+
+namespace {
+bool fail_allocation = false;
+}
+
+void* operator new(size_t bytes) {
+    if (fail_allocation) throw std::bad_alloc();
+    if (void* storage = std::malloc(bytes ? bytes : 1)) return storage;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* storage) noexcept { std::free(storage); }
+void operator delete(void* storage, size_t) noexcept { std::free(storage); }
 
 namespace {
 int g_failures = 0;
@@ -47,6 +62,15 @@ int main() {
         limit.set(device == 32000 ? 32000 : 48000, device);
         check(!limit.active() && limit.process(noise.data(), 1000, 2) == noise.data() && noise == before, "any other device gets the very samples");
     }
+    {
+        AudioBandLimit limit;
+        limit.set(48000, 16000);
+        fail_allocation = true;
+        const int16_t* out = limit.process(noise.data(), 1000, 2);
+        fail_allocation = false;
+        check(out == noise.data(), "the filter bypasses a callback when scratch allocation fails");
+        check(limit.process(noise.data(), 1000, 2) != noise.data(), "the next callback can filter again");
+    }
     {   // begun in the middle of a loud sound, and at a device's change: no click; and full scale doesn't wrap round
         AudioBandLimit limit;
         limit.set(48000, 16000);
@@ -55,6 +79,12 @@ int main() {
         bool level_kept = true;
         for (size_t i = 0; i < 960; ++i) level_kept = level_kept && out[i] >= 32766;
         check(level_kept, "begun in the middle of a sound, it goes on at its level");
+        const int16_t silence[] = {0, 0};
+        limit.reset();
+        out = limit.process(silence, 1, 2);
+        check(out[0] == 0 && out[1] == 0, "after a pause or reconnect, the first samples contain no old sound");
+        check(limit.process(silence, std::numeric_limits<size_t>::max(), 2) == silence,
+              "the filter can bypass a buffer that cannot be allocated");
         limit.set(48000, 48000);
         check(limit.process(loud.data(), 480, 2) == loud.data(), "back on a full-rate device, the very samples again");
         limit.set(48000, 24000);

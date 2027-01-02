@@ -39,10 +39,12 @@ for the comparison (Vulkan, frame dumps and the copy filter).
 Nothing here is run by CI: it needs the disc.
 """
 import argparse
+from contextlib import contextmanager
 import html
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -58,7 +60,10 @@ HERE = Path(__file__).resolve().parent
 
 def stop(proc):
     if proc.poll() is None:
-        proc.terminate()
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
@@ -69,6 +74,18 @@ def stop(proc):
 CARD_FOLDERS = ("card-a", "card-b")  # the memory cards in the user folder (mkdd/src/card.cpp)
 
 
+@contextmanager
+def staged_log(destination):
+    with tempfile.TemporaryDirectory(prefix=".picture-log-", dir=destination.parent) as stage:
+        path = Path(stage) / destination.name
+        try:
+            with path.open("wb") as log:
+                yield log
+        finally:
+            if path.exists():
+                path.replace(destination)
+
+
 def completed_index(path):
     try:
         with path.open("rb") as source:
@@ -77,7 +94,8 @@ def completed_index(path):
             tail = source.read()
     except FileNotFoundError:
         return False
-    return tail.endswith(b"\n") and tail.splitlines()[-1].startswith(b"xfb ")
+    lines = tail.splitlines()
+    return tail.endswith(b"\n") and bool(lines) and re.fullmatch(rb"xfb (?:0x)?[0-9a-fA-F]+(?: [^\r\n]+)?", lines[-1]) is not None
 
 
 def capture(scene, args, out):
@@ -97,10 +115,11 @@ def capture(scene, args, out):
             ini = Path(args.save) / "mkdd.ini"
             if ini.exists():
                 shutil.copyfile(ini, save / "mkdd.ini")
-        env = dict(os.environ)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("MKDD_")}
         env.update(scene.get("env", {}))
         env.update({"MKDD_SAVE_DIR": str(save), "MKDD_DFF": f"{staged.resolve()}@{scene['seconds']}"})
-        with (out / f"{scene['name']}.game.log").open("w") as log:
+        log_path = out / f"{scene['name']}.game.log"
+        with staged_log(log_path) as log:
             try:
                 proc = subprocess.Popen([args.game, "--headless", args.disc], env=env, stdout=log,
                                         stderr=subprocess.STDOUT)
@@ -113,28 +132,33 @@ def capture(scene, args, out):
                     if staged.is_file() and staged.stat().st_size > 0 and completed_index(staged_index):
                         break
                     if exit_code is not None:
-                        return None, f"the game stopped (exit {exit_code}) before capturing; see {log.name}"
+                        return None, f"the game stopped (exit {exit_code}) before capturing; see {log_path.name}"
                     time.sleep(max(0, min(0.5, deadline - time.monotonic())))
                 else:
-                    return None, f"no capture within {args.timeout} s; see {log.name}"
+                    return None, f"no capture within {args.timeout} s; see {log_path.name}"
             finally:
                 stop(proc)
-        previous_index = Path(stage) / "previous.prims"
         try:
-            if prims.exists() or prims.is_symlink():
-                shutil.copy2(prims, previous_index, follow_symlinks=False)
-            staged_index.replace(prims)
-            try:
-                staged.replace(dff)
-            except OSError:
-                if previous_index.exists() or previous_index.is_symlink():
-                    previous_index.replace(prims)
-                else:
-                    prims.unlink()
-                raise
+            publish_pair(staged_index, prims, staged, dff)
         except OSError as error:
             return None, f"could not publish the capture: {error}"
         return dff, None
+
+
+def publish_pair(first, first_output, second, second_output):
+    """Publish two staged files, restoring the first output if the second cannot be replaced."""
+    previous = first.parent / "previous-output"
+    if first_output.exists() or first_output.is_symlink():
+        shutil.copy2(first_output, previous, follow_symlinks=False)
+    first.replace(first_output)
+    try:
+        second.replace(second_output)
+    except OSError:
+        if previous.exists() or previous.is_symlink():
+            previous.replace(first_output)
+        else:
+            first_output.unlink()
+        raise
 
 
 def publish_picture(staged, output, image_format):
@@ -146,26 +170,25 @@ def publish_picture(staged, output, image_format):
 def render_ours(dff, args, out, name, true_colour):
     """Our renderer's picture of the log, at the console's resolution."""
     ppm = out / f"{name}.ours.ppm"
-    env = dict(os.environ)
-    env.pop("MKDD_TRUE_COLOR", None)
-    env.pop("MKDD_SCALE", None)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("MKDD_")}
     if true_colour:
         env["MKDD_TRUE_COLOR"] = "1"
-    with tempfile.TemporaryDirectory(prefix=".picture-", dir=out) as temporary, (out / f"{name}.ours.log").open("w") as log:
+    log_path = out / f"{name}.ours.log"
+    with tempfile.TemporaryDirectory(prefix=".picture-", dir=out) as temporary, staged_log(log_path) as log:
         staged = Path(temporary) / ppm.name
         try:
             code = subprocess.run([args.game, "--render-dff", str(dff), str(staged), "1"], env=env, stdout=log,
                                   stderr=subprocess.STDOUT, timeout=args.timeout).returncode
         except subprocess.TimeoutExpired:
-            return None, f"our renderer took over {args.timeout} s; see {log.name}"
+            return None, f"our renderer took over {args.timeout} s; see {log_path.name}"
         except OSError as error:
             return None, f"could not start our renderer: {error}"
         if code != 0:
-            return None, f"our renderer stopped (exit {code}); see {log.name}"
+            return None, f"our renderer stopped (exit {code}); see {log_path.name}"
         try:
             publish_picture(staged, ppm, "PPM")
         except (OSError, ValueError, Image.DecompressionBombError) as error:
-            return None, f"our renderer did not publish a readable picture: {error}; see {log.name}"
+            return None, f"our renderer did not publish a readable picture: {error}; see {log_path.name}"
         return ppm, None
 
 
@@ -173,19 +196,20 @@ def set_ini(path, values):
     """Set keys in a Dolphin .ini file ({section: {key: value}}), keeping the rest of it."""
     lines = path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else []
     for section, keys in values.items():
-        start = next((i for i, l in enumerate(lines) if l.strip() == f"[{section}]"), None)
-        if start is None:
+        starts = [i for i, line in enumerate(lines) if line.strip() == f"[{section}]"]
+        if not starts:
             lines.append(f"[{section}]")
-            start = len(lines) - 1
-        end = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
-        for key, value in keys.items():
-            matches = [i for i in range(start + 1, end) if lines[i].partition("=")[0].strip() == key]
-            if not matches:
-                lines.insert(end, f"{key} = {value}")
-                end += 1
-            else:
-                for index in matches:
-                    lines[index] = f"{key} = {value}"
+            starts = [len(lines) - 1]
+        for start in reversed(starts):
+            end = next((i for i in range(start + 1, len(lines)) if re.fullmatch(r"\[[^\[\]]+\]", lines[i].strip())), len(lines))
+            for key, value in keys.items():
+                matches = [i for i in range(start + 1, end) if lines[i].partition("=")[0].strip() == key]
+                if not matches:
+                    lines.insert(end, f"{key} = {value}")
+                    end += 1
+                else:
+                    for index in matches:
+                        lines[index] = f"{key} = {value}"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -212,30 +236,43 @@ def render_dolphin(dff, args, out, name, true_colour):
         frames = user / "Dump" / "Frames"
         frames.mkdir(parents=True)
         first = frames / "framedump_1.png"
-        with (out / f"{name}.dolphin.log").open("w") as log:
+        png = out / f"{name}.dolphin.png"
+        log_path = out / f"{name}.dolphin.log"
+        with staged_log(log_path) as log, \
+                tempfile.TemporaryDirectory(prefix=".picture-", dir=out) as staging:
+            staged = Path(staging) / png.name
             try:
                 proc = subprocess.Popen([args.dolphin, "-u", str(user), "-p", "headless", "-e", str(dff)],
                                         stdout=log, stderr=subprocess.STDOUT)
             except OSError as error:
                 return None, f"could not start Dolphin: {error}"
             deadline = time.monotonic() + args.timeout
+            unreadable = None
             try:
                 while time.monotonic() < deadline:
                     exit_code = proc.poll()
-                    if first.is_file() and (exit_code == 0 or (frames / "framedump_2.png").is_file()):
-                        png = out / f"{name}.dolphin.png"
-                        with tempfile.TemporaryDirectory(prefix=".picture-", dir=out) as temporary:
-                            staged = Path(temporary) / png.name
+                    if first.is_file():
+                        try:
+                            shutil.copyfile(first, staged)
+                            # A live writer can leave readable pixels before finishing the PNG.
+                            with Image.open(staged, formats=["PNG"]) as decoded:
+                                decoded.verify()
+                        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
+                            unreadable = error
+                        else:
                             try:
-                                shutil.copyfile(first, staged)
                                 publish_picture(staged, png, "PNG")
                             except (OSError, ValueError, Image.DecompressionBombError) as error:
-                                return None, f"Dolphin did not publish a readable picture: {error}; see {log.name}"
-                        return png, None
+                                return None, f"Dolphin did not publish a readable picture: {error}; see {log_path.name}"
+                            return png, None
                     if exit_code is not None:
-                        return None, f"Dolphin stopped (exit {exit_code}) without a frame; see {log.name}"
+                        if unreadable is not None:
+                            return None, f"Dolphin did not publish a readable picture: {unreadable}; see {log_path.name}"
+                        return None, f"Dolphin stopped (exit {exit_code}) without a frame; see {log_path.name}"
                     time.sleep(max(0, min(0.5, deadline - time.monotonic())))
-                return None, f"no frame from Dolphin within {args.timeout} s; see {log.name}"
+                if unreadable is not None:
+                    return None, f"no readable picture from Dolphin within {args.timeout} s ({unreadable}); see {log_path.name}"
+                return None, f"no frame from Dolphin within {args.timeout} s; see {log_path.name}"
             finally:
                 stop(proc)
 
@@ -253,8 +290,12 @@ def compare(ours_path, theirs_path, out, name):
     worst = ImageChops.lighter(ImageChops.lighter(diff.getchannel(0), diff.getchannel(1)), diff.getchannel(2))
     hist, n = worst.histogram(), ours.size[0] * ours.size[1]
     try:
-        ours.save(out / f"{name}.ours.png")
-        diff.point(lambda v: min(255, v * 16)).save(out / f"{name}.diff.png")
+        with tempfile.TemporaryDirectory(prefix=".picture-comparison-", dir=out) as temporary:
+            ours_output, diff_output = out / f"{name}.ours.png", out / f"{name}.diff.png"
+            staged_ours, staged_diff = Path(temporary) / ours_output.name, Path(temporary) / diff_output.name
+            ours.save(staged_ours)
+            diff.point(lambda v: min(255, v * 16)).save(staged_diff)
+            publish_pair(staged_ours, ours_output, staged_diff, diff_output)
     except OSError as error:
         return None, f"could not save the comparison pictures: {error}"
     return (hist[0] / n * 100, sum(hist[9:]) / n * 100, sum(hist[49:]) / n * 100), None
@@ -272,9 +313,10 @@ def select_scenes(scenes, only, slow, save):
                 raise ValueError(f"{scene['name']}: {flag} must be a boolean")
     # The names become file stems for captures, logs, and pictures, also on Windows.
     reserved = {"CON", "PRN", "AUX", "NUL", *(f"{prefix}{i}" for prefix in ("COM", "LPT") for i in range(1, 10))}
+    reserved.update(f"{prefix}{i}" for prefix in ("COM", "LPT") for i in "¹²³")
     for name in names:
         if (name.endswith((" ", ".")) or any(ord(ch) < 32 or ch in '/\\:*?"<>|' for ch in name)
-                or name.split(".", 1)[0].upper() in reserved):
+                or name.split(".", 1)[0].rstrip().upper() in reserved):
             raise ValueError(f"picture scene name is not a file name: {name!r}")
     if len({name.casefold() for name in names}) != len(names):
         raise ValueError("picture scene names must be distinct, including case")
@@ -288,7 +330,7 @@ def select_scenes(scenes, only, slow, save):
         scenes = [scene for scene in scenes if not scene.get("slow")]
     if not scenes:
         raise ValueError("no picture scenes selected")
-    has_save = save and (Path(save) / CARD_FOLDERS[0]).is_dir()
+    has_save = save and any((Path(save) / card).is_dir() for card in CARD_FOLDERS)
     skipped = [scene for scene in scenes if scene.get("needs_save") and not has_save]
     if len(skipped) == len(scenes) or (only is not None and skipped):
         names = ", ".join(scene["name"] for scene in skipped)
@@ -317,10 +359,10 @@ def pictures_html(name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--game", required=True, help="the mkdd executable")
-    ap.add_argument("--disc", required=True, help="the extracted disc's folder (sys/, files/)")
-    ap.add_argument("--dolphin", required=True, help="dolphin-emu-nogui")
-    ap.add_argument("--dolphin-user", required=True, help="a Dolphin user folder to copy graphics preferences from")
+    ap.add_argument("--game", help="the mkdd executable")
+    ap.add_argument("--disc", help="the extracted disc's folder (sys/, files/)")
+    ap.add_argument("--dolphin", help="dolphin-emu-nogui")
+    ap.add_argument("--dolphin-user", help="a Dolphin user folder to copy graphics preferences from")
     ap.add_argument("--out", default="picture-check", help="where the pictures and report go")
     ap.add_argument("--save", help="a user folder with a save (its card-a/ and card-b/ are copied for scenes that need one)")
     ap.add_argument("--scenes", default=str(HERE / "picture_scenes.json"))
@@ -329,7 +371,10 @@ def main():
     ap.add_argument("--colour", choices=("console", "true", "both"), default="both",
                     help="the console's 18-bit colour, true colour, or each in turn")
     ap.add_argument("--timeout", type=int, default=900, help="seconds for each capture and each render")
+    ap.add_argument("--list", action="store_true", help="print the selected scenes and exit before running a renderer")
     args = ap.parse_args()
+    if not args.list and not all((args.game, args.disc, args.dolphin, args.dolphin_user)):
+        ap.error("--game, --disc, --dolphin and --dolphin-user are required to render scenes")
     if args.timeout <= 0:
         ap.error("--timeout must be positive")
     try:
@@ -341,6 +386,10 @@ def main():
         ap.error(str(error))
     for scene in skipped:
         print(f"{scene['name']}: skipped (needs --save, a user folder with a profile)")
+    if args.list:
+        for scene in scenes:
+            print(f"{scene['name']}\t{scene['seconds']} s")
+        return 0
     try:
         out = Path(args.out).resolve()
         out.mkdir(parents=True, exist_ok=True)
@@ -386,10 +435,26 @@ def main():
                                         f"{nums[2]:.3f}% more than 48 off (≤ {s['max_over48']})")
         imgs = "" if nums is None else pictures_html(name)
         rows.append(f"<h2>{n}: {verdict}</h2><p>{text}</p><p>{imgs}</p>")
-    (out / "report.html").write_text(encoding="utf-8", data="<!DOCTYPE html><meta charset=utf-8><title>Picture check</title>"
-                                     "<style>body{font-family:sans-serif;background:#222;color:#eee}img{width:32%;margin:2px}</style>"
-                                     "<h1>Ours, Dolphin's, and the difference (x16)</h1>" + "".join(rows))
-    print(f"report: {out / 'report.html'}")
+    report = out / "report.html"
+    summary = out / "report.json"
+    try:
+        with tempfile.TemporaryDirectory(dir=out) as staging:
+            staged_report = Path(staging) / report.name
+            staged_summary = Path(staging) / summary.name
+            staged_report.write_text(encoding="utf-8", data=(
+                "<!DOCTYPE html><meta charset=utf-8><title>Picture check</title>"
+                "<style>body{font-family:sans-serif;background:#222;color:#eee}img{width:32%;margin:2px}</style>"
+                "<h1>Ours, Dolphin's, and the difference (x16)</h1>" + "".join(rows)
+            ))
+            staged_summary.write_text(json.dumps({"exit_code": worst_code, "scenes": [
+                {"name": name, "equal_percent": nums[0] if nums else None, "over8_percent": nums[1] if nums else None,
+                 "over48_percent": nums[2] if nums else None, "problem": why}
+                for _, name, nums, why in results]}, indent=2) + "\n", encoding="utf-8")
+            publish_pair(staged_report, report, staged_summary, summary)
+    except OSError as error:
+        print(f"could not publish the picture report {report}: {error}", file=sys.stderr)
+        return 2
+    print(f"report: {report}")
     return worst_code
 
 

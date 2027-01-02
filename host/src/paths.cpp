@@ -8,6 +8,7 @@
 #include <system_error>
 #include <algorithm>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 #if defined(_WIN32)
@@ -26,6 +27,7 @@
 
 #include "qilin/host/vulkan.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 #if defined(QILIN_ANDROID)
 #include <SDL3/SDL_system.h>
 #endif
@@ -62,6 +64,37 @@ std::filesystem::path user_data_base() {
     return {};
 }
 }  // namespace
+
+std::string file_url(const std::filesystem::path& path) {
+    if (!rt::valid_file_path(path)) return {};
+    std::error_code error;
+    const auto absolute = path.is_absolute() ? path : std::filesystem::absolute(path, error);
+    if (error) return {};
+    const auto utf8 = absolute.generic_u8string();
+    std::string_view location(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+    std::string url = "file://";
+#if defined(_WIN32)
+    if (location.starts_with("//?/UNC/")) {
+        location.remove_prefix(8);
+    } else {
+        if (location.starts_with("//?/")) location.remove_prefix(4);
+        if (location.starts_with("//")) location.remove_prefix(2);
+        else url += '/';
+    }
+#endif
+    constexpr char hex[] = "0123456789ABCDEF";
+    for (unsigned char ch : location) {
+        if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            ch == '/' || ch == ':' || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+            url += static_cast<char>(ch);
+        } else {
+            url += '%';
+            url += hex[ch >> 4];
+            url += hex[ch & 15];
+        }
+    }
+    return url;
+}
 
 std::filesystem::path user_folder() {
     static const std::filesystem::path folder = [] {

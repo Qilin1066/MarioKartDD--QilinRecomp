@@ -101,10 +101,12 @@ public:
     // A picture was seen at `seen_ns` on a display that refreshes every `refresh_ns` by its mode.
     void saw(uint64_t seen_ns, double refresh_ns) {
         if (!(refresh_ns > 1e6 && refresh_ns < 1e8)) return;
-        if (count_ == 0 || std::fabs(refresh_ns - nominal_) > refresh_ns * 1e-3 || seen_ns < last_ || seen_ns - last_ > 5'000'000'000) {
+        if (count_ == 0 || std::fabs(refresh_ns - nominal_) > refresh_ns * 1e-3 ||
+            (seen_ns > last_ && seen_ns - last_ > 5'000'000'000)) {
             nominal_ = period_ = refresh_ns, at_ = last_ = seen_ns, count_ = 1, off_ = 0;
             return;
         }
+        if (seen_ns <= last_) return;  // repeated or older presentation history isn't a new sighting
         const double since = double(int64_t(seen_ns - at_)), refreshes = std::round(since / period_);
         const double error = since - refreshes * period_;  // how much later than expected
         last_ = seen_ns;

@@ -14,6 +14,7 @@
 #include "input.hpp"
 #include "input_map.hpp"
 #include "late_merge.hpp"
+#include "qilin/host/rumble.hpp"
 #include "settings.hpp"
 #include "qilin/rt/options.hpp"
 
@@ -54,9 +55,31 @@ int main() {
         check(l.look(true, 1000) && l.look(true, 2400) && l.look(true, 2500) && !l.look(true, 2510), "a stick that never rests is played with after a moment");
         l.ask(), (void)l.look(true, 3000), l.ask();
         check(l.look(true, 9000) && l.waiting(), "the moment begins when the menu has closed");
+        l.ask();
+        check(l.look(true, 0) && l.waiting() && l.look(true, 1499) && l.waiting() &&
+                  l.look(true, 1500) && !l.waiting(),
+              "the release timeout can start at tick zero");
     }
     namespace host = qilin::host;
     using mkdd::GcPad;
+    {
+        host::RumbleOutput rumble;
+        std::vector<uint16_t> sent;
+        const auto send = [&](uint16_t low, uint16_t) { sent.push_back(low); return true; };
+        rumble.update(90, 500, 500, send);
+        rumble.preview(100, 900, send);
+        rumble.update(101, 0, 0, send, true);
+        rumble.update(599, 0, 0, send, true);
+        check(sent == std::vector<uint16_t>{500, 900}, "menu polling lets the rumble test play for its full duration");
+        rumble.update(600, 0, 0, send, true);
+        check(sent == std::vector<uint16_t>{500, 900, 0}, "the menu stops the rumble test at its deadline");
+        rumble.preview(700, 800, send);
+        rumble.update(701, 0, 0, send);
+        check(sent == std::vector<uint16_t>{500, 900, 0, 800, 0}, "leaving the menu or losing focus can cancel the rumble test immediately");
+    }
+    check(mkdd::wheel_held({true, 0, 64, 0}) && mkdd::wheel_held({true, -20}) &&
+              mkdd::wheel_held({true, 0, 0, 0, false, true}) && !mkdd::wheel_held({true, 2, 3, 4}),
+          "the menu release gate sees real wheel controls while ignoring resting hardware jitter");
     {
         const mkdd::Settings usual = mkdd::default_settings();
         std::vector<std::string> none;
@@ -333,6 +356,10 @@ int main() {
         check(mkdd::parse_input_script("A@1e16+4", script, e) && script.size() == 1,
               "a large start time still accepts a representable press");
         check(mkdd::parse_input_script("", script, e) && script.empty(), "an empty script is no presses");
+        check(mkdd::parse_input_script("\xEF\xBB\xBF  A + R@1 # start, no extra step\r\n C:24:-50@2\n", script, e) &&
+                  script.size() == 2 && at(1.1).buttons == (mkdd::kGcA | mkdd::kGcR) && at(2.1).c_y == -50,
+              "a script file can include a BOM, comments, newlines and simultaneous buttons");
+        check(!mkdd::parse_input_script("A++R@1", script, e), "an empty chord member is rejected");
         check(!mkdd::parse_input_script("Jump@3", script, e) && e.find("isn't a button") != std::string::npos, "an unknown button is named");
         check(!mkdd::parse_input_script("A", script, e) && e.find("what@seconds") != std::string::npos, "a press needs a time");
         check(!mkdd::parse_input_script("A@nan", script, e) && !mkdd::parse_input_script("A@1+inf", script, e) &&
@@ -410,8 +437,9 @@ int main() {
     {
         namespace late = mkdd::late_input;
         check(late::merge_key(true, true, true) && late::merge_key(false, false, true), "a key held for the game, or pressed since, is down");
-        check(!late::merge_key(false, true, true) && !late::merge_key(true, true, false) && !late::merge_key(true, false, false),
-              "a key the menu took, one let go and a tap already over aren't");
+        check(!late::merge_key(false, true, true) && !late::merge_key(true, true, false),
+              "a key the menu took or one let go isn't down");
+        check(late::merge_key(true, false, false), "a keyboard tap buffered by the main thread survives a late look");
         const auto look = [](host::PadState p, late::RawPad then, late::RawPad now) {
             late::merge_pad(p, then, now, 50, 50);
             return p;
@@ -422,7 +450,15 @@ int main() {
         check(look(p, idle, a).buttons == host::kPadA && look(p, a, a).buttons == 0, "a new press joins; one withheld from the game doesn't");
         p.buttons = host::kPadA | host::kPadStart;
         check(look(p, a, b).buttons == (host::kPadB | host::kPadStart), "a release and a press at once; Start stays the main thread's");
+        p.buttons = host::kPadA;
+        check(look(p, idle, idle).buttons == host::kPadA, "a gamepad tap buffered by the main thread survives a late look");
+        p.buttons = host::kPadLSRight;
+        check(look(p, idle, idle).buttons == host::kPadLSRight, "a buffered stick tap survives a late look");
+        p.lx = 1.0f;
+        const auto released = look(p, {0, {32767, 0, 0, 0, 0, 0}}, idle);
+        check(released.lx == 0.0f && released.buttons == 0, "a held stick can still release during a late look");
         p.buttons = 0;
+        p.lx = 0.0f;
         const late::RawPad full{0, {32767, 0, 0, 0, 0, 32767}};
         const host::PadState turned = look(p, idle, full);
         check(turned.lx == 1.0f && turned.rt == 1.0f && turned.buttons == (host::kPadLSRight | host::kPadRT), "sticks and triggers as they are now, and as buttons");

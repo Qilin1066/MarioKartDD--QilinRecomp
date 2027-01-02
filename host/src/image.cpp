@@ -65,8 +65,12 @@ NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t 
             error.clear();
             return NewPng::kept;
         }
-        error = "PNG destination is not a regular file: " + utf8_path(file);
-        return NewPng::failed;
+        if (ec && status.type() == std::filesystem::file_type::none) {
+            error = "Couldn't inspect PNG destination: " + ec.message();
+            return NewPng::failed;
+        }
+        error = "PNG destination is occupied: " + utf8_path(file);
+        return NewPng::occupied;
     };
     if (const auto result = existing()) return *result;
     if (save_png_impl(path, width, height, rgba, error, true)) return NewPng::written;

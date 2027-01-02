@@ -51,6 +51,7 @@ namespace mkdd {
 
 namespace phone_detail {
 constexpr char lower(char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; }
+constexpr bool digit(char c) { return c >= '0' && c <= '9'; }
 constexpr size_t find(std::string_view text, std::string_view what) {
     for (size_t i = 0; i + what.size() <= text.size(); ++i) {
         size_t k = 0;
@@ -64,10 +65,10 @@ constexpr unsigned number_after(std::string_view text, std::string_view what) {
     size_t at = find(text, what);
     if (at == std::string_view::npos) return 0;
     at += what.size();
-    for (; at < text.size() && (text[at] < '0' || text[at] > '9'); ++at)
+    for (; at < text.size() && !digit(text[at]); ++at)
         if (text[at] != ' ' && text[at] != '(' && text[at] != ')' && lower(text[at]) != 't' && lower(text[at]) != 'm') return 0;
     unsigned n = 0;
-    for (; at < text.size() && text[at] >= '0' && text[at] <= '9' && n < 100000; ++at) n = n * 10 + unsigned(text[at] - '0');
+    for (; at < text.size() && digit(text[at]) && n < 100000; ++at) n = n * 10 + unsigned(text[at] - '0');
     return n;
 }
 }  // namespace phone_detail
@@ -81,9 +82,12 @@ constexpr bool low_end_gpu(std::string_view name, uint64_t ram_bytes) {
     using namespace phone_detail;
     if (ram_bytes != 0 && ram_bytes <= uint64_t{4608} << 20) return true;  // (a "4 GB" phone has ~3.7 GB for Android)
     if (find(name, "mali") != std::string_view::npos) {
-        for (const std::string_view small : {"mali-g31", "mali-g51", "mali-g52", "mali-g57", "mali-t"})
-            if (find(name, small) != std::string_view::npos) return true;
-        const unsigned cores = number_after(name, " mc");  // ("Mali-G68 MC2"; Vulkan's name often hasn't it)
+        if (find(name, "mali-t") != std::string_view::npos || find(name, "mali t") != std::string_view::npos) return true;
+        unsigned model = number_after(name, "mali-g");
+        if (!model) model = number_after(name, "mali g");
+        if (model == 31 || model == 51 || model == 52 || model == 57) return true;
+        unsigned cores = number_after(name, " mc");  // ("Mali-G68 MC2"; Vulkan's name often hasn't it)
+        if (!cores) cores = number_after(name, " mp");
         return cores != 0 && cores <= 2;
     }
     if (const unsigned adreno = number_after(name, "adreno")) return adreno < 615 || (adreno >= 700 && adreno < 710);

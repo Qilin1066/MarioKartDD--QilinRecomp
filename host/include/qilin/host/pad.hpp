@@ -71,6 +71,7 @@ struct PadState {
     // pedals; LB and RB its paddles.
     bool wheel = false;
     uint32_t id = 0;  // SDL's, while it is connected (pad_state)
+    uint32_t mapping_revision = 0;
 };
 
 }  // namespace qilin::host

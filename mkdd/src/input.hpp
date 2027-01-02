@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <optional>
 namespace mkdd {
 struct GcPad { bool connected; uint16_t buttons; int8_t stick_x, stick_y, c_x, c_y; uint8_t l, r; };  // buttons: the SDK's PAD_BUTTON_* bits (LEFT 0x0001, RIGHT 0x0002, DOWN 0x0004, UP 0x0008, Z 0x0010, R 0x0020, L 0x0040, A 0x0100, B 0x0200, X 0x0400, Y 0x0800, START 0x1000); sticks -128..127 before the SDK's clamp; l, r 0..255
 GcPad gc_pad(int port);            // a consistent snapshot
@@ -10,6 +11,10 @@ bool gc_wheel(int port);           // the port holds the steering wheel (the set
 // way and without a stick's dead zone, its pedals by their travel and its paddles. `real` false: the
 // port's wheel is played with a controller's stick and buttons.
 struct GcWheel { bool real = false; int8_t steer = 0; uint8_t gas = 0, brake = 0; bool paddle_l = false, paddle_r = false; };
+constexpr bool wheel_held(const GcWheel& wheel) {
+    return wheel.real && (wheel.steer < -8 || wheel.steer > 8 || wheel.gas > 16 || wheel.brake > 16 ||
+                          wheel.paddle_l || wheel.paddle_r);
+}
 GcWheel gc_wheel_axes(int port);
 // The wheel's motor as the game last set it (SIControlSteering): -128 to 127, 0 off.
 void set_gc_wheel_force(int port, int level);
@@ -33,19 +38,19 @@ class LetGo {
 public:
     static constexpr uint64_t kMostMs = 1500;
     // Something is to be let go first (again): said at each pass while it is so.
-    void ask() { waiting_ = true, since_ms_ = 0; }
+    void ask() { waiting_ = true, since_ms_.reset(); }
     bool waiting() const { return waiting_; }
     // A look at the controls; whether the game is to have nothing of this one.
     bool look(bool any_held, uint64_t now_ms) {
         if (!waiting_) return false;
-        if (since_ms_ == 0) since_ms_ = now_ms ? now_ms : 1;
-        if (!any_held || now_ms - since_ms_ >= kMostMs) waiting_ = false;
+        if (!since_ms_) since_ms_ = now_ms;
+        if (!any_held || now_ms - *since_ms_ >= kMostMs) waiting_ = false;
         return true;
     }
 
 private:
     bool waiting_ = false;
-    uint64_t since_ms_ = 0;
+    std::optional<uint64_t> since_ms_;
 };
 enum GcButton : uint16_t {
     kGcLeft = 0x0001, kGcRight = 0x0002, kGcDown = 0x0004, kGcUp = 0x0008, kGcZ = 0x0010, kGcR = 0x0020, kGcL = 0x0040,

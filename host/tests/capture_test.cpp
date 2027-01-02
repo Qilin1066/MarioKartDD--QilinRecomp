@@ -379,6 +379,31 @@ int main() {
         std::filesystem::remove(native_note);
     }
     {
+        const auto source = file.parent_path() / (file.stem().string() + "-large.log");
+        const auto archive = file.parent_path() / (file.stem().string() + "-tail.tar");
+        constexpr std::streamoff limit = 16 << 20;
+        {
+            std::ofstream log(source, std::ios::binary);
+            log << "old unrelated entry";
+            log.seekp(limit + 64);
+            log << "latest entry";
+        }
+        TarWriter tar(archive);
+        check(tar.add_text_file("mkdd.log", source) && tar.close(), "a large game log can be attached as a bounded tail");
+        std::ifstream input(archive, std::ios::binary);
+        char header[512]{};
+        input.read(header, sizeof header);
+        const auto length = std::strtoull(header + 124, nullptr, 8);
+        char tail[12]{};
+        input.seekg(512 + limit - static_cast<std::streamoff>(sizeof tail));
+        input.read(tail, sizeof tail);
+        check(length == static_cast<uint64_t>(limit) && std::string_view(tail, sizeof tail) == "latest entry",
+              "the attachment retains the most recent log data up to the size limit");
+        input.close();
+        std::filesystem::remove(source);
+        std::filesystem::remove(archive);
+    }
+    {
         const auto original = std::filesystem::current_path();
         auto directory = file;
         directory += ".cwd";
@@ -458,10 +483,10 @@ int main() {
             pictures[n].resize(size_t{fw} * fh * 4);
             for (size_t i = 0; i < pictures[n].size(); ++i) pictures[n][i] = uint8_t(i * 7 + n * 31 + (i >> 12));
         }
-        const auto tar_bytes = [](const std::filesystem::path& archive, const std::vector<std::vector<uint8_t>>& pngs) {
+        const auto tar_bytes = [](const std::filesystem::path& archive, const auto& write_frames) {
             {
                 TarWriter tar(archive);
-                for (size_t i = 0; i < pngs.size(); ++i) tar.add("c/frame_" + std::to_string(i + 1) + ".png", pngs[i].data(), pngs[i].size());
+                write_frames(tar);
                 tar.add_text("c/info.txt", "the same\n");
                 if (!tar.close()) return std::vector<uint8_t>{};
             }
@@ -482,17 +507,24 @@ int main() {
         const std::string tag = std::to_string(std::random_device{}());
         std::vector<std::vector<uint8_t>> old_pngs;
         for (const auto& picture : pictures) old_pngs.push_back(png_rgb(picture, fw, fh));
-        const std::vector<uint8_t> old_tar = tar_bytes(dir / ("qilin_capture_old-" + tag + ".tar"), old_pngs);
+        const std::vector<uint8_t> old_tar = tar_bytes(dir / ("qilin_capture_old-" + tag + ".tar"), [&](TarWriter& tar) {
+            for (size_t i = 0; i < old_pngs.size(); ++i)
+                tar.add("c/frame_" + std::to_string(i + 1) + ".png", old_pngs[i].data(), old_pngs[i].size());
+        });
         for (const size_t limit : {CaptureFrames::kRawLimit, size_t{fw} * fh * 4 * 2 + 1}) {
             CaptureFrames frames(limit);
             std::vector<CaptureFrames::Kept> kept;
             for (const auto& picture : pictures) kept.push_back(frames.add(std::vector<uint8_t>(picture), fw, fh));
             const bool none_refused = frames.size() == pictures.size();
             const bool bounded = frames.raw_bytes() <= limit;
-            std::vector<std::vector<uint8_t>> new_pngs;
-            std::thread writer([&] { new_pngs = frames.take_pngs(); });  // (as the file thread does)
+            size_t saved = 0;
+            std::vector<uint8_t> new_tar;
+            std::thread writer([&] {
+                new_tar = tar_bytes(dir / ("qilin_capture_new-" + tag + ".tar"), [&](TarWriter& tar) {
+                    saved = frames.write_pngs(tar, "c");
+                });
+            });
             writer.join();
-            const std::vector<uint8_t> new_tar = tar_bytes(dir / ("qilin_capture_new-" + tag + ".tar"), new_pngs);
             const bool spilled = limit == CaptureFrames::kRawLimit
                                      ? kept == std::vector<CaptureFrames::Kept>(4, CaptureFrames::Kept::raw)
                                      : kept == std::vector<CaptureFrames::Kept>{CaptureFrames::Kept::raw, CaptureFrames::Kept::raw,
@@ -500,7 +532,7 @@ int main() {
             check(none_refused && bounded && spilled && frames.empty() && frames.raw_bytes() == 0,
                   limit == CaptureFrames::kRawLimit ? "capture frames: all four 1080p pictures kept raw within the limit"
                                                     : "capture frames: past the raw limit the rest are encoded at once, said the first time");
-            check(new_pngs == old_pngs && !old_tar.empty() && new_tar == old_tar,
+            check(saved == old_pngs.size() && !old_tar.empty() && new_tar == old_tar,
                   limit == CaptureFrames::kRawLimit ? "capture frames: the PNGs made on the writer thread give the same archive bytes"
                                                     : "capture frames: with some encoded at once, the same archive bytes");
         }
@@ -508,6 +540,12 @@ int main() {
         check(refused.add(std::vector<uint8_t>(15), 2, 2) == CaptureFrames::Kept::none &&
                   refused.add(std::vector<uint8_t>(16), 0, 4) == CaptureFrames::Kept::none && refused.empty(),
               "capture frames: what png_rgb would refuse isn't kept (no frame left out later)");
+        CaptureFrames reserved(32);
+        std::vector<uint8_t> padded(16);
+        padded.reserve(64);
+        check(reserved.add(std::move(padded), 2, 2) == CaptureFrames::Kept::first_encoded &&
+                  reserved.size() == 1 && reserved.raw_bytes() == 0,
+              "capture frames budget the raw allocation even if the vector holds fewer pixels than it can store");
         // The main thread's time per capture: four PNGs made (before) against four pictures kept (now).
         double before_ms = 1e9, now_ms = 1e9;
         for (int round = 0; round < 3; ++round) {

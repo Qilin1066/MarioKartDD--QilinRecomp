@@ -8,6 +8,7 @@
 #include <limits>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -263,7 +264,8 @@ int main() {
     check(error_of("[display]\nrender_resolution = 9\n").rfind("line 2: render_resolution is auto or a whole number from 1 to 8", 0) == 0,
           "a resolution out of range");
     check(error_has("[display]\nrender_resolution = x2\n", "whole number") && error_has("[display]\nrender_resolution = -1\n", "whole number") &&
-              error_has("[display]\nrender_resolution =\n", "whole number") && error_has("[display]\nrender_resolution = 99999\n", "whole number"),
+              error_has("[display]\nrender_resolution =\n", "whole number") && error_has("[display]\nrender_resolution = 99999\n", "whole number") &&
+              error_has("[display]\nrender_resolution = autox\n", "whole number"),
           "a resolution that isn't a number");
     {
         mkdd::Settings s;
@@ -473,6 +475,16 @@ int main() {
     check(error_has("[sound]\nvolume = 101\n", "from 0 to 100") && error_has("[sound]\nvolume = loud\n", "from 0 to 100"), "volume range");
     check(error_has("[sound]\noutput = 7.1\n", "output is stereo, surround or device"), "an unknown output");
     check(error_has("[sound]\nbalance = 101\n", "from -100") && error_has("[sound]\nbalance = left\n", "from -100"), "the balance is a number in its range");
+    {
+        const std::string oversized(128, '9');
+        std::vector<std::string> errors;
+        const auto recovered = mkdd::parse_settings_keeping_going(
+            "[display]\nwindow_x = -" + oversized + "\nwindow_y = 32767\n[sound]\nbalance = " + oversized +
+                "\nvolume = 73\n[network]\nport = " + oversized + "\nport = 65535\n", errors);
+        check(errors.size() == 3 && recovered.window_x == mkdd::kWindowCentered && recovered.window_y == 32767 &&
+                  recovered.balance == 0 && recovered.volume == 73 && recovered.lan_port == 65535,
+              "oversized numeric settings are reported and the remaining settings are recovered");
+    }
     check(error_has("[sound]\nmute_unfocused = sometimes\n", "true or false"), "muting is a switch");
     check(error_has("[sound]\nbass = 3\n", "[sound] has no 'bass'"), "an unknown sound setting");
     {
@@ -715,7 +727,7 @@ int main() {
         // %LOCALAPPDATA%; this test has no UTF-8 manifest.)
         std::filesystem::path dir = std::filesystem::temp_directory_path() / u8"mkdd_settings_test_設定_Ærø";
         dir += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
-        std::filesystem::remove_all(dir);
+        std::filesystem::remove_all(qilin::rt::storage_path(dir));
         std::filesystem::create_directories(dir);
         {
             std::string bytes = "old";
@@ -746,6 +758,12 @@ int main() {
                   "invalid readbacks and crops leave existing captures intact");
             check(!qilin::rt::write_ppm(dir, rgba, 3, 3, 1, 1) && std::filesystem::is_directory(dir),
                   "a failed PPM replacement is reported to the caller");
+            const auto dump_frame = dir / "frame-with-an-existing-name.ppm";
+            check(qilin::rt::write_new_ppm(dump_frame, rgba, 3, 3, 1, 1), "a frame dump can publish a new PPM");
+            rgba[16] = 0x99;
+            check(!qilin::rt::write_new_ppm(dump_frame, rgba, 3, 3, 1, 1) &&
+                      qilin::rt::read_file(dump_frame, ppm) && ppm == "P6\n1 1\n255\n\x11\x22\x33",
+                  "a frame dump cannot overwrite a file that claims its destination");
 #if defined(_WIN32)
             std::filesystem::path long_root(std::wstring(L"\\\\?\\") + std::filesystem::absolute(dir).make_preferred().native());
             long_root /= L"capture-output";
@@ -795,6 +813,65 @@ int main() {
                 check(same(s2, mkdd::default_settings()) && told.size() <= 6 && ms < 5000, "a huge file of nothing: the defaults, soon");
             }
         }
+        {
+            const auto profile = dir / "save-recovery";
+            std::filesystem::create_directories(profile);
+            const auto live = profile / "mkdd.ini";
+            const auto good = profile / "mkdd.ini.good";
+            const auto damaged = profile / "mkdd.ini.damaged";
+            const std::string loaded = "[sound]\nvolume = 12\n";
+            check(qilin::rt::write_file_atomically(live, loaded), "startup recovery fixture has existing settings");
+            auto& worker = qilin::host::file_writes();
+            std::promise<void> release;
+            worker.post([ready = release.get_future().share()]() -> std::string { ready.wait(); return {}; });
+            auto newest = mkdd::load_settings(profile);
+            check(newest.volume == 12, "startup reads the existing settings while its checkpoint waits");
+            newest.volume = 43;
+            const bool saved = mkdd::save_settings(profile, newest);
+            release.set_value();
+            std::string kept;
+            check(saved && worker.wait() && qilin::rt::read_file(good, kept) && kept == mkdd::settings_text(newest),
+                  "a save updates the recovery copy and a delayed startup checkpoint cannot replace it");
+
+            const std::string bom_only = "\xEF\xBB\xBF";
+            const std::string wide_blank("\xFF\xFE \0\r\0", 6);
+            check(qilin::rt::write_file_atomically(damaged, "earlier damage"), "an earlier damaged copy exists");
+            int version = 1;
+            for (const auto& blank : {bom_only, wide_blank}) {
+                check(qilin::rt::write_file_atomically(live, blank), "a blank encoding-marked file is written");
+                std::vector<std::string> told;
+                check(same(mkdd::load_settings(profile, &told), newest) && told.size() == 1 &&
+                          qilin::rt::read_file(damaged, kept) && kept == "earlier damage" &&
+                          qilin::rt::read_file(profile / ("mkdd.ini.damaged." + std::to_string(version++)), kept) && kept == blank &&
+                          qilin::rt::read_file(live, kept) && kept == mkdd::settings_text(newest),
+                      "recovery keeps the exact blank file and earlier backups while restoring the latest settings");
+            }
+
+            std::string no_final_newline = mkdd::settings_text(newest);
+            no_final_newline.pop_back();
+            std::vector<std::string> told;
+            check(qilin::rt::write_file_atomically(live, no_final_newline) &&
+                      same(mkdd::load_settings(profile, &told), newest) && told.empty() && worker.wait(),
+                  "a complete settings file without its final newline is accepted as an edit");
+
+            const std::string oversized(qilin::settings_io::max_settings_bytes + 1, 'x');
+            check(qilin::rt::write_file_atomically(live, oversized), "an oversized settings file is written");
+            const auto fallback = mkdd::load_settings(profile, &told);
+            check(same(fallback, newest) && !fallback.save_allowed && told.size() == 1 &&
+                      told[0].find("last good copy") != std::string::npos && !mkdd::save_settings(profile, newest) &&
+                      qilin::rt::read_file(live, kept) && kept == oversized,
+                  "an oversized live file stays intact while the game uses the last good copy with saving disabled");
+
+            std::promise<bool> ordered_save;
+            auto result = ordered_save.get_future();
+            worker.post([&profile, &newest, &ordered_save]() -> std::string {
+                std::string why;
+                const bool written = mkdd::save_settings_after_others(profile, newest, &why);
+                ordered_save.set_value(!written && why == "the previous file writes have not finished");
+                return {};
+            });
+            check(result.get() && worker.wait(), "a save requested behind the running worker refuses to jump the queue");
+        }
         {   // The menu's words.
             mkdd::speak("de_AT.UTF-8");
             check(mkdd::spoken() == "de" && std::string(mkdd::tr("Close (Esc)")) == "Schließen (Esc)" && std::string(mkdd::tr("no such text")) == "no such text" &&
@@ -803,7 +880,9 @@ int main() {
                   "the menu in German");
             for (const char* other : {"ja", "d", "", "deu", "auto"}) {
                 mkdd::speak(other);
-                check(mkdd::spoken() == "en" && std::string(mkdd::label("Add")) == "Add", "another language is English");
+                check(mkdd::spoken() == "en" && std::string(mkdd::tr("Add")) == "Add" && std::string(mkdd::label("Add")) == "Add###Add" &&
+                          std::string(mkdd::label("Add##reset")) == "Add###Add##reset",
+                      "English keeps the same widget identifiers as the translated labels");
             }
         }
 #if defined(_WIN32)
@@ -865,7 +944,14 @@ int main() {
             check(mkdd::save_settings(dir, changed) && qilin::rt::read_file(dir / "mkdd.ini.edited", kept) && kept == edit &&
                       same(mkdd::load_settings(dir), changed),
                   "an edit made while the game ran is kept beside the settings written over it");
-            std::filesystem::remove(dir / "mkdd.ini.edited");
+            const std::string another_edit = "[sound]\nvolume = 64\n";
+            check(qilin::rt::write_file_atomically(dir / "mkdd.ini", another_edit) && mkdd::save_settings(dir, changed) &&
+                      qilin::rt::read_file(dir / "mkdd.ini.edited", kept) && kept == edit &&
+                      qilin::rt::read_file(dir / "mkdd.ini.edited.1", kept) && kept == another_edit,
+                  "successive external edits keep both versions");
+            check(qilin::rt::write_file_atomically(dir / "mkdd.ini", another_edit) && mkdd::save_settings(dir, changed) &&
+                      !std::filesystem::exists(dir / "mkdd.ini.edited.2"),
+                  "repeating the same edit reuses its existing backup");
             // A link to a settings file kept elsewhere stays one.
             std::error_code ec;
             const auto elsewhere = dir / "elsewhere", linked = dir / "linked";
@@ -890,8 +976,10 @@ int main() {
         }
         // A folder nothing can be written in (here: "inside" a file): the defaults, and the game goes on.
         { std::ofstream(dir / "not-a-folder") << "x"; }
-        const mkdd::Settings unwritable = mkdd::load_settings(dir / "not-a-folder");
-        check(same(unwritable, d), "a folder that can't be written: the defaults, without stopping");
+        std::vector<std::string> unwritable_notices;
+        const mkdd::Settings unwritable = mkdd::load_settings(dir / "not-a-folder", &unwritable_notices);
+        check(same(unwritable, d) && unwritable_notices.size() == 1,
+              "a folder that can't be written uses the defaults and tells the player");
         check(!mkdd::save_settings(dir / "not-a-folder", changed), "and saving there says it failed");
         {
             std::string why;
@@ -928,7 +1016,7 @@ int main() {
               }(),
               "and mkdd.ini is written back clean");
         qilin::host::file_writes().wait();
-        std::filesystem::remove_all(dir);
+        std::filesystem::remove_all(qilin::rt::storage_path(dir));
     }
     {
         // Lines ended by CR alone (old Mac endings) or a mix: each its own line, numbered as such.
