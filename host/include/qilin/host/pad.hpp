@@ -71,6 +71,10 @@ struct PadState {
     // pedals; LB and RB its paddles.
     bool wheel = false;
     uint32_t id = 0;  // SDL's, while it is connected (pad_state)
+    // What its accelerometer reads, in m/s^2 (SDL's axes: x to the right, y up from its face, z to the player; at rest
+    // the pull upwards), while want_tilt asked for it and it has one.
+    bool has_pull = false;
+    std::array<float, 3> pull{};
 };
 
 }  // namespace qilin::host

@@ -22,6 +22,7 @@ enum class ColourAid : uint8_t { none, protan, deutan, tritan };
 struct Picture {
     Scaling scaling = Scaling::fit;
     bool smooth = true;       // bilinear; off: nearest pixel
+    bool soft_bars = false;   // where the picture leaves the window bare: itself, out of focus and dark, in place of black
     // Before the look (post.hpp): SMAA 1x anti-aliasing at the picture's own
     // size, then AMD FSR 1 (EASU, and RCAS at `sharpness`, 0..1) up to the
     // size it's shown at, where that is larger and the scaling isn't integer.

@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <clocale>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <set>
@@ -12,7 +13,9 @@
 #include <vector>
 
 #include "input.hpp"
+#include "driving.hpp"
 #include "input_map.hpp"
+#include "lap_book.hpp"
 #include "late_merge.hpp"
 #include "settings.hpp"
 #include "qilin/rt/options.hpp"
@@ -43,7 +46,115 @@ mkdd::BoundControls bind_player(const mkdd::Player& p, std::vector<std::string>&
 
 }  // namespace
 
+// The help with the driving (driving.hpp).
+void test_driving() {
+    namespace driving = mkdd::driving;
+    namespace host = qilin::host;
+    using mkdd::GcPad;
+    const auto given = [](GcPad pad, bool race, uint32_t frame) { driving::apply(1, pad, race, frame); return pad; };
+    driving::set_help(1, {true, 0, false, 0});
+    check(given({true, 0, 0, 0, 0, 0, 0, 0}, true, 1).buttons == mkdd::kGcA && given({true, 0, 0, 0, 0, 0, 0, 0}, false, 2).buttons == 0,
+          "a kart that accelerates by itself does so in a race, and A is the menus' own");
+    check(given({true, mkdd::kGcB | mkdd::kGcA, 0, 0, 0, 0, 0, 0}, true, 3).buttons == mkdd::kGcB && given({true, mkdd::kGcZ, -40, 0, 0, 0, 0, 0}, true, 4).stick_x == -40,
+          "B brakes, and the rest is as played");
+    GcPad other{true, 0, 0, 0, 0, 0, 0, 0};
+    driving::apply(0, other, true, 1);
+    check(other.buttons == 0, "another player's kart waits for A");
+
+    driving::set_help(1, {false, 200, true, 0});
+    const GcPad full{true, 0, 100, 0, 0, 0, 0, 0}, back{true, 0, -100, 0, 0, 0, 0, 0};
+    const int first = given(full, true, 100).stick_x, third = given(full, true, 102).stick_x;
+    int last = 0;
+    for (uint32_t f = 103; f < 115; ++f) last = given(full, true, f).stick_x;
+    check(first >= 15 && first < 35 && third > first && third < 60 && last == 100, "a key turns the stick over a moment, and gets all the way");
+    check(given(back, true, 115).stick_x > -35 && given(back, true, 115).stick_x < 0, "the other way starts at the middle");
+    check(given(full, false, 200).stick_x == 100, "in a menu a key is all the way at once");
+    driving::set_help(1, {false, 200, false, 0});
+    check(given(full, true, 201).stick_x == 100, "a stick is never held back");
+
+    // Tilted: gravity as the accelerometer reads it, 9.8 up; the left side down has it to the right.
+    const auto leaned = [](float degrees, unsigned all) { const float a = degrees / 57.29578f; return driving::tilt_of(9.8f * std::sin(a), 9.8f * std::cos(a), 0, all); };
+    check(leaned(0, 35) == 0 && leaned(1.5f, 35) == 0 && leaned(35, 35) == -1 && leaned(-35, 35) == 1 && leaned(-80, 35) == 1, "tilted left steers left, and flat is the middle");
+    check(std::abs(leaned(-18.5f, 35) - 0.5f) < 0.02f && driving::tilt_of(9.8f * 0.5f, 0, 9.8f * 0.866f, 30) < -0.99f, "half way is half, and a wheel's hold is the same as flat");
+    check(driving::tilt_of(30, 0, 0, 35) == 0 && driving::tilt_of(0, 0, 0, 35) == 0, "shaken or falling it steers nothing");
+    driving::set_help(1, {false, 0, false, -0.5f});
+    check(given({true, 0, 10, 0, 0, 0, 0, 0}, true, 300).stick_x == -58 && given({true, 0, 90, 0, 0, 0, 0, 0}, true, 301).stick_x == 90 && given({true, 0, 0, 0, 0, 0, 0, 0}, false, 302).stick_x == 0,
+          "the tilt is a stick of its own in a race, the stick itself before it, and nothing in a menu");
+    float at = 0;
+    for (int i = 0; i < 20; ++i) at = driving::settled(at, 1.0f, 16'000'000);
+    check(driving::settled(0, 1.0f, 16'000'000) < 0.6f && at > 0.99f && driving::settled(0.01f, 0, 16'000'000) == 0, "a tremble is evened out, and the middle is the middle");
+    driving::set_help(1, {});
+
+    // Who steers: a key or the D-pad, or a stick.
+    mkdd::BoundControls b;
+    b.controls[mkdd::kCtlStickLeft] = {{mkdd::Binding::kPad, host::kPadLSLeft, -1}, {mkdd::Binding::kKey, 0, 3}, {mkdd::Binding::kPad, host::kPadLeft, -1}};
+    std::array<bool, 8> down{};
+    mkdd::KeySource keys{down.data(), int(down.size())};
+    host::PadState pad;
+    pad.connected = true;
+    const bool rest = driving::steered_by_keys(b, pad, keys);
+    down[3] = true;
+    const bool key = driving::steered_by_keys(b, pad, keys);
+    pad.buttons = host::kPadLSLeft;
+    const bool stick = driving::steered_by_keys(b, pad, keys);
+    down[3] = false, pad.buttons = host::kPadLeft;
+    check(!rest && key && !stick && driving::steered_by_keys(b, pad, keys), "a key or the D-pad steers gradually, a stick doesn't");
+
+    // The opening film: Start in its first showing, then never again until the console starts anew.
+    driving::OpeningSkip skip;
+    const auto presses = [&](uint32_t application, uint32_t from, uint32_t fields) {
+        int n = 0;
+        for (uint32_t f = from; f < from + fields; ++f) n += skip.press(true, application, f);
+        return n;
+    };
+    check(presses(4, 0, 300) == 0 && presses(12, 300, 60) > 0 && presses(5, 360, 100) == 0 && presses(12, 460, 600) == 0, "the opening film is passed by once, and seen when it comes again at the title");
+    check(presses(4, 1060, 10) == 0 && presses(12, 1070, 60) > 0, "after the console's reset it is passed by again");
+    driving::OpeningSkip off;
+    check(!off.press(false, 12, 40) && !off.press(false, 12, 41), "unless it is to be seen");
+}
+
+// The lap times (lap_book.hpp): what of a race is told and kept, and the file read back.
+void test_laps() {
+    namespace laps = mkdd::laps;
+    laps::Follow follow;
+    laps::Seen s;
+    s.course = 0x21, s.level = 2, s.laps = 3;
+    check(follow.look(0, s).empty(), "nothing at the start");
+    s.lap = 1, s.times = {31'250};
+    auto first = follow.look(0, s);
+    check(first.size() == 1 && first[0].lap == 1 && first[0].ms == 31'250 && follow.look(0, s).empty(), "a lap is told once");
+    s.lap = 2, s.times = {31'250, 30'100};
+    (void)follow.look(0, s);
+    s.lap = 3, s.times = {31'250, 30'100, 29'900}, s.over = true, s.total = 91'250, s.place = 2;
+    const auto end = follow.look(0, s);
+    check(end.size() == 2 && end[0].lap == 3 && end[1].lap == 0 && end[1].ms == 91'250 && end[1].laps.size() == 3 && end[1].place == 2 && follow.look(0, s).empty(), "the last lap and the race, once");
+    s = {.course = 0x21, .level = 2, .laps = 3};
+    (void)follow.look(0, s);
+    s.lap = 1, s.times = {30'000};
+    check(follow.look(0, s).size() == 1, "a race started again is another");
+    s.lap = 3, s.times = {30'000, 5'999'999, 5'999'999}, s.over = true, s.total = 5'999'999;
+    check(follow.look(0, s).empty(), "laps nobody drove are none");
+    laps::Follow late;
+    s.lap = 2, s.over = false, s.times = {30'000, 30'000};
+    check(late.look(0, s).empty(), "a race not seen from its start isn't kept");
+
+    check(laps::time_text(91'250) == "1:31.250" && laps::time_read("1:31.250") == 91'250 && laps::time_read("0:05.007") == 5'007, "a time is written and read back");
+    check(!laps::time_read("1:31.25") && !laps::time_read("1:61.250") && !laps::time_read("") && !laps::time_read("lap") && !laps::time_read("1:2:3.000"), "what isn't one is none");
+    std::string text = "date,course,class,player,place,time,laps\r\n" + laps::line_of(end[1], "2027-01-02 13:05");
+    check(text.ends_with("2027-01-02 13:05,Baby Park,150cc,1,2,1:31.250,0:31.250,0:30.100,0:29.900\n"), "a race is one line");
+    text += "nonsense\n2027-01-02 14:00,Baby Park,150cc,1,1,1:30.000,0:30.000,0:30.000,0:30.000\n2027-01-02 14:00,Baby Park,Mirror,1,1,1:40.000,0:30.000,0:40.000,0:30.000";
+    laps::Book book;
+    book.read(text);
+    check(book.best_lap(0x21, 2) == 29'900 && book.best_race(0x21, 2, 3) == 90'000 && book.best_race(0x21, 2, 7) == 0 && book.best_lap(0x21, 0) == 0, "the best of a course and class, not of the best race alone");
+    const auto rows = book.rows();
+    check(rows.size() == 2 && rows[0].races == 2 && rows[0].race == 90'000 && rows[1].level == 3 && rows[1].lap == 30'000, "a row for each course and class driven");
+    for (unsigned id = 0; id < 0x50; ++id)
+        if (*laps::course_name(id)) check(id >= 0x21 && id <= 0x33, "only the sixteen courses");
+}
+
 int main() {
+    test_driving();
+    test_laps();
     {
         mkdd::LetGo l;
         check(!l.look(true, 5), "nothing to let go: the game has all");

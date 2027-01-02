@@ -159,12 +159,14 @@ struct Told {
 };
 std::vector<Told> g_problems;  // under g_problem_lock
 std::atomic<const char* (*)(const char*)> g_words{nullptr};
+std::atomic<std::string (*)(std::string_view)> g_reasons{nullptr};  // (what fills the places: another reason, a file's name)
 // A text in the player's language, its places filled in.
 std::string worded(const char* text, const std::array<std::string, 4>& is) {
     const auto words = g_words.load(std::memory_order_acquire);
+    const auto reasons = g_reasons.load(std::memory_order_acquire);
     std::string out;
     for (const char* t = words ? words(text) : text; *t;) {
-        if (t[0] == '{' && t[1] >= '0' && t[1] <= '3' && t[2] == '}') out += is[size_t(t[1] - '0')], t += 3;
+        if (t[0] == '{' && t[1] >= '0' && t[1] <= '3' && t[2] == '}') out += reasons ? reasons(is[size_t(t[1] - '0')]) : is[size_t(t[1] - '0')], t += 3;
         else out += *t++;
     }
     return out;
@@ -615,8 +617,8 @@ std::optional<Save> as_gci(const std::vector<uint8_t>& bytes, const std::string&
         } else if (blocks == 0 || blocks > kCardBlocks) {
             why = "as a " + std::string(form) + " its entry says " + std::to_string(blocks) + " blocks (a card has 251)";
         } else if (bytes.size() != size) {
-            why = "as a " + std::string(form) + " (" + (header ? std::to_string(header) + "-byte header, " : std::string()) + "64-byte entry, " +
-                  std::to_string(blocks) + (blocks == 1 ? " block" : " blocks") + ") it would be " + std::to_string(size) + " bytes, but it is " + std::to_string(bytes.size());
+            why = "as a " + std::string(form) + " with the " + std::to_string(blocks) + " blocks its entry says it would be " + std::to_string(size) +
+                  " bytes, but it is " + std::to_string(bytes.size());
         } else {
             out.gci.assign(bytes.begin() + std::ptrdiff_t(header), bytes.end());
             std::memcpy(out.gci.data(), out.entry.e.data(), kEntrySize);
@@ -1597,7 +1599,10 @@ std::string take_card_problem() {
     for (const Told& told : std::exchange(g_problems, {})) all += (all.empty() ? "" : "\n") + worded(told.text, told.is);
     return all;
 }
-void set_card_words(const char* (*words)(const char*)) { g_words.store(words, std::memory_order_release); }
+void set_card_words(const char* (*words)(const char*), std::string (*reasons)(std::string_view)) {
+    g_reasons.store(reasons, std::memory_order_release);
+    g_words.store(words, std::memory_order_release);
+}
 
 // ---- the settings menu's card manager (card.hpp)
 namespace {

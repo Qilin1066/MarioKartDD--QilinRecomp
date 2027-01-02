@@ -4,6 +4,19 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Sound: the music, the effects and the drivers' voices each have a volume of their own.
+- Races: a speedometer (km/h or mph) and "Show what is pressed" at the lower edge of each player's picture, both off until you choose them.
+- Races: "Field of view", 80 to 150 percent of the game's own, in split screen too.
+- "Say each lap's time": at the end of a lap its time and how far it is from your best on that course and in that class. The races you drive to the end are kept in race-times.csv in the data folder, and the Game page lists your best of each course.
+- The HUD's parts at the sides can be made smaller, or left out while you drive; a key or button of your choice switches them off and on.
+- Controls: "The kart accelerates by itself", for each player; B still brakes.
+- Controls: a controller with a motion sensor steers by tilting it, if you choose so.
+- Controls: a key or the D-pad can steer gradually, so that a short press steers a little.
+- "Skip the opening film": straight on to the title screen.
+- "Soft bars": where the picture doesn't fill the window, it is shown there out of focus and dark, in place of black bars.
+- Display: 21:9 is exactly 21:9. It was a little wider (64:27).
+- What the game says of a network that can't be used, of a save that can't be read and of settings that can't be written has its reason in your language too. The reason was in English.
+- German: the memory cards are called Memory Cards, as the game calls them.
 - Where the graphics chip can't draw sixty pictures a second, the game keeps its speed: some pictures are left out, where everything ran slow, the sound with it (#8). "Keep the game's speed when the GPU can't keep up" on the Display page switches it off.
 - On a graphics chip that is too slow, a race no longer stands still in every frame until the chip has answered whether a player's mark or the sun is hidden; such a mark may come or go a picture later (#8).
 - Controls: "Stick all the way at" for a worn stick that no longer gets to its edge, and "Gentler near the middle" for finer steering.

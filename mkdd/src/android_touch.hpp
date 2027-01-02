@@ -1,6 +1,8 @@
 #pragma once
 #include "input.hpp"
+#include "touch.hpp"
 namespace mkdd::android_touch {
+TouchRace race_now();  // the race as the game has it now (the guest's thread; on every system)
 void apply(GcPad& pad);  // guest thread at PADRead
 void update_ui(bool settings, bool blocked);  // main thread
 bool take_menu_request();

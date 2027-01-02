@@ -27,12 +27,14 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "qilin/host/capture.hpp"
 #include "qilin/host/display.hpp"
 #include "banner.hpp"
+#include "lap_book.hpp"
 #include "settings.hpp"
 #include "touch_layout.hpp"
 #include "card.hpp"
@@ -80,6 +82,7 @@ public:
     void save_now() { if (ok_ && open_) save(); }
     // Something the player should know (mkdd.ini had mistakes, say): shown at the bottom for a while.
     void notify(const std::string& text, uint64_t ms = 20000);
+    void lap(const laps::Event& e);  // a lap or a race finished: kept, and said if that is wanted
     // Why the game stands still, on the picture beside that until the next call; "": it goes on.
     void pause_note(const std::string& why);
     // Whether the controls changed since the last call (the main loop's
@@ -162,6 +165,8 @@ private:
     bool testing_ = false;         // the controller test is open: its buttons do nothing in the menu
     uint64_t test_end_since_ = 0;  // since when its B is held, which ends it
     void draw_frame_times();
+    bool race_readouts_shown() const;
+    void draw_race_readouts();
     void begin_capture(int control);
     void end_capture(uint32_t release_buttons);
     bool capture_ready();
@@ -183,11 +188,12 @@ private:
     bool sdl_backend_ = false, vulkan_backend_ = false;
     unsigned zoom_ = 100;  // ... and the player's own size of it (Settings::menu_scale)
     float dpi_ = 1.0f;  // the display's scale the menu is drawn at
-    bool overlay_due(bool hint);
+    bool overlay_due(bool hint, bool readouts);
     uint64_t active_ms_ = 0;   // the last input or window event, in SDL ticks (the open menu is built anew after one)
     uint64_t built_ms_ = 0;    // when the drawing was last built,
     bool built_ = false;       // and whether that was in this tick
     bool built_hint_ = false;  // what the drawing over the game holds, and the window it is for
+    bool built_readouts_ = false;
     int built_w_ = 0, built_h_ = 0;
     bool drawn_ = false, peek_ = false, controls_changed_ = false, reload_textures_ = false;
     std::vector<std::string> frame_details_;
@@ -213,6 +219,9 @@ private:
     std::string restore_note_;   // why a save couldn't be restored (the Game page's own)
     std::string lan_note_;       // why the LAN peers typed in were not kept
     bool history_loaded_ = false;
+    std::optional<laps::Book> book_;  // (read at the first lap)
+    std::vector<laps::Book::Row> times_;
+    bool times_loaded_ = false;
     std::vector<SaveBackup> save_history_;
     std::filesystem::path restore_file_;  // the one asked about (restore_question); empty: none
     std::string restore_label_;

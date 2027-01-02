@@ -35,7 +35,7 @@ inline constexpr uint64_t kCardQuietNs = 500'000'000;
 // copies of one save), once; empty when there is nothing new. From any thread (main.cpp shows it on screen).
 std::string take_card_problem();
 // The same in the player's language: `words` gives the text for an English one (menu_text.hpp's tr; nullptr: English).
-void set_card_words(const char* (*words)(const char*));
+void set_card_words(const char* (*words)(const char*), std::string (*reasons)(std::string_view) = nullptr);
 // The folder that is the card in a slot: <user folder>/card-a, card-b.
 std::filesystem::path card_folder(uint32_t slot);
 // The host disk's free bytes where a card's folder is, or none when it can't be told:

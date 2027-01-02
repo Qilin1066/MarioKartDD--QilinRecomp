@@ -71,6 +71,7 @@ HOST_SHADERS = [
     ("present.vert", "kPresentVert", []),
     ("plain.frag", "kPlainFrag", []),
     ("flat.frag", "kFlatFrag", []),
+    ("bars.frag", "kBarsFrag", []),
     ("crt.frag", "kCrtFrag", []),
 ]
 # SMAA's three passes, each a vertex and a fragment shader from the one source; FSR's two.

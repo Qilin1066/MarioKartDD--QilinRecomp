@@ -33,6 +33,7 @@
 #include "enhance.hpp"
 #include "hud.hpp"
 #include "interp.hpp"
+#include "race_readouts.hpp"
 
 namespace mkdd::enhance {
 
@@ -63,6 +64,12 @@ constexpr uint32_t kCameraCount = 0x20;   // RaceInfo: cameras (a signed half wo
 constexpr uint32_t kCameras = 0x200;      // KartCtrl: KartCam* for each camera (802A0278)
 constexpr uint32_t kCameraFar = 0x154;    // KartCam: copied to the clipper and used by GrafPort
 constexpr uint32_t kCameraAspect = 0x168; // KartCam: the aspect DoPort gave it (8029E194)
+constexpr uint32_t kCameraFovy = 0x148;   // KartCam: its angle of view up and down, in degrees (802B3544)
+constexpr uint32_t kCameraKart = 0xE3;    // KartCam: the kart it follows (802B358C)
+constexpr uint32_t kBodies = 0xA0;        // KartCtrl: KartBody* for each kart (GetCarSpeed, 802B146C)
+constexpr uint32_t kBodyState = 0x578, kBodyHeld = 0x200, kBodySpeed = 0x444;  // KartBody: the same function's
+constexpr float kKmh = 2.16f;             // units a frame as km/h, its own factor
+constexpr uint32_t kPortFovy = 0xBC;      // GrafPort: what its projection is made with (802B3370)
 
 constexpr float kOriginal = 4.0f / 3.0f;  // the shape the unwidened frame is shown at
 
@@ -121,8 +128,42 @@ void wipe_circle(Cpu& c) {
     original(c);
     pokef(box, x0), pokef(box + 8, x1);
 }
+// A wider or narrower look ahead (set_camera_view): the cameras' angle scaled where it is read, never where the game
+// keeps it, which moves it itself from frame to frame: the projection a view is drawn with, the clipper that leaves out
+// what is outside it, and the angle the effects that follow a camera ask for.
+std::atomic<float> g_view{1.0f};
+void with_view(Cpu& c, rt::GuestFn original, uint32_t at) {
+    const float view = g_view.load(std::memory_order_relaxed);
+    const float own = view != 1.0f && in_ram(at) ? peekf(at) : 0.0f;
+    if (!(own >= 10.0f && own <= 120.0f)) return original(c);
+    pokef(at, seen_angle(own, view));
+    original(c);
+    pokef(at, own);
+}
+void port_set(Cpu& c) {
+    static const rt::GuestFn original = rt::wrapped(build::at("setPort__8GrafPortFv"));
+    with_view(c, original, c.r[3] + kPortFovy);
+}
+void clipper_set(Cpu& c) {
+    static const rt::GuestFn original = rt::wrapped(build::at("SetClipper__7KartCamFv"));
+    with_view(c, original, c.r[3] + kCameraFovy);
+}
+void clipper_checked(Cpu& c) {
+    static const rt::GuestFn original = rt::wrapped(build::at("CheckClipper__7KartCamFv"));
+    with_view(c, original, c.r[3] + kCameraFovy);
+}
+void camera_angle(Cpu& c) {
+    static const rt::GuestFn original = rt::wrapped(build::at("GetCamFovy__8KartCtrlFi"));
+    original(c);
+    const float view = g_view.load(std::memory_order_relaxed), own = float(c.ps0[1]);
+    if (view != 1.0f && own >= 10.0f && own <= 120.0f) give(c, seen_angle(own, view));
+}
 const build::Native kWrappers[] = {
     {kWipeCircle, wipe_circle, "TWipeCircle::drawBufferImage"},
+    {"setPort__8GrafPortFv", port_set, "GrafPort::setPort"},
+    {"SetClipper__7KartCamFv", clipper_set, "KartCam::SetClipper"},
+    {"CheckClipper__7KartCamFv", clipper_checked, "KartCam::CheckClipper"},
+    {"GetCamFovy__8KartCtrlFi", camera_angle, "KartCtrl::GetCamFovy"},
 };
 
 // A race in progress holds copies of the getters' values: each camera's is
@@ -171,6 +212,21 @@ void rescale_cameras(float change, unsigned distance) {
     }
 }
 
+// How fast each view's kart goes, for the readout: as KartCtrl::GetCarSpeed has it.
+void note_speeds(bool race) {
+    const Places& addresses = places();
+    const uint32_t ctrl = race ? rt::peek32(addresses.kart_controller) : 0, manager = race ? rt::peek32(addresses.race_manager) : 0;
+    const uint32_t info = in_ram(manager) ? rt::peek32(manager + kRaceInfo) : 0;
+    const int count = in_ram(info) && in_ram(ctrl) ? std::clamp(int(static_cast<int16_t>(rt::peek16(info + kCameraCount))), 0, 4) : 0;
+    for (int i = 0; i < count; ++i) {
+        const uint32_t cam = rt::peek32(ctrl + kCameras + 4 * uint32_t(i)), kart = in_ram(cam) ? *rt::guest_ptr(cam + kCameraKart) : 255;
+        const uint32_t body = kart < 8 ? rt::peek32(ctrl + kBodies + 4 * kart) : 0;
+        const float speed = !in_ram(body) ? -1.0f : rt::peek32(body + kBodyState) & kBodyHeld ? 0.0f : std::fabs(peekf(body + kBodySpeed)) * kKmh;
+        readouts::g_kmh[size_t(i)].store(speed < 1000.0f ? speed : -1.0f, std::memory_order_relaxed);
+    }
+    readouts::g_views.store(unsigned(count), std::memory_order_release);
+}
+
 }  // namespace
 
 void set_aspect(float aspect, Hud hud) {
@@ -179,6 +235,12 @@ void set_aspect(float aspect, Hud hud) {
     hud::set_widening_source(end_frame);
     hud::set_play_source(frame_in_race);
 }
+
+float seen_angle(float degrees, float view) {
+    constexpr float kRadians = 3.14159265f / 180.0f;
+    return std::min(std::atan(std::tan(degrees * 0.5f * kRadians) * view) * 2.0f / kRadians, 130.0f);
+}
+void set_camera_view(unsigned percent) { g_view.store(float(std::clamp(percent, 50u, 200u)) / 100.0f, std::memory_order_relaxed); }
 
 void set_draw_distance(unsigned multiplier) {
     g_distance.store(std::clamp(multiplier, 1u, 16u), std::memory_order_relaxed);
@@ -199,6 +261,7 @@ bool frame_in_race() { return g_frame_race.load(std::memory_order_relaxed); }
 float frame_drawn() {
     const bool race = in_race();
     mtxtag::note_wheels(race);
+    note_speeds(race);
     const float widening = g_widening.load(std::memory_order_relaxed);
     const float drawn = race ? widening : 1.0f;
     g_frame_race.store(race, std::memory_order_relaxed);

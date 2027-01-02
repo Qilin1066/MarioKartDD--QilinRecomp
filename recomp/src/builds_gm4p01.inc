@@ -252,6 +252,15 @@ constexpr Place kGm4p01Places[] = {
     {"mIsPause__12PauseManager", 0x803D551Cu, false, "tstPause__12PauseManagerFv"},  // GM4E01 +0x9E40, its neighbours' shift
     {"setRaceCourse__Q29GameAudio10ParametersF9ECourseID", 0x80119390u, true},  // symbols.yml (+0x30, as its neighbours)
     {"sRaceCourse__Q29GameAudio10Parameters", 0x803D54E8u, false, "setRaceCourse__Q29GameAudio10ParametersF9ECourseID"},  // GM4E01 +0x9E40, its neighbours' shift
+    {"mixOut__8JAISeMgrFv", 0x8008B230u, true},  // symbols.yml (+0x0, as its neighbours)
+    {"mixOut__9JAISeqMgrFv", 0x8008D01Cu, true},  // symbols.yml (+0x0, as its neighbours)
+    {"mixOut__12JAIStreamMgrFv", 0x8008F5F8u, true},  // symbols.yml (+0x0, as its neighbours)
+    {"calc__6AppMgrFv", 0x801D1AF4u, true},  // symbols.yml (-0x74, as its neighbours)
+    {"msGameApp__6AppMgr", 0x803D5BE0u, false, "calc__6AppMgrFv"},  // symbols.yml (+0x9E40, as its neighbours)
+    {"setPort__8GrafPortFv", 0x802B3314u, true},  // symbols.yml (-0x3C, as its neighbours)
+    {"SetClipper__7KartCamFv", 0x802B3154u, true},  // symbols.yml (-0x3C, as its neighbours)
+    {"CheckClipper__7KartCamFv", 0x802B31C4u, true},  // symbols.yml (-0x3C, as its neighbours)
+    {"GetCamFovy__8KartCtrlFi", 0x802B1218u, true},  // symbols.yml (-0x3C, as its neighbours)
     {"OSGetLanguage", 0x800EABE0u, true},  // symbols.yml (the PAL SDK's own)
 };
 // .init is the same in both builds (symbols.yml: memset, __fill_mem and memcpy where GM4E01

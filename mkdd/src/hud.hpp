@@ -5,6 +5,7 @@
 // tests link it without the game's patches (enhance.cpp gives it the widening).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include "gx.hpp"
@@ -38,6 +39,14 @@ void set_play_source(bool (*source)());
 // height (fractions, 0 to 0.25; 0, 0: where the game puts them). In play
 // only, at any shape (4:3 too).
 void set_insets(float across, float down);
+// The parts at the sides smaller, 0.5 to 1 of the game's own size, each about its own edge; those in the middle (the
+// countdown, the messages, the pause menu) keep theirs. In play only, as the insets.
+void set_size(float size);
+// The parts at the sides not drawn while a race is being driven (set_driven: pad.cpp, from the game's own state):
+// paused, after the finish and everywhere else they are there.
+void set_hidden(bool hidden);
+inline std::atomic<bool> g_driven{false};
+inline void set_driven(bool driven) { g_driven.store(driven, std::memory_order_relaxed); }
 // The rule for that, in EFB pixels: the move (dx, dy) of a part spanning
 // [x0, x1] and [y0, y1] in a view spanning [left, right] and [top, bottom];
 // false if it stays (it fills the view's width, is in the middle third across,

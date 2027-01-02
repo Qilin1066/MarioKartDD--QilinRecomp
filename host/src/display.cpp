@@ -436,6 +436,7 @@ struct Display::Impl {
         int trigger_tap_l = 0, trigger_tap_r = 0;
         uint32_t analog_held = 0;
         RumbleOutput rumble;
+        bool tilt = false;  // its accelerometer is on (want_tilt)
         PadState state;
         bool awaiting_release = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
@@ -694,7 +695,7 @@ struct Display::Impl {
     VkSampler linear = VK_NULL_HANDLE, nearest = VK_NULL_HANDLE;
     // The looks' pipelines into images of one format, each made when it is first drawn with: the plain
     // look with its area filter, the CRT, and the plain one for a picture that isn't made smaller.
-    enum : unsigned { kPlain, kCrt, kFlat, kLooks };
+    enum : unsigned { kPlain, kCrt, kFlat, kBars, kLooks };
     struct Looks {
         VkFormat format = VK_FORMAT_UNDEFINED;
         VkPipeline pipelines[2 * kLooks] = {};  // then those with the player's colours (Picture::brightness...)
@@ -702,9 +703,11 @@ struct Display::Impl {
     Looks looks;
     Colours colours;  // colours_of(picture)
     VkPipeline look = VK_NULL_HANDLE;  // the next record's; null: the last pass before it draws (Post::Result::draws)
+    VkPipeline bars = VK_NULL_HANDLE;  // ... and what the window's bare part is drawn with; null: black
     // The passes before the look, and a capture's own target (RGBA8 whatever the window's format) with its pipelines.
     Post post;
     Image shot;
+    VkFormat shot_format = kFrameFormat;
     Looks shot_looks;
     Buffer shot_pixels;           // ... read back
     uint32_t shot_idle = 0;       // pictures since the last capture: its image and memory are given back after a while
@@ -877,6 +880,7 @@ struct Display::Impl {
         const VkShaderModule vert = module(gpu, kPresentVert, sizeof kPresentVert);
         const VkShaderModule frag = which == kCrt    ? module(gpu, kCrtFrag, sizeof kCrtFrag)
                                     : which == kFlat ? module(gpu, kFlatFrag, sizeof kFlatFrag)
+                                    : which == kBars ? module(gpu, kBarsFrag, sizeof kBarsFrag)
                                                      : module(gpu, kPlainFrag, sizeof kPlainFrag);
         VkPipelineShaderStageCreateInfo stages[2]{{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                   {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
@@ -1239,19 +1243,25 @@ struct Display::Impl {
 
     // Before a frame's commands, with nothing in flight: the passes before the
     // look made ready for this picture and size, and the look's source set.
-    void prepare(VkImageView view, uint32_t sw, uint32_t sh, VkRect2D r, Looks& into, bool unchanged = false) {
+    void prepare(VkImageView view, uint32_t sw, uint32_t sh, VkExtent2D size, VkRect2D r, Looks& into, bool unchanged = false) {
         // FSR where the picture is shown larger than it is: at whole multiples its pixels are the point.
         const bool fsr = picture.fsr && picture.scaling != Scaling::integer;
         const bool use_crt = picture.look == Look::crt;
         const Post::Result shown = post.prepare(view, sw, sh, picture.smaa, fsr, r.extent.width, r.extent.height, picture.sharpness,
                                                 use_crt ? VK_FORMAT_UNDEFINED : into.format, unchanged, colours);
         look = VK_NULL_HANDLE;
-        if (shown.draws) return;
+        bars = picture.soft_bars && (r.extent.width < size.width || r.extent.height < size.height) ? look_pipeline(into, kBars) : VK_NULL_HANDLE;
+        if (shown.draws) {
+            if (bars) give_source(view, linear);  // (the bars alone: the picture as it came)
+            return;
+        }
         // (No window pixel holds more than one of the picture's: nothing for the plain look's area filter.)
         const bool enlarged = r.extent.width >= shown.width && r.extent.height >= shown.height;
         look = look_pipeline(into, use_crt ? kCrt : enlarged ? kFlat : kPlain);
-        VkDescriptorImageInfo ii{picture.smooth || picture.look == Look::crt ? linear : nearest, shown.view,
-                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        give_source(shown.view, picture.smooth || picture.look == Look::crt ? linear : nearest);
+    }
+    void give_source(VkImageView view, VkSampler sampler) {
+        VkDescriptorImageInfo ii{sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         wr.dstSet = set;
         wr.descriptorCount = 1;
@@ -1268,6 +1278,7 @@ struct Display::Impl {
         // What may have made the picture, and what uses it after (the renderer's passes and copies).
         constexpr VkPipelineStageFlags2 kUsers = kDrawn | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
                                                  VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        const VkPipelineStageFlags2 reads_at = post.reads_at() | (bars ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VkPipelineStageFlags2{0});
         // One barrier command before each pass and one at the end, each with every change due by then, between
         // the stages that need it: the next frame's vertices, which a tiled GPU could be working on
         // while this picture's pixels are drawn, aren't held back.
@@ -1281,9 +1292,9 @@ struct Display::Impl {
             region.imageExtent = {frame.width, frame.height, 1};
             vkCmdCopyBufferToImage(cmd, staging.buffer, frame.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             barriers.add(frame.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                         post.reads_at());
+                         reads_at);
         } else {  // drawn by the caller: wait for it
-            barriers.add(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kUsers, post.reads_at());
+            barriers.add(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kUsers, reads_at);
         }
         post.record(cmd, barriers);
         barriers.add(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, kDrawn, kDrawn);  // (after the wait for the image, at kDrawn)
@@ -1303,10 +1314,10 @@ struct Display::Impl {
         vkCmdBeginRendering(cmd, &ri);
         const VkViewport vp{float(r.offset.x), float(r.offset.y), float(r.extent.width), float(r.extent.height), 0, 1};
         const VkRect2D whole{{0, 0}, dst_size};
-        if (look) {
-            vkCmdSetViewport(cmd, 0, 1, &vp);
-            vkCmdSetScissor(cmd, 0, 1, &whole);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, look);
+        const auto draw_with = [&](VkPipeline pipeline, const VkViewport& at, const VkRect2D& within) {
+            vkCmdSetViewport(cmd, 0, 1, &at);
+            vkCmdSetScissor(cmd, 0, 1, &within);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
             // (Every look's shader names the push constants, so every one is given them: VUID-vkCmdDraw-None-08601.)
             Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : vp.width,
@@ -1314,9 +1325,19 @@ struct Display::Impl {
             for (size_t i = 0; i < 3; ++i) std::copy(colours.rows[i].begin(), colours.rows[i].end(), p.rows[i]);
             vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
             vkCmdDraw(cmd, 3, 1, 0, 0);
-        } else {
-            post.draw(cmd, r);
+        };
+        if (bars) {  // the window's bare parts, each on its own: under the picture nothing is drawn twice
+            const VkViewport full{0, 0, float(dst_size.width), float(dst_size.height), 0, 1};
+            const auto left = uint32_t(r.offset.x), top = uint32_t(r.offset.y), right = left + r.extent.width, bottom = top + r.extent.height;
+            const VkRect2D bare[] = {{{0, 0}, {left, dst_size.height}},
+                                     {{int32_t(right), 0}, {dst_size.width - right, dst_size.height}},
+                                     {{int32_t(left), 0}, {r.extent.width, top}},
+                                     {{int32_t(left), int32_t(bottom)}, {r.extent.width, dst_size.height - bottom}}};
+            for (const VkRect2D& b : bare)
+                if (b.extent.width && b.extent.height) draw_with(bars, full, b);
         }
+        if (look) draw_with(look, vp, whole);
+        else post.draw(cmd, r);
         if (overlay && with_overlay) {
             const VkViewport full{0, 0, float(dst_size.width), float(dst_size.height), 0, 1};
             vkCmdSetViewport(cmd, 0, 1, &full);
@@ -1898,6 +1919,7 @@ bool Display::poll() {
         pad.state.lt = std::max(unit(gameplay_axis(trigger_l, kPadLT)), 0.0f);
         pad.state.rt = std::max(unit(gameplay_axis(trigger_r, kPadRT)), 0.0f);
         pad.state.wheel = pad.wheel;
+        pad.state.has_pull = pad.tilt && SDL_GetGamepadSensorData(p, SDL_SENSOR_ACCEL, pad.state.pull.data(), 3);
         b |= held;
         // Taking a button for the menu suppresses gameplay, but it still joins the pad.
         const uint32_t join_buttons = held | pad.menu_buttons;
@@ -2038,6 +2060,17 @@ PadState Display::pad_state(int place) const {
     PadState state = p->state;
     state.id = p->id;
     return state;
+}
+void Display::want_tilt(int place, bool wanted) {
+    Impl::Pad* p = impl_->pad_at(place);
+    if (!p || p->tilt == wanted) return;
+    p->tilt = wanted;  // (also where there is none: asked once)
+    if (SDL_GamepadHasSensor(p->pad, SDL_SENSOR_ACCEL) && !SDL_SetGamepadSensorEnabled(p->pad, SDL_SENSOR_ACCEL, wanted))
+        note("controllers: its motion sensor can't be switched %s: %s", wanted ? "on" : "off", SDL_GetError());
+}
+bool Display::has_tilt(int place) const {
+    const Impl::Pad* p = impl_->pad_at(place);
+    return p && SDL_GamepadHasSensor(p->pad, SDL_SENSOR_ACCEL);
 }
 uint32_t Display::pad_buttons_for_menu(int place) const {
     const Impl::Pad* p = impl_->pad_at(place);
@@ -2225,7 +2258,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
     // (the fence was waited for: the sets aren't in use).
     const auto picture_rect = d.place(dst_size, aspect, lines);
     if (d.shot.image && ++d.shot_idle > 600) d.drop_shot();
-    d.prepare(src ? view : d.frame.view, sw, sh, picture_rect, d.looks, d.still);
+    d.prepare(src ? view : d.frame.view, sw, sh, dst_size, picture_rect, d.looks, d.still);
 
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
@@ -2510,15 +2543,19 @@ std::vector<uint8_t> Display::read_back() {
     return read_image(d.gpu, d.cmd, d.done, d.target);
 }
 
-std::vector<uint8_t> Display::capture(uint32_t& width, uint32_t& height) {
+std::vector<uint8_t> Display::capture(uint32_t& width, uint32_t& height, bool with_overlay) {
     Impl& d = *impl_;
     const VkExtent2D size = d.window ? d.extent : VkExtent2D{d.target.width, d.target.height};
     width = size.width, height = size.height;
     if (!d.shown_any || size.width == 0 || size.height == 0) return {};
     wait_fence(d.gpu.device, d.done, "the picture on its way to the window");
-    if (d.shot.width != size.width || d.shot.height != size.height) {
+    // (The overlay is drawn for the window's own format, and nothing else.)
+    const bool as_window = with_overlay && d.window && (d.swap_format == VK_FORMAT_B8G8R8A8_UNORM || d.swap_format == VK_FORMAT_R8G8B8A8_UNORM);
+    const VkFormat format = as_window ? d.swap_format : kFrameFormat;
+    if (d.shot.width != size.width || d.shot.height != size.height || d.shot_format != format) {
         d.shot.destroy(d.gpu);
-        d.shot = Image::try_create(d.gpu, size.width, size.height, kFrameFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        d.shot_format = format;
+        d.shot = Image::try_create(d.gpu, size.width, size.height, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     }
     const VkDeviceSize bytes = VkDeviceSize{size.width} * size.height * 4;
     if (d.shot_pixels.size != bytes) {
@@ -2536,16 +2573,16 @@ std::vector<uint8_t> Display::capture(uint32_t& width, uint32_t& height) {
         return {};
     }
     d.shot_idle = 0;
-    d.set_format(d.shot_looks, kFrameFormat);
+    d.set_format(d.shot_looks, format);
     // The last picture again, as show() draws it, into the capture's own image.
     const auto picture_rect = d.place(size, d.last_aspect, d.last_lines);
-    d.prepare(d.last_image ? d.last_view : d.frame.view, d.last_w, d.last_h, picture_rect, d.shot_looks);
+    d.prepare(d.last_image ? d.last_view : d.frame.view, d.last_w, d.last_h, size, picture_rect, d.shot_looks);
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
-    d.record(d.shot.image, d.shot.view, size, picture_rect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.last_aspect, d.last_lines, d.last_image, false);
+    d.record(d.shot.image, d.shot.view, size, picture_rect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.last_aspect, d.last_lines, d.last_image, as_window);
     record_read(d.cmd, d.shot, d.shot_pixels);  // (drawn and read back in one go: the game's thread waited for the GPU twice)
     check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
@@ -2556,6 +2593,8 @@ std::vector<uint8_t> Display::capture(uint32_t& width, uint32_t& height) {
     queue_submit(d.gpu, si, d.done);
     wait_fence(d.gpu.device, d.done, "a capture of the picture");
     std::memcpy(out.data(), d.shot_pixels.mapped, bytes);
+    if (format == VK_FORMAT_B8G8R8A8_UNORM)
+        for (size_t i = 0; i + 3 < out.size(); i += 4) std::swap(out[i], out[i + 2]);
     return out;
 }
 

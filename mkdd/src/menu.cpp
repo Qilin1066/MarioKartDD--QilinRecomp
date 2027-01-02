@@ -24,11 +24,13 @@
 #include "enhance.hpp"
 #include "eth.hpp"
 #include "lan.hpp"
+#include "lap_book.hpp"
 #include "late_input.hpp"
 #include "menu_text.hpp"
 #include "menu_widgets.hpp"
 #include "os.hpp"
 #include "save_history.hpp"
+#include "race_readouts.hpp"
 #include "texture.hpp"
 #include "video.hpp"
 #include "qilin/host/capture.hpp"
@@ -601,7 +603,7 @@ void Menu::tick() {
     // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
     if (display_.cursor_hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     else ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
-    for (const std::string& note : qilin::host::file_writes().take_notes()) notify(note, kBannerMs);  // (a write that failed, a capture made)
+    for (const std::string& note : qilin::host::file_writes().take_notes()) notify(reason(note), kBannerMs);  // (a write that failed, a capture made)
     restart_when_saved();
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_until_ = 0;
@@ -672,8 +674,9 @@ void Menu::tick() {
     }
     const bool hint = SDL_GetTicks() < hint_until_ || banner_.any(SDL_GetTicks());
     follow_touch();
-    if (hint || s_.performance_overlay || touch_shown_) {
-        if (!overlay_due(hint)) return;  // (the last drawing is shown again: display.set_overlay)
+    const bool readouts = race_readouts_shown();
+    if (hint || s_.performance_overlay || touch_shown_ || readouts) {
+        if (!overlay_due(hint, readouts)) return;  // (the last drawing is shown again: display.set_overlay)
         follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_, zoom_, s_.menu_scale, fingers());
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
@@ -684,6 +687,7 @@ void Menu::tick() {
         touch_changed_ = false;
         if (hint) draw_hint();
         if (s_.performance_overlay) draw_frame_times();
+        if (readouts) draw_race_readouts();
         ImGui::Render();
         drawn_ = true;
         return;
@@ -694,14 +698,90 @@ void Menu::tick() {
 // Whether what lies over the running game is built anew: its lines change once a second and its graph
 // is read by eye, so not for each picture (it was: every pass, with the slowest frames of twenty
 // seconds sorted out each time). At once when it comes, changes, or the window does.
-bool Menu::overlay_due(bool hint) {
+bool Menu::overlay_due(bool hint, bool readouts) {
     const uint64_t now = SDL_GetTicks();
     int w = 0, h = 0;
     if (auto* window = static_cast<SDL_Window*>(display_.sdl_window())) SDL_GetWindowSizeInPixels(window, &w, &h);
     const bool same = drawn_ && !touch_changed_ && hint == built_hint_ && w == built_w_ && h == built_h_ && zoom_ == s_.menu_scale;
+    if (readouts != built_readouts_) built_ms_ = 0, built_readouts_ = readouts;
+    if (readouts && now - built_ms_ >= 50) {  // (read while driving: what is pressed now, not a second ago)
+        built_ms_ = now, built_hint_ = hint, built_w_ = w, built_h_ = h;
+        return true;
+    }
     if (same && built_ms_ != 0 && (now - built_ms_ < (s_.performance_overlay ? kReadoutMs : 1000) || (!hint && !s_.performance_overlay))) return false;
     built_ms_ = now, built_hint_ = hint, built_w_ = w, built_h_ = h;
     return true;
+}
+
+void Menu::lap(const laps::Event& e) {
+    if (!book_) book_ = laps::load_book(folder_);
+    const uint32_t best = e.lap ? book_->best_lap(e.course, e.level) : book_->best_race(e.course, e.level, e.laps.size());
+    if (e.lap) book_->add_lap(e);
+    else {
+        book_->add(e);
+        laps::append(folder_, e);
+        qilin::rt::log("race: %s", laps::line_of(e, "over").c_str());
+        times_loaded_ = false;
+    }
+    if (!s_.lap_times || e.players != 1) return;
+    std::string time = laps::time_text(e.ms);
+    if (best != 0) {
+        char apart[32];
+        const uint32_t off = e.ms < best ? best - e.ms : e.ms - best;
+        std::snprintf(apart, sizeof apart, "  (%c%u.%03u)", e.ms < best ? '-' : '+', off / 1000, off % 1000);
+        time += apart;
+    }
+    const bool record = best != 0 && e.ms < best;
+    if (e.lap) notify(filled(record ? "Lap {0}: {1}, your best here" : "Lap {0}: {1}", std::to_string(e.lap), time), 4000);
+    else notify(filled(record ? "The race: {0}, your best here" : "The race: {0}", time), 8000);
+}
+
+bool Menu::race_readouts_shown() const {
+    return (s_.speedometer != Speedometer::off || s_.show_inputs) && readouts::g_driving.load(std::memory_order_relaxed) &&
+           readouts::g_views.load(std::memory_order_acquire) != 0;
+}
+// Each view's speed and what its player presses, in a row at the middle of its lower edge: the kart is above it, and
+// the game's own parts are at the sides.
+void Menu::draw_race_readouts() {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    const unsigned views = readouts::g_views.load(std::memory_order_acquire);
+    const readouts::Area whole = readouts::picture(vp->Size.x, vp->Size.y, enhance::shown_aspect());
+    constexpr ImU32 kInk = IM_COL32(255, 255, 255, 235), kBack = IM_COL32(0, 0, 0, 120), kOff = IM_COL32(255, 255, 255, 70), kOn = IM_COL32(255, 196, 40, 245);
+    for (unsigned i = 0; i < views && i < 4; ++i) {
+        const readouts::Area v = readouts::view(whole, views, i);
+        const float size = std::clamp(v.h * 0.045f, 9.0f, 60.0f), pad = size * 0.35f;
+        char speed[24] = {};
+        const float kmh = readouts::g_kmh[i].load(std::memory_order_relaxed);
+        const bool miles = s_.speedometer == Speedometer::mph;
+        if (s_.speedometer != Speedometer::off && kmh >= 0) std::snprintf(speed, sizeof speed, "%d %s", readouts::shown_speed(kmh, miles), miles ? "mph" : "km/h");
+        // (As wide as it gets: the row doesn't move about as the numbers change.)
+        const float speed_w = speed[0] ? font->CalcTextSizeA(size, 1e9f, 0, miles ? "000 mph" : "000 km/h").x : 0;
+        const GcPad p = readouts::unpacked(readouts::g_pressed[i].load(std::memory_order_relaxed));
+        static constexpr struct { const char* name; uint16_t bits; } kKeys[] = {{"A", kGcA}, {"B", kGcB}, {"X", uint16_t(kGcX | kGcY)}, {"Z", kGcZ}, {"L", kGcL}, {"R", kGcR}};
+        const bool inputs = s_.show_inputs && p.connected;
+        const float ring = size * 0.62f, inputs_w = inputs ? ring * 2 + pad + float(std::size(kKeys)) * size : 0;
+        const float w = speed_w + inputs_w + (speed_w > 0 && inputs_w > 0 ? pad * 2 : 0);
+        if (w <= 0) continue;
+        float x = vp->Pos.x + v.x + (v.w - w) / 2;
+        const float y = vp->Pos.y + v.y + v.h - size * 2.1f;
+        draw->AddRectFilled(ImVec2(x - pad, y - pad), ImVec2(x + w + pad, y + size + pad), kBack, size * 0.4f);
+        if (inputs) {
+            const ImVec2 middle(x + ring, y + size / 2);
+            draw->AddCircle(middle, ring, kOff, 0, std::max(size * 0.08f, 1.0f));
+            draw->AddCircleFilled(ImVec2(middle.x + std::clamp(float(p.stick_x) / 100.0f, -1.0f, 1.0f) * ring * 0.7f, middle.y - std::clamp(float(p.stick_y) / 100.0f, -1.0f, 1.0f) * ring * 0.7f),
+                                  ring * 0.35f, p.stick_x || p.stick_y ? kOn : kInk);
+            x += ring * 2 + pad;
+            for (const auto& key : kKeys) {
+                const float own = font->CalcTextSizeA(size, 1e9f, 0, key.name).x;
+                draw->AddText(font, size, ImVec2(x + (size - own) / 2, y), p.buttons & key.bits ? kOn : kOff, key.name);
+                x += size;
+            }
+            x += pad * 2;
+        }
+        if (speed[0]) draw->AddText(font, size, ImVec2(x + speed_w - font->CalcTextSizeA(size, 1e9f, 0, speed).x, y), kInk, speed);
+    }
 }
 
 bool Menu::frame_times_shown() const { return s_.performance_overlay && !s_.overlay_short; }
@@ -717,6 +797,10 @@ void Menu::hotkey(unsigned which) {
         case kHotOriginal:
             set_original_display(s_, !s_.enhanced_display);
             notify(s_.enhanced_display ? "The original picture" : "Your own picture settings", 3000);
+            break;
+        case kHotHud:
+            s_.hud_hidden = !s_.hud_hidden;
+            notify(s_.hud_hidden ? "No HUD while driving" : "The HUD is back", 2000);
             break;
         case kHotLouder:
         case kHotQuieter:
@@ -1357,6 +1441,12 @@ void Menu::controls_page() {
     if (ImGui::IsItemHovered()) ui::SetTooltip("Less for a worn stick that no longer gets to its edge: the kart then steers fully again.");
     percent("Gentler near the middle", s_.stick_curve, 0, 100);
     if (ImGui::IsItemHovered()) ui::SetTooltip("Small movements of a stick steer less, for finer corrections. All the way stays all the way.");
+    {
+        int ramp = int(s_.key_ramp_ms);
+        if (ui::SliderInt("Keys and D-pad steer gradually", &ramp, 0, int(kKeyRampMost), ramp ? "%d ms" : tr("Off"), ImGuiSliderFlags_AlwaysClamp))
+            s_.key_ramp_ms = unsigned(ramp) / 10 * 10;
+        if (ImGui::IsItemHovered()) ui::SetTooltip("In a race, how long a key or the D-pad takes to steer all the way: a short press steers a little.");
+    }
     percent("Trigger click (where L and R press)", s_.trigger_threshold, 5, 95);
     percent("Stick press threshold (a stick bound to a button)", s_.stick_threshold, 5, 95);
     percent("Rumble strength", s_.rumble_strength, 0, 100);
@@ -1381,6 +1471,16 @@ void Menu::controls_page() {
     }
     if (ui::Checkbox("The D-pad steers", &s_.players[player_].dpad_steers)) controls_changed_ = true;
     if (ImGui::IsItemHovered()) ui::SetTooltip("In place of its own buttons. An arcade stick's lever, and the D-pad of a controller without a stick, always do.");
+    ui::Checkbox("The kart accelerates by itself", &s_.players[player_].accelerates);
+    if (ImGui::IsItemHovered()) ui::SetTooltip("While a race is driven, as if A were held. B brakes and reverses as ever.");
+    ui::Checkbox("Tilting the controller steers", &s_.players[player_].tilt_steers);
+    if (ImGui::IsItemHovered()) ui::SetTooltip("In a race, held like a steering wheel or flat. The stick still steers too, and the menus are its own.");
+    if (s_.players[player_].tilt_steers) {
+        int full = int(s_.tilt_full);
+        if (ui::SliderInt("Tilted all the way at", &full, int(kTiltLeast), int(kTiltMost), "%d°", ImGuiSliderFlags_AlwaysClamp)) s_.tilt_full = unsigned(full);
+        if (display_.pad_connected(int(player_)) && !display_.has_tilt(int(player_)))
+            ui::TextDisabled("This player's controller has no motion sensor.");
+    }
     {
         int strength = int(s_.players[player_].rumble_strength);
         if (ui::SliderInt("This player's rumble", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.players[player_].rumble_strength = unsigned(strength);
@@ -1567,7 +1667,7 @@ void Menu::display_page() {
         };
         static constexpr Shape kShapes[] = {
             {0, 0, "Auto (the screen's shape)"}, {4, 3, "4:3 (the original)"}, {16, 10, "16:10"},
-            {16, 9, "16:9"}, {64, 27, "21:9 ultrawide"}, {32, 9, "32:9 super ultrawide"},
+            {16, 9, "16:9"}, {21, 9, "21:9 ultrawide"}, {32, 9, "32:9 super ultrawide"},
         };
         const bool can = enhance::aspect_supported();
         std::string current = std::to_string(s_.aspect_w) + ":" + std::to_string(s_.aspect_h);
@@ -1602,7 +1702,21 @@ void Menu::display_page() {
             if (ui::SliderInt("Horizontal inset", &x, 0, int(kHudInsetMost), "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_x = unsigned(x);
             if (ui::SliderInt("Vertical inset", &y, 0, int(kHudInsetMost), "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_y = unsigned(y);
         }
-        if (ui::Button("Reset to original")) s_.hud_placement = HudPlacement::original, s_.hud_inset_x = s_.hud_inset_y = 0;
+        int hud_size = int(s_.hud_size);
+        if (ui::SliderInt("HUD size", &hud_size, int(kHudSizeLeast), 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_size = unsigned(hud_size);
+        ui::Checkbox("No HUD while driving", &s_.hud_hidden);
+        if (ImGui::IsItemHovered()) ui::SetTooltip("The place, the lap, the time, the items and the map aren't drawn while you drive. Paused, and after the finish, they are there.");
+        {
+            static constexpr const char* kSpeeds[] = {"Off", "km/h", "mph"};
+            int speed = int(s_.speedometer);
+            if (ui::Combo("Speedometer", &speed, kSpeeds, 3)) s_.speedometer = Speedometer(speed);
+            ui::Checkbox("Show what is pressed", &s_.show_inputs);
+            if (ImGui::IsItemHovered()) ui::SetTooltip("While driving, at the lower edge of each player's picture: the stick and the buttons, as the game gets them.");
+            int view = int(s_.camera_view);
+            if (ui::SliderInt("Field of view in races", &view, int(kCameraViewLeast), int(kCameraViewMost), "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.camera_view = unsigned(view);
+            if (ImGui::IsItemHovered()) ui::SetTooltip("More takes in more of the course around the kart, and everything is smaller and seems faster. 100% is the game's own.");
+        }
+        if (ui::Button("Reset to original")) s_.hud_placement = HudPlacement::original, s_.hud_inset_x = s_.hud_inset_y = 0, s_.hud_size = 100, s_.hud_hidden = false;
         ui::TextDisabled("Parts at the sides move in by the horizontal inset, and those also at the top or bottom by the vertical one; "
                             "the middle stays. In play only: menus and movies keep the game's own layout.");
     }
@@ -1651,6 +1765,8 @@ void Menu::display_page() {
     ImGui::SameLine();
     ui::RadioButton("Fill the window", &mode, int(host::Scaling::stretch));
     s_.scaling = host::Scaling(mode);
+    ui::Checkbox("Soft bars in place of black ones", &s_.soft_bars);
+    if (ImGui::IsItemHovered()) ui::SetTooltip("Where the picture doesn't fill the window (the menus and movies are 4:3), it is shown there again, out of focus and dark.");
     ui::Checkbox("SMAA anti-aliasing", &s_.smaa);
     ImGui::SameLine();
     ui::TextDisabled("(smooths jagged edges; with a higher render resolution, smoother still)");
@@ -1860,7 +1976,7 @@ void Menu::display_page() {
     }
     ui::TextDisabled("In use: %s. A change takes effect the next time the game starts.", display_.device_name().c_str());
     if (const std::string& why = display_.gpu().not_preferred; !why.empty())
-        ui::TextWrapped("The one chosen isn't in use: %s.", why.c_str());
+        ui::TextWrapped("The one chosen isn't in use: %s.", reason(why).c_str());
 
     ui::SeparatorText("Texture packs");
     ui::Checkbox("Load texture packs", &s_.texture_load);
@@ -1996,7 +2112,7 @@ void Menu::cards_section() {
                         std::filesystem::path written;
                         std::string error;
                         card_note_ = card_export(entry.file, typed_path(export_folder_), written, error) ? filled("Exported to {0}.", qilin::utf8_path(written))
-                                                                                                         : filled("Not exported: {0}", error);
+                                                                                                         : filled("Not exported: {0}", reason(error));
                     }
                     ImGui::SameLine();
                     if (ui::SmallButton("Delete")) ui::OpenPopup("Delete this save?");
@@ -2021,7 +2137,7 @@ void Menu::cards_section() {
                                 card_note_ = filled("Deleted {0} from card {1}.", entry.name, std::string_view(&letter, 1));
                                 if (entry.this_game) card_restart_offered_ = true;
                             } else {
-                                card_note_ = filled("Not deleted: {0}", error);
+                                card_note_ = filled("Not deleted: {0}", reason(error));
                             }
                             changed();
                             ImGui::CloseCurrentPopup();
@@ -2052,7 +2168,7 @@ void Menu::cards_section() {
                 card_note_ = said;
                 card_restart_offered_ = true;
             } else {
-                card_note_ = filled("Not imported: {0}", error);
+                card_note_ = filled("Not imported: {0}", reason(error));
             }
             changed();
         }
@@ -2077,7 +2193,7 @@ bool Menu::save_and_restart(std::string& note) {
     std::string why;
     if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
     if (s_.save_allowed && !save_settings_after_others(folder_, s_, &why)) {
-        note = filled("Settings could not be saved ({0}): not restarted.", why);
+        note = filled("Settings could not be saved ({0}): not restarted.", reason(why));
         return false;
     }
     restart_game();
@@ -2109,7 +2225,7 @@ void Menu::restore_question() {
         // doesn't need them, goes ahead.
         std::string why;
         if (s_.save_allowed && !save_settings_after_others(folder_, s_, &why))
-            restore_note_ = filled("Settings could not be saved ({0}); restore was not queued.", why);
+            restore_note_ = filled("Settings could not be saved ({0}); restore was not queued.", reason(why));
         else if (request_save_restore(folder_, restore_file_, restore_note_)) {
             restore_pending_ = true;
             restart_game();
@@ -2124,6 +2240,13 @@ void Menu::game_page() {
     ui::SeparatorText("Sound and language");
     int volume = int(s_.volume);
     if (ui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume), s_.muted = false;
+    const auto percent = [](const char* name, unsigned& value) {
+        int v = int(value);
+        if (ui::SliderInt(name, &v, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) value = unsigned(v);
+    };
+    percent("Music", s_.music_volume);
+    percent("Effects and engines", s_.effects_volume);
+    percent("The drivers' voices", s_.voices_volume);
     ui::Checkbox("Sound off", &s_.muted);
     ui::Checkbox("The same sound on both sides (mono)", &s_.mono);
     ui::SliderInt("Balance (left, right)", &s_.balance, -100, 100, "%d", ImGuiSliderFlags_AlwaysClamp);
@@ -2202,6 +2325,28 @@ void Menu::game_page() {
                                                : "Without one the game never offers progressive scan and stays interlaced.");
     }
 
+    ui::Checkbox("Skip the opening film", &s_.skip_opening);
+    ui::TextDisabled("Straight on to the title screen, as if Start were pressed.");
+
+    ui::SeparatorText("Lap times");
+    ui::Checkbox("Say each lap's time", &s_.lap_times);
+    ui::TextDisabled("With how far it is from your best on that course and in that class. With one player.");
+    if (ui::TreeNode("Your best times")) {
+        if (!times_loaded_) times_ = laps::load_book(folder_).rows(), times_loaded_ = true;
+        if (times_.empty()) ui::TextWrapped("None yet: each race you drive to its end is kept, in race-times.csv in the data folder.");
+        else if (ImGui::BeginTable("times", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+            const auto cell = [](const std::string& text) { ImGui::TableNextColumn(), ImGui::TextWrapped("%s", text.c_str()); };
+            ImGui::TableNextRow();
+            cell(tr("Course")), cell(tr("Class")), cell(tr("Best lap")), cell(tr("Best race")), cell(tr("Races"));
+            for (const laps::Book::Row& r : times_) {
+                ImGui::TableNextRow();
+                cell(laps::course_name(r.course)), cell(laps::level_name(r.level)), cell(laps::time_text(r.lap)), cell(laps::time_text(r.race)), cell(std::to_string(r.races));
+            }
+            ImGui::EndTable();
+        }
+        ImGui::TreePop();
+    } else times_loaded_ = false;
+
     ui::SeparatorText("Disc drive");
     {
         // The cover, as the console's: the game stops and says so while it's open; the disc image
@@ -2237,10 +2382,10 @@ void Menu::game_page() {
             if (lan_note_.empty()) s_.lan_peers = peers;
         }
         ui::TextDisabled("Names or addresses, comma separated, each with :port if it uses another (for a VPN or another network).");
-        if (!lan_note_.empty()) ui::TextWrapped("Not kept: %s", lan_note_.c_str());
+        if (!lan_note_.empty()) ui::TextWrapped("Not kept: %s", reason(lan_note_).c_str());
     }
     ImGui::EndDisabled();
-    ui::TextWrapped("Now: %s", lan_status().c_str());
+    ui::TextWrapped("Now: %s", reason(lan_status()).c_str());
     // (Not where this run's settings aren't kept: the new start would have the old ones.)
     if (s_.save_allowed && waits_for_start(s_, started_)) {
         ImGui::PushID("waits for a start");
@@ -2275,7 +2420,7 @@ void Menu::game_page() {
         if (ui::Button("Cancel queued restore") && cancel_save_restore(folder_, restore_note_))
             restore_pending_ = false;
     }
-    if (!restore_note_.empty()) ui::TextWrapped("%s", restore_note_.c_str());
+    if (!restore_note_.empty()) ui::TextWrapped("%s", reason(restore_note_).c_str());
     restore_question();
 
     ui::SeparatorText("Pictures and reports");

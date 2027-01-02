@@ -23,7 +23,9 @@
 #include "gx.hpp"
 #include "hud.hpp"
 #include "qilin/rt/system.hpp"
+#include "race_readouts.hpp"
 #include "recorder.hpp"
+#include "sound_mix.hpp"
 #include "texture.hpp"
 
 namespace mkdd::mtxtag {
@@ -613,6 +615,124 @@ Span span_down(const gx::Frame& f, size_t i) {
     return s;
 }
 
+// A race's readouts: each view's own kart's speed, and the places of several views.
+void test_race_readouts() {
+    namespace readouts = mkdd::readouts;
+    race(2, {kHalf, kHalf});
+    constexpr uint32_t kBody = 0x80320000u;
+    rt::poke8(cam(0) + 0xE3, 0), rt::poke8(cam(1) + 0xE3, 1);
+    for (unsigned k = 0; k < 2; ++k) rt::poke32(kKartCtrl + 0xA0 + 4 * k, kBody + 0x1000 * k), rt::poke32(kBody + 0x1000 * k + 0x578, 0);
+    pokef(kBody + 0x444, 50.0f), pokef(kBody + 0x1444, -20.0f);
+    (void)frame();
+    check(readouts::g_views == 2 && close(readouts::g_kmh[0], 108.0f, 0.01f) && close(readouts::g_kmh[1], 43.2f, 0.01f), "each view has its own kart's speed, backwards too");
+    rt::poke32(kBody + 0x578, 0x200), rt::poke32(kKartCtrl + 0xA4, 0);
+    (void)frame();
+    check(readouts::g_kmh[0] == 0.0f && readouts::g_kmh[1] < 0, "a kart held still stands, and one that isn't there has no speed");
+    rt::poke32(kRaceMgrPtr, 0);
+    (void)frame();
+    check(readouts::g_views == 0, "outside a race there is none");
+    check(readouts::shown_speed(100.0f, false) == 100 && readouts::shown_speed(100.0f, true) == 62, "in km/h or mph");
+    const readouts::Area wide = readouts::picture(1920, 1080, 4.0f / 3.0f), tall = readouts::picture(1000, 1000, 2.0f);
+    check(wide.x == 240 && wide.w == 1440 && wide.h == 1080 && tall.y == 250 && tall.h == 500, "over the picture, not the bars beside it");
+    const readouts::Area low = readouts::view(wide, 2, 1), fourth = readouts::view(wide, 4, 3);
+    check(low.y == 540 && low.w == 1440 && fourth.x == 960 && fourth.y == 540 && fourth.w == 720, "two views are one above the other, four in the corners");
+    const mkdd::GcPad p{true, 0x0300, -100, 37, 0, 0, 200, 9}, back = readouts::unpacked(readouts::packed(p));
+    check(back.connected && back.buttons == 0x0300 && back.stick_x == -100 && back.stick_y == 37 && back.l == 200 && back.r == 9, "what is pressed comes over whole");
+}
+
+// The race cameras' angle: where it is read it is the player's, and where the game keeps it its own.
+void test_camera_view() {
+    check(close(enhance::seen_angle(60.0f, 1.0f), 60.0f, 0.001f) && close(enhance::seen_angle(60.0f, 1.5f), 81.787f, 0.01f) && enhance::seen_angle(115.0f, 2.0f) <= 130.0f,
+          "half as much again is taken in, and never a half circle");
+    const auto wrapped = enhance::wrappers();
+    check(wrapped.size() == 5, "the wipe and the four places a camera's angle is read");
+}
+
+// The player's volumes, as the game's mixers// The player's volumes, as the game's mixers see them: turned while one runs, and as they were after.
+std::array<float, 17> g_heard;
+void listen(rt::Cpu&) {
+    for (unsigned i = 0; i < 16; ++i) g_heard[i] = peekf(0x80300000u + 28 + 108 * i);
+    g_heard[16] = peekf(0x80310000u);
+}
+void test_sound_mix() {
+    namespace mix = mkdd::sound_mix;
+    rt::Cpu c = rt::new_cpu();
+    for (unsigned i = 0; i < 16; ++i) pokef(0x80300000u + 28 + 108 * i, 0.5f + 0.01f * float(i));
+    pokef(0x80310000u, 0.8f);
+    mix::set_volumes(50, 25, 0);
+    mix::mixed_at(c, listen, 0x80300000u + 28, 16, 108);
+    bool right = g_heard[mix::kVoices] == 0.0f, kept = true;
+    for (unsigned i = 0; i < 16; ++i) {
+        if (i != mix::kVoices) right = right && close(g_heard[i], (0.5f + 0.01f * float(i)) * 0.25f, 1e-6f);
+        kept = kept && peekf(0x80300000u + 28 + 108 * i) == 0.5f + 0.01f * float(i);
+    }
+    check(right && kept, "the effects at a quarter, the drivers silent, and the game's own volumes back after");
+    mix::mixed_at(c, listen, 0x80310000u, 1, 0);
+    check(close(g_heard[16], 0.4f, 1e-6f) && peekf(0x80310000u) == 0.8f, "the music at half");
+    mix::set_volumes(100, 100, 100);
+    mix::mixed_at(c, listen, 0x80310000u, 1, 0), mix::mixed_at(c, listen, 0x80300000u + 28, 16, 108);
+    check(g_heard[16] == 0.8f && g_heard[3] == 0.53f, "at their usual volumes nothing is touched");
+}
+
+// The HUD smaller, and hidden while driving// The HUD smaller, and hidden while driving: a part at a side shrinks about its edge, the middle stays, and only a
+// driven race hides anything.
+void test_hud_size() {
+    hud::set_widening_source([] { return g_test_widening; });
+    hud::set_play_source([] { return true; });
+    hud::set_follows_world(nullptr);
+    const auto parts = [](Gx& g) {
+        g.quad(20, 20, 120, 60);     // 0: top left
+        g.quad(480, 400, 580, 440);  // 1: bottom right
+        g.quad(254, 20, 354, 60);    // 2: top middle
+        g.quad(20, 200, 120, 240);   // 3: the left, halfway down
+        g.scissor(500, 100, 60, 60);
+        g.quad(500, 100, 560, 160);  // 4: a pane with its clip, at the right
+    };
+    for (const hud::Place place : {hud::Place::edges, hud::Place::middle, hud::Place::stretched})
+        for (const float aspect : {4.0f / 3.0f, 16.0f / 9.0f, 21.0f / 9.0f}) {
+            hud::set_place(place);
+            g_test_widening = aspect / (4.0f / 3.0f);
+            Gx g;
+            g.setup(), parts(g);
+            auto plain = g.end();
+            hud::set_size(0.5f);
+            g.setup(), parts(g);
+            auto small = g.end();
+            hud::set_size(1.0f), hud::set_hidden(true), hud::set_driven(true);
+            g.setup(), parts(g);
+            auto hidden = g.end();
+            hud::set_driven(false);
+            g.setup(), parts(g);
+            auto paused = g.end();
+            hud::set_hidden(false);
+            const std::string at = "HUD size, place " + std::to_string(int(place)) + " at " + std::to_string(aspect).substr(0, 4) + ": ";
+            if (!plain || !small || !hidden || !paused || plain->draws.size() != 5 || small->draws.size() != 5 || hidden->draws.size() != 5 || paused->draws.size() != 5) {
+                check(false, at + "the scenes record 5 draws");
+                continue;
+            }
+            // Where the side it shrinks to is: the view's own edge, or the middle 4:3's.
+            const float k = place == hud::Place::middle ? 1.0f / g_test_widening : 1.0f, left = 304 - 304 * k, right = 304 + 304 * k;
+            const struct { size_t draw; float x, y; } sides[] = {{0, left, 0}, {1, right, 448}, {3, left, 220}, {4, right, 0}};
+            for (const auto& s : sides) {
+                const Span o = span_of(*plain, s.draw), n = span_of(*small, s.draw), od = span_down(*plain, s.draw), nd = span_down(*small, s.draw);
+                check(close(n.x0, s.x + (o.x0 - s.x) / 2, 0.02f) && close(n.x1, s.x + (o.x1 - s.x) / 2, 0.02f) &&
+                          close(nd.x0, s.y + (od.x0 - s.y) / 2, 0.02f) && close(nd.x1, s.y + (od.x1 - s.y) / 2, 0.02f),
+                      at + "part " + std::to_string(s.draw) + " is half as large at its own edge: " + std::to_string(n.x0) + ".." + std::to_string(n.x1) + ", " +
+                          std::to_string(nd.x0) + ".." + std::to_string(nd.x1));
+                check(hidden->draws[s.draw].index_count == 0 && paused->draws[s.draw].index_count != 0, at + "hidden while driving, there when paused");
+            }
+            const Span o = span_of(*plain, 2), n = span_of(*small, 2);
+            check(o.x0 == n.x0 && o.x1 == n.x1 && hidden->draws[2].index_count != 0, at + "the middle keeps its size, and is never hidden");
+            const int32_t* c = small->draws[4].scissor;
+            const Span clip = span_of(*small, 4), down = span_down(*small, 4);
+            check(std::abs(float(c[0]) - clip.x0) <= 1.01f && std::abs(float(c[0] + c[2]) - clip.x1) <= 1.01f && std::abs(float(c[1]) - down.x0) <= 1.01f &&
+                      std::abs(float(c[1] + c[3]) - down.x1) <= 1.01f,
+                  at + "the pane's clip shrinks with it");
+            for (auto* f : {&plain, &small, &hidden, &paused}) gx::recycle_frame(std::move(*f));
+        }
+    hud::set_place(hud::Place::edges);
+}
+
 // The HUD moved in from the screen's edges (a custom placement): the rule, then frames in play at
 // 4:3 and widened, and not in play.
 bool g_test_play = true;
@@ -1001,6 +1121,10 @@ int main() {
     test_draw_distance();
     test_hud();
     test_insets();
+    test_hud_size();
+    test_sound_mix();
+    test_race_readouts();
+    test_camera_view();
     test_confirming_shape();
     test_partial_matrix();
     test_frame_buffer_lines();

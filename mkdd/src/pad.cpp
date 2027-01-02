@@ -34,11 +34,15 @@
 #include "android_touch.hpp"
 #include "boot.hpp"
 #include "build.hpp"
+#include "driving.hpp"
+#include "hud.hpp"
 #include "input.hpp"
 #include "later.hpp"
 #include "latency.hpp"
 #include "os.hpp"
+#include "lap_book.hpp"
 #include "phone.hpp"
+#include "race_readouts.hpp"
 #include "pilot.hpp"
 #include "video.hpp"
 
@@ -162,6 +166,13 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
     const uint32_t cached = rt::plain_memory(c.r[3], kPorts * kStatusSize);
     const uint32_t status = cached ? cached : c.r[3];
     uint32_t motor = 0;
+    const TouchRace race = android_touch::race_now();
+    const bool driven = touch_can_accelerate(race);
+    hud::set_driven(driven);
+    readouts::g_driving.store(driven, std::memory_order_relaxed);
+    laps::watch();
+    static driving::OpeningSkip skips;
+    static const uint32_t application = build::at_if_sure("msGameApp__6AppMgr");
     for (uint32_t port = 0; port < kPorts; ++port) {
         const uint32_t s = status + port * kStatusSize;
         GcPad p = consume_gc_pad(static_cast<int>(port));
@@ -175,8 +186,11 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
         } else {
             if (port == 0) android_touch::apply(p);
             if (port == 0 && pilot_pad(p)) latency::probe_apply(p);  // (MKDD_LATENCY's press, through the pilot's)
+            driving::apply(static_cast<int>(port), p, driven, frame_count());
+            if (port == 0 && skips.press(driving::skips_opening(), application ? rt::peek32(application) : 0, frame_count())) p.buttons |= kGcStart;
             if (port == 0) latency::pad_read(p);
             write_status(s, p);
+            readouts::g_pressed[port].store(readouts::packed(p), std::memory_order_relaxed);
             if (port == 0) pilot_status(s);
             motor |= bit(port);
         }

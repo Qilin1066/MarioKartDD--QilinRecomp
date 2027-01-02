@@ -115,9 +115,22 @@ FUNCTIONS = {
     "endRender__10JFWDisplayFv": ("wrap", "JSystem: JFWDisplay::endRender (the early frame end)"),
     # The 2x2 Z the CPU reads: the wrapper waits until the copy is in memory (mtxtag.cpp, texture.hpp).
     "getZValue__Q214ZCaptureScreen12ZCaptureNodeFv": ("wrap", "game: ZCaptureNode::getZValue (the Z read back on time)"),
+    # The iris wipe's picture, kept round on a widened one (enhance.cpp).
+    "drawBufferImage__11TWipeCircleFP10JUTTextureRQ29JGeometry8TBox2<f>RQ29JGeometry8TBox2<f>":
+        ("wrap", "game: TWipeCircle::drawBufferImage (the iris wipe, round when widened)"),
     # The logo application's tick: its wrapper (vi.cpp) answers the progressive-scan question
     # for the game when the saved flag is on, so the question isn't shown at every start.
     "calc__7LogoAppFv": ("wrap", "game: LogoApp::calc (progressive scan without the question)"),
+    # The sound library's three mixers, once an audio frame: their wrappers (sound_mix.cpp) turn the
+    # music, the effects and the drivers' voices to the player's own volumes.
+    "mixOut__8JAISeMgrFv": ("wrap", "JSystem/JAudio: JAISeMgr::mixOut (the effects' and voices' volumes)"),
+    "mixOut__9JAISeqMgrFv": ("wrap", "JSystem/JAudio: JAISeqMgr::mixOut (the music's volume)"),
+    "mixOut__12JAIStreamMgrFv": ("wrap", "JSystem/JAudio: JAIStreamMgr::mixOut (the music's volume)"),
+    # A race camera's angle where it is read, for the player's wider or narrower view (enhance.cpp).
+    "setPort__8GrafPortFv": ("wrap", "game: GrafPort::setPort (the race cameras' angle)"),
+    "SetClipper__7KartCamFv": ("wrap", "game: KartCam::SetClipper (the race cameras' angle)"),
+    "CheckClipper__7KartCamFv": ("wrap", "game: KartCam::CheckClipper (the race cameras' angle)"),
+    "GetCamFovy__8KartCtrlFi": ("wrap", "game: KartCtrl::GetCamFovy (the race cameras' angle)"),
     "OSReport": ("lift", "dolphin/os: OSReport (formats through MSL's vprintf)"),
     "__PADDisableRecalibration": ("lift", "dolphin/pad: __PADDisableRecalibration (a flag in low memory)"),
     "EXIGetType": ("lift", "dolphin/exi: EXIGetType (a table over EXIGetID)"),

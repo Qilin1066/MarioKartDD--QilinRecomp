@@ -59,7 +59,7 @@ const char* pad_button_name(uint32_t bit);  // null if it isn't one
 bool key_reserved(const std::string& name);
 
 // What a key or any controller's input may do for the program itself, beside the console's reset and the mute.
-enum Hotkey : unsigned { kHotMenu, kHotScreenshot, kHotFrameTimes, kHotQuieter, kHotLouder, kHotOriginal, kHotkeyCount };
+enum Hotkey : unsigned { kHotMenu, kHotScreenshot, kHotFrameTimes, kHotQuieter, kHotLouder, kHotOriginal, kHotHud, kHotkeyCount };
 const char* hotkey_name(unsigned h);   // in the file
 const char* hotkey_label(unsigned h);  // in the menu
 
@@ -78,6 +78,8 @@ struct Player {
     bool wheel = false;
     // The D-pad steers in place of its own buttons (an arcade stick's or a stickless pad's always does).
     bool dpad_steers = false;
+    // In a race the kart accelerates by itself (B brakes), and tilting the controller steers (driving.hpp).
+    bool accelerates = false, tilt_steers = false;
     std::vector<Binding> controls[kControlCount];
 };
 
@@ -106,6 +108,10 @@ enum class HudPlacement : uint8_t { original, custom };
 // Android for the GPUs and memory phone.hpp names, never elsewhere.
 enum class LowEndGpu : uint8_t { automatic, on, off };
 inline constexpr unsigned kHudInsetMost = 25;  // percent of the picture's width or height
+inline constexpr unsigned kHudSizeLeast = 50;  // percent (Settings::hud_size)
+inline constexpr unsigned kCameraViewLeast = 80, kCameraViewMost = 150;  // percent (Settings::camera_view)
+enum class Speedometer : uint8_t { off, kmh, mph };
+inline constexpr unsigned kKeyRampMost = 400, kTiltLeast = 10, kTiltMost = 60;
 
 // Settings::window_x and window_y for a window centred on its display.
 inline constexpr int kWindowCentered = -32768;
@@ -127,6 +133,12 @@ struct Settings {
     // middle stays where it is. In play only.
     HudPlacement hud_placement = HudPlacement::original;
     unsigned hud_inset_x = 0, hud_inset_y = 0;
+    unsigned hud_size = 100;          // percent of the game's own, for the parts at the sides, in play (hud.hpp's set_size)
+    bool hud_hidden = false;          // ... and those not drawn while a race is driven (set_hidden)
+    Speedometer speedometer = Speedometer::off;  // each view's kart's speed at its lower edge (race_readouts.hpp)
+    bool show_inputs = false;         // ... and what its player presses
+    unsigned camera_view = 100;       // percent: how much more or less a race's cameras take in (enhance.hpp's set_camera_view)
+    bool soft_bars = false;           // the window's bare parts beside a picture: itself out of focus, not black (host::Picture)
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel
     bool smaa = false;                // SMAA 1x anti-aliasing
@@ -179,6 +191,7 @@ struct Settings {
     bool pause_asleep = true;         // the settings menu opened over it when the computer has slept
     // [sound]
     unsigned volume = 100;            // 0-100
+    unsigned music_volume = 100, effects_volume = 100, voices_volume = 100;  // 0-100 of the game's own mix (sound_mix.hpp)
     bool muted = false;               // no sound at all, whatever the volume
     bool mute_unfocused = false;
     bool mono = false;                // both sides alike (one earbud, hearing on one side)
@@ -194,6 +207,8 @@ struct Settings {
     unsigned rumble_strength = 100;   // 0-100
     unsigned stick_range = 100;       // percent of a stick's travel that counts as all the way (a worn one doesn't get to its edge)
     unsigned stick_curve = 0;         // 0-100: how much gentler a stick is near its middle (host::stick_curve)
+    unsigned key_ramp_ms = 0;         // a key or the D-pad steers all the way after this long in a race, 0 (at once)-400 (driving.hpp)
+    unsigned tilt_full = 35;          // degrees a controller is tilted to steer all the way, 10-60 (Player::tilt_steers)
     std::vector<Binding> hotkeys[kHotkeyCount];  // everybody's, as reset and mute; none by default
     bool phone_rumble = false;        // Android: the first player's rumble on the phone itself while playing by touch
     // The console's reset button, held while one of these is (a pad's input on any controller).
@@ -218,6 +233,8 @@ struct Settings {
     bool component_cable = true;      // VIGetDTVStatus: the game offers progressive scan only with one
     unsigned disc_speed = 1;          // the drive's speed against the console's: 1, 2, 4, 8; 0: no loading time but this computer's own ("disc_speed")
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode ("pal60"): the European disc's 60 Hz (EuRGB60) rather than 50; the game saves its own choice here
+    bool skip_opening = false;        // the opening film passed by, straight to the title (driving.hpp)
+    bool lap_times = false;           // each lap's time told against the best on that course (lap_book.hpp)
     // [network]: LAN play through the Broadband Adapter (eth.hpp, lan.hpp), from the next start.
     bool lan = false;                 // the adapter fitted in serial port 1 (the game then offers LAN play)
     unsigned lan_port = 26510;        // the UDP port every copy of the game uses, 1024-65535

@@ -22,6 +22,10 @@ namespace mkdd::enhance {
 // the game takes it up at the end of the frame it is drawing.
 inline bool aspect_supported() { return true; }
 void set_aspect(float aspect, Hud hud);
+// How much more (or less) than the game's own a race's cameras take in, in percent of the picture's height at a
+// distance; seen_angle: a camera's angle so, in degrees.
+void set_camera_view(unsigned percent);
+float seen_angle(float degrees, float view);
 void set_draw_distance(unsigned multiplier);
 // The shape to show the newest recorded frame at: the aspect asked for if it
 // was drawn during a race, else 4:3.

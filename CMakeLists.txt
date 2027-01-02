@@ -863,7 +863,7 @@ set_tests_properties(qilin_file_worker_test PROPERTIES TIMEOUT 60)
 # guest memory, the HUD's placing through the recorder (no window, no GPU). With the host layer:
 # texture.cpp's texture packs read and write PNG files through it (SDL).
 if(QILIN_HOST)
-    add_executable(mkdd_enhance_test mkdd/tests/enhance_test.cpp mkdd/src/enhance.cpp mkdd/src/hud.cpp mkdd/src/recorder.cpp mkdd/src/latency.cpp
+    add_executable(mkdd_enhance_test mkdd/tests/enhance_test.cpp mkdd/src/enhance.cpp mkdd/src/hud.cpp mkdd/src/sound_mix.cpp mkdd/src/recorder.cpp mkdd/src/latency.cpp
                    mkdd/src/texture.cpp mkdd/src/pack_names.cpp mkdd/src/memory_watch.cpp mkdd/src/priority.cpp)
     target_include_directories(mkdd_enhance_test PRIVATE mkdd/src host/include)
     target_link_libraries(mkdd_enhance_test PRIVATE qilin_dol qilin_rt qilin_host qilin_warnings)
@@ -871,9 +871,9 @@ if(QILIN_HOST)
     add_test(NAME mkdd_enhance_test COMMAND mkdd_enhance_test)
 endif()
 # The controller ports: bindings to a GameCube controller, and scripted input.
-add_executable(mkdd_input_test mkdd/tests/input_test.cpp mkdd/src/input.cpp mkdd/src/settings.cpp mkdd/src/lan.cpp)
+add_executable(mkdd_input_test mkdd/tests/input_test.cpp mkdd/src/input.cpp mkdd/src/driving.cpp mkdd/src/lap_book.cpp mkdd/src/settings.cpp mkdd/src/lan.cpp)
 target_include_directories(mkdd_input_test PRIVATE mkdd/src host/include)
-target_link_libraries(mkdd_input_test PRIVATE qilin_rt qilin_warnings)
+target_link_libraries(mkdd_input_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_input_test)
 add_test(NAME mkdd_input_test COMMAND mkdd_input_test)
 add_executable(mkdd_touch_test mkdd/tests/touch_test.cpp mkdd/src/android_touch.cpp)
@@ -986,8 +986,8 @@ endif()
 # The game's runtime: everything in mkdd but the code lifted from main.dol.
 set(mkdd_runtime_sources mkdd/src/save_history.cpp mkdd/src/latency.cpp mkdd/src/main.cpp mkdd/src/boot.cpp mkdd/src/os.cpp mkdd/src/dvd.cpp mkdd/src/vi.cpp mkdd/src/threads.cpp mkdd/src/fiber.cpp mkdd/src/gpu.cpp mkdd/src/video.cpp mkdd/src/pad.cpp mkdd/src/pilot.cpp mkdd/src/card.cpp mkdd/src/exi.cpp mkdd/src/eth.cpp mkdd/src/lan.cpp mkdd/src/ar.cpp mkdd/src/later.cpp mkdd/src/hw.cpp mkdd/src/dsp.cpp mkdd/src/dsp_core.cpp mkdd/src/dsp_fast.cpp mkdd/src/recorder.cpp mkdd/src/texture.cpp mkdd/src/pack_names.cpp mkdd/src/memory_watch.cpp mkdd/src/renderer.cpp mkdd/src/interp.cpp mkdd/src/mtxtag.cpp mkdd/src/settings.cpp mkdd/src/restart.cpp mkdd/src/profile.cpp mkdd/src/menu.cpp mkdd/src/priority.cpp)
 list(APPEND mkdd_runtime_sources mkdd/src/dsp_trace.cpp)  # (MKDD_AUDIO_DUMP, MKDD_AUDIO_TRACE)
-list(APPEND mkdd_runtime_sources mkdd/src/input.cpp mkdd/src/late_input.cpp mkdd/src/menu_text.cpp mkdd/src/phone.cpp mkdd/src/android_touch.cpp)  # the controller ports (input.hpp)
-list(APPEND mkdd_runtime_sources mkdd/src/enhance.cpp mkdd/src/hud.cpp)  # the widened picture (enhance.hpp)
+list(APPEND mkdd_runtime_sources mkdd/src/input.cpp mkdd/src/late_input.cpp mkdd/src/menu_text.cpp mkdd/src/phone.cpp mkdd/src/android_touch.cpp mkdd/src/driving.cpp mkdd/src/lap_book.cpp)  # the controller ports (input.hpp)
+list(APPEND mkdd_runtime_sources mkdd/src/enhance.cpp mkdd/src/hud.cpp mkdd/src/sound_mix.cpp)  # the widened picture (enhance.hpp)
 list(APPEND mkdd_runtime_sources ${mkdd_fsr3_sources})  # AMD FSR 3 (renderer.cpp)
 list(APPEND mkdd_runtime_sources mkdd/src/dsp_compare.cpp)  # (MKDD_DSP_COMPARE, MKDD_DSP_RECORD)
 # Windows: the game's manifest (UTF-8 for every narrow path and string, long paths): MSVC's linker
@@ -1159,12 +1159,22 @@ if(QILIN_PLAYER_KIT)
         endforeach()
         string(APPEND mri "SAVE\nEND\n")
         file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/kit/mkdd_kit.mri" CONTENT "${mri}")
+        if(MSVC)  # (the kit's own tools are zig's or MinGW's: this one is to see that its parts go together)
+            set(kit_archive "${CMAKE_BINARY_DIR}/kit/mkdd_kit.lib")
+            set(kit_members ${kit_libraries})
+            list(TRANSFORM kit_members REPLACE "(.+)" "$<TARGET_FILE:\\1>")
+            add_custom_command(OUTPUT "${kit_archive}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/kit"
+                COMMAND "${CMAKE_AR}" /NOLOGO /IGNORE:4006 /IGNORE:4221 "/OUT:${kit_archive}" ${kit_members}
+                DEPENDS ${kit_libraries} COMMENT "Merging the player kit's libraries" VERBATIM)
+        else()
         add_custom_command(OUTPUT "${kit_archive}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/kit"
             COMMAND "${CMAKE_COMMAND}" "-DAR=${CMAKE_AR}" "-DMRI=${CMAKE_BINARY_DIR}/kit/mkdd_kit.mri" "-DOUT=${kit_archive}"
                     -P "${CMAKE_SOURCE_DIR}/tools/player-kit/merge.cmake"
             DEPENDS ${kit_libraries} "${CMAKE_BINARY_DIR}/kit/mkdd_kit.mri"
             COMMENT "Merging the player kit's libraries" VERBATIM)
+        endif()
         add_custom_target(mkdd_kit ALL DEPENDS "${kit_archive}")
         if(WIN32)
             # The system libraries SDL3 and the runtime need (MinGW names).
@@ -1277,7 +1287,11 @@ endif()
 
 # The settings menu, its hint, the readout and the touch controls drawn in memory (no window, no graphics device),
 # in every language and on many screens: nothing cut off or out of a finger's reach. With a folder: as pictures.
-if(TARGET mkdd_runtime_check)
+# (With the player kit too: its build of the same sources left this test out without a word.)
+if(QILIN_HOST AND NOT QILIN_GAME_DOL AND NOT ANDROID AND NOT QILIN_IOS)
+    if(NOT MSVC)
+        set_source_files_properties(mkdd/src/renderer.cpp mkdd/src/menu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
     set(menu_view_sources ${mkdd_runtime_sources})
     list(REMOVE_ITEM menu_view_sources mkdd/src/main.cpp)
     add_executable(mkdd_menu_view ${menu_view_sources} mkdd/src/dsp_no_ucode.cpp tools/player-kit/link_check.cpp mkdd/tests/menu_view.cpp)
@@ -1346,8 +1360,8 @@ if(WIN32)
     add_test(NAME mkdd_card_deep_test COMMAND mkdd_card_test --deep)  # a data folder past Windows' usual length limit
 endif()
 
-add_executable(mkdd_pad_test mkdd/tests/pad_test.cpp mkdd/src/android_touch.cpp mkdd/src/pad.cpp mkdd/src/later.cpp mkdd/src/latency.cpp)
-target_include_directories(mkdd_pad_test PRIVATE mkdd/src)
+add_executable(mkdd_pad_test mkdd/tests/pad_test.cpp mkdd/src/android_touch.cpp mkdd/src/driving.cpp mkdd/src/lap_book.cpp mkdd/src/pad.cpp mkdd/src/later.cpp mkdd/src/latency.cpp)
+target_include_directories(mkdd_pad_test PRIVATE mkdd/src host/include)
 target_link_libraries(mkdd_pad_test PRIVATE qilin_dol qilin_rt qilin_warnings)
 qilin_tool(mkdd_pad_test)
 add_test(NAME mkdd_pad_test COMMAND mkdd_pad_test)

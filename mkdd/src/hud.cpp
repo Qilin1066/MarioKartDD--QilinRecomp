@@ -39,7 +39,9 @@
 // wider), a part at a side of its view (not reaching its middle) is moved
 // toward the middle by a share of the view's width, and one also in the top
 // or bottom third by a share of its height, through the same copy of the
-// projection (a translation added to rows 0 and 1).
+// projection (a translation added to rows 0 and 1). Smaller (set_size), such a part shrinks about the
+// edge it is at, and about the top, the bottom or its own middle; hidden (set_hidden), it isn't drawn
+// while a race is driven.
 #include "hud.hpp"
 #include "kept_geometry.hpp"
 
@@ -60,6 +62,8 @@ std::atomic<WideningSource> g_widening{nullptr};
 std::atomic<FollowsSource> g_follows{nullptr};
 std::atomic<bool (*)()> g_play{nullptr};
 std::atomic<float> g_inset_across{0.0f}, g_inset_down{0.0f};  // fractions of the view (set_insets)
+std::atomic<float> g_size{1.0f};
+std::atomic<bool> g_hidden{false};
 
 constexpr float kFills = 0.9f;     // of the view's width: not a part of the HUD
 constexpr float kLineGap = 0.03f;  // of the view's width: pieces of one line
@@ -171,6 +175,9 @@ void set_insets(float across, float down) {
     g_inset_down.store(std::clamp(down, 0.0f, 0.25f), std::memory_order_relaxed);
 }
 
+void set_size(float size) { g_size.store(std::clamp(size, 0.5f, 1.0f), std::memory_order_relaxed); }
+void set_hidden(bool hidden) { g_hidden.store(hidden, std::memory_order_relaxed); }
+
 bool inset_of(float left, float right, float top, float bottom, float x0, float x1, float y0, float y1, float across, float down,
               float& dx, float& dy) {
     dx = dy = 0;
@@ -216,7 +223,11 @@ void place(gx::Frame& f) {
     const float across = g_inset_across.load(std::memory_order_relaxed), down = g_inset_down.load(std::memory_order_relaxed);
     const auto play = g_play.load(std::memory_order_relaxed);
     const bool insets = (across > 0 || down > 0) && (play ? play() : w > 1.001f);
-    if (!squeezing && !insets) return;
+    const bool playing = play ? play() : w > 1.001f;
+    const float size = playing ? g_size.load(std::memory_order_relaxed) : 1.0f;
+    const bool sizing = size < 0.999f;
+    const bool hiding = playing && g_hidden.load(std::memory_order_relaxed) && g_driven.load(std::memory_order_relaxed);
+    if (!squeezing && !insets && !sizing && !hiding) return;
     const Place lanes = squeezing ? p : Place::edges;  // (the parts' sides, for joining them into lines)
 
     // Record view bounds and the much sparser colour copies in a single packet pass.
@@ -373,7 +384,7 @@ void place(gx::Frame& f) {
 
     struct Made {
         uint32_t from, to;
-        float anchor, dx, dy;
+        float anchor, dx, dy, about_x, about_y;
     };
     thread_local std::vector<Made> made;  // states already copied for an anchor, this frame
     made.clear();
@@ -390,19 +401,41 @@ void place(gx::Frame& f) {
         }
         float dx = 0, dy = 0;  // the insets' move, EFB pixels (a mark over the scene stays on what it marks)
         const bool moved = insets && !fl.follows && inset_of(fl.left, fl.right, fl.top, fl.bottom, x0[r], x1[r], y0[r], y1[r], across, down, dx, dy);
-        if (!squeezing && !moved) continue;
         gx::Draw& d = f.draws[fl.draw];
+        // A part at a side of its view: smaller about that side, or not drawn at all.
+        float side = 0;
+        const bool at_side = (sizing || hiding) && !fl.follows && anchor_of(Place::edges, fl.left, fl.right, x0[r], x1[r], false, side) &&
+                             (side == fl.left || side == fl.right);
+        if (hiding && at_side) {
+            d.index_count = 0;
+            continue;
+        }
+        const float scale = sizing && at_side ? size : 1.0f;
+        if (!squeezing && !moved && scale == 1.0f) continue;
+        float about_x = 0, about_y = 0;  // where it shrinks to, as moved and squeezed already
+        if (scale != 1.0f) {
+            const float level = 0.5f * (y0[r] + y1[r]), height = fl.bottom - fl.top;
+            about_x = at + (side - at) * k + dx;
+            about_y = (level < fl.top + height / 3 ? fl.top : level > fl.bottom - height / 3 ? fl.bottom : level) + dy;
+        }
         if (fl.clip) {  // the pane's clip goes with it (to whole EFB pixels, the scissor's unit)
             const int32_t sl = int32_t(std::lround(at + (float(d.scissor[0]) - at) * k + dx));
             const int32_t sr = int32_t(std::lround(at + (float(d.scissor[0] + d.scissor[2]) - at) * k + dx));
             d.scissor[0] = sl, d.scissor[2] = std::max(int32_t(1), sr - sl);
             d.scissor[1] += int32_t(std::lround(dy));
+            if (scale != 1.0f)
+                for (unsigned a = 0; a < 2; ++a) {
+                    const float about = a ? about_y : about_x;
+                    const int32_t from = int32_t(std::lround(about + (float(d.scissor[a]) - about) * scale));
+                    const int32_t to = int32_t(std::lround(about + (float(d.scissor[a] + d.scissor[a + 2]) - about) * scale));
+                    d.scissor[a] = from, d.scissor[a + 2] = std::max(int32_t(1), to - from);
+                }
         }
         const float anchor = fl.sign * ((at - d.viewport[0]) / d.viewport[2] * 2 - 1);  // in clip space, before the flip
         // The move in clip space: x = vx + (sign c + 1) vw / 2, y = vy + (1 - flip c) vh / 2.
         const float cdx = fl.sign * 2 * dx / d.viewport[2], cdy = -fl.flip * 2 * dy / d.viewport[3];
         const auto same = std::find_if(made.begin(), made.end(), [&](const Made& m) {
-            return m.from == d.state && m.anchor == anchor && m.dx == cdx && m.dy == cdy;
+            return m.from == d.state && m.anchor == anchor && m.dx == cdx && m.dy == cdy && m.about_x == about_x && m.about_y == about_y;
         });
         if (same != made.end()) {
             d.state = same->to;
@@ -414,6 +447,11 @@ void place(gx::Frame& f) {
         for (unsigned c = 0; c < 4; ++c) row[c] *= k;
         row[3] += anchor * (1 - k) + cdx;  // (flat drawing: orthographic, w is 1)
         placed.projection[1][3] += cdy;
+        if (scale != 1.0f) {  // (every part at a side by the same scale)
+            const float cx = fl.sign * ((about_x - d.viewport[0]) * 2 / d.viewport[2] - 1), cy = fl.flip * (1 - (about_y - d.viewport[1]) * 2 / d.viewport[3]);
+            for (unsigned c = 0; c < 4; ++c) row[c] *= scale, placed.projection[1][c] *= scale;
+            row[3] += cx * (1 - scale), placed.projection[1][3] += cy * (1 - scale);
+        }
         f.states.push(placed);
         // A placed HUD state is still the same recorded state, with only its
         // projection changed. Keep the parallel metadata complete: the blender
@@ -422,7 +460,7 @@ void place(gx::Frame& f) {
             const gx::StateInfo info = f.state_info[d.state];
             f.state_info.push_back(info);
         }
-        made.push_back({d.state, to, anchor, cdx, cdy});
+        made.push_back({d.state, to, anchor, cdx, cdy, about_x, about_y});
         d.state = to;
     }
 }

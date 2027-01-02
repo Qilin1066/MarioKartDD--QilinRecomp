@@ -60,14 +60,17 @@
 #include "picture_rate.hpp"
 #include "picture_skip.hpp"
 #include "disc_names.hpp"
+#include "driving.hpp"
 #include "enhance.hpp"
 #include "eth.hpp"
 #include "fiber.hpp"
 #include "lan.hpp"
 #include "hud.hpp"
+#include "sound_mix.hpp"
 #include "interp.hpp"
 #include "input.hpp"
 #include "input_map.hpp"
+#include "lap_book.hpp"
 #include "late_input.hpp"
 #include "latency.hpp"
 #include "hotkeys.hpp"
@@ -373,6 +376,9 @@ static bool may_leave_out(const mkdd::Settings& s) {
 }
 static unsigned g_window_scale = 0;  // the render resolution the window's size asks for, on auto (0: the player's own)
 // Whether this device's GPU is taken for a low-end one (phone.hpp; Android only), for low_end_gpu = auto.
+// Development (MKDD_HIDDEN_WINDOW=1): the whole program, window, menu and all, with the window never shown;
+// MKDD_SHOTS=<folder>: every MKDD_DUMP_EVERY-th picture of it as the player would see it, what lies over the game too.
+static bool hidden_window() { return std::getenv("MKDD_HIDDEN_WINDOW") != nullptr; }
 static bool g_low_end_auto = false;
 static bool gpu_load_watched(bool window) {
     static const bool on = [] { const char* e = std::getenv("MKDD_GPU_LOAD"); return !e || std::strcmp(e, "0") != 0; }();
@@ -804,7 +810,7 @@ static int run(int argc, char** argv) {
     rt::install_crash_handler();
     rt::set_thread_role("the main thread (the window, drawing, presenting)");
 #if defined(_WIN32)
-    if (!headless && !offscreen && !bench_dff && !render_dff) rt::on_crash(show_stop_reason), rt::on_fatal(show_stop_reason);
+    if (!headless && !offscreen && !hidden_window() && !bench_dff && !render_dff) rt::on_crash(show_stop_reason), rt::on_fatal(show_stop_reason);
 #endif
     // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal(nullptr, "%s", message); });
@@ -938,11 +944,12 @@ static int run(int argc, char** argv) {
     rt::provide(mkdd::thread_replacements());
     rt::provide(mkdd::pad_replacements());
     mkdd::g_card_off_thread = true;
-    mkdd::set_card_words([](const char* text) { return mkdd::tr(text); });
+    mkdd::set_card_words([](const char* text) { return mkdd::tr(text); }, mkdd::reason);
     rt::provide(mkdd::card_replacements());
     rt::provide(mkdd::exi_replacements());
     rt::provide(mkdd::ar_replacements());
     rt::provide(mkdd::enhance::replacements());
+    rt::provide(mkdd::sound_mix::wrappers());  // the music's, the effects' and the voices' own volumes
     rt::provide(mkdd::enhance::wrappers());  // the iris wipe, round on a widened picture
     rt::provide(mkdd::mtxtag::wrappers());  // Race2D's marks over karts, flagged for the HUD's placing
     rt::provide(mkdd::mtxtag::replacements());  // the tagged matrix loaders: pictures between frames (interp.hpp)
@@ -1035,6 +1042,7 @@ static int run(int argc, char** argv) {
         o.maximized = settings.window_maximized;
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
+        o.never_shown = !offscreen && hidden_window();
         o.picture = mkdd::picture_of(settings);
         // The game starts now, beside the window and the graphics device: it sets itself up and reads its
         // first files, and stops at the retrace after its first picture until there is something to draw
@@ -1055,7 +1063,7 @@ static int run(int argc, char** argv) {
             if (!layers_note.empty()) {
                 rt::log("Vulkan: other programs' overlay layers (Steam's, OBS's, RivaTuner's...) are left out of this run: %s", layers_note.c_str());
                 if (layers_note != "QILIN_VULKAN_LAYERS=off")
-                    settings_problems.push_back("The last start didn't get as far as the game's first picture, so this one leaves other programs'\n"
+                    settings_problems.push_back("The last start didn't get as far as the game's first picture, so this one leaves other programs' "
                                                 "overlays (Steam's, OBS's, RivaTuner's...) out of the game. If it works now, one of those was the cause.");
             }
 #endif
@@ -1121,7 +1129,7 @@ static int run(int argc, char** argv) {
             menu->set_low_end_auto(g_low_end_auto);
             if (!settings_problems.empty()) {
                 std::string text;
-                for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
+                for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + mkdd::reason(line);
                 menu->notify(text);
             }
         }
@@ -1164,6 +1172,9 @@ static int run(int argc, char** argv) {
     std::vector<mkdd::BoundInput> bound_hot[mkdd::kHotkeyCount];
     bool mute_was_held = false;
     mkdd::HotkeyPresses hot_presses;
+    mkdd::driving::Help helps[mkdd::kPlayers];  // with the driving (driving.hpp)
+    float tilts[mkdd::kPlayers] = {};
+    uint64_t tilt_ns = 0;  // when they were last read
     std::vector<std::string> keys_missed;  // (each said on screen once: a control that does nothing otherwise has no reason to be seen)
     const auto no_such_key = [&](const std::string& key) {
         if (!menu || std::find(keys_missed.begin(), keys_missed.end(), key) != keys_missed.end()) return;
@@ -1220,6 +1231,11 @@ static int run(int argc, char** argv) {
 
     const auto dump_root = offscreen ? rt::environment_path("MKDD_DUMP") : std::filesystem::path{};
     std::filesystem::path dump;
+    const auto shots = hidden_window() && !offscreen ? rt::environment_path("MKDD_SHOTS") : std::filesystem::path{};
+    if (!shots.empty()) {
+        std::error_code error;
+        std::filesystem::create_directories(shots, error);
+    }
     std::ofstream dump_index;
     if (!dump_root.empty()) {
         std::error_code error;
@@ -1595,6 +1611,7 @@ static int run(int argc, char** argv) {
                 audio_muted = muted;
                 audio->set_volume(audio_volume, audio_muted);
             }
+            mkdd::sound_mix::set_volumes(settings.music_volume, settings.effects_volume, settings.voices_volume);
         }
         if (audio && look_over) {  // a sound device unplugged: on to the default one
             if (const std::string note = audio->keep_playing(); !note.empty()) rt::log("%s", note.c_str());
@@ -1779,9 +1796,10 @@ static int run(int argc, char** argv) {
 #endif
         // A save the card couldn't be given, or two copies of one (card.cpp): on screen, as the game can't say it.
         if (menu && look_over) {
+            for (const mkdd::laps::Event& lap : mkdd::laps::take()) menu->lap(lap);
             if (const std::string note = mkdd::take_card_problem(); !note.empty()) menu->notify(note);
             if (lan_on)
-                if (const std::string why = mkdd::take_lan_problem(); !why.empty()) menu->notify(mkdd::filled("LAN play: {0}. It is looked for again every few seconds.", why));
+                if (const std::string why = mkdd::take_lan_problem(); !why.empty()) menu->notify(mkdd::filled("LAN play: {0}. It is looked for again every few seconds.", mkdd::reason(why)));
         }
         if (renderer && look_over) {
             if (menu)
@@ -1792,6 +1810,10 @@ static int run(int argc, char** argv) {
         if (look_over) {
             apply_texture_packs();
             mkdd::enhance::set_draw_distance(settings.draw_distance);
+            mkdd::hud::set_size(float(settings.hud_size) / 100.0f);
+            mkdd::hud::set_hidden(settings.hud_hidden);
+            mkdd::enhance::set_camera_view(settings.camera_view);
+            mkdd::driving::set_skip_opening(settings.skip_opening);
         }
         if (display && look_over && mkdd::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now
             int ww = 0, wh = 0;
@@ -1839,6 +1861,14 @@ static int run(int argc, char** argv) {
                 if (pad.connected && pad.id != bound_for[p]) bound_for[p] = pad.id, look_up_controls();
                 pads[p] = mkdd::map_gc_pad(bound[p], pad, keys, {settings.stick_deadzone, settings.stick_range, settings.stick_curve}, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
+                mkdd::driving::Help help;
+                help.accelerates = settings.players[p].accelerates, help.key_ramp_ms = settings.key_ramp_ms;
+                help.by_keys = help.key_ramp_ms && mkdd::driving::steered_by_keys(bound[p], pad, keys);
+                if (display) display->want_tilt(int(p), settings.players[p].tilt_steers);
+                help.tilt = tilts[p] = settings.players[p].tilt_steers && pad.has_pull
+                                           ? mkdd::driving::settled(tilts[p], mkdd::driving::tilt_of(pad.pull[0], pad.pull[1], pad.pull[2], settings.tilt_full), SDL_GetTicksNS() - tilt_ns)
+                                           : 0.0f;
+                helps[p] = help;
                 // A PC wheel on a wheel port is the game's wheel itself: its steering the whole way,
                 // its pedals by their travel (input.hpp's GcWheel).
                 mkdd::GcWheel wheel;
@@ -1853,6 +1883,7 @@ static int run(int argc, char** argv) {
                 mkdd::set_gc_wheel_axes(int(p), wheel);
                 any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l > 25 || pads[p].r > 25;
             }
+            tilt_ns = SDL_GetTicksNS();
             any = any || mkdd::android_touch::manual_held();
             // The reset button, held while its input is; the game's own reset (ResetAgent) does the rest.
             // Reset is bound by pressing on any controller (the menu reads them all), so it is held from
@@ -1899,6 +1930,7 @@ static int run(int argc, char** argv) {
                 mkdd::apply_input_script(scripts[p], now, pads[p]);
                 if (p == 0) mkdd::latency::sample(pads[p], now);  // MKDD_LATENCY: the probe's press
                 mkdd::set_gc_pad(int(p), pads[p], block_controls ? nullptr : &live);
+                mkdd::driving::set_help(int(p), block_controls ? mkdd::driving::Help{} : helps[p]);
                 if (display) {
                     // A wheel's motor turns the wheel itself where it can; otherwise it rumbles.
                     const bool asked = mkdd::gc_rumble_wanted(int(p));  // (asked once a look: it forgets a short knock then)
@@ -2327,6 +2359,13 @@ static int run(int argc, char** argv) {
         }
         if (presented) start_done();
         if (presented) g_shown_pictures.came(static_cast<uint64_t>(1e9 / std::max(1.0, field_hz)));
+        if (presented && !shots.empty() && ++shown % every == 0) {
+            uint32_t sw = 0, sh = 0;
+            const std::vector<uint8_t> px = display->capture(sw, sh, true);
+            char name[32];
+            std::snprintf(name, sizeof name, "shot%05llu.ppm", static_cast<unsigned long long>(shown / every));
+            if (!px.empty() && rt::write_ppm(shots / name, px, sw, sh, sw, sh)) rt::log("shot %s at %.1f s of game time", name, mkdd::frame_count() / 60.0);
+        }
         if (presented && !dump.empty() && ++shown % every == 0) {
             const rt::flight::Scope dumping(stage::dump);
             // On the file thread: made here, each stopped the picture for some 70 ms, and the game with it,

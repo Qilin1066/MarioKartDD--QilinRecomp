@@ -23,9 +23,11 @@
 #include <vector>
 
 #include "hotkeys.hpp"
+#include "input.hpp"
 #include "input_map.hpp"
 #include "menu.hpp"
 #include "menu_text.hpp"
+#include "race_readouts.hpp"
 #include "texture.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/file_worker.hpp"
@@ -91,7 +93,8 @@ const FrameTimes& Display::frame_times() const { return impl_->times; }
 const std::string& Display::mode_note() const { return impl_->note; }
 Gpu& Display::gpu() { return impl_->gpu; }
 VkPipelineCache Display::pipeline_cache() const { return VK_NULL_HANDLE; }
-std::vector<uint8_t> Display::capture(uint32_t&, uint32_t&) { return {}; }
+std::vector<uint8_t> Display::capture(uint32_t&, uint32_t&, bool) { return {}; }
+bool Display::has_tilt(int place) const { return place == 0; }
 const std::string& Display::device_name() const { return impl_->device; }
 bool Display::fsr_available() const { return true; }
 void Display::set_picture(const Picture& p) { impl_->picture = p; }
@@ -436,6 +439,25 @@ void own_keys(const std::filesystem::path& data) {
     frames(4);
     check(readout && readout->Size.y > ImGui::GetFontSize() && readout->Size.y < 3 * ImGui::GetFontSize() && whole > 3 * readout->Size.y, "the frame rate alone is one line");
     settings.performance_overlay = false;
+
+    // The speed and what is pressed: in every view while a race is driven, and only then.
+    namespace readouts = mkdd::readouts;
+    const auto quads = [&] { frames(6); std::this_thread::sleep_for(std::chrono::milliseconds(60)); frames(2); return ImGui::GetBackgroundDrawList()->VtxBuffer.Size; };
+    settings.speedometer = mkdd::Speedometer::kmh, settings.show_inputs = true;
+    readouts::g_views = 2, readouts::g_kmh[0] = 87.4f, readouts::g_kmh[1] = 12, readouts::g_driving = false;
+    for (auto& p : readouts::g_pressed) p = readouts::packed({true, mkdd::kGcA | mkdd::kGcR, 80, 0, 0, 0, 0, 255});
+    const bool paused = menu.is_open();
+    readouts::g_driving = true;
+    const int both = quads();
+    readouts::g_views = 1;
+    const int one = quads();
+    settings.show_inputs = false;
+    const int speed = quads();
+    float lowest = 0, highest = 1e9f;
+    for (const ImDrawVert& at : ImGui::GetBackgroundDrawList()->VtxBuffer) lowest = std::max(lowest, at.pos.y), highest = std::min(highest, at.pos.y);
+    check(!paused && both > one && one > speed && speed > 0 && highest > 720 * 0.85f && lowest <= 720, "the speed and what is pressed stand at each view's lower edge");
+    readouts::g_driving = false;
+    settings.speedometer = mkdd::Speedometer::off;
 
     // What the open menu says: over the page, wherever that is scrolled to.
     mkdd::MenuProbe::open(menu);

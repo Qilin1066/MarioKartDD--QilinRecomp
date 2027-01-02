@@ -495,6 +495,24 @@ int main() {
             ++failures;
         }
     }
+    // Soft bars: a grey 4:3 picture in the 16:9 window (48x36 from (8,0)) has itself beside it, dark, in place of
+    // black; through the passes before the look as well, and not where it fills the window.
+    {
+        const std::vector<uint8_t> grey(8 * 6 * 4, 200);
+        for (const bool smoothed : {false, true})
+            for (const bool soft : {false, true}) {
+                qilin::host::Picture p;
+                p.soft_bars = soft, p.smaa = p.fsr = smoothed;
+                d.set_picture(p);
+                d.present(8, 6, grey.data(), 4.0f / 3.0f, 6);
+                const std::vector<uint8_t> s = d.read_back();
+                const auto at = [&](int x, int y) { return int(s[static_cast<size_t>(y * 64 + x) * 4]); };
+                const int bar = soft ? 70 : 0;
+                if (std::abs(at(3, 18) - bar) > 2 || std::abs(at(60, 1) - bar) > 2 || std::abs(at(7, 35) - bar) > 2 || std::abs(at(32, 18) - 200) > 2 ||
+                    std::abs(at(9, 18) - 200) > 2)
+                    std::printf("vktest: the bars (soft: %d, smoothed: %d) are %d, %d and %d, the picture %d\n", soft, smoothed, at(3, 18), at(60, 1), at(7, 35), at(32, 18)), ++failures;
+            }
+    }
     // A CRT: mid grey on 4 raster lines into 36 rows (9 a line, enough for the
     // gaps to show): a line's centre is bright, the gap between two dark.
     // (Bright lines spread to nearly fill their gaps, as a tube's do.)

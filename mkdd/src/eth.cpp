@@ -418,10 +418,10 @@ std::string lan_status() {
         on = a.wire.load(std::memory_order_acquire) ? a.link_note : "no network: " + a.link_note;
     }
     char text[700];
-    std::snprintf(text, sizeof text, "%s on %s: %llu frames sent, %llu received, %llu given to the game, %llu dropped",
-                  mac_text(a.mac).c_str(), on.c_str(),
+    std::snprintf(text, sizeof text, "%s: %llu frames sent, %llu received, %llu given to the game, %llu dropped. It is on %s",
+                  mac_text(a.mac).c_str(),
                   static_cast<unsigned long long>(a.sent.load()), static_cast<unsigned long long>(a.received.load()),
-                  static_cast<unsigned long long>(a.delivered.load()), static_cast<unsigned long long>(a.dropped.load()));
+                  static_cast<unsigned long long>(a.delivered.load()), static_cast<unsigned long long>(a.dropped.load()), on.c_str());
     return text;
 }
 

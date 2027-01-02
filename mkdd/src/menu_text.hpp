@@ -27,5 +27,8 @@ const char* tr(const char* english) MKDD_SAME_PLACES;
 const char* label(const char* english);
 // The same with {0} and {1} filled in.
 std::string filled(const char* english, std::string_view first, std::string_view second = {});
+// A reason another part gave, its numbers and names already in it ("UDP port 26510 can't be used: ..."), in that
+// language; one it doesn't know stays as it is.
+std::string reason(std::string_view english);
 
 }  // namespace mkdd

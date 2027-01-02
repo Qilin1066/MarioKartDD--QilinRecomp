@@ -174,7 +174,7 @@ final class Say {
         {"The game hasn't saved anything yet: play it first.", "Das Spiel hat noch nichts gespeichert: Spiel es zuerst.", "Le jeu n'a encore rien sauvegardé : jouez d'abord.", "El juego aún no ha guardado nada: juega primero.", "Il gioco non ha ancora salvato nulla: prima gioca.", "Het spel heeft nog niets opgeslagen: speel het eerst.", "O jogo ainda não guardou nada: joga primeiro."},
         {"Saves exported", "Spielstände exportiert", "Sauvegardes exportées", "Partidas exportadas", "Salvataggi esportati", "Opgeslagen spellen geëxporteerd", "Jogos guardados exportados"},
         {"{0} files saved in the zip: the memory cards (.gci, which Dolphin reads too), previous saves and settings.",
-         "{0} Dateien im ZIP: die Speicherkarten (.gci, die auch Dolphin liest), frühere Spielstände und Einstellungen.",
+         "{0} Dateien im ZIP: die Memory Cards (.gci, die auch Dolphin liest), frühere Spielstände und Einstellungen.",
          "{0} fichiers dans le zip : les cartes mémoire (.gci, que Dolphin lit aussi), les sauvegardes précédentes et les réglages.",
          "{0} archivos en el zip: las tarjetas de memoria (.gci, que Dolphin también lee), partidas anteriores y ajustes.",
          "{0} file nello zip: le memory card (.gci, lette anche da Dolphin), i salvataggi precedenti e le impostazioni.",

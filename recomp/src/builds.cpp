@@ -287,6 +287,15 @@ constexpr Place kGm4e01Places[] = {
     {"mIsPause__12PauseManager", 0x803CB6DCu, false, "tstPause__12PauseManagerFv"},  // r13 - 0x5D44
     {"setRaceCourse__Q29GameAudio10ParametersF9ECourseID", 0x80119360u, true},
     {"sRaceCourse__Q29GameAudio10Parameters", 0x803CB6A8u, false, "setRaceCourse__Q29GameAudio10ParametersF9ECourseID"},
+    {"mixOut__8JAISeMgrFv", 0x8008B230u, true},
+    {"mixOut__9JAISeqMgrFv", 0x8008D01Cu, true},
+    {"mixOut__12JAIStreamMgrFv", 0x8008F5F8u, true},
+    {"calc__6AppMgrFv", 0x801D1B68u, true},
+    {"msGameApp__6AppMgr", 0x803CBDA0u, false, "calc__6AppMgrFv"},  // the application now (driving.hpp)
+    {"setPort__8GrafPortFv", 0x802B3350u, true},  // the cameras' angle (enhance.cpp's set_camera_view)
+    {"SetClipper__7KartCamFv", 0x802B3190u, true},
+    {"CheckClipper__7KartCamFv", 0x802B3200u, true},
+    {"GetCamFovy__8KartCtrlFi", 0x802B1254u, true},
 };
 
 // The EABI runtime's memcpy and __fill_mem in .init (native_memory.hpp's helpers).
@@ -484,7 +493,7 @@ bool refers_to(const Dol& dol, uint32_t start, uint32_t target, uint32_t r13, ui
 
 // JUTXfb's sManager: read only to make a frame's copy before its retrace (vi.cpp). System's display: only to undo
 // LAN play's frame skipping (enhance.cpp), and its witness, System::init, is 0x78 bytes longer in the European build.
-bool does_without(std::string_view place) { return place == "sManager__6JUTXfb" || place == "mspDisplay__6System"; }
+bool does_without(std::string_view place) { return place == "sManager__6JUTXfb" || place == "mspDisplay__6System" || place == "msGameApp__6AppMgr"; }
 
 std::string verify_build(const Build& build, const Dol& dol, const std::function<bool(uint32_t)>& is_function,
                          std::vector<std::string_view>* left_out) {

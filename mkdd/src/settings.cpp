@@ -195,13 +195,14 @@ constexpr const char* kColourAids[] = {"off", "protan", "deutan", "tritan"};
 constexpr const char* kFsr3Modes[] = {"off", "native", "quality", "balanced", "performance"};
 constexpr const char* kHuds[] = {"edges", "middle", "stretched"};
 constexpr const char* kHudPlacements[] = {"original", "custom"};
+constexpr const char* kSpeedometers[] = {"off", "kmh", "mph"};
 constexpr const char* kLowEndGpu[] = {"auto", "on", "off"};
 constexpr const char* kOutputs[] = {"stereo", "surround", "device"};
 
 }  // namespace
 
-constexpr const char* kHotkeyNames[kHotkeyCount] = {"open_menu", "screenshot", "frame_times", "volume_down", "volume_up", "original_picture"};
-constexpr const char* kHotkeyLabels[kHotkeyCount] = {"Settings menu", "Screenshot", "Frame times on and off", "Quieter", "Louder", "Original picture on and off"};
+constexpr const char* kHotkeyNames[kHotkeyCount] = {"open_menu", "screenshot", "frame_times", "volume_down", "volume_up", "original_picture", "hud"};
+constexpr const char* kHotkeyLabels[kHotkeyCount] = {"Settings menu", "Screenshot", "Frame times on and off", "Quieter", "Louder", "Original picture on and off", "HUD on and off"};
 const char* hotkey_name(unsigned h) { return kHotkeyNames[h]; }
 const char* hotkey_label(unsigned h) { return kHotkeyLabels[h]; }
 
@@ -334,11 +335,15 @@ void set_original_display(Settings& s, bool original) {
         s.aspect_w = 4;
         s.aspect_h = 3;
         s.hud_placement = Settings{}.hud_placement;
+        s.hud_size = 100, s.hud_hidden = false, s.soft_bars = false;
+        s.speedometer = Speedometer::off, s.show_inputs = false, s.camera_view = 100;
         s.brightness = s.contrast = s.gamma = s.saturation = 100;  // (the colour aid stays: a player who needs it can't compare without)
         return;
     }
     const auto enhanced = std::move(s.enhanced_display);
     s.scaling = enhanced->scaling;
+    s.hud_size = enhanced->hud_size, s.hud_hidden = enhanced->hud_hidden, s.soft_bars = enhanced->soft_bars;
+    s.speedometer = enhanced->speedometer, s.show_inputs = enhanced->show_inputs, s.camera_view = enhanced->camera_view;
     s.anisotropy = enhanced->anisotropy;
     s.smaa = enhanced->smaa;
     s.fsr = enhanced->fsr;
@@ -406,6 +411,8 @@ void picture_defaults(Settings& s) {
     const Settings d = default_settings();
     s.aspect_w = d.aspect_w, s.aspect_h = d.aspect_h;
     s.hud = d.hud, s.hud_placement = d.hud_placement, s.hud_inset_x = d.hud_inset_x, s.hud_inset_y = d.hud_inset_y;
+    s.hud_size = d.hud_size, s.hud_hidden = d.hud_hidden, s.soft_bars = d.soft_bars;
+    s.speedometer = d.speedometer, s.show_inputs = d.show_inputs, s.camera_view = d.camera_view;
     s.scaling = d.scaling, s.smooth = d.smooth, s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness;
     s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
     s.brightness = d.brightness, s.contrast = d.contrast, s.gamma = d.gamma, s.saturation = d.saturation;
@@ -436,6 +443,7 @@ host::Picture picture_of(const Settings& s) {
     p.scaling = s.scaling;
     p.smooth = s.smooth;
     p.smaa = s.smaa;
+    p.soft_bars = s.soft_bars;
     p.fsr = s.fsr;
     p.sharpness = float(s.sharpness) / 100.0f;
     p.look = s.look;
@@ -665,6 +673,19 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!number(s.hud_inset_x, 0, kHudInsetMost, "%")) return false;
             } else if (name == "hud_inset_y") {
                 if (!number(s.hud_inset_y, 0, kHudInsetMost, "%")) return false;
+            } else if (name == "hud_size") {
+                if (!number(s.hud_size, kHudSizeLeast, 100, "%")) return false;
+            } else if (name == "hud_hidden") {
+                if (!boolean(s.hud_hidden)) return false;
+            } else if (name == "speedometer") {
+                if (!choice(kSpeedometers, pick)) return false;
+                s.speedometer = Speedometer(pick);
+            } else if (name == "show_inputs") {
+                if (!boolean(s.show_inputs)) return false;
+            } else if (name == "camera_view") {
+                if (!number(s.camera_view, kCameraViewLeast, kCameraViewMost, "%")) return false;
+            } else if (name == "soft_bars") {
+                if (!boolean(s.soft_bars)) return false;
             } else if (name == "scaling") {
                 if (v == "integer") s.scaling = host::Scaling::integer;
                 else if (v == "fit") s.scaling = host::Scaling::fit;
@@ -808,7 +829,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!boolean(s.pause_asleep)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness fsr3 "
+                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y hud_size hud_hidden speedometer show_inputs camera_view soft_bars scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask brightness contrast gamma saturation colour_aid colour_aid_strength "
                             "render_resolution anisotropy msaa draw_distance low_end_gpu keep_speed texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay performance_overlay_short menu_scale menu_language "
                             "match_refresh variable_refresh texture_dump texture_load window_width window_height window_x window_y "
@@ -820,6 +841,12 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             unsigned pick = 0;
             if (name == "volume") {
                 if (!number(s.volume, 0, 100, "%")) return false;
+            } else if (name == "music_volume") {
+                if (!number(s.music_volume, 0, 100, "%")) return false;
+            } else if (name == "effects_volume") {
+                if (!number(s.effects_volume, 0, 100, "%")) return false;
+            } else if (name == "voices_volume") {
+                if (!number(s.voices_volume, 0, 100, "%")) return false;
             } else if (name == "muted") {
                 if (!boolean(s.muted)) return false;
             } else if (name == "mono") {
@@ -844,7 +871,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             } else if (name == "latency") {
                 if (!number(s.sound_latency_ms, host::AudioOut::kLeastLatencyMs, host::AudioOut::kMostLatencyMs, "ms")) return false;
             } else {
-                return fail("[sound] has no '" + name + "' (volume muted mute_unfocused mono balance night output device latency)");
+                return fail("[sound] has no '" + name + "' (volume music_volume effects_volume voices_volume muted mute_unfocused mono balance night output device latency)");
             }
             return true;
         }
@@ -866,6 +893,10 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!boolean(s.component_cable)) return false;
             } else if (name == "pal60") {
                 if (!boolean(s.eu_rgb60)) return false;
+            } else if (name == "skip_opening") {
+                if (!boolean(s.skip_opening)) return false;
+            } else if (name == "lap_times") {
+                if (!boolean(s.lap_times)) return false;
             } else if (name == "disc_speed") {
                 if (v == "console" || v == "1x" || v == "1") s.disc_speed = 1;
                 else if (v == "2x" || v == "2") s.disc_speed = 2;
@@ -874,7 +905,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 else if (v == "instant" || v == "0") s.disc_speed = 0;
                 else return fail("disc_speed is console, 2x, 4x, 8x or instant");
             } else {
-                return fail("[console] has no '" + name + "' (language sound progressive component_cable pal60 disc_speed)");
+                return fail("[console] has no '" + name + "' (language sound progressive component_cable pal60 skip_opening lap_times disc_speed)");
             }
             return true;
         }
@@ -912,6 +943,10 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!number(s.stick_range, kStickRangeLeast, 100, "%")) return false;
             } else if (name == "stick_curve") {
                 if (!number(s.stick_curve, 0, 100, "%")) return false;
+            } else if (name == "key_ramp") {
+                if (!number(s.key_ramp_ms, 0, kKeyRampMost, "ms")) return false;
+            } else if (name == "tilt_full") {
+                if (!number(s.tilt_full, kTiltLeast, kTiltMost, "degrees")) return false;
             } else if (const auto* const hot = std::find(std::begin(kHotkeyNames), std::end(kHotkeyNames), name); hot != std::end(kHotkeyNames)) {
                 std::string why;
                 if (!parse_bindings(value, s.hotkeys[hot - kHotkeyNames], why)) return fail(why);
@@ -938,7 +973,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 s.touch_places = value;
             } else {
                 return fail("[controls] has no '" + name +
-                            "' (stick_deadzone stick_range stick_curve stick_threshold trigger_threshold rumble_strength phone_rumble reset mute open_menu screenshot frame_times volume_down volume_up original_picture pause_on_disconnect touch touch_size touch_opacity touch_places; a player's controls are in "
+                            "' (stick_deadzone stick_range stick_curve key_ramp tilt_full stick_threshold trigger_threshold rumble_strength phone_rumble reset mute open_menu screenshot frame_times volume_down volume_up original_picture hud pause_on_disconnect touch touch_size touch_opacity touch_places; a player's controls are in "
                             "[player1] to [player4])");
             }
             return true;
@@ -961,11 +996,13 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             return true;
         }
         if (name == "dpad_steers") return boolean(p.dpad_steers);
+        if (name == "accelerates") return boolean(p.accelerates);
+        if (name == "tilt_steers") return boolean(p.tilt_steers);
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
             return fail("'" + name + "' isn't one of a GameCube controller's controls (a b x y z l r start up down left right "
-                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right stick_half), controller, rumble, rumble_strength, device or dpad_steers");
+                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right stick_half), controller, rumble, rumble_strength, device, dpad_steers, accelerates or tilt_steers");
         std::string why;
         if (!parse_bindings(value, p.controls[c], why)) return fail(why);
         return true;
@@ -1051,6 +1088,17 @@ std::string settings_text(const Settings& s) {
         "hud_placement = " + kHudPlacements[unsigned(s.hud_placement)] + "\n"
         "hud_inset_x = " + std::to_string(s.hud_inset_x) + "\n"
         "hud_inset_y = " + std::to_string(s.hud_inset_y) + "\n"
+        "# hud_size: those parts at the sides smaller, 50 to 100 percent, each at its own edge; hud_hidden: not drawn\n"
+        "# at all while a race is driven (paused, and after the finish, they are there).\n"
+        "hud_size = " + std::to_string(s.hud_size) + "\n"
+        "hud_hidden = " + b(s.hud_hidden) + "\n"
+        "# speedometer: each player's speed at the lower edge of their picture while driving: off, kmh or mph;\n"
+        "# show_inputs: what they press, beside it. camera_view: how much a race's cameras take in, 80 to 150 percent.\n"
+        "speedometer = " + kSpeedometers[unsigned(s.speedometer)] + "\n"
+        "show_inputs = " + b(s.show_inputs) + "\n"
+        "camera_view = " + std::to_string(s.camera_view) + "\n"
+        "# soft_bars: where the picture doesn't fill the window, itself out of focus and dark in place of black bars.\n"
+        "soft_bars = " + b(s.soft_bars) + "\n"
         "# The picture's size: integer (whole multiples of the console's, the sharpest), fit (the largest that\n"
         "# keeps its shape) or stretch (the whole window). smooth: filtered; false: nearest pixel.\n"
         "scaling = " + scaling_name(s.scaling) + "\n"
@@ -1156,6 +1204,10 @@ std::string settings_text(const Settings& s) {
         "[sound]\n"
         "# Playback volume, 0 to 100, and optional muting while another window has the focus.\n"
         "volume = " + std::to_string(s.volume) + "\n"
+        "# The music, the effects and the drivers' voices, each 0 to 100 percent of what the game mixes.\n"
+        "music_volume = " + std::to_string(s.music_volume) + "\n"
+        "effects_volume = " + std::to_string(s.effects_volume) + "\n"
+        "voices_volume = " + std::to_string(s.voices_volume) + "\n"
         "mute_unfocused = " + b(s.mute_unfocused) + "\n"
         "# muted: no sound at all, the volume kept. mono: the same on both sides. balance: -100 (left only) to\n"
         "# 100 (right only). night: loud moments quieter and quiet ones louder.\n"
@@ -1186,6 +1238,11 @@ std::string settings_text(const Settings& s) {
         "# finer steering, 0 (even) to 100; the edge stays the edge.\n"
         "stick_range = " + std::to_string(s.stick_range) + "\n"
         "stick_curve = " + std::to_string(s.stick_curve) + "\n"
+        "# key_ramp: in a race, how long a key or the D-pad takes to steer all the way, in milliseconds: 0 (at once)\n"
+        "# to 400; a short press then steers a little. tilt_full: the degrees a controller is tilted to steer all the\n"
+        "# way, 10 to 60, for the players whose tilt_steers is true.\n"
+        "key_ramp = " + std::to_string(s.key_ramp_ms) + "\n"
+        "tilt_full = " + std::to_string(s.tilt_full) + "\n"
         "stick_threshold = " + std::to_string(s.stick_threshold) + "\n"
         "trigger_threshold = " + std::to_string(s.trigger_threshold) + "\n"
         "rumble_strength = " + std::to_string(s.rumble_strength) + "\n"
@@ -1205,8 +1262,8 @@ std::string settings_text(const Settings& s) {
             return list.empty() ? std::string() : " " + q(list);
         }() + "\n"
         "# What else a key or any controller's input may do, each written as reset is and none by default: open_menu (this\n"
-        "# settings menu), screenshot, frame_times (the readout on and off), volume_down and volume_up (by 10), and\n"
-        "# original_picture (the console's picture and back).\n" +
+        "# settings menu), screenshot, frame_times (the readout on and off), volume_down and volume_up (by 10),\n"
+        "# original_picture (the console's picture and back) and hud (hud_hidden on and off).\n" +
         [&] {
             std::string lines;
             for (unsigned h = 0; h < kHotkeyCount; ++h) {
@@ -1246,7 +1303,9 @@ std::string settings_text(const Settings& s) {
         "# A stick or a trigger bound to the stick's directions, the C-stick's or L and R is analogue; a key or\n"
         "# a button there presses all the way. A port with keys is always connected; the others while their\n"
         "# controller is.\n"
-        "# stick_half: while held, the stick goes half as far, for gentle turns with keys or a D-pad. None by default.\n";
+        "# stick_half: while held, the stick goes half as far, for gentle turns with keys or a D-pad. None by default.\n"
+        "# accelerates: in a race the kart accelerates by itself; B brakes. tilt_steers: tilting the controller to\n"
+        "# the sides steers in a race (one that has a motion sensor), beside the stick.\n";
     for (unsigned p = 0; p < kPlayers; ++p) {
         const Player& pl = s.players[p];
         t += "\n[player" + std::to_string(p + 1) + "]\n";
@@ -1255,6 +1314,8 @@ std::string settings_text(const Settings& s) {
         t += "rumble_strength = " + std::to_string(pl.rumble_strength) + "\n";
         t += std::string("device = ") + (pl.wheel ? "wheel" : "controller") + "\n";
         t += std::string("dpad_steers = ") + b(pl.dpad_steers) + "\n";
+        t += std::string("accelerates = ") + b(pl.accelerates) + "\n";
+        t += std::string("tilt_steers = ") + b(pl.tilt_steers) + "\n";
         for (unsigned c = 0; c < kControlCount; ++c) {
             std::string list;
             for (size_t i = 0; i < pl.controls[c].size(); ++i) list += (i ? ", " : "") + binding_text(pl.controls[c][i]);
@@ -1281,6 +1342,10 @@ std::string settings_text(const Settings& s) {
          "# pal60: the European disc only: what the game's question at start-up offers: true, 60 Hz (EuRGB60);\n"
          "# false, 50 Hz, as a PAL television shows. The game saves the answer here.\n"
          "pal60 = " + b(s.eu_rgb60) + "\n"
+         "# skip_opening: the opening film passed by, straight to the title screen (Start is pressed for you).\n"
+         "skip_opening = " + b(s.skip_opening) + "\n"
+         "# lap_times: at the end of each lap its time, and how far it is from your best on that course.\n"
+         "lap_times = " + b(s.lap_times) + "\n"
          "# disc_speed: how fast the disc drive reads: console (its loading times), 2x, 4x, 8x, or instant (as\n"
          "# fast as this computer reads the image). Takes effect at once; how the game plays doesn't change.\n"
          "disc_speed = " + (s.disc_speed == 1 ? std::string("console") : s.disc_speed == 0 ? std::string("instant") : std::to_string(s.disc_speed) + "x") + "\n"
@@ -1460,7 +1525,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
             qilin::rt::log("settings: read %s", qilin::utf8_path(file).c_str());
             if (have_raw && !emptied(raw))  // (on the file thread: the start doesn't wait for a disk's sync)
                 qilin::host::file_writes().post([copy = good_copy(file), raw = std::move(raw)]() -> std::string {
-                    if (std::string there; !qilin::rt::read_file(copy, there) || there != raw) (void)qilin::rt::write_file_atomically(copy, raw);
+                    if (std::string before; !qilin::rt::read_file(copy, before) || before != raw) (void)qilin::rt::write_file_atomically(copy, raw);
                     return {};
                 });
             return s;

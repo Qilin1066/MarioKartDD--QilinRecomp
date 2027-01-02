@@ -76,6 +76,10 @@ public:
     std::string player_controller_name(int place) const;
     // The controller at a place, as of the last poll (not connected: at rest).
     PadState pad_state(int place) const;
+    // Whether that place's controller is asked for its tilt (PadState::pull): its motion sensor, if it has one, is on
+    // only then (it shortens a wireless controller's battery).
+    void want_tilt(int place, bool wanted);
+    bool has_tilt(int place) const;  // it has such a sensor
     // That controller's buttons (PadButton bits) with the presses the event
     // hook took (the settings menu's) put back, as buttons_for_menu does for
     // all of them together: what binding by pressing reads.
@@ -190,7 +194,7 @@ public:
     // The last picture as it is shown (through the settings' passes and look,
     // without what's drawn over it), as RGBA8 at the window's size (headless:
     // the target's): for a capture. Empty before the first picture.
-    std::vector<uint8_t> capture(uint32_t& width, uint32_t& height);
+    std::vector<uint8_t> capture(uint32_t& width, uint32_t& height, bool with_overlay = false);
     const std::string& device_name() const;
     // FSR 1 needs compute shaders on the queue that draws.
     bool fsr_available() const;

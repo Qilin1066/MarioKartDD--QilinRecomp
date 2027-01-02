@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "lan.hpp"
 #include "menu_text.hpp"
 #include "disc_names.hpp"
 #include "settings.hpp"
@@ -41,7 +42,9 @@ void check(bool ok, const std::string& what) { check(ok, what.c_str()); }
 bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
     if ( a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
-        a.hud_inset_y != b.hud_inset_y || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
+        a.hud_inset_y != b.hud_inset_y || a.hud_size != b.hud_size || a.hud_hidden != b.hud_hidden || a.soft_bars != b.soft_bars || a.speedometer != b.speedometer || a.show_inputs != b.show_inputs || a.camera_view != b.camera_view || a.lap_times != b.lap_times ||
+        a.music_volume != b.music_volume || a.effects_volume != b.effects_volume || a.voices_volume != b.voices_volume || a.key_ramp_ms != b.key_ramp_ms ||
+        a.tilt_full != b.tilt_full || a.skip_opening != b.skip_opening || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
         a.brightness != b.brightness || a.contrast != b.contrast || a.gamma != b.gamma || a.saturation != b.saturation || a.colour_aid != b.colour_aid || a.colour_aid_strength != b.colour_aid_strength ||
         a.scale != b.scale || a.low_end_gpu != b.low_end_gpu || a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync ||
@@ -61,7 +64,7 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         !std::equal(std::begin(a.hotkeys), std::end(a.hotkeys), std::begin(b.hotkeys)) || a.touch_opacity != b.touch_opacity || a.touch_places != b.touch_places)
         return false;
     for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
-        if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble || a.players[p].rumble_strength != b.players[p].rumble_strength || a.players[p].wheel != b.players[p].wheel || a.players[p].dpad_steers != b.players[p].dpad_steers) return false;
+        if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble || a.players[p].rumble_strength != b.players[p].rumble_strength || a.players[p].wheel != b.players[p].wheel || a.players[p].dpad_steers != b.players[p].dpad_steers || a.players[p].accelerates != b.players[p].accelerates || a.players[p].tilt_steers != b.players[p].tilt_steers) return false;
         for (unsigned c = 0; c < mkdd::kControlCount; ++c)
             if (a.players[p].controls[c] != b.players[p].controls[c]) return false;
     }
@@ -648,6 +651,9 @@ int main() {
         mkdd::Settings s = d;
         s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = mkdd::Hud::stretched;
         s.hud_placement = mkdd::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
+        s.speedometer = mkdd::Speedometer::mph, s.show_inputs = true, s.camera_view = 125, s.lap_times = true;
+        s.hud_size = 65, s.hud_hidden = s.soft_bars = s.skip_opening = true, s.key_ramp_ms = 150, s.tilt_full = 20;
+        s.music_volume = 30, s.effects_volume = 0, s.voices_volume = 55;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
         s.fsr3 = mkdd::Fsr3::balanced, s.fsr3_frame_generation = true;
         s.brightness = 50, s.contrast = 150, s.gamma = 200, s.saturation = 0, s.colour_aid = 3, s.colour_aid_strength = 40;
@@ -679,7 +685,7 @@ int main() {
         s.players[3].controller = "guid:n:23#:0", s.gpu = " #GPU";
         s.players[2].controls[mkdd::kCtlStart].clear();
         s.sound = 0, s.progressive = false, s.component_cable = false, s.eu_rgb60 = true, s.disc_speed = 0, s.language = 1;
-        for (mkdd::Player& pl : s.players) pl.dpad_steers = true;
+        for (mkdd::Player& pl : s.players) pl.dpad_steers = pl.accelerates = pl.tilt_steers = true;
         s.reset = {{Binding::kKey, 0, "Right Ctrl"}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kMouse, 0, {}}};
         s.lan = true, s.lan_port = 40000, s.lan_multicast = false, s.lan_peers = "10.0.0.9 #2:40001";
         mkdd::Settings back;
@@ -831,6 +837,18 @@ int main() {
         }
         {   // The menu's words.
             mkdd::speak("de_AT.UTF-8");
+            {   // What other parts say with names and numbers in it, from those parts themselves.
+                std::vector<std::string> peers;
+                std::string why;
+                check(!mkdd::lan::parse_peers("fe80::1", peers, why) && mkdd::reason(why).starts_with("fe80::1 ist eine IPv6-Adresse"), "a peer's mistake is said in the player's language");
+                check(!mkdd::lan::parse_peers("bob:0", peers, why) && mkdd::reason(why) == "nach dem Doppelpunkt von bob:0 steht kein Port von 1 bis 65535", "... with the name that was typed");
+                check(mkdd::reason("UDP port 26510 can't be used: in use; the peer bob can't be found") == "UDP-Port 26510 ist nicht zu benutzen: in use; der Computer bob ist nicht zu finden",
+                      "several reasons are each said so");
+                check(mkdd::reason("00:09:BF:01:02:03: 5 frames sent, 4 received, 3 given to the game, 1 dropped. It is on no network: UDP port 1 can't be used: x") ==
+                          "00:09:BF:01:02:03: 5 Pakete gesendet, 4 empfangen, 3 ans Spiel gegeben, 1 verworfen. Verbindung: kein Netzwerk: UDP-Port 1 ist nicht zu benutzen: x",
+                      "... one inside another too");
+                check(mkdd::reason("something new") == "something new" && mkdd::reason("") == "" && mkdd::reason("it can't be read") == "sie lässt sich nicht lesen", "a reason without a line stays as it is");
+            }
             check(mkdd::spoken() == "de" && std::string(mkdd::tr("Close (Esc)")) == "Schließen (Esc)" && std::string(mkdd::tr("no such text")) == "no such text" &&
                       std::string(mkdd::label("Add##reset")) == "Hinzufügen###Add##reset" && std::string(mkdd::label("##hint")) == "##hint" &&
                       mkdd::filled("Deleted {0} from card {1}.", "{1}", "B") == "{1} von Karte B gelöscht.",

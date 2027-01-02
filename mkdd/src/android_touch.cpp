@@ -76,6 +76,7 @@ TouchRace race_state() {
     return out;
 }
 }
+TouchRace race_now() { return race_state(); }
 void apply(GcPad& pad) {
     if (!g_input_active.load(std::memory_order_acquire)) return;
     // (The game's memory is looked at before the lock, which the finger's thread waits for.)
