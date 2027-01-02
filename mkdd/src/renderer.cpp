@@ -1330,6 +1330,21 @@ struct Renderer::Impl {
     static constexpr VkFormat kTexelFormats[3] = {kColor, VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM};
     static constexpr size_t kTexelBytes[3] = {4, 1, 2};
 
+    // Copies of one size beyond the thirty-second within eight frames are made many at once, in one allocation, the others
+    // kept as spares: a frame of 5,000 copies held as many allocations, more than many drivers give (Image::create_together).
+    std::unordered_map<uint64_t, uint32_t> crowd;  // by size: how many were made
+    uint64_t crowd_since = 0;
+    Image crowded(uint32_t w, uint32_t h) {
+        if (frames - crowd_since > 8) crowd.clear(), crowd_since = frames;
+        const uint64_t bytes = uint64_t(w) * h * 4;
+        if (++crowd[uint64_t(w) << 32 | h] <= 32) return {};
+        const uint32_t count = uint32_t(std::min<uint64_t>(32, (uint64_t(32) << 20) / std::max<uint64_t>(bytes, 1)));
+        if (count < 2) return {};
+        const std::vector<Image> made = Image::create_together(gpu, w, h, kColor, kCopied, count);
+        for (size_t i = 1; i < made.size(); ++i) spares.push_back({made[i], kCopied, frames});
+        next_spare_expiry = std::min(next_spare_expiry, frames + kSpareFrames + 1);
+        return made.empty() ? Image{} : made[0];
+    }
     // An image of this size and use: a spare one if there is one.
     // `shared`: its memory may be part of a block shared with others (textures, EFB copies:
     // Image::create); a spare that is never goes to an image that may not (a picture shown).
@@ -1346,6 +1361,8 @@ struct Renderer::Impl {
             }
         }
         gx::recorder_stats().images_made.fetch_add(1, std::memory_order_relaxed);
+        if (usage == kCopied && format == kColor && levels == 1)
+            if (const Image im = crowded(w, h); im.image) return im;
         if (usage == kCopied) copies_missing.push_back({w, h, format, usage});
         const rt::flight::Scope making(kImageStage);
         keeper.making();

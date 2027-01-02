@@ -569,6 +569,9 @@ if(QILIN_HOST)
         add_test(NAME mkdd_render_test_msaa_stencil COMMAND mkdd_render_test)
         set_tests_properties(mkdd_render_test_msaa_stencil PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "MKDD_MSAA=4;MKDD_NO_DUAL_SOURCE=1")
     endif()
+    # And with every piece of graphics memory full of a strange value when it is given out: what is read unwritten shows.
+    add_test(NAME mkdd_render_test_strange_memory COMMAND mkdd_render_test)
+    set_tests_properties(mkdd_render_test_strange_memory PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "QILIN_STRANGE_MEMORY=1")
     # What reads the depth and the constant alpha, as on a GPU without dual-source blending (many
     # phones): the depth has a stencil beside it there.
     add_test(NAME mkdd_no_dual_source_test COMMAND mkdd_render_test --no-dual-source-test)

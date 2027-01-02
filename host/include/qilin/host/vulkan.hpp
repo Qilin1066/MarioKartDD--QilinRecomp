@@ -223,6 +223,7 @@ struct Image {
     // it; `memory` is then the block's, not to be freed with the image.
     void* pool_block = nullptr;
     VkDeviceSize pool_offset = 0, pool_size = 0;
+    void* together = nullptr;  // the memory it shares with those made with it (create_together): freed with the last of them
     // Depth formats get a depth view; others a colour view of every level. `samples`: a
     // multisampled image's, for drawing into (one level).
     // `shared`: its memory may be a range of a block shared with other images (a texture, an EFB
@@ -233,6 +234,9 @@ struct Image {
     // of the program: for what the game can do without, or at a smaller size.
     static Image try_create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
                             uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool shared = false);
+    // `count` images alike, to be drawn into, in one allocation: all are bound before any is used and its memory goes to no
+    // other image after. Empty where the device hasn't the memory, or wants each image alone.
+    static std::vector<Image> create_together(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t count);
     static std::atomic<int> refuse_for_test;  // tests: how many try_creates (and try_makes) from now on are refused
     void destroy(const Gpu& gpu);
 

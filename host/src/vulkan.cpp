@@ -1181,10 +1181,86 @@ Image Image::make(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat form
     return im;
 }
 
+
+namespace {
+struct Together {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    std::atomic<uint32_t> left{0};
+};
+}  // namespace
+// Vulkan promises room for 4,096 allocations only, and with thousands held by one program NVIDIA's 581.80 (GTX 1080 Ti) lost
+// the pictures, then the device, of whatever program began to draw beside it.
+std::vector<Image> Image::create_together(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t count) {
+    if (!count || refuse_for_test.load() > 0) return {};
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::vector<Image> made;
+    made.reserve(count);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    const auto none = [&] {
+        for (const Image& im : made) {
+            if (im.view) vkDestroyImageView(gpu.device, im.view, nullptr);
+            vkDestroyImage(gpu.device, im.image, nullptr);
+        }
+        if (memory) vkFreeMemory(gpu.device, memory, nullptr);
+        return std::vector<Image>{};
+    };
+    VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 needs{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    needs.pNext = &dedicated;
+    for (uint32_t i = 0; i < count; ++i) {
+        Image im;
+        im.format = format, im.width = width, im.height = height;
+        if (vkCreateImage(gpu.device, &ici, nullptr, &im.image) != VK_SUCCESS) return none();
+        made.push_back(im);
+        if (i) continue;  // (images made alike need memory alike)
+        VkImageMemoryRequirementsInfo2 info{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+        info.image = im.image;
+        vkGetImageMemoryRequirements2(gpu.device, &info, &needs);
+        if (dedicated.requiresDedicatedAllocation) return none();
+    }
+    const VkMemoryRequirements& req = needs.memoryRequirements;
+    const VkDeviceSize align = std::max<VkDeviceSize>(req.alignment, 1), each = (req.size + align - 1) / align * align;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = each * count;
+    mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (vkAllocateMemory(gpu.device, &mai, nullptr, &memory) != VK_SUCCESS) {
+        memory = VK_NULL_HANDLE;
+        return none();
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = made[i].image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = format;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkBindImageMemory(gpu.device, made[i].image, memory, each * i) != VK_SUCCESS || vkCreateImageView(gpu.device, &vci, nullptr, &made[i].view) != VK_SUCCESS) return none();
+    }
+    auto* const of = new Together;
+    of->memory = memory, of->left = count;
+    for (Image& im : made) im.memory = memory, im.together = of, im.pool_size = each;
+    g_images_alone.fetch_add(each * count, std::memory_order_relaxed);
+    return made;
+}
+
 void Image::destroy(const Gpu& gpu) {
     if (view) vkDestroyImageView(gpu.device, view, nullptr);
     if (image) vkDestroyImage(gpu.device, image, nullptr);
-    if (pool_block) {
+    if (together) {
+        auto* const of = static_cast<Together*>(together);
+        if (of->left.fetch_sub(1) == 1) {
+            vkFreeMemory(gpu.device, of->memory, nullptr);
+            delete of;
+        }
+        g_images_alone.fetch_sub(pool_size, std::memory_order_relaxed);
+    } else if (pool_block) {
         // Its range given back; a block left empty is freed while another empty one is kept.
         // (Freed with the lock let go: the driver can take milliseconds, and another thread may want an image.)
         VkDeviceMemory unused = VK_NULL_HANDLE;
