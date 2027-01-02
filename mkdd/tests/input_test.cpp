@@ -64,6 +64,7 @@ void test_driving() {
 
     driving::set_help(1, {false, 200, true, 0});
     const GcPad full{true, 0, 100, 0, 0, 0, 0, 0}, back{true, 0, -100, 0, 0, 0, 0, 0};
+    (void)given(GcPad{true, 0, 0, 0, 0, 0, 0, 0}, true, 99);  // (the game asks every frame)
     const int first = given(full, true, 100).stick_x, third = given(full, true, 102).stick_x;
     int last = 0;
     for (uint32_t f = 103; f < 115; ++f) last = given(full, true, f).stick_x;
