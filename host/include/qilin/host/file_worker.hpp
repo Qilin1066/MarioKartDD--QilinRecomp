@@ -55,14 +55,25 @@ public:
     }
 
     void post(Job job, int slot = kNoSlot) {
-        if (!job) return;
+        (void)post_impl(std::move(job), slot, 0, 0);
+    }
+
+    // Jobs holding large buffers share a byte limit, including the job currently writing.
+    bool post_bounded(Job job, std::size_t bytes, std::size_t limit) {
+        return post_impl(std::move(job), kNoSlot, bytes, limit);
+    }
+
+private:
+    bool post_impl(Job job, int slot, std::size_t bytes, std::size_t limit) {
+        if (!job) return false;
         {
             const std::lock_guard hold(mutex_);
+            if (bytes && (bytes > limit || retained_bytes_ > limit - bytes)) return false;
             if (slot != kNoSlot)
                 for (Entry& queued : jobs_)
                     if (queued.slot == slot) {
                         queued.job = std::move(job);
-                        return;
+                        return true;
                     }
             if (!thread_.joinable()) {
                 try {
@@ -73,19 +84,28 @@ public:
                 }
             }
             if (thread_.joinable()) {
-                jobs_.push_back(Entry{std::move(job), slot});
+                jobs_.push_back(Entry{std::move(job), slot, bytes});
                 rt::write_posted();
                 job = nullptr;
             }
+            retained_bytes_ += bytes;
         }
         if (!job) {
             wake_.notify_one();
-            return;
+            return true;
         }
         const rt::WriteHere here;
-        note(run_job(job));  // (no thread: here)
+        auto said = run_job(job);  // (no thread: here)
+        job = nullptr;
+        {
+            const std::lock_guard hold(mutex_);
+            retained_bytes_ -= bytes;
+        }
+        note(std::move(said));
+        return true;
     }
 
+public:
     // True once every job posted before has run; false if `limit` passed first, or when called
     // from a job (which would wait for itself).
     bool wait(std::chrono::milliseconds limit = std::chrono::milliseconds(3'600'000)) {
@@ -106,6 +126,14 @@ public:
         return jobs_.size() + (busy_ ? 1 : 0);
     }
 
+    bool pending_in(int slot) const {
+        const std::lock_guard hold(mutex_);
+        if (busy_ && running_slot_ == slot) return true;
+        for (const Entry& queued : jobs_)
+            if (queued.slot == slot) return true;
+        return false;
+    }
+
     bool idle() const {
         const std::lock_guard hold(mutex_);
         return jobs_.empty() && !busy_;
@@ -115,6 +143,7 @@ private:
     struct Entry {
         Job job;
         int slot = kNoSlot;
+        std::size_t bytes = 0;
     };
 
     static std::string run_job(const Job& job) {
@@ -143,6 +172,8 @@ private:
             wake_.wait(hold, [this] { return !jobs_.empty() || stop_; });
             if (jobs_.empty()) return;  // stopping, with nothing left to run
             Job job = std::move(jobs_.front().job);
+            running_slot_ = jobs_.front().slot;
+            const std::size_t bytes = jobs_.front().bytes;
             jobs_.pop_front();
             busy_ = true;
             hold.unlock();
@@ -154,11 +185,13 @@ private:
             }
             job = nullptr;  // (what it holds let go of off the lock too)
             hold.lock();
+            retained_bytes_ -= bytes;
             if (!said.empty()) {
                 if (notes_.size() >= kNotesKept) notes_.erase(notes_.begin());
                 notes_.push_back(std::move(said));
             }
             busy_ = false;
+            running_slot_ = kNoSlot;
             if (jobs_.empty()) idle_.notify_all();
         }
     }
@@ -167,7 +200,9 @@ private:
     std::condition_variable wake_, idle_;
     std::deque<Entry> jobs_;
     std::vector<std::string> notes_;
+    std::size_t retained_bytes_ = 0;
     bool busy_ = false, stop_ = false;
+    int running_slot_ = kNoSlot;
     std::thread thread_;
     std::thread::id thread_id_;
 };

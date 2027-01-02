@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
     // --deep: only the cases of a data folder so deep in others that a card file's whole name is past Windows' usual limit.
     const bool deep = argc > 1 && std::string_view(argv[1]) == "--deep";
     const fs::path top = folder;
-    if (deep) folder = folder / std::string(240 - std::min<size_t>(200, folder.native().size()), 'd');
+    if (deep) folder = folder / std::string(270 - std::min<size_t>(200, (folder / "").native().size()), 'd');
     fs::create_directories(rt::storage_path(folder));
     rt::init({kFunctions, {}});
     auto cpu = rt::new_cpu();
@@ -127,13 +127,27 @@ int main(int argc, char** argv) {
     if (deep) {
         // (The test's own look at the files is by the long form, which has no limit; the card's folder is given as it is.)
         const fs::path card_folder = fs::path(L"\\\\?\\" + fs::path(folder).make_preferred().native()) / "card-a";
-        check(folder.native().size() < 248 && (card_folder / "GM4E01-Held.sav.gci").native().size() > 264, "the folder is within the limit, its files aren't");
+        check(folder.native().size() >= 260, "the data folder itself exceeds the ordinary path limit");
         call("CARDInit");
         for (const bool off_thread : {false, true}) held_saves(card_folder, off_thread);
         std::ofstream(card_folder / "GM4E01-Held.sav.gci", std::ios::binary) << std::string(100, 'x');
         check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDCreate", 0, name2, 0x2000, info2) == 0, "a save is made there");
         call("CARDUnmount", 0);
         check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info2) == 0, "and found at the next start");
+        std::string card_error;
+        check(mkdd::set_card_inserted(1, true, card_error) && mkdd::card_present(1), "card B can be inserted in the deep profile");
+        std::string said;
+        const auto b = rt::storage_path(folder / "card-b");
+        const auto a_saves = mkdd::card_saves(0);
+        const auto source = a_saves.size() == 1 ? a_saves.front().file : fs::path{};
+        check(!source.empty() && mkdd::card_import(1, source, false, said, card_error) && mkdd::card_saves(1).size() == 1,
+              "card B in the deep profile can import and list a save");
+        const auto imported = b / "GM4E01-Held.sav.gci";
+        check(mkdd::set_card_inserted(1, false, card_error) && !mkdd::card_present(1) &&
+                  mkdd::set_card_inserted(1, true, card_error) && bytes(imported) == bytes(source) && fs::exists(imported),
+              "card B can be ejected and reinserted with the same save in the deep profile");
+        check(mkdd::card_delete(1, imported, card_error) && !fs::exists(imported),
+              "card B in the deep profile can back up and delete a save");
         fs::remove_all(fs::path(L"\\\\?\\" + fs::path(top).make_preferred().native()));
         return failures ? 1 : 0;
     }
@@ -154,6 +168,14 @@ int main(int argc, char** argv) {
     // ---- the game's save: 3 blocks
     set(name, "MarioKart Double Dash!!");
     check(call("CARDOpen", 0, name, info) == -4, "opening a file that isn't there");
+    rt::poke32(out, 0x11223344);
+    check(call("CARDProbeEx", 0, out, 0x817FFFFFu) == -128 && rt::peek32(out) == 0x11223344 &&
+              call("CARDFreeBlocks", 0, out, 0xC17FFFFFu) == -128 && rt::peek32(out) == 0x11223344,
+          "invalid card result pointers leave the other output untouched");
+    rt::poke8(0x817FFFFFu, 'X');
+    check(call("CARDOpen", 0, 0x817FFFFFu, info) == -128 && call("CARDOpen", 0, name, 0x817FFFF0u) == -128 &&
+              call("CARDGetStatus", 0, 0, 0x817FFFDFu) == -128,
+          "unterminated names and card structures crossing guest memory are refused");
     check(call("CARDCreate", 0, name, 100, info) == -128 && call("CARDCreate", 0, name, 252 * 8192, info) == -9,
           "a size that isn't whole sectors is refused outright; one past the card's room for lack of space");
     set(name2, "a name of thirty-three characters");
@@ -172,14 +194,26 @@ int main(int argc, char** argv) {
     {
         set(name2, "Blocked");
         const auto blocked = folder / "card-a" / "GM4E01-Blocked.gci";
-        fs::create_directory(tmp_of(blocked));
+        std::string external = bytes(save);
+        std::fill(external.begin() + 8, external.begin() + 40, '\0');
+        external.replace(8, 7, "Blocked");
+        std::ofstream(blocked, std::ios::binary) << external;
         auto* const info_bytes = rt::guest_ptr(info2);
         std::memset(info_bytes, 0xA5, 20);
-        check(call("CARDCreate", 0, name2, 8192, info2) == -5 && !fs::exists(blocked) &&
+        check(call("CARDCreate", 0, name2, 8192, info2) == -7 && bytes(blocked) == external &&
                   std::all_of(info_bytes, info_bytes + 20, [](uint8_t b) { return b == 0xA5; }),
-              "a failed create leaves the caller's file info unchanged");
-        check(mkdd::take_card_problem().contains("GM4E01-Blocked.gci"), "and the player is told which save couldn't be made");
-        fs::remove(tmp_of(blocked));
+              "a save copied in after mount prevents a duplicate create and leaves file info unchanged");
+        fs::remove(blocked);
+#if !defined(_WIN32)
+        if (geteuid() != 0) {  // One that can't be made (a folder that can't be written): said, with the save's name.
+            const fs::path card = blocked.parent_path();
+            (void)mkdd::take_card_problem();
+            fs::permissions(card, fs::perms::owner_read | fs::perms::owner_exec);
+            const int refused = call("CARDCreate", 0, name2, 8192, info2);
+            fs::permissions(card, fs::perms::owner_all);
+            check(refused == -5 && mkdd::take_card_problem().contains("GM4E01-Blocked.gci"), "the player is told which save couldn't be made");
+        }
+#endif
     }
     // ---- a host disk nearly full: a full card to the game (free blocks, INSSPACE), not an I/O error
     // partway through a save. Each block needs room twice on the disk while it's written, and a sector more.
@@ -311,28 +345,42 @@ int main(int argc, char** argv) {
           mkdd::save_backups(folder).size() == 1, "the rest of that save adds nothing to the history");
     check(mkdd::save_backups(folder)[0].label.starts_with("Card A: MarioKart Double Dash!! / "), "the history names the card and the file");
     {
-        // The copy a write goes through can't be made (its name taken by a folder: as a read-only or
-        // full disk): the write fails with an I/O error, and the save is as it was.
         const std::string standing = bytes(save);
         fs::create_directory(tmp_of(save));
         std::memset(rt::guest_ptr(buffer), 0x44, 0x2000);
         const uint32_t previous_offset = rt::peek32(info + 8);
-        check(call("CARDWrite", info, buffer, 0x2000, 0) == -5 && bytes(save) == standing && mkdd::save_backups(folder).size() == 1,
-              "a write whose copy can't be written fails, and the save stands");
-        check(rt::peek32(info + 8) == previous_offset, "a failed write does not advance the caller's offset");
+        std::string replaced = standing;
+        replaced[8] = 'X';
+        std::ofstream(save, std::ios::binary) << replaced;
+        std::memset(rt::guest_ptr(buffer2), 0xA5, 0x200);
+        check(call("CARDRead", info, buffer2, 0x200, 0) == -5 && *rt::guest_ptr(buffer2) == 0xA5,
+              "a mounted read rejects a valid save with a different header before touching guest memory");
+        callbacks.clear();
+        check(call("CARDWriteAsync", info, buffer, 0x2000, 0, cb) == 0 && mkdd::card_finish_now() == 0 &&
+                  bytes(save) == replaced && rt::peek32(info + 8) == previous_offset,
+              "a replaced save prevents a stale write and is not counted as a successful shutdown write");
+        advance(cpu, ms(300));
+        check(callbacks.size() == 1 && callbacks[0].a1 == 0xFFFFFFFBu && call("CARDDelete", 0, name) == -5 && bytes(save) == replaced,
+              "the failed write reports I/O failure and a stale delete also leaves the replacement in place");
+        std::ofstream(save, std::ios::binary) << standing;
+        check(call("CARDWrite", info, buffer, 0x2000, 0) == 0 && bytes(save) != standing && fs::is_directory(tmp_of(save)),
+              "a write succeeds without touching an occupied old staging name");
         fs::remove(tmp_of(save));
         fs::permissions(save, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+        std::memset(rt::guest_ptr(buffer), 0x45, 0x2000);
         const bool written = call("CARDWrite", info, buffer, 0x2000, 0) == 0;
         fs::permissions(save, fs::perms::owner_write, fs::perm_options::add);
-        check(written && bytes(save) != standing, "a save made read-only on the computer is written over");
+        check(written && bytes(save).size() == standing.size() && bytes(save)[64] == '\x45',
+              "a save made read-only on the computer is written over");
     }
 
     // ---- safe writes
     const std::string good = bytes(save);
     { std::ofstream cut(tmp_of(save), std::ios::binary); cut << "half a save"; }
     check(call("CARDUnmount", 0) == 0 && call("CARDFreeBlocks", 0, out, out + 4) == -3 && call("CARDUnmount", 0) == -3, "unmounting; then there is no card to ask");
-    check(call("CARDMount", 0, buffer, 0) == 0 && !fs::exists(tmp_of(save)) && bytes(save) == good && free_bytes() == 248 * 8192,
-          "a write cut short by a crash is discarded at the next mount: the save before it stands");
+    check(call("CARDMount", 0, buffer, 0) == 0 && bytes(tmp_of(save)) == "half a save" && bytes(save) == good && free_bytes() == 248 * 8192,
+          "a legacy temporary file stays untouched and never becomes a playable save");
+    fs::remove(tmp_of(save));
     check(call("CARDOpen", 0, name, info) == 0 && rt::peek32(info + 4) == 0, "the file keeps its number across a mount");
     fs::rename(folder / "save-backups", folder / "saved-history");
     { std::ofstream obstruction(folder / "save-backups"); obstruction << "blocked"; }
@@ -426,14 +474,17 @@ int main(int argc, char** argv) {
     advance(cpu, 1);
     check(callbacks.size() == 1 && callbacks[0].a0 == 1 && callbacks[0].a1 == 0 && rt::peek32(out) == 0, "at the next chance");
 
-    {   // A save that can't be swapped in (a folder stands where its copy is written): the old one stays, and the player is told.
+    {   // A save that can't be swapped in (a folder stands in its place): the old one stays, and the player is told.
         (void)mkdd::take_card_problem();
         const fs::path open_one = folder / "card-a" / "GM4E01-Other.gci";  // (what `info` has open)
         const std::string stood = bytes(open_one);
-        fs::create_directories(tmp_of(open_one) / "in the way");
+        const fs::path aside = folder / "aside.gci";
+        fs::rename(open_one, aside);
+        fs::create_directory(open_one);
         std::memset(rt::guest_ptr(buffer), 0x55, 0x2000);
         const int32_t r = call("CARDWrite", info, buffer, 0x2000, 0);
-        fs::remove_all(tmp_of(open_one));
+        fs::remove(open_one);
+        fs::rename(aside, open_one);
         const std::string said = mkdd::take_card_problem();
         check(r == -5 && !stood.empty() && bytes(open_one) == stood && said.contains("Not saved") && said.contains("GM4E01-Other.gci"),
               "a save that can't be written is said with its name, the one before it kept");
@@ -507,6 +558,31 @@ int main(int argc, char** argv) {
     check(call("CARDMount", 0, buffer, 0) == 0 && call("CARDOpen", 0, name2, info) == 0 && call("CARDRead", info, buffer2, 0x2000, 0x2000) == 0 &&
               std::memcmp(rt::guest_ptr(buffer2), other_before.data() + 64 + 0x2000, 0x2000) == 0,
           "put back and mounted: the old contents");
+    const size_t kept = mkdd::save_backups(folder).size();
+    fs::create_directory(other_out.parent_path());
+    std::ofstream(other_out, std::ios::binary) << "previously pulled save";
+    call("CARDInit");
+    check(call("CARDWrite", info, buffer2, 0x2000, 0x2000) == 0 && bytes(other_out) == "previously pulled save" &&
+              bytes(other) == other_before,
+          "the simulated pull preserves an earlier pulled card when its parking path is occupied");
+    fs::remove(other_out);
+    fs::remove(other_out.parent_path());
+#if defined(_WIN32)
+    _putenv_s("MKDD_CARD_PULL_AT", "1:1");
+#else
+    setenv("MKDD_CARD_PULL_AT", "1:1", 1);
+#endif
+    call("CARDInit");
+    const auto live_a = other.parent_path();
+    check(call("CARDWrite", info, buffer2, 0x2000, 0x2000) == -3 && bytes(other_out) == other_before,
+          "the delayed reinsert fixture parks the original card");
+    fs::create_directory(live_a);
+    advance(cpu, ms(1100));
+    check(fs::is_empty(live_a) && bytes(other_out) == other_before,
+          "a scheduled reinsert leaves a newly inserted card and the pulled save intact");
+    fs::remove(live_a);
+    fs::rename(other_out.parent_path(), live_a);
+    check(call("CARDMount", 0, buffer, 0) == 0, "the parked original card can still be reinserted");
 
     // ---- a card pulled out; a card formatted
     callbacks.clear();
@@ -515,9 +591,26 @@ int main(int argc, char** argv) {
     check(call("CARDFreeBlocks", 1, out, out + 4) == -3, "a card pulled out is gone for the next call");
     advance(cpu, 1);
     check(callbacks.size() == 1 && callbacks[0] == Callback{detach_cb, 1, 0xFFFFFFFDu, t}, "and its detach callback says so");
-    const size_t kept = mkdd::save_backups(folder).size();
     // A second copy of a save, which the scan leaves out: formatting removes it too (into the history).
-    fs::copy_file(folder / "card-a" / "GM4E01-Other.gci", folder / "card-a" / "GM4E01-Other copy.gci");
+    const auto format_duplicate = folder / "card-a" / "GM4E01-Other copy.gci";
+    fs::copy_file(other, format_duplicate);
+#if defined(_WIN32)
+    const HANDLE held_duplicate = CreateFileW(format_duplicate.c_str(), GENERIC_READ, 0,
+                                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(held_duplicate != INVALID_HANDLE_VALUE, "lock an unmounted save before formatting");
+    if (held_duplicate != INVALID_HANDLE_VALUE) {
+        check(call("CARDFormat", 0) == -5 && bytes(other) == other_before &&
+                  fs::exists(folder / "card-a" / "public.gci"),
+              "format leaves mounted saves intact while an unmounted save is unreadable");
+        CloseHandle(held_duplicate);
+    }
+#endif
+    const auto blocked_history = folder / "save-backups" / "card-a" / "GM4E01-Other copy.gci.history";
+    std::ofstream(blocked_history) << "blocked backup";
+    check(call("CARDFormat", 0) == -5 && bytes(format_duplicate) == other_before && bytes(other) == other_before &&
+              fs::exists(folder / "card-a" / "public.gci") && call("CARDOpen", 0, name2, info) == 0,
+          "format refuses to erase any save when a backup cannot be made");
+    fs::remove(blocked_history);
     t = now;
     check(call("CARDFormat", 0) == 0 && now - t == ms(750) && free_bytes() == 251 * 8192 && free_files() == 127 &&
           !fs::exists(folder / "card-a" / "public.gci"), "formatting empties the card");
@@ -699,6 +792,25 @@ int main(int argc, char** argv) {
             check(call("CARDMount", 0, buffer, 0) == 0, "and the card is as it was without it");
         }
 
+        const auto dropped = card / "crowded.gcs";
+        const std::string crowded = std::string(0x110, 'G') + gci_of("Crowded", '\x25');
+        std::ofstream(dropped, std::ios::binary) << crowded;
+        const auto archived = [&](unsigned n) {
+            return card / (n == 1 ? std::string("crowded.gcs.imported") : "crowded.gcs.imported-" + std::to_string(n));
+        };
+        for (unsigned n = 1; n < 1000; ++n) std::ofstream(archived(n), std::ios::binary) << "previous import";
+        call("CARDUnmount", 0);
+        check(call("CARDMount", 0, buffer, 0) == 0 && bytes(dropped) == crowded &&
+                  bytes(archived(999)) == "previous import" && bytes(card / "GM4E01-Crowded.gci") == gci_of("Crowded", '\x25'),
+              "a dropped save remains playable even when all archive names are taken");
+        fs::remove(archived(999));
+        call("CARDUnmount", 0);
+        check(call("CARDMount", 0, buffer, 0) == 0 && !fs::exists(dropped) && bytes(archived(999)) == crowded &&
+                  bytes(card / "GM4E01-Crowded.gci") == gci_of("Crowded", '\x25'),
+              "the dropped save imports once an archive name becomes free");
+        for (unsigned n = 1; n < 1000; ++n) fs::remove(archived(n));
+        fs::remove(card / "GM4E01-Crowded.gci");
+
         // ---- the settings menu's card manager: the saves listed, exported, imported back, deleted
         const std::vector<mkdd::CardSave> saves = mkdd::card_saves(0);
         const auto listed = std::find_if(saves.begin(), saves.end(), [](const mkdd::CardSave& s) { return s.name == "FromGcs"; });
@@ -711,6 +823,14 @@ int main(int argc, char** argv) {
         fs::path again;
         check(mkdd::card_export(card / "GM4E01-FromGcs.gci", folder / "exports", again, error) && again != exported && bytes(exported) == gcs_save,
               "a second export takes a name of its own, not the first's");
+        const auto too_large = folder / "large.gci";
+        std::string large = gci_of("Large", '\x23');
+        large[0x39] = char(mkdd::kCardBlocks + 1);
+        large.resize(64 + size_t(mkdd::kCardBlocks + 1) * mkdd::kCardSectorSize);
+        std::ofstream(too_large, std::ios::binary) << large;
+        check(!mkdd::card_export(too_large, folder / "exports", again, error) &&
+                  !fs::exists(folder / "exports" / "large.gci"),
+              "an oversized GCI cannot produce an unusable export");
         set(name2, "FromGcs");
         check(!mkdd::card_import(0, exported, false, said, error) && error.find("already") != std::string::npos,
               "importing a save of a name the card has is refused");
@@ -733,6 +853,36 @@ int main(int argc, char** argv) {
         check(call("CARDOpen", 0, name2, info2) == -4 && kept_copy, "gone from the mounted card, kept in the history, which says so");
         check(!mkdd::card_import(0, folder / "exports" / "nothing.txt", false, said, error), "only .gci, .gcs and .sav are imported");
 
+        const auto verify_occupied = [&](const fs::path& path, const auto& operation) {
+            std::error_code ec;
+            fs::create_symlink(folder / "missing.gci", path, ec);
+            const bool link = !ec;
+            if (!link) std::ofstream(path, std::ios::binary) << "existing file";
+            const bool saved = operation();
+            const bool path_preserved = link ? fs::is_symlink(fs::symlink_status(path)) : bytes(path) == "existing file";
+            fs::remove(path);
+            return saved && path_preserved;
+        };
+        const auto created = card / "GM4E01-NameTaken.gci";
+        set(name2, "NameTaken");
+        check(verify_occupied(created, [&] {
+                  return call("CARDCreate", 0, name2, 8192, info2) == 0 && fs::exists(card / "GM4E01-NameTaken~2.gci");
+              }), "a gameplay save uses a new name without replacing an occupied path");
+        const auto imported = card / "GM4E01-ImportTaken.gci";
+        const auto extra = folder / "import-me.gci";
+        const std::string import_data = gci_of("ImportTaken", '\x27');
+        std::ofstream(extra, std::ios::binary) << import_data;
+        check(verify_occupied(imported, [&] {
+                  return mkdd::card_import(0, extra, false, said, error) && bytes(card / "GM4E01-ImportTaken~2.gci") == import_data;
+              }), "an imported save uses a new name without replacing an occupied path");
+        set(name2, "NameTaken");
+        set(name, "RenameTaken");
+        const auto renamed_path = card / "GM4E01-RenameTaken.gci";
+        check(verify_occupied(renamed_path, [&] {
+                  return call("CARDRename", 0, name2, name) == 0 && call("CARDOpen", 0, name, info2) == 0 &&
+                         fs::is_regular_file(card / "GM4E01-NameTaken~2.gci");
+              }), "a rename preserves an occupied host path while the save takes its new in-game name");
+
         // ---- card B out and in from the menu: its folder kept aside meanwhile
         fs::create_directories(folder / "card-b");
         std::ofstream(folder / "card-b" / "GM4E01-OnB.gci", std::ios::binary) << gci_of("OnB", '\x33');
@@ -750,6 +900,46 @@ int main(int argc, char** argv) {
         check(mkdd::request_save_restore(folder, b_backup, error), "then it can be restored");
         check(!mkdd::set_card_inserted(0, false, error), "slot A always holds a card");
         fs::remove(folder / "restore-save.txt");
+        fs::rename(folder / "card-b", folder / "card-b-away");
+        std::ofstream(folder / "card-b.removed", std::ios::binary) << "not a card directory";
+        check(!mkdd::set_card_inserted(1, true, error) && !fs::exists(folder / "card-b") &&
+                  bytes(folder / "card-b.removed") == "not a card directory",
+              "an unusable ejected-card path never creates an empty card in its place");
+        fs::remove(folder / "card-b.removed");
+        std::error_code insert_link_error;
+        fs::create_directory_symlink(folder / "card-b-away", folder / "card-b.removed", insert_link_error);
+        if (!insert_link_error) {
+            check(!mkdd::set_card_inserted(1, true, error) && !fs::exists(folder / "card-b") &&
+                      fs::is_symlink(fs::symlink_status(folder / "card-b.removed")),
+                  "inserting card B refuses a linked ejection marker even when its target is a directory");
+            fs::remove(folder / "card-b.removed");
+        }
+        check(mkdd::set_card_inserted(1, true, error) && mkdd::card_saves(1).empty(),
+              "putting in a new blank card still works with no ejected card");
+        const auto live_b = folder / "card-b";
+        std::error_code link_error;
+        fs::create_directory_symlink(folder / "missing-card", folder / "card-b.removed", link_error);
+        if (!link_error) {
+            check(!mkdd::set_card_inserted(1, false, error) && mkdd::card_present(1) &&
+                      fs::is_symlink(fs::symlink_status(folder / "card-b.removed")),
+                  "ejecting a card preserves a dangling entry already using the ejected card name");
+            fs::remove(folder / "card-b.removed");
+        }
+        std::string big = gci_of("Big", '\x41');
+        big[0x39] = char(mkdd::kCardBlocks - 1);
+        big.resize(64 + size_t(mkdd::kCardBlocks - 1) * mkdd::kCardSectorSize);
+        std::ofstream(live_b / "GM4E01-Big.gci", std::ios::binary) << big;
+        std::ofstream(live_b / "copy-of-big.gci", std::ios::binary) << big;
+        std::ofstream(live_b / "oversized.gci", std::ios::binary) << large;
+        std::vector<std::string> b_problems;
+        check(mkdd::card_saves(1, &b_problems).size() == 2 && b_problems.size() == 1 &&
+                  b_problems.front().find("more than a whole card") != std::string::npos,
+              "the manager reports a save bigger than a card without treating it as usable");
+        set(name2, "ImportTaken");
+        check(mkdd::card_blocks_used(1) == mkdd::kCardBlocks - 1 &&
+                  mkdd::card_import(1, extra, false, said, error) &&
+                  call("CARDMount", 1, buffer, 0) == 0 && call("CARDOpen", 1, name2, info2) == 0,
+              "a duplicate does not fill the last available block or prevent a new import");
     }
 
 #if !defined(_WIN32)

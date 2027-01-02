@@ -31,6 +31,8 @@ constexpr const char* kReasons[] = {
     "as a {0} with the {1} blocks its entry says it would be {2} bytes, but it is {3}",
     "it can't be looked at ({0})",
     "it is {0} bytes, more than a whole card holds",
+    "its entry says {0} blocks, more than a whole card holds",
+    "the current save changed or couldn't be read: refresh the card and try again",
     "{0} can't be read ({1})",
     "the save it would replace couldn't be kept in save-backups ({0})",
     "there is no free name for it in {0}",
@@ -62,7 +64,7 @@ constexpr const char* kReasons[] = {
 
 std::atomic<unsigned> g_language{0};
 
-// A text's row, by its English. Made at the first need of it (never, in English).
+// A text's row, by its English. Made at the first need of it.
 const char* const* row(std::string_view english) {
     static const std::unordered_map<std::string_view, const char* const*> rows = [] {
         std::unordered_map<std::string_view, const char* const*> made;
@@ -97,7 +99,9 @@ bool fits(std::string_view pattern, std::string_view text, std::array<std::strin
 }  // namespace
 
 std::string reason(std::string_view english) {
-    if (!g_language.load(std::memory_order_relaxed)) return std::string(english);
+    const unsigned language = g_language.load(std::memory_order_relaxed);
+    if (!language) return std::string(english);
+    if (const char* const* whole = row(english)) return whole[language];  // (one with nothing in its places)
     for (const char* const pattern : kReasons) {
         std::array<std::string_view, 6> is;
         if (!fits(pattern, english, is)) continue;
@@ -133,11 +137,12 @@ const char* tr(const char* english) {
 
 const char* label(const char* english) {
     const unsigned language = g_language.load(std::memory_order_relaxed);
-    if (!language || !english) return english;
+    if (!english) return english;
     static std::unordered_map<std::string_view, std::string> made[kLanguages];  // (by the table's own texts, which stay)
     const std::string_view whole = english, said = whole.substr(0, whole.find("##"));
     const char* const* found = said.empty() ? nullptr : row(said);
     if (!found) return english;
+    // Give English the same widget identity as the translations, including when the player changes language mid-menu.
     if (said.size() == whole.size()) {
         std::string& text = made[language][found[0]];
         if (text.empty()) text = std::string(found[language]) + "###" + found[0];

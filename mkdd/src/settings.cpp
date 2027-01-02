@@ -67,6 +67,16 @@ constexpr bool settings_space(char ch) {
 
 constexpr bool settings_digit(char ch) { return ch >= '0' && ch <= '9'; }
 
+bool decimal_digits(std::string_view digits, size_t max_digits, unsigned& value) {
+    if (digits.empty() || digits.size() > max_digits) return false;
+    value = 0;
+    for (const char digit : digits) {
+        if (!settings_digit(digit)) return false;
+        value = value * 10 + unsigned(digit - '0');
+    }
+    return true;
+}
+
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && settings_space(s[a])) ++a;
@@ -619,9 +629,8 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             std::string digits = v;
             if (unit && digits.ends_with(unit)) digits = trim(digits.substr(0, digits.size() - std::char_traits<char>::length(unit)));
             unsigned x = 0;
-            ok = !digits.empty() && digits.size() <= 4;
-            for (char ch : digits) ok = ok && settings_digit(ch), x = x * 10 + unsigned(ch - '0');
-            if (!ok || x < lo || x > hi) return fail(name + " is a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
+            if (!decimal_digits(digits, 4, x) || x < lo || x > hi)
+                return fail(name + " is a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
             to = x;
             return true;
         };
@@ -730,9 +739,9 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 // (Said here, not by number(): the message names auto, the default this file is written with.)
                 // ("4x", as the menu shows it, reads as 4.)
                 const std::string given = v.size() > 1 && v.back() == 'x' ? trim(v.substr(0, v.size() - 1)) : v;
-                const size_t digit = given.find_first_not_of('0');
-                if (given == "auto" || (!given.empty() && digit == std::string::npos)) s.scale = 0;
-                else if (digit == given.size() - 1 && given.size() <= 4 && given[digit] >= '1' && given[digit] <= '8') s.scale = unsigned(given[digit] - '0');
+                unsigned scale = 0;
+                if (v == "auto" || (!given.empty() && given.find_first_not_of('0') == std::string::npos)) s.scale = 0;
+                else if (decimal_digits(given, 4, scale) && scale >= 1 && scale <= 8) s.scale = scale;
                 else return fail("render_resolution is auto or a whole number from 1 to 8");
             } else if (name == "anisotropy") {
                 unsigned a = 0;
@@ -768,11 +777,9 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             } else if (name == "frame_rate") {
                 // (Earlier versions offered "60", which was the same as original for this game.)
                 unsigned hz = 0;
-                bool digits = !v.empty() && v.size() <= 4;
-                for (char ch : v) digits = digits && settings_digit(ch), hz = digits ? hz * 10 + unsigned(ch - '0') : 0;
                 if (v == "60") {
                     s.frame_rate = FrameRate::original;
-                } else if (digits && hz >= kFrameRateLeast && hz <= kFrameRateMost) {
+                } else if (decimal_digits(v, 4, hz) && hz >= kFrameRateLeast && hz <= kFrameRateMost) {
                     s.frame_rate = FrameRate::custom, s.frame_rate_hz = hz;
                 } else {
                     pick = unsigned(std::size(kFrameRates));
@@ -817,11 +824,9 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     // A whole number, maybe negative (a display left of or above the main one).
                     const bool negative = !v.empty() && v.front() == '-';
                     const std::string digits = negative ? v.substr(1) : v;
-                    bool good = !digits.empty() && digits.size() <= 5;
-                    int x = 0;
-                    for (char ch : digits) good = good && settings_digit(ch), x = x * 10 + (ch - '0');
-                    if (!good || x > 32767) return fail(name + " is center or a whole number from -32767 to 32767");
-                    to = negative ? -x : x;
+                    unsigned x = 0;
+                    if (!decimal_digits(digits, 5, x) || x > 32767) return fail(name + " is center or a whole number from -32767 to 32767");
+                    to = negative ? -int(x) : int(x);
                 }
             } else if (name == "window_maximized") {
                 if (!boolean(s.window_maximized)) return false;
@@ -858,11 +863,9 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             } else if (name == "balance") {
                 const bool negative = !value.empty() && value.front() == '-';
                 const std::string digits = negative ? value.substr(1) : value;
-                bool good = !digits.empty() && digits.size() <= 3;
-                int x = 0;
-                for (char ch : digits) good = good && settings_digit(ch), x = x * 10 + (ch - '0');
-                if (!good || x > 100) return fail("balance is a whole number from -100 (left only) to 100 (right only)");
-                s.balance = negative ? -x : x;
+                unsigned x = 0;
+                if (!decimal_digits(digits, 3, x) || x > 100) return fail("balance is a whole number from -100 (left only) to 100 (right only)");
+                s.balance = negative ? -int(x) : int(x);
             } else if (name == "mute_unfocused") {
                 if (!boolean(s.mute_unfocused)) return false;
             } else if (name == "output") {
@@ -918,9 +921,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!boolean(s.lan)) return false;
             } else if (name == "port") {  // (five digits: number() takes four)
                 unsigned port = 0;
-                bool digits = !v.empty() && v.size() <= 5;
-                for (char ch : v) digits = digits && settings_digit(ch), port = port * 10 + unsigned(ch - '0');
-                if (!digits || port < 1024 || port > 65535) return fail("port is a whole number from 1024 to 65535");
+                if (!decimal_digits(v, 5, port) || port < 1024 || port > 65535) return fail("port is a whole number from 1024 to 65535");
                 s.lan_port = port;
             } else if (name == "multicast") {
                 if (!boolean(s.lan_multicast)) return false;
@@ -1380,16 +1381,30 @@ std::filesystem::path settings_file(const std::filesystem::path& folder) { retur
 namespace {
 // The text each settings file held when this program last read or wrote it (from The Simpsons: Road
 // Rage QilinRecomp), so that an edit made meanwhile is told from this program's own.
-std::mutex& g_seen_lock = *new std::mutex;
+std::mutex& g_settings_lock = *new std::mutex;
 std::map<std::filesystem::path, std::string>& g_seen = *new std::map<std::filesystem::path, std::string>;
-void seen(const std::filesystem::path& file, const std::string& text) {
-    const std::lock_guard l(g_seen_lock);
-    g_seen[file] = text;
+
+std::filesystem::path with_suffix(std::filesystem::path file, const char* suffix) {
+    file += suffix;
+    return file;
 }
-bool changed_since_seen(const std::filesystem::path& file, const std::string& there) {
-    const std::lock_guard l(g_seen_lock);
-    const auto at = g_seen.find(file);
-    return at != g_seen.end() && at->second != there;
+
+// With g_settings_lock held, after this snapshot is known to be current.
+void remember_good(const std::filesystem::path& file, const std::string& text) {
+    namespace fs = std::filesystem;
+    const auto copy = with_suffix(file, ".good");
+    std::error_code ec;
+    const auto status = fs::symlink_status(qilin::rt::storage_path(copy), ec);
+    if (status.type() == fs::file_type::not_found) {
+        if (qilin::rt::write_new_file_atomically(copy, text, &ec)) return;
+    } else if (!ec && fs::is_regular_file(status)) {
+        std::string previous;
+        bool missing = false;
+        if (qilin::settings_io::read_text(copy, previous, missing) &&
+            (previous == text || qilin::rt::write_file_atomically(copy, text, &ec))) return;
+    }
+    qilin::rt::log("settings: the last good copy %s couldn't be updated%s%s", qilin::utf8_path(copy).c_str(),
+                   ec ? ": " : "", ec ? ec.message().c_str() : "");
 }
 
 // Each setting's line of the file's text, "section.name" to its value.
@@ -1427,7 +1442,12 @@ std::string changed_settings(const Settings& s) {
     return out.empty() ? "none" : out;
 }
 
-bool save_settings(const std::filesystem::path& folder, const Settings& s, std::string* why) {
+namespace {
+
+bool write_settings(const std::filesystem::path& file, const Settings& s, std::string* why,
+                    const std::string* expected = nullptr, bool expect_missing = false) {
+    namespace fs = std::filesystem;
+    namespace rt = qilin::rt;
     const auto fail = [why](std::string reason) {
         if (why) *why = std::move(reason);
         return false;
@@ -1436,35 +1456,46 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s, std::
         return fail("saving is off this run, so the file as it was at the start isn't lost (the log's first settings lines say why)");
     const auto text = settings_text(s);
     if (text.size() > qilin::settings_io::max_settings_bytes) return fail("the settings are larger than a settings file may be");
+
+    const std::lock_guard hold(g_settings_lock);
+    if (!rt::valid_file_path(file)) return fail("invalid settings path");
     std::error_code ec;
-    std::filesystem::path file = settings_file(folder);
-    if (std::string there; qilin::rt::read_file(file, there)) {
-        // Nothing changed: not written again each time the menu closes (a synced folder sent it anew).
-        if (there == text) {
-            seen(file, text);
-            if (why) why->clear();
-            return true;
-        }
-        // Changed by someone else since it was read (a player editing it with the game open lost the
-        // edit without a word): that text is kept beside it.
-        if (changed_since_seen(file, there)) {
-            std::filesystem::path aside = file;
-            aside += ".edited";
-            if (qilin::rt::write_file_atomically(aside, there))
-                qilin::rt::log("settings: %s was changed while the game ran; that text is kept as %s", qilin::utf8_path(file).c_str(),
-                               qilin::utf8_path(aside.filename()).c_str());
+    auto target = rt::storage_path(file);
+    const auto status = fs::symlink_status(target, ec);
+    if (fs::is_symlink(status)) {
+        target = fs::canonical(target, ec);
+        if (ec) return fail("the link to the settings file could not be resolved: " + ec.message());
+    } else if (status.type() != fs::file_type::not_found && ec) {
+        return fail("cannot inspect the settings file: " + ec.message());
+    }
+    std::string current;
+    bool missing = false;
+    const bool exists = qilin::settings_io::read_text(target, current, missing);
+    if (!exists && (!missing || fs::is_symlink(status))) return fail("the existing settings could not be read safely");
+    if ((expected && (!exists || current != *expected)) || (expect_missing && exists))
+        return fail("the settings file changed while it was being read");
+    if (exists && current != text) {
+        const auto baseline = g_seen.find(file);
+        if (baseline == g_seen.end() || baseline->second != current) {
+            const auto aside = qilin::settings_io::keep_copy(with_suffix(file, ".edited"), current);
+            if (aside.empty()) return fail("the edit made outside the game couldn't be backed up");
+            rt::log("settings: %s was changed outside the game; the edit is kept as %s", qilin::utf8_path(file).c_str(),
+                    qilin::utf8_path(aside.filename()).c_str());
         }
     }
-    // A settings file that is a link (to a copy kept in a synced folder) is written where it points:
-    // replacing the link itself cut the player's copy off.
-    if (std::filesystem::is_symlink(std::filesystem::symlink_status(file, ec)) && !ec) {
-        const std::filesystem::path target = std::filesystem::canonical(file, ec);
-        if (!ec) file = target;
-    }
-    if (!qilin::rt::write_file_atomically(file, text, &ec)) return fail(ec ? ec.message() : "an unknown error");
-    seen(settings_file(folder), text);
+    const bool written = exists ? current == text || rt::write_file_atomically(target, text, &ec)
+                                : rt::write_new_file_atomically(target, text, &ec);
+    if (!written) return fail(ec ? ec.message() : "an unknown error");
+    g_seen[file] = text;
+    remember_good(file, text);
     if (why) why->clear();
     return true;
+}
+
+}  // namespace
+
+bool save_settings(const std::filesystem::path& folder, const Settings& s, std::string* why) {
+    return write_settings(settings_file(folder), s, why);
 }
 
 void save_settings_later(const std::filesystem::path& folder, const Settings& s) {
@@ -1486,27 +1517,38 @@ void save_settings_later(const std::filesystem::path& folder, const Settings& s)
 }
 
 bool save_settings_after_others(const std::filesystem::path& folder, const Settings& s, std::string* why) {
-    qilin::host::file_writes().wait();  // (an older copy waiting isn't written after this one)
+    if (!qilin::host::file_writes().wait()) {
+        if (why) *why = "the previous file writes have not finished";
+        return false;
+    }
     return save_settings(folder, s, why);
 }
 
 namespace {
-std::filesystem::path good_copy(const std::filesystem::path& file) {
-    std::filesystem::path copy = file;
-    copy += ".good";
-    return copy;
+bool wide_settings(const std::string& text) {
+    return text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF");
 }
-// What a power cut or a full disk leaves of a file: nothing, blanks, or zeros. (Lines that merely don't read
-// are the player's, and are told of one by one.)
-bool emptied(const std::string& raw) {
+
+// What a power cut or full disk can leave behind: only an encoding mark, blanks or zeros.
+bool emptied(std::string_view raw) {
+    if (raw.starts_with("\xEF\xBB\xBF")) raw.remove_prefix(3);
     return raw.find_first_not_of(std::string_view("\0 \t\r\n", 5)) == std::string::npos;
 }
 // A part of the file lost that way: zeros in it (text has none, but for a file kept as UTF-16, which begins with
 // its mark), or the last good copy cut short within a line.
-bool torn(const std::string& raw, const std::string& good) {
-    const bool wide = raw.starts_with("\xFF\xFE") || raw.starts_with("\xFE\xFF");
-    if (!wide && raw.contains('\0')) return true;
-    return good.size() > raw.size() && !raw.ends_with('\n') && good.starts_with(raw);
+bool torn(const std::string& raw, std::string_view decoded, const std::string& good) {
+    if (decoded.contains('\0')) return true;
+    if (decoded.ends_with('\n') || decoded.ends_with('\r') || !good.starts_with(raw) || good.size() <= raw.size())
+        return false;
+    const auto last = wide_settings(good) ? utf8_from_utf16(good) : good;
+    return last.starts_with(decoded) && !emptied(std::string_view(last).substr(decoded.size()));
+}
+
+bool read_good(const std::filesystem::path& file, std::string& text, Settings& settings) {
+    bool missing = false;
+    std::string error;
+    return qilin::settings_io::read_text(with_suffix(file, ".good"), text, missing) &&
+           !emptied(wide_settings(text) ? utf8_from_utf16(text) : text) && parse_settings(text, settings, error);
 }
 }  // namespace
 
@@ -1514,20 +1556,32 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     const std::filesystem::path file = settings_file(folder);
     std::string text;
     bool missing = false;
-    if (qilin::settings_io::read_text(file, text, missing)) {
-        std::string raw;
-        const bool have_raw = qilin::rt::read_file(file, raw);
-        if (have_raw) seen(file, raw);
+    bool found;
+    {
+        const std::lock_guard hold(g_settings_lock);
+        found = qilin::settings_io::read_text(file, text, missing);
+        if (found) g_seen[file] = text;
+        else g_seen.erase(file);
+    }
+    if (found) {
+        const bool wide = wide_settings(text);
+        const auto wide_text = wide ? utf8_from_utf16(text) : std::string{};
+        const std::string_view decoded = wide ? wide_text : text;
+        const bool blank = emptied(decoded);
         // An emptied file read as "every setting at its default", and the next save made that last. The copy of
         // the last file that read whole is taken instead.
-        if (std::string last; have_raw && (emptied(raw) || raw.contains('\0') || !raw.ends_with('\n'))) {
+        if (blank || decoded.contains('\0') || (!decoded.ends_with('\n') && !decoded.ends_with('\r'))) {
             Settings s;
-            std::string error;
-            bool none = false;
-            if (qilin::settings_io::read_text(good_copy(file), last, none) && !emptied(last) && (emptied(raw) || torn(raw, last)) && parse_settings(last, s, error)) {
-                const bool kept = save_settings(folder, s);
+            std::string last;
+            if (read_good(file, last, s) && (blank || torn(text, decoded, last))) {
+                const auto damaged = qilin::settings_io::keep_copy(with_suffix(file, ".damaged"), text);
+                s.save_allowed = !damaged.empty();
+                const bool kept = s.save_allowed && write_settings(file, s, nullptr, &text);
                 qilin::rt::log("settings: %s was empty or cut short: the last good copy is used%s", qilin::utf8_path(file).c_str(), kept ? " and written back" : "");
-                if (problems) problems->push_back("mkdd.ini was damaged (a power cut or a full disk): the settings are those of its last good copy.");
+                if (problems) {
+                    problems->push_back("mkdd.ini was damaged (a power cut or a full disk): the settings are those of its last good copy.");
+                    if (!kept) problems->push_back("mkdd.ini could not be repaired on disk.");
+                }
                 return s;
             }
         }
@@ -1535,9 +1589,15 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         std::string error;
         if (parse_settings(text, s, error)) {
             qilin::rt::log("settings: read %s", qilin::utf8_path(file).c_str());
-            if (have_raw && !emptied(raw))  // (on the file thread: the start doesn't wait for a disk's sync)
-                qilin::host::file_writes().post([copy = good_copy(file), raw = std::move(raw)]() -> std::string {
-                    if (std::string before; !qilin::rt::read_file(copy, before) || before != raw) (void)qilin::rt::write_file_atomically(copy, raw);
+            if (!blank)  // (on the file thread: the start doesn't wait for a disk's sync)
+                qilin::host::file_writes().post([file, snapshot = std::move(text)]() -> std::string {
+                    const std::lock_guard hold(g_settings_lock);
+                    const auto last = g_seen.find(file);
+                    std::string current;
+                    bool no_file = false;
+                    if (last != g_seen.end() && last->second == snapshot &&
+                        qilin::settings_io::read_text(file, current, no_file) && current == snapshot)
+                        remember_good(file, snapshot);
                     return {};
                 });
             return s;
@@ -1547,13 +1607,13 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         // kept beside it as mkdd.ini.bad.
         std::vector<std::string> errors;
         s = parse_settings_keeping_going(text, errors);
-        const auto bad = qilin::settings_io::keep_bad_copy(file, text);
+        const auto bad = qilin::settings_io::keep_copy(with_suffix(file, ".bad"), text);
         const bool backed_up = !bad.empty();
         // (A file that is something else altogether can have half a million such lines.)
         for (size_t i = 0; i < errors.size() && i < 50; ++i)
             qilin::rt::log("settings: %s, %s: left at its default", qilin::utf8_path(file).c_str(), errors[i].c_str());
         s.save_allowed = backed_up;
-        const bool kept = save_settings(folder, s);
+        const bool kept = backed_up && write_settings(file, s, nullptr, &text);
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", qilin::utf8_path(file).c_str(),
                        kept ? " (the original is kept beside it; the rest is kept)" : "");
         if (problems) {
@@ -1568,20 +1628,26 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     }
     if (!missing) {
         Settings s = default_settings();
+        std::string last;
+        const bool have_copy = read_good(file, last, s);
         s.save_allowed = false;
-        qilin::rt::log("settings: cannot read %s; using defaults and preserving the file", qilin::utf8_path(file).c_str());
-        if (problems)
-            problems->push_back(qilin::utf8_path(file.filename()) + " can't be read: playing with defaults, and changes won't be saved");
+        qilin::rt::log("settings: cannot read %s: using %s and preserving the file", qilin::utf8_path(file).c_str(),
+                       have_copy ? "the last good copy" : "defaults");
+        if (problems) {
+            if (have_copy) problems->push_back("mkdd.ini couldn't be read. The last good copy is in use and changes won't be saved this run.");
+            else problems->push_back("mkdd.ini couldn't be read. The defaults are in use and changes won't be saved this run.");
+        }
         return s;
     }
     Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
-    if (std::string why; !save_settings(folder, s, &why)) {
+    if (std::string why; !write_settings(file, s, &why, nullptr, true)) {
         qilin::rt::log("settings: %s can't be written (%s): playing with the defaults, and changes made in the menu won't be kept",
                        qilin::utf8_path(file).c_str(), why.c_str());
         if (problems) problems->push_back("The settings can't be written to " + qilin::utf8_path(file) + " (" + why + "): what you change lasts until the game closes.");
-    } else
+    } else {
         qilin::rt::log("settings: wrote the defaults to %s", qilin::utf8_path(file).c_str());
+    }
     s.first_start = true;
     return s;
 }

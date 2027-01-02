@@ -23,6 +23,21 @@
 // it; without, MKDD_SAVE_DIR's, which wins over QILIN_SAVE_DIR when both are set.
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
+    using qilin::host::file_url;
+#if defined(_WIN32)
+    if (file_url(L"C:\\Saves #1%") != "file:///C:/Saves%20%231%25" ||
+        file_url(L"\\\\server\\Game Saves\\MKDD") != "file://server/Game%20Saves/MKDD" ||
+        file_url(L"\\\\?\\UNC\\server\\Game Saves\\MKDD") != "file://server/Game%20Saves/MKDD" ||
+        file_url(L"\\\\?\\C:\\Game Saves\\MKDD") != "file:///C:/Game%20Saves/MKDD") {
+        std::puts("FAIL file URLs for drive paths and network shares");
+        return 1;
+    }
+#else
+    if (file_url(u8"/tmp/50% déjà #1") != "file:///tmp/50%25%20d%C3%A9j%C3%A0%20%231") {
+        std::puts("FAIL file URLs encode UTF-8 names and special characters");
+        return 1;
+    }
+#endif
     if (argc > 1 && std::string(argv[1]) == "--frame-dump") {
         const auto original = fs::current_path();
         const auto root = fs::canonical(fs::temp_directory_path()) / ("qilin-frame-dir-" + std::to_string(std::random_device{}()));
@@ -83,8 +98,22 @@ int main(int argc, char** argv) {
         const bool created = first == folder && !ec && !first.empty();
         const auto second = qilin::rt::open_frame_dump(folder, ec);
         std::string bytes;
-        const bool indexed = created && second == folder / "run-2" && !ec &&
-                             qilin::rt::read_file(second / "frames.csv", bytes) && bytes == "file,vi_retrace\n";
+        const auto index_path = second / "frames.csv";
+        std::ofstream index(qilin::rt::storage_path(index_path), std::ios::app | std::ios::binary);
+        index << "frame00001.ppm,60\n";
+        index.close();
+        const bool indexed = created && second == folder / "run-2" && !ec && index &&
+                             qilin::rt::read_file(index_path, bytes) && bytes == "file,vi_retrace\nframe00001.ppm,60\n";
+        const auto fresh = folder / "new.txt";
+        const bool exclusive = qilin::rt::write_new_file_atomically(fresh, "first", &ec) &&
+                               !qilin::rt::write_new_file_atomically(fresh, "second", &ec) && ec == std::errc::file_exists &&
+                               qilin::rt::read_file(fresh, bytes) && bytes == "first";
+        const auto linkless = folder / "linkless.txt";
+        qilin::rt::g_no_links_for_test = true;  // (as on exFAT: Linux, Android, macOS)
+        const bool new_there = qilin::rt::write_new_file_atomically(linkless, "first", &ec) &&
+                               !qilin::rt::write_new_file_atomically(linkless, "second", &ec) && ec == std::errc::file_exists &&
+                               qilin::rt::read_file(linkless, bytes) && bytes == "first";
+        qilin::rt::g_no_links_for_test = false;
         const auto file = folder / u8"検査.txt";
         const bool wrote = created && qilin::rt::write_file_atomically(file, "original", &ec) &&
                            qilin::rt::write_file_atomically(file, "updated", &ec) &&
@@ -97,7 +126,9 @@ int main(int argc, char** argv) {
         std::printf("%s long frame dump directories and their index\n", indexed ? "ok" : "FAIL");
         std::printf("%s long files are replaced atomically and read\n", wrote ? "ok" : "FAIL");
         std::printf("%s long files can be directly renamed\n", renamed ? "ok" : "FAIL");
-        return indexed && wrote && renamed ? 0 : 1;
+        std::printf("%s long files are created without overwriting an occupied name\n", exclusive ? "ok" : "FAIL");
+        std::printf("%s new files are made on a drive without links\n", new_there ? "ok" : "FAIL");
+        return indexed && wrote && renamed && exclusive && new_there ? 0 : 1;
     }
     // --profile: an environment without LOCALAPPDATA (a program that starts the game with one of its
     // own): the profile's AppData\Local, from USERPROFILE, rather than stopping at once.

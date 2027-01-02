@@ -317,15 +317,15 @@ bool waits_for_start(const Settings& chosen, const Settings& started);
 
 // mkdd.ini in `folder`: read it, or write the defaults there if it's
 // missing. Lines that don't read are left at their defaults: the file as it
-// was is copied to mkdd.ini.bad, the rest written back, and what was wrong
-// added to `problems` (for the screen) and the log. A file that can't be
-// read at all leaves the defaults in play and is not written over this run
-// (save_allowed false), so that it isn't lost.
+// was is archived under mkdd.ini.bad before writing the repair. A torn or
+// emptied file is archived under mkdd.ini.damaged before restoring the last
+// good copy. An unreadable file stays in place with saving disabled for the
+// session. The last good copy is used if available, or the defaults otherwise.
+// Problems are reported in the log and in `problems` for the menu.
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems = nullptr);
-// Write it back (through a temporary file, so a failure leaves the old one);
-// not written where nothing changed; an edit made to the file since it was read is kept beside it as
-// mkdd.ini.edited; a file that is a link is written where it points. False if it isn't written, with the reason in `why` if given (the system's,
-// or that saving is off this run).
+// Save atomically and update the last good copy. Identical live text needs no rewrite.
+// External edits are archived under mkdd.ini.edited before replacing them, with numbered names for
+// successive versions. A settings symlink is written where it points. On failure, `why` receives the reason.
 bool save_settings(const std::filesystem::path& folder, const Settings& s, std::string* why = nullptr);
 // The same on the file thread (qilin/host/file_worker.hpp), for a save asked for in play (F3, F11,
 // closing the menu, the game's own console settings): a copy of `s` now; of several waiting, only

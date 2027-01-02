@@ -1,5 +1,5 @@
 import importlib.util
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -40,6 +40,9 @@ class PictureCheckTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "require --save.*race"):
             picture.select_scenes([title, race], "title,race", False, None)
         self.assertEqual(picture.select_scenes([title, race], None, False, None), ([title], [race]))
+        with tempfile.TemporaryDirectory() as temporary:
+            (Path(temporary) / "card-b").mkdir()
+            self.assertEqual(picture.select_scenes([race], "race", False, temporary), ([race], []))
 
     def test_scene_names_cannot_overwrite_each_others_artifacts_on_windows(self):
         with self.assertRaisesRegex(ValueError, "scene names must be distinct"):
@@ -100,6 +103,17 @@ class PictureCheckTest(unittest.TestCase):
                     patch.object(picture, "render_dolphin", side_effect=UnicodeError("invalid profile")):
                 self.assertEqual(picture.main(), 2)
             self.assertIn("could not prepare the renderer", (out / "report.html").read_text(encoding="utf-8"))
+            report = out / "report.html"
+            previous = report.read_bytes()
+            errors = StringIO()
+            with patch.object(sys, "argv", argv), redirect_stdout(StringIO()), redirect_stderr(errors), \
+                    patch.object(picture, "capture", return_value=(None, "new capture failed")), \
+                    patch.object(Path, "replace", side_effect=PermissionError("locked report")):
+                self.assertEqual(picture.main(), 2)
+            self.assertIn("could not publish the picture report", errors.getvalue())
+            self.assertEqual(report.read_bytes(), previous)
+            self.assertEqual(set(out.iterdir()), {report, out / "report.json"})
+            self.assertIn('"exit_code": 2', (out / "report.json").read_text(encoding="utf-8"))
 
     def test_report_preserves_punctuation_and_unicode_in_image_links(self):
         links = picture.pictures_html("Piste #1 50% été")
@@ -212,6 +226,37 @@ class PictureCheckTest(unittest.TestCase):
             self.assertEqual(config.read_text(encoding="utf-8"), "[Hardware]\nAdapter = 2\n")
             self.assertFalse(used_profiles[0].exists())
 
+    def test_dolphin_single_frame_is_used_while_the_process_is_running(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            previous = root / "title.dolphin.png"
+            picture.Image.new("RGB", (1, 1), (31, 32, 33)).save(previous)
+            polls = []
+
+            def mock_dolphin(command, **kwargs):
+                profile = Path(command[command.index("-u") + 1])
+                first = profile / "Dump" / "Frames" / "framedump_1.png"
+                def poll():
+                    polls.append(len(polls))
+                    if len(polls) == 1:
+                        first.write_bytes(b"unfinished PNG")
+                    else:
+                        with picture.Image.open(previous) as image:
+                            self.assertEqual(image.getpixel((0, 0)), (31, 32, 33))
+                        picture.Image.new("RGB", (1, 1), (21, 22, 23)).save(first)
+                    return None
+                return SimpleNamespace(poll=poll)
+
+            args = SimpleNamespace(dolphin="unused", dolphin_user=root, timeout=2)
+            with patch.object(picture.subprocess, "Popen", side_effect=mock_dolphin), \
+                    patch.object(picture, "stop") as stop, patch.object(picture.time, "sleep"):
+                rendered, why = picture.render_dolphin(root / "test.dff", args, root, "title", False)
+            self.assertIsNone(why)
+            self.assertEqual(polls, [0, 1])
+            stop.assert_called_once()
+            with picture.Image.open(rendered) as image:
+                self.assertEqual(image.getpixel((0, 0)), (21, 22, 23))
+
     def test_capture_detects_publication_as_the_game_exits(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -306,6 +351,33 @@ class PictureCheckTest(unittest.TestCase):
             result, error = picture.compare(frame, frame, root, "title")
             self.assertIsNone(result)
             self.assertIn("could not save", error)
+
+    def test_failed_difference_publication_preserves_the_comparison_pair(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            frame = root / "frame.png"
+            picture.Image.new("RGB", (4, 4)).save(frame)
+            ours = root / "title.ours.png"
+            diff = root / "title.diff.png"
+            picture.Image.new("RGB", (4, 4), (20, 30, 40)).save(ours)
+            picture.Image.new("RGB", (4, 4), (80, 90, 100)).save(diff)
+            old_pair = ours.read_bytes(), diff.read_bytes()
+            replace = Path.replace
+
+            def locked_diff(source, output):
+                if output == diff:
+                    raise PermissionError("difference is locked")
+                return replace(source, output)
+
+            with patch.object(Path, "replace", locked_diff):
+                result, error = picture.compare(frame, frame, root, "title")
+            self.assertIsNone(result)
+            self.assertIn("difference is locked", error)
+            self.assertEqual((ours.read_bytes(), diff.read_bytes()), old_pair)
+            self.assertCountEqual(root.iterdir(), [frame, ours, diff])
+            self.assertEqual(picture.compare(frame, frame, root, "title"), ((100.0, 0.0, 0.0), None))
+            self.assertEqual(ours.read_bytes(), frame.read_bytes())
+            self.assertNotEqual(diff.read_bytes(), old_pair[1])
 
 
 if __name__ == "__main__":

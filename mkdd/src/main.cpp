@@ -84,6 +84,8 @@
 #include "profile.hpp"
 #include "settings.hpp"
 #include "save_history.hpp"
+#include "qilin/host/settings_storage.hpp"
+#include "menu_text.hpp"
 #include "build.hpp"
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/file_worker.hpp"
@@ -251,6 +253,7 @@ void match_retrace_to_display(qilin::host::Display& display) {
     namespace rt = qilin::rt;
     static uint64_t chosen = 0;  // num << 32 | den
     uint32_t n = 0, d = 0;
+    const double field_hz = mkdd::vi_field_hz();
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
     if (const SDL_DisplayMode* m = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : nullptr) {
         const auto refresh = qilin::host::display_refresh(m->refresh_rate_numerator, m->refresh_rate_denominator, m->refresh_rate);
@@ -266,7 +269,6 @@ void match_retrace_to_display(qilin::host::Display& display) {
     }
 #endif
     const double display_hz = n && d ? double(n) / double(d) : 0;
-    const double field_hz = mkdd::vi_field_hz();  // (50 on a PAL console showing PAL)
     const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, display.picture().vsync, display.picture().variable_refresh, field_hz);
     g_display_locked = r.locked;
     mkdd::g_display_hz.store(display_hz, std::memory_order_relaxed);
@@ -430,9 +432,10 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
     using Change = mkdd::GpuLoad::Change;
     const bool low_end = mkdd::low_end_in_effect(s, g_low_end_auto), watched = gpu_load_watched(window);
     set_gpu_load_policy(s, low_end, watched);
+    const bool wide = s.scale == 0 && mkdd::enhance::widening() > 1.01f;
     const auto given_up = [&] {
         if (menu)
-            menu->set_given_up(g_gpu_load.between_off(), g_gpu_load.columns_off(), g_gpu_load.scale_for(g_window_scale) < g_window_scale, low_end);
+            menu->set_given_up(g_gpu_load.between_off(), wide && g_gpu_load.columns_off(), g_gpu_load.scale_for(g_window_scale) < g_window_scale, low_end);
     };
     if (!watched) { given_up(); return; }
     const double field_hz = mkdd::vi_field_hz();
@@ -446,7 +449,7 @@ static void watch_gpu_load(const mkdd::Settings& s, double display_hz, unsigned 
     second.unlimited = s.frame_rate == mkdd::FrameRate::unlimited;
     second.picture_hz = second.unlimited ? 2 * field_hz : std::max(display_hz * g_gpu_load.share(), field_hz);
     second.between = !g_gpu_load.between_off() && mkdd::interp::between_frames(field_hz);
-    second.wide = s.scale == 0 && !g_gpu_load.columns_off() && mkdd::enhance::widening() > 1.01f;
+    second.wide = wide;
     second.scale = g_window_scale;
     static const bool early = [] { const char* e = std::getenv("MKDD_GPU_LOAD"); return e && std::strcmp(e, "early") == 0; }();
     second.early = early;
@@ -828,11 +831,15 @@ static int run(int argc, char** argv) {
     // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal(nullptr, "%s", message); });
     qilin::host::set_note_handler([](const char* message) { rt::log("%s", message); });
+    std::filesystem::path log_for_report;
 #if defined(QILIN_IOS)
     // iPadOS: stderr is the log already (ios::start: mkdd.log in the data
     // folder, the one before kept as mkdd.old.log).
     static const std::string ios_log_path = qilin::utf8_path(g_ios_log);
-    if (!ios_log_path.empty()) rt::set_log_path(ios_log_path.c_str());
+    if (!ios_log_path.empty()) {
+        rt::set_log_path(ios_log_path.c_str());
+        log_for_report = g_ios_log;
+    }
 #else
     if (!bench_dff && !render_dff) {  // (a benchmark or a replay leaves the game's log alone)
         const std::filesystem::path dir = qilin::host::user_folder(), log = dir / "mkdd.log";
@@ -850,6 +857,7 @@ static int run(int argc, char** argv) {
             if (std::FILE* f = qilin::rt::open_file(log, "wx")) {
                 rt::set_log_file(f);  // open until the process ends
                 rt::set_log_path(log_path.c_str());
+                log_for_report = log;
             } else {
                 const std::string why = std::generic_category().message(errno ? errno : EIO);
                 std::fprintf(stderr, "mkdd: the log %s can't be written (%s): only here\n", log_path.c_str(), why.c_str());
@@ -940,15 +948,18 @@ static int run(int argc, char** argv) {
     mkdd::load_game(folder);
     g_start.disc = g_start.now();
     std::string restore_error;
-    if (!mkdd::apply_save_restore(qilin::host::user_folder(), restore_error)) {
-        // A request still waiting (the save was held by another program: a cloud sync, an antivirus)
-        // is tried again at every start and stops each one: say how to start without it.
-        std::error_code ec;
-        const std::filesystem::path waiting = qilin::host::user_folder() / "restore-save.applying.txt";
-        if (std::filesystem::exists(waiting, ec))
-            rt::fatal(nullptr, "save recovery: %s. Close any program that may be using the save (a cloud sync, an antivirus) and "
-                               "start again, or delete %s to start without restoring", restore_error.c_str(), qilin::utf8_path(waiting).c_str());
-        rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
+    bool restore_set_aside = false;
+    if (!mkdd::apply_save_restore(qilin::host::user_folder(), restore_error, &restore_set_aside)) {
+        if (!restore_set_aside) {
+            // A request still waiting is retried at every startup. Say how to start without it.
+            std::error_code ec;
+            const std::filesystem::path waiting = qilin::host::user_folder() / "restore-save.applying.txt";
+            if (std::filesystem::exists(rt::storage_path(waiting), ec))
+                rt::fatal(nullptr, "save recovery: %s. Close any program that may be using the save (a cloud sync, an antivirus) and "
+                                   "start again, or delete %s to start without restoring", restore_error.c_str(), qilin::utf8_path(waiting).c_str());
+            rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
+        }
+        rt::log("save recovery: %s", restore_error.c_str());
     }
     // The natives, at the places of the build main.dol has chosen (load_game; build.hpp).
     rt::provide(mkdd::os_replacements());
@@ -1181,14 +1192,16 @@ static int run(int argc, char** argv) {
                 display->gpu().present_wait ? "; waits for each frame to reach the screen" : "");
         renderer_scale = scale;
         if (!offscreen) {
-            menu = std::make_unique<mkdd::Menu>(*display, settings, data);
+            menu = std::make_unique<mkdd::Menu>(*display, settings, data, log_for_report);
             menu->set_running_scale(scale);
             menu->set_low_end_auto(g_low_end_auto);
-            if (!settings_problems.empty()) {
-                std::string text;
-                for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + mkdd::reason(line);
-                menu->notify(text);
+            std::string startup_notice;
+            if (restore_set_aside) startup_notice = mkdd::filled("The previous save couldn't be restored. {0}", mkdd::reason(restore_error));
+            for (const std::string& line : settings_problems) {
+                if (!startup_notice.empty()) startup_notice += '\n';
+                startup_notice += mkdd::reason(line);
             }
+            if (!startup_notice.empty()) menu->notify(startup_notice);
         }
         apply_texture_packs();
         mkdd::graphics_ready();
@@ -1225,6 +1238,7 @@ static int run(int argc, char** argv) {
     // Each port's controls, with each key's name looked up once (again when the menu changes them).
     mkdd::BoundControls bound[mkdd::kPlayers];
     uint32_t bound_for[mkdd::kPlayers] = {};  // the controller each is fitted to (fit_controls), by its id
+    uint32_t bound_mapping[mkdd::kPlayers] = {};
     std::vector<mkdd::BoundInput> bound_reset, bound_mute;  // the console's reset button; the sound off and on
     std::vector<mkdd::BoundInput> bound_hot[mkdd::kHotkeyCount];
     bool mute_was_held = false;
@@ -1282,9 +1296,21 @@ static int run(int argc, char** argv) {
     for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
         const std::string variable = p ? "MKDD_INPUT" + std::to_string(p + 1) : std::string("MKDD_INPUT");
         const char* text = std::getenv(variable.c_str());
+        const std::string file_variable = variable + "_FILE";
+        const auto file = rt::environment_path(file_variable.c_str());
         std::string error;
-        scripted[p] = text != nullptr;
-        if (text && !mkdd::parse_input_script(text, scripts[p], error)) rt::fatal(nullptr, "%s: %s", variable.c_str(), error.c_str());
+        std::string input;
+        if (!file.empty()) {
+            if (text && *text) rt::fatal(nullptr, "Set either %s or %s for this controller port", variable.c_str(), file_variable.c_str());
+            bool missing = false;
+            if (!qilin::settings_io::read_text(file, input, missing))
+                rt::fatal(nullptr, "%s couldn't be read as an input script of at most 1 MiB: %s", file_variable.c_str(), qilin::utf8_path(file).c_str());
+        } else if (text) {
+            input = text;
+        }
+        if (!mkdd::parse_input_script(input, scripts[p], error))
+            rt::fatal(nullptr, "%s: %s", file.empty() ? variable.c_str() : file_variable.c_str(), error.c_str());
+        scripted[p] = !scripts[p].empty();
     }
 
     const auto dump_root = offscreen ? rt::environment_path("MKDD_DUMP") : std::filesystem::path{};
@@ -1301,7 +1327,7 @@ static int run(int argc, char** argv) {
         if (error) rt::fatal(nullptr, "cannot prepare capture folder %s: %s", qilin::utf8_path(dump_root).c_str(),
                              error.message().c_str());
         const auto index = dump / "frames.csv";
-        dump_index.open(index, std::ios::app);
+        dump_index.open(rt::storage_path(index), std::ios::app | std::ios::binary);
         if (!dump_index) rt::fatal(nullptr, "cannot open capture frame index %s", qilin::utf8_path(index).c_str());
         rt::log("writing frame dumps to %s", qilin::utf8_path(dump).c_str());
     }
@@ -1364,11 +1390,18 @@ static int run(int argc, char** argv) {
     mkdd::EarlyShow early_show;
     mkdd::PictureSkip picture_skip;
     uint64_t left_out_serial = 0;                      // the frame left out whose real copy is still to come
-    uint64_t newest_serial = 0, shown_serial = 0;      // the newest frame drawn, and the newest shown (Frame::serial)
+    uint64_t newest_serial = 0;                        // the newest frame drawn (Frame::serial)
     uint64_t shown_early = 0, shown_at_retrace = 0;
     uint64_t frame_drawn_ns = 0;                       // when the newest frame was given to the GPU
     bool window_closed = false;                        // (seen by a look at the input between passes)
-    bool sound_rests = false;                          // stopped for a menu left alone
+    mkdd::SoundPause sound_pause;
+    const auto sync_sound_pause = [&] {
+        sound_pause.sync([&](bool paused) { if (audio) audio->set_paused(paused); });
+    };
+    const auto pause_sound = [&](mkdd::SoundPause::Reason reason, bool paused) {
+        sound_pause.set(reason, paused);
+        sync_sound_pause();
+    };
     // Quitting (the window closed, the menu's Quit) while the game writes to a memory card: the
     // write is made when the card's time is up, in game time, which stands still while the game is
     // parked or once the program has ended, so leaving at once dropped the save. The game runs on
@@ -1384,7 +1417,10 @@ static int run(int argc, char** argv) {
         uint32_t w = settings.window_width, h = settings.window_height;
         bool maximized = settings.window_maximized;
         if (!display || !display->window_geometry(x, y, w, h, maximized)) return false;
-        x = std::clamp(x, -32767, 32767), y = std::clamp(y, -32767, 32767);
+        if (!maximized) {
+            x = std::clamp(x, -32767, 32767);
+            y = std::clamp(y, -32767, 32767);
+        }
         if (w) w = std::clamp(w, 320u, 9999u), h = std::clamp(h, 240u, 9999u);  // (0: maximized before a size was kept)
         if (x == settings.window_x && y == settings.window_y && w == settings.window_width && h == settings.window_height &&
             maximized == settings.window_maximized)
@@ -1438,7 +1474,7 @@ static int run(int argc, char** argv) {
         start_done();  // (closed by the player before the first picture: nothing went wrong)
         // Closed for the player now: the pipelines' last save, up to a second and a half, went on under a window that
         // stood still.
-        if (audio) audio->set_paused(true);
+        pause_sound(mkdd::SoundPause::shutdown, true);
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
         if (display && display->sdl_window()) SDL_HideWindow(static_cast<SDL_Window*>(display->sdl_window()));
 #endif
@@ -1483,6 +1519,10 @@ static int run(int argc, char** argv) {
     // closed window does, so what went through C's streams (a Vulkan layer's messages among it) is flushed;
     // a run stopped from outside lost it.
     std::optional<qilin::host::DeviceLost> lost_while_held;
+    std::optional<std::chrono::steady_clock::time_point> await_textures;
+    const auto textures_ready = [&] {
+        return !await_textures || std::chrono::steady_clock::now() >= *await_textures;
+    };
     // While the window is moved or resized (Display::set_live_resize: Windows holds poll meanwhile), the
     // frames the game sends are drawn in order and what VI shows is presented, as a pass would: the game,
     // its pictures and its sound stood still for as long as the window was held.
@@ -1502,6 +1542,7 @@ static int run(int argc, char** argv) {
                 if (!f) break;
                 came = true;
                 if (!f->confirming) ++taken;
+                if (await_textures && f->serial >= mkdd::gx::textures_whole_from()) await_textures.reset();
                 for (const auto& c : f->copies)
                     if (c.to_xfb) {
                         xfb_frame[c.dest & 0x1FFFFFFFu] = taken;
@@ -1523,10 +1564,13 @@ static int run(int argc, char** argv) {
             uint32_t xfb = 0, w = 0, h = 0;
             if (mkdd::take_xfb(&sequence, 0, xfb, w, h)) vi_xfb = xfb, vi_h = h, vi_pending = false;
             else if (!came) return;
+            if (!textures_ready()) return;
             if (const qilin::host::Image* x = vi_xfb && !renderer->cpu_wrote_xfb(vi_xfb) ? renderer->xfb(vi_xfb) : nullptr) {
                 renderer->set_shown(x);
-                if (display->present_image(x->image, x->view, x->width, x->height, aspect_for(vi_xfb), vi_h ? vi_h : x->height / renderer_scale))
+                if (display->present_image(x->image, x->view, x->width, x->height, aspect_for(vi_xfb), vi_h ? vi_h : x->height / renderer_scale)) {
                     ++g_pictures_shown;
+                    early_show.shown(clock_ns(), vi_xfb == newest_xfb ? newest_serial : 0);
+                }
             }
             } catch (const qilin::host::DeviceLost& lost) {
                 lost_while_held = lost;  // (nothing may be thrown through the window's own procedure: the next pass has it)
@@ -1545,7 +1589,6 @@ static int run(int argc, char** argv) {
         });
     [[maybe_unused]] double slept = mkdd::slept_seconds();
     if (menu) mkdd::watch_screen_dark();
-    int joined_pads = 0;
     [[maybe_unused]] bool focus_paused = false;  // pause_unfocused: the game parked while the window hasn't the focus
     const double exit_after = rt::env_finite_real("MKDD_EXIT_AFTER").value_or(0.0);
     const auto loop_start = std::chrono::steady_clock::now();
@@ -1553,8 +1596,6 @@ static int run(int argc, char** argv) {
     auto looked_over = std::chrono::steady_clock::time_point{};
     // The graphics device lost, and everything made again on a new one (device_loss.hpp), rather than the game ended.
     mkdd::DeviceLosses losses;
-    uint64_t shown_from = 0;  // no frame before it is shown (its textures went with the device); 0: all are
-    std::chrono::steady_clock::time_point shown_by{};  // ... until then: a game that draws nothing new
     bool card_away = false;  // no card at the first look: the sound rests
     const auto draw_again = [&](const char* call) {
         namespace host = qilin::host;
@@ -1583,7 +1624,7 @@ static int run(int argc, char** argv) {
             g_main_passes.store(++main_pass, std::memory_order_relaxed);
             if (none_yet == 1 && !std::exchange(card_away, true)) {
                 rt::log("no graphics card can be drawn with just now: the game waits until one can");
-                if (audio) audio->set_paused(true);
+                pause_sound(mkdd::SoundPause::graphics, true);
             }
             return g_host_quit.load(std::memory_order_relaxed) == 0;
         });
@@ -1598,7 +1639,7 @@ static int run(int argc, char** argv) {
         }
         if (waited == host::Display::CardWait::None) rt::log("no graphics card in 90 seconds");
         display->renew_device();
-        if (std::exchange(card_away, false) && audio && !focus_paused) audio->set_paused(false);
+        if (std::exchange(card_away, false)) pause_sound(mkdd::SoundPause::graphics, false);
         make_renderer(renderer_scale);
         renderer->after_device_loss();
         renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
@@ -1610,7 +1651,11 @@ static int run(int argc, char** argv) {
             else menu->notify("The graphics driver stopped and was started again: the game goes on.");
         }
         beat.forget(), seen_at.forget(), next_present_ns = 0, own_shown = 0;
-        shown_from = UINT64_MAX, shown_by = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        await_textures = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        early_show = {};
+        newest_xfb = 0;
+        newest_serial = frame_drawn_ns = 0;
+        newest_foretold = vi_pending = false;
         rt::log("drawing again with %s after %.1f s", display->device_name().c_str(),
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
         host::throw_lost(true);
@@ -1719,7 +1764,7 @@ static int run(int argc, char** argv) {
                 background.look({display->in_background(), mkdd::card_saving(mkdd::kCardQuietNs), mkdd::game_parked(), SDL_GetTicks()});
             if (act.enter) {  // (the menu's changes are saved already: set_background_step)
                 if (renderer) renderer->save_soon();
-                if (audio) audio->set_paused(true);
+                pause_sound(mkdd::SoundPause::background, true);
                 display->rumble_off(), mkdd::phone::rumble(false, 0);
             }
             if (act.go_on) {
@@ -1739,7 +1784,7 @@ static int run(int argc, char** argv) {
 #endif
             if (act.back) {
                 mkdd::request_background_pause(false);
-                if (audio && !focus_paused) audio->set_paused(false);
+                sound_pause.set(mkdd::SoundPause::background, false);
             }
             if (display->in_background()) {
                 // The save's frames are taken, as the game waits once two are queued, and drawn on the
@@ -1755,13 +1800,11 @@ static int run(int argc, char** argv) {
         // settings menu opens over the paused game. [display] pause_asleep: the same once the computer
         // has slept. (From Punch-Out!! Wii and Grabbed by the Ghoulies QilinRecomp.)
         if (display && menu && look_over) {
-            const int joined = display->joined_pads();
-            if (joined < joined_pads && settings.pause_on_disconnect && !lan_on && !menu->is_active()) {
+            if (display->take_player_disconnect() && settings.pause_on_disconnect && !lan_on && !menu->is_active()) {
                 rt::log("a controller that was playing was disconnected: the settings menu opens (pause_on_disconnect)");
                 menu->request_toggle();
                 menu->notify("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).");
             }
-            joined_pads = joined;
             static auto next_batteries = std::chrono::steady_clock::time_point{};
             if (const auto t = std::chrono::steady_clock::now(); t >= next_batteries) {
                 next_batteries = t + std::chrono::seconds(10);
@@ -1817,22 +1860,7 @@ static int run(int argc, char** argv) {
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             // (The device asked for silence a hundred times a second for as long as the menu stood open, and kept
             // the sound chip awake. The first touch starts it again, before the menu can be closed.)
-            if (const bool alone = menu->left_alone(); alone != sound_rests) {
-                sound_rests = alone;
-                if (audio) audio->set_paused(alone);
-            }
-            if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
-                let_go.ask();
-                let_go_controls();
-                display->rumble_off(), mkdd::phone::rumble(false, 0);
-                if (menu->resting()) {  // nothing to show anew: until the next input, or its next look
-                    display->rest(100);
-                    continue;
-                }
-                display->present_again();
-                if (!settings.vsync) SDL_Delay(8);  // without vsync the menu needn't spin
-                continue;
-            }
+            sound_pause.set(mkdd::SoundPause::menu, menu->left_alone());
         }
 #if !defined(QILIN_IOS)  // (iPadOS: out of the front is the background, above)
         // [display] pause_unfocused: another window (Android: another app) has the focus, the game parks (its time stopped, its
@@ -1843,7 +1871,7 @@ static int run(int argc, char** argv) {
             if (away != focus_paused) {
                 focus_paused = away;
                 mkdd::request_focus_pause(away);
-                if (audio) audio->set_paused(away);
+                sound_pause.set(mkdd::SoundPause::focus, away);
 #if defined(QILIN_ANDROID)
                 if (menu) menu->pause_note(away ? "Paused: another app is in front. Touch the picture to go on." : "");
 #else
@@ -1851,14 +1879,29 @@ static int run(int argc, char** argv) {
 #endif
                 rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");
             }
-            if (focus_paused && mkdd::game_parked()) {  // (until then its frames are taken, below)
-                let_go.ask();
-                let_go_controls();
-                display->rumble_off(), mkdd::phone::rumble(false, 0);
-                display->present_again();
-                display->rest(500);  // (a still picture: twice a second, and at once when something comes)
+        }
+#endif
+        sync_sound_pause();
+        if (menu && menu->is_open()) {  // the game is parked: the last picture, with the menu over it
+            let_go.ask();
+            let_go_controls();
+            display->rumble_off(true), mkdd::phone::rumble(false, 0);
+            if (menu->resting()) {  // nothing to show anew: until the next input, or its next look
+                display->rest(100);
                 continue;
             }
+            display->present_again();
+            if (!settings.vsync) SDL_Delay(8);  // without vsync the menu needn't spin
+            continue;
+        }
+#if !defined(QILIN_IOS)
+        if (display && focus_paused && mkdd::game_parked()) {  // (until then its frames are taken, below)
+            let_go.ask();
+            let_go_controls();
+            display->rumble_off(), mkdd::phone::rumble(false, 0);
+            display->present_again();
+            display->rest(500);  // (a still picture: twice a second, and at once when something comes)
+            continue;
         }
 #endif
         // A save the card couldn't be given, or two copies of one (card.cpp): on screen, as the game can't say it.
@@ -1922,13 +1965,25 @@ static int run(int argc, char** argv) {
             }
             const double now = mkdd::frame_count() / 60.0;  // game time: see the top
             mkdd::GcPad pads[mkdd::kPlayers];
+            mkdd::GcWheel wheels[mkdd::kPlayers];
             qilin::host::PadState states[mkdd::kPlayers];
             bool any = false;
+            bool refit = false;
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
                 qilin::host::PadState pad = display ? display->pad_state(int(p)) : qilin::host::PadState{};
                 if (menu && pad.connected) pad.buttons = menu->game_pad_buttons(pad.id, pad.buttons);  // (Back and Start: the menu's shortcut)
                 states[p] = pad;
-                if (pad.connected && pad.id != bound_for[p]) bound_for[p] = pad.id, look_up_controls();
+                const uint32_t controller = pad.connected ? pad.id : 0;
+                if (controller != bound_for[p] || pad.mapping_revision != bound_mapping[p]) {
+                    bound_for[p] = controller;
+                    bound_mapping[p] = pad.mapping_revision;
+                    trigger_clicks[p] = 0;
+                    refit = true;
+                }
+            }
+            if (refit) look_up_controls();
+            for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
+                const auto& pad = states[p];
                 pads[p] = mkdd::map_gc_pad(bound[p], pad, keys, {settings.stick_deadzone, settings.stick_range, settings.stick_curve}, settings.trigger_threshold, trigger_clicks[p]);
                 pads[p].connected = p == 0 || pad.connected || bound[p].has_keys || scripted[p];
                 mkdd::driving::Help help;
@@ -1941,7 +1996,7 @@ static int run(int argc, char** argv) {
                 helps[p] = help;
                 // A PC wheel on a wheel port is the game's wheel itself: its steering the whole way,
                 // its pedals by their travel (input.hpp's GcWheel).
-                mkdd::GcWheel wheel;
+                auto& wheel = wheels[p];
                 if (pad.connected && pad.wheel && settings.players[p].wheel) {
                     wheel.real = true;
                     wheel.steer = static_cast<int8_t>(std::clamp(std::lround(pad.lx * 127.0f), -128L, 127L));
@@ -1950,8 +2005,8 @@ static int run(int argc, char** argv) {
                     wheel.paddle_l = (pad.buttons & qilin::host::kPadLB) != 0;
                     wheel.paddle_r = (pad.buttons & qilin::host::kPadRB) != 0;
                 }
-                mkdd::set_gc_wheel_axes(int(p), wheel);
-                any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y || pads[p].l > 25 || pads[p].r > 25;
+                any = any || pads[p].buttons || pads[p].stick_x || pads[p].stick_y || pads[p].c_x || pads[p].c_y ||
+                      pads[p].l > 25 || pads[p].r > 25 || mkdd::wheel_held(wheel);
             }
             tilt_ns = SDL_GetTicksNS();
             any = any || mkdd::android_touch::manual_held();
@@ -1960,7 +2015,12 @@ static int run(int argc, char** argv) {
             // any too: one on no player's port included.
             qilin::host::PadState reset_sources[mkdd::kPlayers + 1];
             std::copy(std::begin(states), std::end(states), reset_sources);
-            if (display) reset_sources[mkdd::kPlayers] = {true, display->buttons() & ~uint32_t(qilin::host::kPadClick), 0, 0, 0, 0, 0, 0};
+            if (display) {
+                const uint32_t buttons = menu ? display->gamepad_buttons([&](uint32_t id, uint32_t held) {
+                    return menu->game_pad_buttons(id, held);
+                }) : display->buttons() & ~uint32_t(qilin::host::kPadClick);
+                reset_sources[mkdd::kPlayers] = {true, buttons, 0, 0, 0, 0, 0, 0};
+            }
             bool reset = mkdd::reset_held(bound_reset, reset_sources, mkdd::kPlayers + 1, keys);
             for (unsigned p = 0; p < mkdd::kPlayers; ++p) reset = reset || mkdd::script_reset(scripts[p], now);
             const bool mute_held = mkdd::reset_held(bound_mute, reset_sources, mkdd::kPlayers + 1, keys);
@@ -1992,10 +2052,9 @@ static int run(int argc, char** argv) {
                 if (!block_controls && !scripted[p] && !settings.players[p].wheel) late[p] = {&bound[p], states[p], trigger_clicks[p]};
                 if (block_controls) {
                     pads[p] = mkdd::GcPad{pads[p].connected, 0, 0, 0, 0, 0, 0, 0};
-                    mkdd::GcWheel rest = mkdd::gc_wheel_axes(int(p));  // a real wheel at rest too, pedals up
-                    rest.steer = 0, rest.gas = rest.brake = 0, rest.paddle_l = rest.paddle_r = false;
-                    mkdd::set_gc_wheel_axes(int(p), rest);
+                    wheels[p] = mkdd::GcWheel{wheels[p].real};
                 }
+                mkdd::set_gc_wheel_axes(int(p), wheels[p]);
                 const mkdd::GcPad live = pads[p];
                 mkdd::apply_input_script(scripts[p], now, pads[p]);
                 if (p == 0) mkdd::latency::sample(pads[p], now);  // MKDD_LATENCY: the probe's press
@@ -2112,7 +2171,7 @@ static int run(int argc, char** argv) {
                     left_out_serial = 0, --i;
                     continue;
                 }
-                if (!f->confirming && !shown_from && picture_skip.leave_out(leaving, mkdd::gx::pictures_waiting()) && renderer->leave_out(*f)) {
+                if (!f->confirming && !await_textures && picture_skip.leave_out(leaving, mkdd::gx::pictures_waiting()) && renderer->leave_out(*f)) {
                     picture_skip.left_out();
                     left_out_serial = f->foretold ? f->serial : 0;
                     mkdd::gx::recycle_frame(std::move(f));
@@ -2120,14 +2179,14 @@ static int run(int argc, char** argv) {
                     continue;
                 }
                 if (!f->confirming) picture_skip.drawn(), left_out_serial = 0;
-                if (shown_from && f->serial >= mkdd::gx::textures_whole_from()) shown_from = 0;
+                if (await_textures && f->serial >= mkdd::gx::textures_whole_from()) await_textures.reset();
                 for (const auto& c : f->copies)
                     if (c.to_xfb) {
                         xfb_frame[c.dest & 0x1FFFFFFFu] = taken;
                         xfb_aspects[c.dest & 0x1FFFFFFFu] = f->aspect();
                         newest_xfb = c.dest, newest_foretold = f->foretold;
                         if (!f->confirming) newest_serial = f->serial;
-                        else if (!f->as_foretold && shown_serial == newest_serial) {
+                        else if (!f->as_foretold && early_show.already_shown(newest_serial)) {
                             static unsigned said = 0;  // (not seen yet but for the clearing, which is no other picture: same_picture)
                             if (++said <= 5) rt::log("a frame shown before its retrace was copied otherwise than foretold: shown again");
                             newest_serial = f->serial;
@@ -2229,13 +2288,13 @@ static int run(int argc, char** argv) {
         if (!between && early_show_on) {
             // The newest frame, its real copy not yet made but certain: shown at its time. Not while VI shows
             // black, nor where the frame made between two (FSR 3) is shown at the retrace before it.
-            const bool usable = vi_xfb && newest_xfb && !shown_from && !frames_made &&
+            const bool usable = vi_xfb && newest_xfb && textures_ready() && !frames_made &&
                                 renderer->xfb(newest_xfb) && !renderer->cpu_wrote_xfb(newest_xfb) && !renderer->cpu_wrote_xfb(vi_xfb);
             const uint64_t now = clock_ns();
             uint64_t early_due = 0;
             if (!usable) {
                 early_show.forget();
-            } else if (newest_foretold && newest_serial != shown_serial) {
+            } else if (newest_foretold && !early_show.already_shown(newest_serial)) {
                 if (const mkdd::gx::CertainFrame certain = mkdd::gx::certain_frame(); certain.serial == newest_serial)
                     early_due = early_show.due(certain.start_ns, now, mkdd::retrace_period_ns(), display->sdl_window() && display->picture().vsync);
             }
@@ -2252,7 +2311,7 @@ static int run(int argc, char** argv) {
                 }
                 early_now = true;
                 vi_new = true, xfb = newest_xfb, h = vi_h;
-            } else if (usable && vi_new && newest_serial == shown_serial && !early_show.again()) {
+            } else if (usable && vi_new && early_show.already_shown(newest_serial) && !early_show.again()) {
                 vi_new = false;  // the retrace's frame is on the screen already
             }
         }
@@ -2275,12 +2334,9 @@ static int run(int argc, char** argv) {
         // from the frame before (just above 0) to the newest (1, a tick after it came). Not while
         // VI shows black or before a frame is held: then, and with the game's own rate, the path
         // below, which shows each frame as VI shows it and nothing else.
-        if (shown_from) {  // after a lost device: frames drawn, but their textures not all there yet
-            if (std::chrono::steady_clock::now() < shown_by) {
-                if (between) qilin::host::sleep_for(std::chrono::milliseconds(1));
-                continue;
-            }
-            shown_from = 0;
+        if (!textures_ready()) {  // after a lost device: frames drawn, but their textures not all there yet
+            if (between) qilin::host::sleep_for(std::chrono::milliseconds(1));
+            continue;
         }
         const mkdd::gx::Frame* newest = between ? renderer->held() : nullptr;
         if (newest && renderer->take_real_copy()) own_shown = 0;  // (a wrong foretold copy's real one, once it has come)
@@ -2386,24 +2442,20 @@ static int run(int argc, char** argv) {
             const bool cpu_wrote = xfb && renderer->cpu_wrote_xfb(xfb);
             // (While pictures are left out, always the newest drawn: VI's may be one of those, its frame buffer's picture older
             // than the one on the screen.)
-            if (xfb && newest_xfb && (!newest_foretold || leaving) && mkdd::gx::early_frame_end() && !cpu_wrote) xfb = newest_xfb;
-            if (!between && early_show_on) {
-                if (xfb == newest_xfb) {
-                    if (newest_serial != shown_serial) ++(early_now ? shown_early : shown_at_retrace);
-                    if (const uint64_t n = shown_early + shown_at_retrace; newest_serial != shown_serial && (n == 1200 || n % 3600 == 0))
-                        rt::log("frames shown as soon as they were certain: %llu, at the retrace: %llu; %.1f ms after their passes' starts now",
-                                static_cast<unsigned long long>(shown_early), static_cast<unsigned long long>(shown_at_retrace),
-                                early_show.distance_ns() / 1e6);
-                    shown_serial = newest_serial;
-                }
-                if (!early_now) early_show.forget();
+            if (!cpu_wrote && xfb != newest_xfb && newest_xfb && (!newest_foretold || leaving) && mkdd::gx::early_frame_end()) {
+                const bool latest_cpu_wrote = renderer->cpu_wrote_xfb(newest_xfb);
+                if (mkdd::use_newer_xfb(xfb, newest_xfb, cpu_wrote, latest_cpu_wrote, renderer->xfb(newest_xfb) != nullptr))
+                    xfb = newest_xfb;
             }
+            if (!early_now) early_show.forget();
             if (const qilin::host::Image* x = xfb && !cpu_wrote ? renderer->xfb(xfb) : nullptr) {
                 // FSR 3's frame generation: the frame made between the last one and this, a refresh before it.
                 if (const qilin::host::Image* m = renderer->take_made(xfb)) {
                     renderer->set_shown(m);
-                    if (display->present_image(m->image, m->view, m->width, m->height, aspect_for(xfb), h))
+                    if (display->present_image(m->image, m->view, m->width, m->height, aspect_for(xfb), h)) {
                         ++g_pictures_shown;
+                        if (menu) menu->frame_shown();
+                    }
                 }
                 renderer->set_shown(x);
                 presented = display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h);
@@ -2413,8 +2465,18 @@ static int run(int argc, char** argv) {
                     if (mkdd::latency::checking()) mkdd::latency::check_picture(px, dump_w, dump_h);
                     if (mkdd::latency::hashing()) mkdd::latency::hash_picture(px, mkdd::frame_count() / 60.0, "shown");
                 }
-                if (presented) ++g_pictures_shown;
-                early_show.shown(clock_ns());
+                if (presented) {
+                    ++g_pictures_shown;
+                    const uint64_t serial = xfb == newest_xfb ? newest_serial : 0;
+                    if (!between && early_show_on && serial && !early_show.already_shown(serial)) {
+                        ++(early_now ? shown_early : shown_at_retrace);
+                        if (const uint64_t n = shown_early + shown_at_retrace; n == 1200 || n % 3600 == 0)
+                            rt::log("frames shown as soon as they were certain: %llu, at the retrace: %llu; %.1f ms after their passes' starts now",
+                                    static_cast<unsigned long long>(shown_early), static_cast<unsigned long long>(shown_at_retrace),
+                                    early_show.distance_ns() / 1e6);
+                    }
+                    early_show.shown(clock_ns(), serial);
+                }
                 if (presented) steer_to_vblank(frame_drawn_ns);
                 if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
             } else {
@@ -2422,7 +2484,10 @@ static int run(int argc, char** argv) {
                 if (mkdd::take_frame(&s2, 0, rgba, w, h)) {
                     renderer->set_shown(nullptr);
                     presented = display->present(w, h, rgba.data(), 4.0f / 3.0f, h);  // CPU-drawn console screens
-                    if (presented) ++g_pictures_shown;
+                    if (presented) {
+                        ++g_pictures_shown;
+                        early_show.shown(clock_ns());
+                    }
                     if (menu && presented) menu->frame_shown();
                 }
             }
@@ -2431,7 +2496,7 @@ static int run(int argc, char** argv) {
         if (presented) g_shown_pictures.came(static_cast<uint64_t>(1e9 / std::max(1.0, field_hz)));
         if (presented && !shots.empty() && ++shown % every == 0) {
             uint32_t sw = 0, sh = 0;
-            const std::vector<uint8_t> px = display->capture(sw, sh, true);
+            const std::vector<uint8_t> px = display->capture(sw, sh, 0, true);
             char name[32];
             std::snprintf(name, sizeof name, "shot%05llu.ppm", static_cast<unsigned long long>(shown / every));
             if (!px.empty() && rt::write_ppm(shots / name, px, sw, sh, sw, sh)) rt::log("shot %s at %.1f s of game time", name, mkdd::frame_count() / 60.0);
@@ -2440,19 +2505,18 @@ static int run(int argc, char** argv) {
             const rt::flight::Scope dumping(stage::dump);
             // On the file thread: made here, each stopped the picture for some 70 ms, and the game with it,
             // which then counted as the worst frames of the very runs that measure them.
-            static std::atomic<int> writing{0};
             const auto write = [&](const char* name, std::vector<uint8_t> px, double phase) {
-                if (writing.load(std::memory_order_acquire) >= 8) (void)qilin::host::file_writes().wait(std::chrono::seconds(10));  // (MKDD_DUMP_EVERY=1)
-                writing.fetch_add(1, std::memory_order_relaxed);
-                qilin::host::file_writes().post([&dump_index, path = dump / name, file = std::string(name), px = std::move(px), at = sequence,
+                auto& writer = qilin::host::file_writes();
+                if (writer.waiting() >= 8 && !writer.wait(std::chrono::seconds(10)) && writer.waiting() >= 8)
+                    rt::fatal(nullptr, "capture frame queue is full: writes to %s have stalled", qilin::utf8_path(dump).c_str());
+                writer.post([&dump_index, path = dump / name, file = std::string(name), px = std::move(px), at = sequence,
                                                  when = mkdd::frame_count() / 60.0, phase] {
-                    if (!rt::write_ppm(path, px, dump_w, dump_h, dump_w, dump_h))
+                    if (!rt::write_new_ppm(path, px, dump_w, dump_h, dump_w, dump_h))
                         rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(path).c_str());
                     dump_index << file << ',' << at << '\n';
                     dump_index.flush();
                     if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
                     rt::log("dumped %s at %.1f s of game time (phase %.3f)", file.c_str(), when, phase);
-                    writing.fetch_sub(1, std::memory_order_release);
                     return std::string{};
                 });
             };

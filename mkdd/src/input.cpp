@@ -270,11 +270,22 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         error = "input script contains an embedded NUL";
         return false;
     }
+    std::string source = text.starts_with("\xEF\xBB\xBF") ? text.substr(3) : text;
+    for (size_t comment = source.find('#'); comment != source.npos;) {
+        const auto end = std::min(source.find_first_of("\r\n", comment), source.size());
+        std::fill(source.begin() + static_cast<std::ptrdiff_t>(comment), source.begin() + static_cast<std::ptrdiff_t>(end), ' ');
+        comment = source.find('#', end);
+    }
+    const auto trim = [](std::string_view value) {
+        const auto first = value.find_first_not_of(" \t");
+        if (first == value.npos) return std::string_view{};
+        return value.substr(first, value.find_last_not_of(" \t") - first + 1);
+    };
     std::vector<ScriptStep> parsed;
     size_t at = 0;
-    while (at < text.size()) {
-        const size_t end = std::min(text.find(',', at), text.size());
-        const std::string item = text.substr(at, end - at);
+    while (at < source.size()) {
+        const size_t end = std::min(source.find_first_of(",\r\n", at), source.size());
+        const std::string item(trim(std::string_view(source).substr(at, end - at)));
         at = end + 1;
         if (item.empty()) continue;
         const auto fail = [&](const char* why) {
@@ -295,7 +306,7 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         if (*rest) return fail("unexpected text after the time");
         if (!qilin::input::valid_press_interval(step.at, step.duration))
             return fail("the press must end at a finite time after it starts");
-        const std::string what = item.substr(0, sep);
+        const std::string what(trim(std::string_view(item).substr(0, sep)));
         // A whole number in a range, from `from` up to a ':' or the end.
         const auto number = [&](size_t from, long lo, long hi, long& value, size_t& next) {
             char* stop = nullptr;
@@ -309,9 +320,16 @@ bool parse_input_script(const std::string& text, std::vector<ScriptStep>& out, s
         if (what == "Reset") {
             step.reset = true;
         } else if (colon == std::string::npos) {
-            for (const auto& n : kNames)
-                if (what == n.name) step.buttons = n.bit;
-            if (!step.buttons) return fail("isn't a button (A B X Y Z L R Start Up Down Left Right), Stick:x:y, C:x:y, LT:n, RT:n or Reset");
+            auto chord = std::string_view(what);
+            for (;;) {
+                const size_t plus = chord.find('+');
+                const auto part = trim(chord.substr(0, plus));
+                const auto binding = std::find_if(std::begin(kNames), std::end(kNames), [&](const auto& entry) { return part == entry.name; });
+                if (binding == std::end(kNames)) return fail("isn't a button or chord (for example A+R), Stick:x:y, C:x:y, LT:n, RT:n or Reset");
+                step.buttons |= binding->bit;
+                if (plus == chord.npos) break;
+                chord.remove_prefix(plus + 1);
+            }
         } else if (head == "Stick" || head == "C") {
             long x = 0, y = 0;
             size_t next = 0;

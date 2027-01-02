@@ -282,6 +282,12 @@ int main(int argc, char** argv) {
     mkdd::set_pal50(false);
     tick();
     check(deadline() - now == mkdd::kTimerHz / 60, "leaving PAL mode restores the latest host refresh rate");
+    mkdd::set_pal50(true);
+    mkdd::set_retrace_rate(50, 1);
+    mkdd::set_pal50(false);
+    tick();
+    check(deadline() - now == mkdd::kTimerHz * 1001 / 60000,
+          "leaving PAL mode returns to 59.94 Hz immediately even with a stale 50 Hz display sample");
 
     // beginRender's wrapper: which passes' copies are certain before the retrace.
     rt::poke32(qilin::running_build()->address("sManager__8JUTVideo"), kVideo);

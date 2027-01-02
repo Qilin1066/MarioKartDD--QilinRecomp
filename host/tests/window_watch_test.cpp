@@ -18,6 +18,14 @@ int main() {
     using namespace std::chrono_literals;
     const auto t0 = std::chrono::steady_clock::now();
     {
+        const auto saved = keep_window_on_display({-500, 700}, -1280, 10, 1280, 730, 900, 550);
+        check(saved.x == -900 && saved.y == 190, "a restored window is shifted inside the work area of a smaller left-hand display");
+        const auto at = keep_window_on_display({20, 50}, 0, 32, 700, 500, 320, 240);
+        check(at.x == 20 && at.y == 50, "an accessible saved position stays where it was");
+        const auto tiny = keep_window_on_display({300, 450}, 0, 10, 200, 150, 320, 240);
+        check(tiny.x == 0 && tiny.y == 10, "a work area smaller than the minimum keeps the top left of the window accessible");
+    }
+    {
         FailingFor f;
         bool counted = true;
         for (int i = 0; i <= 10; ++i) counted = counted && f.failed(t0 + i * 1s) == i * 1s;

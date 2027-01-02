@@ -32,6 +32,11 @@ inline bool same_copy(const gx::Copy& a, const gx::Copy& b) {
            a.clear_depth == b.clear_depth && std::memcmp(a.clear_rgba, b.clear_rgba, sizeof a.clear_rgba) == 0 && a.clear_z == b.clear_z;
 }
 
+inline bool use_newer_xfb(uint32_t requested, uint32_t newest, bool requested_cpu_written,
+                          bool newest_cpu_written, bool newest_rendered) {
+    return requested && newest && !requested_cpu_written && !newest_cpu_written && newest_rendered;
+}
+
 class EarlyShow {
 public:
     // The distance's shrinking, a part of the time that passes: a millisecond in 0.7 s.
@@ -67,7 +72,8 @@ public:
         return start_ns + uint64_t(distance_);
     }
     // A picture was shown.
-    void shown(uint64_t now_ns) { shown_ = now_ns, quiet_ = 0; }
+    void shown(uint64_t now_ns, uint64_t serial = 0) { shown_ = now_ns, serial_ = serial, quiet_ = 0; }
+    bool already_shown(uint64_t serial) const { return serial && serial == serial_; }
     // Shown another way (at its retrace), or not at all: the next is measured from the start.
     void forget() { start_ = 0; }
     // A retrace whose newest frame has been shown already: whether to show it again.
@@ -79,7 +85,7 @@ public:
     double distance_ns() const { return distance_; }
 
 private:
-    uint64_t start_ = 0, shown_ = 0;
+    uint64_t start_ = 0, shown_ = 0, serial_ = 0;
     double distance_ = 0, since_ = 0;  // (since_: the last pass's length)
     unsigned quiet_ = 0;
 };

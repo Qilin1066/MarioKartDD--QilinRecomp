@@ -64,8 +64,19 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - On a slow processor, the pictures between the game's frames are made fewer, or left out, when the game falls behind because of them. That happened only for a slow graphics chip.
 - Texture packs: the Display page says how many textures the pack has and how many were drawn from it, and when none was found, files were left out or can't be read, or textures can't be saved.
 - Where AMD FSR 3 or its frame generation can't be used, the game says so and smooths edges with the MSAA you chose. The picture was left without either.
-- Linux: saves can be kept on a drive without links (exFAT). No save could be written there.
+- Linux: saves and settings can be kept on a drive without links (exFAT). No save could be written there.
 - iPad: a disc image as .tgc, in parts or in an archive is found in the app's folder.
+
+## [0.10.2] - 2027-01-02
+
+- Audio playback recovers more reliably when devices change, and frame pacing handles display changes and graphics recovery.
+- Controllers preserve player assignments across reconnects. A remap keeps held menu inputs out of the race, and wheels retry failed force-feedback commands.
+- Settings keep successive manual edits and recover from the most recent successful save. Memory cards protect mounted saves from unexpected replacements and keep pending restores when a file is temporarily locked.
+- Texture-pack reloads pick up more specific replacements, skip corrupt images when another match is available, and rebuild textures after a change of graphics device.
+- Screenshots and report captures limit their memory use. Reports include generated frames and identify partial captures.
+- Input scripts can be loaded from files, with comments and simultaneous button presses. The capture tools can report individual event times, confirm sustained cues and compare one audio channel.
+- Release packaging verifies that staged files belong to the intended build and protects source artifacts when writing downloads.
+
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
 - The European disc: the game is told its language when it asks the console for it, and no longer stops there (#14). It gets the one chosen in the settings, at first your system's.
 - The European disc: where the recompiler can't confirm a place in the game that only makes a picture ready a little sooner, or keeps LAN play from leaving pictures out, the game is built and runs without it instead of stopping there (#14).

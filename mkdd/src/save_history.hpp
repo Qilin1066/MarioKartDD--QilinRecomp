@@ -5,7 +5,6 @@
 #include <string>
 #include <vector>
 namespace mkdd {
-extern bool g_no_links_for_test;  // as on a drive with no hard links and no rename that refuses to replace (exFAT)
 struct SaveBackup { std::filesystem::path file; std::string label; };
 // Keep the five most recent pre-write copies per card file. `folder` is the
 // user folder, `file` a file in its card-a or card-b.
@@ -20,7 +19,8 @@ std::vector<SaveBackup> save_backups(const std::filesystem::path& folder);
 // removes backup copies a crash cut short (<name>.bak.tmp untouched for ten minutes).
 // Cancel any unfinished restore before choosing another backup.
 bool request_save_restore(const std::filesystem::path& folder, const std::filesystem::path& backup, std::string& error);
-bool apply_save_restore(const std::filesystem::path& folder, std::string& error);
+// A failed restore can be set aside. set_aside reports this only when no request remains.
+bool apply_save_restore(const std::filesystem::path& folder, std::string& error, bool* set_aside = nullptr);
 // Pending selections live beside the save history (restore-save.txt). A
 // restore already claimed by startup but not finished is kept separately
 // (restore-save.applying.txt) and resumed on the next start; cancelling

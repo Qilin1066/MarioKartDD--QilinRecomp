@@ -18,6 +18,20 @@ int main() {
     using mkdd::EarlyShow;
     {
         EarlyShow e;
+        check(!e.already_shown(7), "a frame that hasn't reached the display can still be presented");
+        e.due(100 * kMs, 105 * kMs, kTick, true);
+        check(!e.already_shown(7), "scheduling a frame does not count as displaying it");
+        e.shown(105 * kMs, 7);
+        check(e.already_shown(7) && !e.already_shown(8), "only the presented frame can suppress its next retrace");
+        e.shown(122 * kMs);
+        check(!e.already_shown(7), "a CPU-drawn screen invalidates the last GPU frame identity");
+        check(mkdd::use_newer_xfb(1, 2, false, false, true) &&
+                  !mkdd::use_newer_xfb(1, 2, true, false, true) && !mkdd::use_newer_xfb(1, 2, false, true, true) &&
+                  !mkdd::use_newer_xfb(1, 2, false, false, false) && !mkdd::use_newer_xfb(0, 2, false, false, true),
+              "VI's black screen or CPU copy is never replaced with a stale or missing GPU picture");
+    }
+    {
+        EarlyShow e;
         const uint64_t at = e.due(100 * kMs, 105 * kMs, kTick, true);
         check(at == 105 * kMs, "the first frame is shown when it is ready");
     }

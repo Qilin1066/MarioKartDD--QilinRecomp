@@ -87,6 +87,14 @@ int main() {
         check(clock.steady(now) && worst < 6e5, "vblanks are known to 0.6 ms from pictures seen half a second apart");
         check(std::fabs(double(clock.period_ns()) - period) < 3000, "... and the display's true period");
         check(!clock.steady(now + 6'000'000'000), "... until nothing is seen for five seconds");
+        const auto sightings = clock.sightings();
+        clock.saw(now, 1e9 / 60);
+        clock.saw(now - 16'000'000, 1e9 / 60);
+        check(clock.sightings() == sightings && clock.last_seen_ns() == now,
+              "duplicate and older presentations cannot move the display clock");
+        clock.forget();
+        clock.saw(now + 1, 1e9 / 144);
+        check(clock.sightings() == 1 && !clock.steady(now + 1), "a display change needs fresh vblank sightings");
         VblankClock lost;
         for (int i = 0; i < 100; ++i) seed = seed * 1103515245 + 12345, lost.saw(uint64_t(i) * 20'000'000 + (seed >> 8) % 16'000'000, 1e9 / 60);
         check(!lost.steady(2'000'000'000), "sightings that don't agree give no clock");
@@ -267,6 +275,9 @@ int main() {
         check(rate.look(50, false, 1000) > 59 && rate.look(50, false, 3900) > 59 && rate.look(50, false, 4000) == 50, "a 50 Hz game's own rate counts after three seconds");
         check(rate.look(59.94, false, 5000) == 50 && rate.look(50, false, 6000) == 50 && rate.look(50, false, 9000) == 50, "the question at its start switches nothing");
         check(rate.look(50, true, 10000) == 50 && rate.look(50, true, 13000) > 59, "with pictures between the frames: as at 60 Hz");
+        check(even_refresh(50.0, 50.0) && even_refresh(100.0, 50.0) && even_refresh(200.0, 50.0) &&
+                  !even_refresh(60.0, 50.0) && !even_refresh(120.0, 50.0),
+              "PAL fullscreen matches multiples of 50 Hz rather than NTSC modes");
     }
 
     // When a picture drawn now is seen (pacing.hpp): the first vblank after it.

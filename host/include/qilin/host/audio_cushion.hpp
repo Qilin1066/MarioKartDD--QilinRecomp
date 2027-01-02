@@ -39,6 +39,11 @@ public:
         return ms_;
     }
 
+    void resume(uint64_t now) {
+        at_ = {};
+        calm_since_ = now;
+    }
+
 private:
     int ms_ = 0;
     bool shrunk_ = false;

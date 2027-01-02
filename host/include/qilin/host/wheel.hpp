@@ -43,7 +43,7 @@ inline std::string wheel_mapping(const std::string& guid, const std::string& nam
     for (int axis = 1; axis < axes && found < 2; ++axis)
         if (resting(axis) > 16384 || resting(axis) < -16384) pedals[found++] = axis;
     const auto pedal = [&](int axis) {
-        return std::string(resting(axis) > 0 ? "~a" : "a") + std::to_string(axis);  // (from its rest to the other end)
+        return "a" + std::to_string(axis) + (resting(axis) > 0 ? "~" : "");
     };
     if (found > 0) line += "righttrigger:" + pedal(pedals[0]) + ",";
     if (found > 1) line += "lefttrigger:" + pedal(pedals[1]) + ",";

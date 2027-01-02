@@ -41,6 +41,7 @@ public:
         bool maximized = false, size_kept = false;
         bool headless = false;
         bool never_shown = false;             // tests: a window with its swapchain that stays hidden, and is presented to all the same
+        bool test_input_focus = false;        // let virtual controller tests poll a hidden window without stealing the desktop's focus
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
         Picture picture;
@@ -72,6 +73,8 @@ public:
     void set_player_controllers(const std::array<std::string, kPlayerPlaces>& identities);
     void reset_player_order();
     int joined_pads() const;  // how many have had a button pressed
+    bool take_player_disconnect();
+    uint32_t gamepad_buttons(const std::function<uint32_t(uint32_t, uint32_t)>& filter) const;
     bool pad_connected(int place) const;
     std::string player_controller_name(int place) const;
     // The controller at a place, as of the last poll (not connected: at rest).
@@ -118,7 +121,7 @@ public:
     const bool* keys_down(int& count) const;
     // Rumble, on or off: on the controller at a place, or off on every one.
     void rumble_pad(int place, bool on, unsigned percent = 100);  // (`percent` of set_rumble_strength's)
-    void rumble_off();
+    void rumble_off(bool keep_preview = false);
     // A steering wheel's motor at a place: a constant force, -1 (to the left) to 1 (to the
     // right), 0 off, scaled by the rumble strength. False if the controller there is no wheel
     // with force feedback (the caller rumbles instead); its force is then left off.
@@ -195,8 +198,11 @@ public:
     std::vector<uint8_t> read_back();
     // The last picture as it is shown (through the settings' passes and look,
     // without what's drawn over it), as RGBA8 at the window's size (headless:
-    // the target's): for a capture. Empty before the first picture.
-    std::vector<uint8_t> capture(uint32_t& width, uint32_t& height, bool with_overlay = false);
+    // the target's). A nonzero pixel limit reduces the capture while retaining
+    // the window's proportions. A missing picture has zero dimensions. A
+    // readback allocation failure returns empty pixels with the requested size.
+    // `with_overlay`: with what is drawn over it, where nothing is reduced.
+    std::vector<uint8_t> capture(uint32_t& width, uint32_t& height, uint32_t max_pixels = 0, bool with_overlay = false);
     const std::string& device_name() const;
     // FSR 1 needs compute shaders on the queue that draws.
     bool fsr_available() const;
@@ -208,13 +214,13 @@ public:
     // The window as it is now, for the next start: false (nothing set) without a window, in full
     // screen or minimized (then its size isn't the one to keep).
     bool window_geometry(int& x, int& y, uint32_t& width, uint32_t& height, bool& maximized) const;
-    void set_fullscreen(bool on);
+    bool set_fullscreen(bool on);
     // The window went into or out of full screen since the last call (F11, Alt+Enter, the menu,
     // the window manager), so the setting can follow it.
     bool take_fullscreen_changed();
     // The displays connected, by name, and moving the window to one (empty: the main one).
     std::vector<std::string> monitors() const;
-    void move_to(const std::string& monitor);
+    bool move_to(const std::string& monitor);
 
     // For a UI drawn over the picture: the SDL window (SDL_Window*), the
     // window images' format and count. Null and 0 when headless.
@@ -233,7 +239,7 @@ public:
     void set_overlay(std::function<void(VkCommandBuffer)> overlay);
 
 private:
-    void fullscreen_on(bool on, uint32_t display);  // (set_fullscreen and move_to: the mode chosen on that display)
+    bool fullscreen_on(bool on, uint32_t display);  // (set_fullscreen and move_to: the mode chosen on that display)
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

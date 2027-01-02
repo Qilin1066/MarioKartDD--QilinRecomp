@@ -75,6 +75,7 @@ struct PadState {
     // the pull upwards), while want_tilt asked for it and it has one.
     bool has_pull = false;
     std::array<float, 3> pull{};
+    uint32_t mapping_revision = 0;
 };
 
 }  // namespace qilin::host

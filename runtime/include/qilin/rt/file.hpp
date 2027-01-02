@@ -90,6 +90,9 @@ FILE* open_file_waiting(const std::filesystem::path& path, const char* mode,
 // through on Windows, the folder synced elsewhere): a file synced and swapped in this way is the
 // new one after a power cut that follows, not the one it replaced. ec as std::filesystem::rename's.
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec);
+// Move a regular file without replacing any entry at the destination.
+void rename_file_exclusive(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec);
+extern bool g_no_links_for_test;  // as on a drive with no hard links and no rename that refuses to replace (exFAT; not Windows)
 // `path` removed, the removal on the disk before it returns, as rename_file's (a deleted save that
 // came back after a power cut), and tried again for a moment while another program holds the file
 // (Windows: a virus scanner reading the save just written). False, with ec, if it couldn't be; a
@@ -104,8 +107,12 @@ std::filesystem::path environment_path(const char* name);
 // Write a centered crop of a complete RGBA readback as PPM.
 bool write_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
                uint32_t source_width, uint32_t source_height, uint32_t width, uint32_t height);
+bool write_new_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
+                   uint32_t source_width, uint32_t source_height, uint32_t width, uint32_t height);
 // Store a complete file through an exclusive sibling temporary, preserving an old copy on failure.
 bool write_file_atomically(const std::filesystem::path& path, std::string_view bytes, std::error_code* error = nullptr);
+// Publish a complete new file, reporting file_exists if another entry occupies its name.
+bool write_new_file_atomically(const std::filesystem::path& path, std::string_view bytes, std::error_code* error = nullptr);
 // The writer can stream into the temporary in chunks and returns true when it has written all data.
 bool write_stream_atomically(const std::filesystem::path& path, const std::function<bool(std::FILE*)>& write,
                              std::error_code* error = nullptr);

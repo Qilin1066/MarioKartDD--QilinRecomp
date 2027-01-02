@@ -52,9 +52,9 @@ int main() {
 #else
     {   // A drive with no hard links and no rename that refuses to replace: the history is kept there as well.
         write("where there are no links");
-        mkdd::g_no_links_for_test = true;
+        qilin::rt::g_no_links_for_test = true;
         const bool kept_there = mkdd::backup_save(folder, save, error);
-        mkdd::g_no_links_for_test = false;
+        qilin::rt::g_no_links_for_test = false;
         const auto now = mkdd::save_backups(folder);
         std::string newest;
         if (!now.empty()) std::getline(std::ifstream(now.front().file) >> std::ws, newest);
@@ -118,6 +118,7 @@ int main() {
         }
 #ifdef _WIN32
         write_live("current save before refused restore");
+        fs::permissions(live, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
         check(mkdd::request_save_restore(home, selected, error), "queue the oldest backup before a refused restore");
         const HANDLE locked = CreateFileW(live.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -126,6 +127,8 @@ int main() {
             check(!mkdd::apply_save_restore(home, error) && error.find("cannot restore save") != std::string::npos,
                   "locked destination makes restore fail at replacement");
             CloseHandle(locked);
+            check((fs::status(live).permissions() & fs::perms::owner_write) == fs::perms::none,
+                  "a failed restore preserves the original save's read-only attribute");
             check(read(live) == "current save before refused restore" &&
                   read(selected) == prefix + "0" && mkdd::save_backups(home).size() == 5,
                   "a failed restore preserves the live save and all previous restore points");
@@ -138,6 +141,29 @@ int main() {
     check_retention("repeat-fixture", false);
 #ifdef _WIN32
     check_retention("restore-fixture", true);
+    {
+        const auto home = folder / "locked-journal";
+        const auto live = home / "card-a" / "shared.gci";
+        fs::create_directories(live.parent_path());
+        std::ofstream(live) << "backup";
+        check(mkdd::backup_save(home, live, error), "make a backup before testing a locked journal");
+        const auto copies = mkdd::save_backups(home);
+        std::ofstream(live) << "new live save";
+        const auto queued = home / "restore-save.txt", active = home / "restore-save.applying.txt";
+        if (!copies.empty() && mkdd::request_save_restore(home, copies.front().file, error)) fs::rename(queued, active);
+        const HANDLE locked = CreateFileW(active.c_str(), GENERIC_READ, FILE_SHARE_DELETE,
+                                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(locked != INVALID_HANDLE_VALUE, "lock the restore journal while allowing it to be renamed");
+        if (locked != INVALID_HANDLE_VALUE) {
+            bool set_aside = true;
+            check(!mkdd::apply_save_restore(home, error, &set_aside) && !set_aside &&
+                      fs::exists(active) && read(live) == "new live save",
+                  "a temporarily unreadable journal stays pending without changing the live save");
+            CloseHandle(locked);
+            check(mkdd::apply_save_restore(home, error) && read(live) == "backup",
+                  "the same journal restores after it is unlocked");
+        }
+    }
 #endif
 
     {
@@ -179,11 +205,25 @@ int main() {
         fs::create_directory(second);
         std::ofstream(second / "note", std::ios::binary) << "neighbor";
         std::ofstream(request, std::ios::binary) << "next invalid request";
-        const bool failed = !mkdd::apply_save_restore(fixture, error);
+        bool set_aside = false;
+        const bool failed = !mkdd::apply_save_restore(fixture, error, &set_aside);
         check(failed && !fs::exists(request) && read(first) == "earlier failure" &&
               read(second / "note") == "neighbor" &&
               read(fixture / "restore-save.failed.2.txt") == "next invalid request",
               "quarantine preserves prior failed requests and occupied paths");
+        check(set_aside, "startup can continue once the failed request is set aside and no older request remains");
+        std::ofstream(fixture / "restore-save.applying.txt") << "invalid active request";
+        std::ofstream(request) << "an older pending request";
+        check(!mkdd::apply_save_restore(fixture, error, &set_aside) && set_aside && !fs::exists(request) &&
+                  read(fixture / "restore-save.failed.3.txt") == "an older pending request" &&
+                  read(fixture / "restore-save.failed.4.txt") == "invalid active request" &&
+                  mkdd::apply_save_restore(fixture, error),
+              "a failed active request archives the older queued request so the next start can't replay it");
+        const auto active = fixture / "restore-save.applying.txt";
+        std::ofstream(active) << "invalid active request";
+        fs::create_directory(request);
+        check(!mkdd::apply_save_restore(fixture, error, &set_aside) && !set_aside && fs::exists(active) && fs::is_directory(request),
+              "startup stays blocked if an older request cannot be safely set aside");
     }
     const auto selected = backups.back().file; // oldest retained: exercises pruning during restore
     const std::string selected_data = read(selected);
@@ -295,12 +335,16 @@ int main() {
             std::ofstream(folder / "save-backups" / "card-a" / "GM4E01-save.gci.history" /
                           ("00007258118400000000-00000" + std::to_string(i) + ".bak"), std::ios::binary) << "from 2200";
         write("after the clock went back");
+        const auto backup_time = fs::file_time_type::clock::now();
+        fs::last_write_time(save, backup_time - std::chrono::hours(24 * 365 * 10));
         check(mkdd::backup_save(folder, save, error), "a backup with the clock set back");
         bool kept = false;
         for (const auto& item : mkdd::save_backups(folder)) kept |= read(item.file) == "after the clock went back";
         check(kept, "is kept, not pruned at once as the oldest");
         const auto by_clock = mkdd::save_backups(folder);
-        check(!by_clock.empty() && read(by_clock.front().file) == "after the clock went back" && by_clock.front().label.find("2200-") == std::string::npos,
+        check(!by_clock.empty() && read(by_clock.front().file) == "after the clock went back" &&
+                  fs::last_write_time(by_clock.front().file) >= backup_time - std::chrono::seconds(2) &&
+                  by_clock.front().label.find("2200-") == std::string::npos,
               "is offered first, under the date it was made at and not the one it is named by");
         // A copy cut short by a crash left its .tmp under the name the set-back clock gives next.
         std::ofstream(folder / "save-backups" / "card-a" / "GM4E01-save.gci.history" / "00007258118400000002-000000.bak.tmp", std::ios::binary) << "cut short";
@@ -398,14 +442,51 @@ int main() {
         std::ofstream(stage / "before", std::ios::binary) << "before restore";
         constexpr std::string_view selected_path = "card-a/file.gci.history/00000000000000000001-000000.bak";
         std::ofstream(request, std::ios::binary) << selected_path << "\r\nprepared .qilin-restore-7-1 1 image\r\n";
-        check(mkdd::apply_save_restore(home, error) && read(live) == "backup" && !fs::exists(stage),
-              "a prepared restore journal with CRLF resumes and cleans up");
+        const auto older = fs::file_time_type::clock::now() - std::chrono::hours(4);
+        fs::last_write_time(stage / "save", older);
+#if defined(_WIN32)
+        const HANDLE locked = CreateFileW((stage / "expected").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool set_aside = false;
+        check(locked != INVALID_HANDLE_VALUE && !mkdd::apply_save_restore(home, error, &set_aside) && !set_aside &&
+                  read(live) == "before restore" && fs::exists(request) && fs::exists(stage / "save"),
+              "an unreadable prepared image keeps the journal and the live save for the next attempt");
+        if (locked != INVALID_HANDLE_VALUE) CloseHandle(locked);
+#endif
+        check(mkdd::apply_save_restore(home, error) && read(live) == "backup" && !fs::exists(stage) && fs::last_write_time(live) > older,
+              "a prepared restore resumes with a fresh file timestamp and cleans up");
 
         std::ofstream(live, std::ios::binary) << "later save";
         std::ofstream(request, std::ios::binary) << selected_path << "\nprepared .qilin-restore-7-1 1 committed\n";
+        fs::permissions(request, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
         check(mkdd::apply_save_restore(home, error) && read(live) == "later save" && !fs::exists(request),
               "a committed restore with a missing stage clears its journal without restoring again");
+        fs::remove(live);
+        std::ofstream(request, std::ios::binary) << selected_path << "\nprepared .qilin-restore-7-1 1 committed\n";
+        check(mkdd::apply_save_restore(home, error) && !fs::exists(live) && !fs::exists(request),
+              "a committed restore is cleared even if the player deleted the save afterward");
     }
+#if defined(_WIN32)
+    {
+        const auto home = folder / "restore-locked-backup";
+        const auto live = home / "card-a" / "file.gci";
+        fs::create_directories(live.parent_path());
+        std::ofstream(live, std::ios::binary) << "backup";
+        check(mkdd::backup_save(home, live, error), "make a backup for a retryable restore");
+        const auto copies = mkdd::save_backups(home);
+        std::ofstream(live, std::ios::binary) << "current";
+        if (!copies.empty()) {
+            check(mkdd::request_save_restore(home, copies[0].file, error), "queue the restore while the backup is accessible");
+            const HANDLE locked = CreateFileW(copies[0].file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            bool set_aside = false;
+            check(locked != INVALID_HANDLE_VALUE && !mkdd::apply_save_restore(home, error, &set_aside) && !set_aside &&
+                      mkdd::save_restore_pending(home) && read(live) == "current",
+                  "a locked backup leaves the live save intact and the request pending");
+            if (locked != INVALID_HANDLE_VALUE) CloseHandle(locked);
+            check(mkdd::apply_save_restore(home, error) && read(live) == "backup" && !mkdd::save_restore_pending(home),
+                  "the pending restore succeeds after the backup is released");
+        } else check(false, "the backup is available to schedule");
+    }
+#endif
     {
         const auto home = folder / "stale-cleanup";
         const auto misc = home / "save-backups" / "notes" / "00000000000000000001-000000.bak.tmp";
@@ -471,6 +552,36 @@ int main() {
         }
     }
     {
+        const fs::path home = folder / "card-ejected-after-request";
+        const fs::path card = home / "card-b", ejected = home / "card-b.removed";
+        const fs::path live = card / "file.gci";
+        fs::create_directories(card);
+        std::ofstream(live, std::ios::binary) << "backup";
+        check(mkdd::backup_save(home, live, error), "a copy on card B is kept");
+        std::ofstream(live, std::ios::binary) << "current";
+        const auto copies = mkdd::save_backups(home);
+        check(copies.size() == 1 && mkdd::request_save_restore(home, copies[0].file, error), "restore is queued while card B is in");
+        fs::rename(card, ejected);
+        check(!mkdd::apply_save_restore(home, error) && error.find("card isn't in") != error.npos &&
+                  !fs::exists(card) && read(ejected / "file.gci") == "current",
+              "a card ejected after scheduling is not recreated by the restore");
+        fs::rename(ejected, card);
+        check(copies.size() == 1 && mkdd::request_save_restore(home, copies[0].file, error) &&
+                  mkdd::apply_save_restore(home, error) && read(live) == "backup",
+              "the saved copy is still available when card B is put back");
+        if (copies.size() == 1 && mkdd::request_save_restore(home, copies[0].file, error)) {
+            const auto parked = home / "card-b-parked";
+            fs::rename(card, parked);
+            std::ofstream(ejected, std::ios::binary) << "occupied removal marker";
+            check(!mkdd::apply_save_restore(home, error) && error.find("card isn't in") != error.npos &&
+                      !fs::exists(card) && read(ejected) == "occupied removal marker" &&
+                      read(parked / live.filename()) == "backup",
+                  "restore does not create a blank card in front of an unusable ejection marker");
+        } else {
+            check(false, "queue a restore before testing an unusable ejection marker");
+        }
+    }
+    {
         // A read-only save (copied from read-only media, set so by a backup tool) is replaced by a restore too.
         const fs::path home = folder / "read-only";
         const fs::path backup = home / "save-backups" / "card-a" / "file.gci.history" / "00000000000000000001-000000.bak";
@@ -517,7 +628,7 @@ int main() {
     }
     {
         // Previous saves by the names the player knows: the game's file, and a ghost (its record uuencoded; docs/saves.md).
-        const fs::path test_folder = folder / "labels" / std::string(68, 'a') / std::string(68, 'b');
+        const fs::path test_folder = folder / "labels" / std::string(110, 'a') / std::string(110, 'b');
         const fs::path history = test_folder / "save-backups" / "card-a";
         const fs::path game = history / "GM4E01-MarioKart Double Dash!!.gci.history" / "00000000000000000001-000000.bak";
         const fs::path ghost = history / "GM4E01-5%22QA!%2A%25&%2211!!!O)TG#`+'5%3E%2A2)M!aa.gci.history" / "00000000000000000002-000000.bak";
@@ -541,7 +652,8 @@ int main() {
             return item.label.starts_with("Card A: long-root / ");
         });
         check(backed_up && picked != long_backups.end() && mkdd::request_save_restore(test_folder, picked->file, error) &&
-                  mkdd::apply_save_restore(test_folder, error) && read(on_disk) == "previous",
+                  mkdd::save_restore_pending(test_folder) && mkdd::apply_save_restore(test_folder, error) &&
+                  !mkdd::save_restore_pending(test_folder) && read(on_disk) == "previous",
               "save history can back up and restore from a long folder");
         fs::remove_all(qilin::rt::storage_path(test_folder, 120));
     }

@@ -161,9 +161,14 @@ public:
     // Rom). It was dropped, a gap of the whole queue at every change; played as it was at the new
     // rate, it would have come out half as high again or two thirds as low. Playing or not, as it was.
     void resample(unsigned from, unsigned to) {
+        if (!from || !to || from == to) return;
+        const auto at_new_rate = [=](size_t frames) {
+            return static_cast<size_t>((uint64_t(frames) * to + from / 2) / from);
+        };
+        last_request_ = at_new_rate(last_request_);
         const size_t n = queued_;
-        if (!n || !from || !to || from == to) return;
-        const size_t m = std::max<size_t>(1, static_cast<size_t>((uint64_t(n) * to + from / 2) / from));
+        if (!n) return;
+        const size_t m = std::max<size_t>(1, at_new_rate(n));
         std::vector<int16_t> out(m * 2);
         const auto at = [&](std::ptrdiff_t i, unsigned c) {
             return float(data_[2 * wrap(head_ + size_t(std::clamp<std::ptrdiff_t>(i, 0, std::ptrdiff_t(n) - 1))) + c]);
@@ -322,20 +327,19 @@ public:
     void jump(float gain) { now_ = target_ = std::clamp(gain, 0.0f, 1.0f); }  // at once: nothing sounding yet
     float now() const { return now_; }
     bool unity() const { return now_ == 1.0f && target_ == 1.0f; }
-    // `frames` left/right pairs.
-    void process(int16_t* data, size_t frames) {
+    void process(int16_t* data, size_t frames, unsigned channels = 2) {
         size_t i = 0;
         for (; i < frames && now_ != target_; ++i) {
             now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
-            for (unsigned c = 0; c < 2; ++c) data[2 * i + c] = nearest_sample(float(data[2 * i + c]) * now_);
+            for (unsigned c = 0; c < channels; ++c) data[channels * i + c] = nearest_sample(float(data[channels * i + c]) * now_);
         }
         if (i == frames || now_ == 1.0f) return;
         if (now_ == 0.0f) {
-            std::fill_n(data + 2 * i, 2 * (frames - i), int16_t{0});
+            std::fill_n(data + channels * i, channels * (frames - i), int16_t{0});
             return;
         }
         const float gain = now_;  // (a local: the samples' stores can't change it)
-        for (size_t at = 2 * i; at < 2 * frames; ++at) data[at] = nearest_sample(float(data[at]) * gain);
+        for (size_t at = channels * i; at < channels * frames; ++at) data[at] = nearest_sample(float(data[at]) * gain);
     }
 private:
     float now_ = 1.0f, target_ = 1.0f, step_ = 1.0f / 480;
@@ -586,15 +590,17 @@ public:
     // SDL removed device `which` (its event watch, any thread): if the stream plays on it, keep_playing opens the
     // system's default (Toy Commander's).
     void device_removed(uint32_t which);
+    void device_added() { outputs_changed_.store(true, std::memory_order_release); }
     // Tests: the SDL device the stream plays on (0: none), and how long each opening aside waits first.
     uint32_t stream_device_for_test() const { return stream_device_.load(std::memory_order_acquire); }
+    uint32_t opened_device_for_test() const { return opened_device_.load(); }
     static std::atomic<unsigned> open_delay_ms_for_test;
     // Tests: a device is being opened on a thread of its own.
     bool opening_for_test() const { return opening_ != nullptr; }
     // Tests: playing on the device asked for by name (not the system's default).
     bool on_named_device_for_test() const {
         const std::lock_guard lock(device_lock_);
-        return stream_ && !options_.device.empty() && device_name_ == options_.device;
+        return stream_ && !using_default_;
     }
     // Tests: the queue's limits set for a device that takes `period_ms` at a time, as after SDL moved
     // the stream to another device (keep_playing reads the device's own period again).
@@ -604,11 +610,14 @@ public:
     // The device's own buffer, played after the queue: a period, the sound it takes at a time (0: not known).
     double device_period_ms() const { const std::lock_guard lock(device_lock_); return device_period_ms_; }
     // Asked for below what the device can be kept fed with: raised to target_ms() (for the log).
-    bool latency_raised() const { return target_ms_ > double(options_.latency_ms); }
+    bool latency_raised() const { return target_ms() > double(options_.latency_ms); }
     // What was opened, for the log: the device's name, and whether it's given 5.1.
-    bool on_default() const { const std::lock_guard lock(device_lock_); return stream_ && device_name_ == kDefaultName; }
+    bool on_default() const { const std::lock_guard lock(device_lock_); return stream_ && using_default_; }
     bool silent() const { const std::lock_guard lock(device_lock_); return !stream_; }
-    std::string device_name() const { const std::lock_guard lock(device_lock_); return device_name_; }
+    std::string device_name() const {
+        const std::lock_guard lock(device_lock_);
+        return device_name_.empty() ? "none" : device_name_;
+    }
     bool surround() const { const std::lock_guard lock(device_lock_); return channels_ == 6; }
 
     // Since the last call (any thread): how much was queued on average and at
@@ -628,8 +637,8 @@ private:
     // One opening of a device, made on a thread of its own once the game runs: a Bluetooth headset
     // waking up takes half a second, and the picture (and, at the lock, the game) stood still for it.
     struct Opening;
-    bool open_one(Opening& o, bool fallback, bool allow_default = true) const;
-    void open_all(Opening& o) const;
+    bool open_one(Opening& o, bool fallback, bool allow_default = true);
+    void open_all(Opening& o);
     std::string start_opening(std::unique_ptr<Opening> o);  // (what finish_opening says, if it was made at once)
     std::string finish_opening();
     bool look_for_preferred_device(uint64_t now, std::string& note);
@@ -652,6 +661,9 @@ private:
     // taking the sound and dropping it (SDL's zombie device), so its callback never stops: SDL says so only
     // by an event (audio.cpp's removal_watch).
     std::atomic<uint32_t> stream_device_{0};
+    // A new stream can be disconnected before the main thread adopts it.
+    std::atomic<uint32_t> opened_device_{0}, removed_opened_device_{0};
+    std::atomic<bool> outputs_changed_{false};
     PlayingDevice device_;  // its format, as its callbacks last had it (feed)
     std::atomic<SDL_AudioStream*> callback_stream_{nullptr};
     uint64_t preferred_probe_ns_ = 0;
@@ -675,6 +687,7 @@ private:
     unsigned rate_ = 0, channels_ = 2;
     unsigned requested_rate_ = 32000; // Latest producer rate, including during recovery.
     std::string device_name_;
+    bool using_default_ = false;
     SurroundDecoder surround_;       // the device thread's own
     std::vector<int16_t> decoded_;
     double target_ms_ = kDefaultLatencyMs, cap_ms_ = 2.0 * kDefaultLatencyMs, device_period_ms_ = 0;

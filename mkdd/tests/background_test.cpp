@@ -49,6 +49,43 @@ struct World {
 
 int main() {
     {
+        mkdd::Banner banner;
+        banner.say("Saving settings", 100, 10);
+        banner.enqueue("Screenshot saved");
+        banner.enqueue("Report couldn't be saved");
+        check(!banner.show_next(105, 10) && std::string(banner.note(105)) == "Saving settings",
+              "file completion notices wait for the visible notice");
+        check(banner.show_next(110, 10) && std::string(banner.note(110)) == "Screenshot saved" &&
+                  !banner.show_next(115, 10) && banner.show_next(120, 10) &&
+                  std::string(banner.note(120)) == "Report couldn't be saved",
+              "multiple file results are shown in order, including failures");
+    }
+    {
+        using Pause = mkdd::SoundPause;
+        Pause sound;
+        std::string applied;
+        const auto sync = [&] { sound.sync([&](bool paused) { applied += paused ? "pause " : "resume "; }); };
+        sound.set(Pause::menu, true);
+        sync();
+        sound.set(Pause::focus, true);
+        sound.set(Pause::menu, false);
+        sync();
+        sound.set(Pause::background, true);
+        sound.set(Pause::graphics, true);
+        sync();
+        sound.set(Pause::focus, false);
+        sound.set(Pause::graphics, false);
+        sync();
+        check(applied == "pause ", "changing or clearing overlapping pause reasons keeps the device paused");
+        sound.set(Pause::background, false);
+        sync();
+        check(applied == "pause resume ", "the device resumes once the last reason clears");
+        sound.set(Pause::shutdown, true);
+        sound.set(Pause::menu, false);
+        sync();
+        check(applied == "pause resume pause ", "menu activity cannot unpause the device during shutdown");
+    }
+    {
         World w;
         w.run(100);
         check(w.take().empty() && !w.background.going_on(), "in front: nothing to do");

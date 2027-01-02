@@ -45,6 +45,12 @@ def load_capture(path):
         raise ValueError("fps must be positive")
     data.pop("_video", None)
     data["_fps"], data["_base"] = fps, Path(path).resolve().parent
+    for key in ("frames", "audio", "frame_index"):
+        if key in data and (not isinstance(data[key], str) or not data[key].strip() or "\0" in data[key]):
+            raise ValueError(f"{key} must name a capture file or folder")
+    for medium in ("video", "audio"):
+        origin = medium + "_start_seconds"
+        data[origin] = number(data.get(origin, 0), origin)
     if "frame_index" in data:
         video_frames(data)
     return data
@@ -56,7 +62,16 @@ def annotated(capture, name):
         return None
     if not isinstance(event, dict) or ("frame" in event) == ("seconds" in event):
         raise ValueError(f"{name}: annotate exactly one of frame or seconds")
-    return number(event["seconds"], name) if "seconds" in event else number(event["frame"], name) / capture["_fps"]
+    if "seconds" in event:
+        return number(event["seconds"], name)
+    frame = number(event["frame"], name)
+    if frame.denominator != 1:
+        raise ValueError(f"{name}: frame annotations must use whole frames")
+    if "frame_index" in capture:
+        _, captured = video_frames(capture)
+        if not captured[0] <= frame <= captured[-1]:
+            raise ValueError(f"{name}: the annotated retrace does not appear in the capture index")
+    return capture.get("video_start_seconds", 0) + frame / capture["_fps"]
 
 
 def occurrence(spec):
@@ -64,6 +79,31 @@ def occurrence(spec):
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError("occurrence must be a positive integer")
     return value
+
+
+def stable_windows(spec):
+    value = spec.get("confirm_windows", 1)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("confirm_windows must be a positive integer")
+    return value
+
+
+def onset(samples, start, desired, confirm, label):
+    """Find an onset that remains active, reporting its first sample's time."""
+    found = 0
+    active = 0
+    for at, on in samples:
+        if not on:
+            active = 0
+            continue
+        if not active:
+            began = at
+        active += 1
+        if active == confirm and began >= start:
+            found += 1
+            if found == desired:
+                return began
+    raise ValueError(f"{label} not found")
 
 
 def search_window(spec):
@@ -87,7 +127,10 @@ def order_unindexed_frames(frames):
         numbers = [int(match[2]) for match in numbered]
         if len(set(numbers)) != len(numbers):
             raise ValueError("unindexed capture contains duplicate frame numbers")
-        return [frame for _, frame in sorted(zip(numbers, frames))]
+        ordered = sorted(zip(numbers, frames))
+        if any(b[0] != a[0] + 1 for a, b in zip(ordered, ordered[1:])):
+            raise ValueError("unindexed capture contains missing frame numbers")
+        return [frame for _, frame in ordered]
     return sorted(frames)
 
 
@@ -109,6 +152,8 @@ def video_frames(capture):
                 for row in reader:
                     if None in row or row["file"] is None or row["vi_retrace"] is None:
                         raise ValueError(f"incomplete capture index row {reader.line_num}")
+                    if re.fullmatch(r"-?[0-9]+", row["vi_retrace"].strip()) is None:
+                        raise ValueError(f"invalid retrace on capture index row {reader.line_num}")
                     if row["file"] in by_file:
                         raise ValueError(f"capture index lists the same frame twice on row {reader.line_num}")
                     try:
@@ -152,30 +197,27 @@ def video_event(capture, spec):
     if fraction <= 0 or fraction > 1 or distance > 255:
         raise ValueError("pixel fraction or colour tolerance out of range")
     start, end = search_window(spec)
-    found, was = 0, False
     tolerance = math.floor(distance)
     required = math.ceil(fraction * width * height)
-    first = max(0, bisect_left(frame_numbers, start * capture["_fps"]) - 1)
-    last = min(len(frames), bisect_left(frame_numbers, end * capture["_fps"]))
-    for index in range(first, last):
-        try:
-            with Image.open(frames[index]) as image:
-                if x + width > image.width or y + height > image.height:
-                    raise ValueError(f"roi outside frame {frames[index]}")
-                crop = image.crop((x, y, x + width, y + height)).convert("RGB")
-                channels = iter(crop.tobytes())
-                matching = sum(max(abs(channel - wanted) for channel, wanted in zip(pixel, rgb)) <= tolerance
-                               for pixel in zip(channels, channels, channels, strict=True))
-                on = matching >= required
-        except Image.DecompressionBombError as error:
-            raise ValueError(f"frame {frames[index]} exceeds the image size limit") from error
-        at = Fraction(frame_numbers[index], 1) / capture["_fps"]
-        if at >= start and on and not was:
-            found += 1
-            if found == desired_occurrence:
-                return at
-        was = on
-    raise ValueError(f"video event {spec['name']} not found")
+    origin = capture.get("video_start_seconds", 0)
+    first = max(0, bisect_left(frame_numbers, (start - origin) * capture["_fps"]) - 1)
+    last = bisect_left(frame_numbers, (end - origin) * capture["_fps"])
+
+    def samples():
+        for index in range(first, last):
+            try:
+                with Image.open(frames[index]) as image:
+                    if x + width > image.width or y + height > image.height:
+                        raise ValueError(f"roi outside frame {frames[index]}")
+                    crop = image.crop((x, y, x + width, y + height)).convert("RGB")
+                    channels = iter(crop.tobytes())
+                    matching = sum(max(abs(channel - wanted) for channel, wanted in zip(pixel, rgb)) <= tolerance
+                                   for pixel in zip(channels, channels, channels, strict=True))
+            except Image.DecompressionBombError as error:
+                raise ValueError(f"frame {frames[index]} exceeds the image size limit") from error
+            yield origin + Fraction(frame_numbers[index], 1) / capture["_fps"], matching >= required
+
+    return onset(samples(), start, desired_occurrence, stable_windows(spec), f"video event {spec['name']}")
 
 
 def audio_event(capture, spec):
@@ -194,32 +236,33 @@ def audio_event(capture, spec):
         if source.getsampwidth() != 2 or source.getcomptype() != "NONE":
             raise ValueError("audio must be uncompressed 16-bit PCM WAV")
         rate, channels = source.getframerate(), source.getnchannels()
+        channel = spec.get("channel")
+        if channel is not None and (type(channel) is not int or not 0 <= channel < channels):
+            raise ValueError(f"audio channel must be a zero-based index below {channels}")
         window_ms = number(spec.get("window_ms", 5), "audio window")
         if window_ms <= 0 or window_ms > 1000:
             raise ValueError("audio window must be greater than zero and at most 1000 ms")
         window = max(1, round(window_ms * rate / 1000))
         # Keep the RMS grid tied to sample zero. The search bounds select window
         # timestamps without discarding samples from a qualifying window.
-        begin = max(0, (start * rate // window - 1) * window)
+        origin = capture.get("audio_start_seconds", 0)
+        begin = max(0, ((start - origin) * rate // window - 1) * window)
         total = source.getnframes()
-        stop = min(total, math.ceil(end * rate))
+        stop = min(total, math.ceil((end - origin) * rate))
         source.setpos(min(begin, total))
-        found, was = 0, False
-        for sample in range(begin, stop, window):
-            count = min(window, total - sample)
-            raw = source.readframes(count)
-            if len(raw) != count * channels * 2:
-                raise ValueError(f"truncated PCM audio at frame {sample}")
-            values = struct.unpack("<" + "h" * (len(raw) // 2), raw)
-            # All channels contribute; detectors must be calibrated on the actual mix.
-            on = sum(value * value for value in values) >= scaled_energy * len(values)
-            at = Fraction(sample, rate)
-            if at >= start and on and not was:
-                found += 1
-                if found == desired_occurrence:
-                    return at
-            was = on
-    raise ValueError(f"audio event {spec['name']} not found")
+
+        def samples():
+            for sample in range(begin, stop, window):
+                count = min(window, total - sample)
+                raw = source.readframes(count)
+                if len(raw) != count * channels * 2:
+                    raise ValueError(f"truncated PCM audio at frame {sample}")
+                values = struct.unpack(f"<{len(raw) // 2}h", raw)
+                if channel is not None:
+                    values = values[channel::channels]
+                yield origin + Fraction(sample, rate), sum(value * value for value in values) >= scaled_energy * len(values)
+
+        return onset(samples(), start, desired_occurrence, stable_windows(spec), f"audio event {spec['name']}")
 
 
 def event_time(capture, name, detectors):
@@ -260,6 +303,7 @@ def compare(reference, candidate, config):
         raise ValueError("at least one interval is required")
     prepared = []
     names = {}
+    labels = set()
     for position, interval in enumerate(intervals, 1):
         interval = object_value(interval, f"interval {position}")
         start, end = interval.get("from"), interval.get("to")
@@ -268,6 +312,9 @@ def compare(reference, candidate, config):
         name = interval.get("name", f"{start} -> {end}")
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"interval {position} needs a nonempty display name")
+        if name in labels:
+            raise ValueError(f"duplicate interval name: {name}")
+        labels.add(name)
         tolerance = number(interval.get("tolerance_frames", 0), "frame tolerance")
         prepared.append((name, start, end, tolerance))
         names.update(dict.fromkeys((start, end)))
@@ -282,7 +329,8 @@ def compare(reference, candidate, config):
                         "reference_frames": float(durations[0] * hz), "candidate_frames": float(durations[1] * hz),
                         "delta_frames": float(delta), "delta_ms": float(delta * 1000 / hz),
                         "tolerance_frames": float(tolerance), "passed": abs(delta) <= tolerance})
-    return {"passed": all(item["passed"] for item in results), "logic_hz": float(hz), "intervals": results}
+    events = {name: {"reference_seconds": float(times[0][name]), "candidate_seconds": float(times[1][name])} for name in names}
+    return {"passed": all(item["passed"] for item in results), "logic_hz": float(hz), "events": events, "intervals": results}
 
 
 def write_report(path, report):

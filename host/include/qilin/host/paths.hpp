@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <string>
 
 namespace qilin::host {
 
@@ -14,6 +15,9 @@ namespace qilin::host {
 // ~/.local/share), or MKDD_SAVE_DIR if set, else QILIN_SAVE_DIR (the launcher's
 // name for it). Created if missing.
 std::filesystem::path user_folder();
+
+// An absolute filesystem path as a file URL, including Windows network shares.
+std::string file_url(const std::filesystem::path& path);
 
 // One copy of the game to a data folder: two would overwrite each other's settings, card files,
 // pipeline cache and log. Takes `mkdd.lock` in user_folder() for this process (held until it

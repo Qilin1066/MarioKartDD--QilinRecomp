@@ -185,6 +185,24 @@ int main() {
         AudioQueue empty(10, 20);
         empty.resample(32000, 48000);
         check(empty.size() == 0 && !empty.playing(), "an empty queue stays empty across a rate change");
+        AudioQueue waiting(80, 240);
+        bool dry = false;
+        waiting.drain(130, dry, [](const int16_t*, size_t) {});
+        waiting.resample(32000, 48000);
+        waiting.set_limits(120, 360);
+        std::vector<int16_t> burst(800, 1000);
+        waiting.push(burst.data(), 400);
+        check(waiting.size() == 195, "after retiming, a trim retains enough for the previous callback's duration");
+    }
+    {
+        AudioGain fade;
+        fade.set_rate(32000);
+        fade.set(0.0f);
+        std::vector<int16_t> channels(6 * 330, 12000);
+        fade.process(channels.data(), 330, 6);
+        check(channels.front() == channels[5] && channels[5] > 0 &&
+                  std::all_of(channels.end() - 6 * 8, channels.end(), [](int16_t sample) { return sample == 0; }),
+              "all six channels fade together, including the rear channels");
     }
     // The edges' ramp across a rate change: sound that goes on passes bit for bit (set_rate began
     // again from silence: a 2 ms dip at every change).
@@ -228,6 +246,8 @@ int main() {
         check(c.ms(69'000) == 40 && c.ms(69'500) == 30 && c.ms(100'000) == 30, "a minute with none takes 10 ms back");
         c.dry(100'000, 60), c.dry(100'100, 60);
         check(c.dry(100'200, 60) && c.ms(100'200) == 40 && c.ms(161'000) == 40 && c.ms(220'200) == 30, "too soon: the next wait is longer");
+        c.resume(2'000'000);
+        check(c.ms(2'000'000) == 30, "time spent paused does not count as stable playback");
         AudioCushion apart;
         bool grew = false;
         for (uint64_t t = 0; t < 100'000; t += 6'000) grew |= apart.dry(t, 60);

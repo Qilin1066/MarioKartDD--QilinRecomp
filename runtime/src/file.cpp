@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -18,6 +19,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace qilin::rt {
@@ -75,6 +79,17 @@ bool held_for_now(const std::filesystem::path& path) {
 #endif
 }
 
+#if !defined(_WIN32)
+static void sync_parent(const std::filesystem::path& path) {
+    const auto folder = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+    const int fd = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)sync_descriptor(fd);
+        close(fd);
+    }
+}
+#endif
+
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
     if (!valid_file_path(from) || !valid_file_path(to)) {
         ec = std::make_error_code(std::errc::invalid_argument);
@@ -112,14 +127,81 @@ void rename_file(const std::filesystem::path& from, const std::filesystem::path&
     }
 #else
     std::filesystem::rename(from, to, ec);
-    if (ec) return;
     // The new name is an entry in the folder: on the disk once the folder is.
-    const std::filesystem::path folder = to.has_parent_path() ? to.parent_path() : std::filesystem::path(".");
-    const int fd = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd >= 0) {
-        (void)sync_descriptor(fd);
-        close(fd);
+    if (!ec) sync_parent(to);
+#endif
+}
+
+bool g_no_links_for_test = false;
+
+void rename_file_exclusive(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
+    if (!valid_file_path(from) || !valid_file_path(to)) {
+        ec = std::make_error_code(std::errc::invalid_argument);
+        return;
     }
+    ec.clear();
+#if defined(_WIN32)
+    const auto source = storage_path(from), destination = storage_path(to);
+    for (int tries = 0;; ++tries) {
+        if (MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) return;
+        const DWORD error = GetLastError();
+        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ||
+            GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            ec = std::make_error_code(std::errc::file_exists);
+            return;
+        }
+        if (tries == 100 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION)) {
+            ec.assign(static_cast<int>(error), std::system_category());
+            return;
+        }
+        Sleep(10);
+    }
+#else
+    bool moved = false;
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned rename_noreplace = 1;
+    errno = EINVAL;
+    moved = !g_no_links_for_test && syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), rename_noreplace) == 0;
+    if (!moved && errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
+        ec.assign(errno, std::generic_category());
+        return;
+    }
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    errno = EINVAL;
+    moved = !g_no_links_for_test && renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0;
+    if (!moved && errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) {
+        ec.assign(errno, std::generic_category());
+        return;
+    }
+#endif
+    if (!moved && !g_no_links_for_test && link(from.c_str(), to.c_str()) == 0) {
+        if (unlink(from.c_str()) != 0) {
+            ec.assign(errno, std::generic_category());
+            return;
+        }
+        moved = true;
+    } else if (!moved && !g_no_links_for_test && errno != EPERM && errno != EOPNOTSUPP && errno != ENOTSUP && errno != ENOSYS && errno != EINVAL &&
+               errno != EACCES && errno != EMLINK) {
+        ec.assign(errno, std::generic_category());
+        return;
+    }
+    // A drive with neither (exFAT, some network and FUSE folders): no new save, settings file or save history could be
+    // written there. The name is taken by an empty file first, which the rename then replaces.
+    if (!moved) {
+        const int held = open(to.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (held < 0) {
+            ec.assign(errno, std::generic_category());
+            return;
+        }
+        close(held);
+        if (rename(from.c_str(), to.c_str()) != 0) {
+            const int why = errno;
+            (void)unlink(to.c_str());
+            ec.assign(why, std::generic_category());
+            return;
+        }
+    }
+    sync_parent(to);
 #endif
 }
 
@@ -189,7 +271,11 @@ std::filesystem::path open_frame_dump(const std::filesystem::path& path, std::er
         }
         const bool header = std::fputs("file,vi_retrace\n", index) >= 0 && std::fflush(index) == 0;
         const bool closed = std::fclose(index) == 0;
-        if (!header || !closed) ec = std::make_error_code(std::errc::io_error);
+        if (!header || !closed) {
+            std::error_code ignored;
+            remove_file(folder / "frames.csv", ignored);
+            ec = std::make_error_code(std::errc::io_error);
+        }
         return header && closed;
     };
     // An empty root keeps the traditional layout. Reserve its index exclusively, since
@@ -202,7 +288,12 @@ std::filesystem::path open_frame_dump(const std::filesystem::path& path, std::er
     }
     for (uint64_t run = 2; run != 0; ++run) {
         const auto folder = root / ("run-" + std::to_string(run));
-        if (fs::create_directory(storage_path(folder), ec)) return open_index(folder) ? folder : fs::path{};
+        if (fs::create_directory(storage_path(folder), ec)) {
+            if (open_index(folder)) return folder;
+            std::error_code ignored;
+            fs::remove(storage_path(folder), ignored);
+            return {};
+        }
         if (ec && ec != std::errc::file_exists) return {};
     }
     ec = std::make_error_code(std::errc::file_exists);
@@ -219,25 +310,38 @@ std::filesystem::path environment_path(const char* name) {
     return {};
 }
 
-bool write_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
-               uint32_t source_width, uint32_t source_height, uint32_t width, uint32_t height) {
+static bool write_stream(const std::filesystem::path& path, const std::function<bool(std::FILE*)>& write,
+                         std::error_code* error, bool replace);
+
+static bool write_ppm_pixels(const std::filesystem::path& path, std::span<const uint8_t> rgba, uint32_t source_width,
+                             uint32_t source_height, uint32_t width, uint32_t height, bool replace) try {
     if (!width || !height || width > source_width || height > source_height) return false;
     if (source_width > rgba.size() / 4 / source_height || rgba.size() != size_t{source_width} * source_height * 4)
         return false;
 
-    std::string image = "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
-    const size_t header = image.size();
-    image.resize(header + size_t{width} * height * 3);
-    char* target = image.data() + header;
     const uint32_t left = (source_width - width) / 2, top = (source_height - height) / 2;
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* row = rgba.data() + (size_t{top + y} * source_width + left) * 4;
-        for (uint32_t x = 0; x < width; ++x) {
-            std::memcpy(target, row + size_t{x} * 4, 3);
-            target += 3;
+    std::vector<uint8_t> rgb(size_t{width} * 3);
+    return write_stream(path, [&](std::FILE* out) {
+        if (std::fprintf(out, "P6\n%u %u\n255\n", width, height) < 0) return false;
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t* row = rgba.data() + (size_t{top + y} * source_width + left) * 4;
+            for (uint32_t x = 0; x < width; ++x) std::memcpy(rgb.data() + size_t{x} * 3, row + size_t{x} * 4, 3);
+            if (std::fwrite(rgb.data(), 1, rgb.size(), out) != rgb.size()) return false;
         }
-    }
-    return write_file_atomically(path, image);
+        return true;
+    }, nullptr, replace);
+} catch (const std::bad_alloc&) {
+    return false;
+}
+
+bool write_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
+               uint32_t source_width, uint32_t source_height, uint32_t width, uint32_t height) {
+    return write_ppm_pixels(path, rgba, source_width, source_height, width, height, true);
+}
+
+bool write_new_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
+                   uint32_t source_width, uint32_t source_height, uint32_t width, uint32_t height) {
+    return write_ppm_pixels(path, rgba, source_width, source_height, width, height, false);
 }
 
 bool read_file(const std::filesystem::path& path, std::string& bytes) {
@@ -257,15 +361,8 @@ bool read_file(const std::filesystem::path& path, std::string& bytes) {
     return true;
 }
 
-bool write_file_atomically(const std::filesystem::path& path, std::string_view bytes,
-                           std::error_code* error) {
-    return write_stream_atomically(path, [bytes](std::FILE* out) {
-        return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
-    }, error);
-}
-
-bool write_stream_atomically(const std::filesystem::path& path, const std::function<bool(std::FILE*)>& write,
-                             std::error_code* error) {
+static bool write_stream(const std::filesystem::path& path, const std::function<bool(std::FILE*)>& write,
+                         std::error_code* error, bool replace) {
     const auto finish = [error](std::error_code ec) {
         if (error) *error = ec;
         return !ec;
@@ -298,7 +395,7 @@ bool write_stream_atomically(const std::filesystem::path& path, const std::funct
 #if !defined(_WIN32)
     // The file it replaces keeps its permissions: the copy was made with the process's default, so a
     // file the player had kept to themselves (0600) was opened to every user of the machine.
-    if (struct stat before; stat(destination.c_str(), &before) == 0 && S_ISREG(before.st_mode) &&
+    if (struct stat before; replace && stat(destination.c_str(), &before) == 0 && S_ISREG(before.st_mode) &&
                             fchmod(fileno(out), before.st_mode & 07777) != 0) {
         // (Kept as made: the write itself goes on.)
     }
@@ -314,9 +411,31 @@ bool write_stream_atomically(const std::filesystem::path& path, const std::funct
     }
     errno = 0;
     if (std::fclose(out) != 0 && !ec) ec = std::error_code(errno ? errno : EIO, std::generic_category());
-    if (!ec) rename_file(tmp, destination, ec);
+    if (!ec) {
+        if (replace) rename_file(tmp, destination, ec);
+        else rename_file_exclusive(tmp, destination, ec);
+    }
     if (ec) remove_temporary();
     return finish(ec);
+}
+
+bool write_stream_atomically(const std::filesystem::path& path, const std::function<bool(std::FILE*)>& write,
+                             std::error_code* error) {
+    return write_stream(path, write, error, true);
+}
+
+static bool write_bytes(const std::filesystem::path& path, std::string_view bytes, std::error_code* error, bool replace) {
+    return write_stream(path, [bytes](std::FILE* out) {
+        return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+    }, error, replace);
+}
+
+bool write_file_atomically(const std::filesystem::path& path, std::string_view bytes, std::error_code* error) {
+    return write_bytes(path, bytes, error, true);
+}
+
+bool write_new_file_atomically(const std::filesystem::path& path, std::string_view bytes, std::error_code* error) {
+    return write_bytes(path, bytes, error, false);
 }
 
 }  // namespace qilin::rt

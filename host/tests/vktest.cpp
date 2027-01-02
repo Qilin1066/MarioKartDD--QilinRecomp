@@ -278,6 +278,11 @@ int window_present_test() {
     const std::vector<uint8_t> shot = d.capture(w, h);
     if (shot.size() != size_t{w} * h * 4 || w == 0 || shot[(size_t{h} / 2 * w + w / 2) * 4] != 200)
         std::printf("vktest: the hidden window's capture (%ux%u) isn't its picture\n", w, h), ++failures;
+    uint32_t small_w = 0, small_h = 0;
+    const auto small = d.capture(small_w, small_h, 160 * 120);
+    if (!small_w || !small_h || uint64_t{small_w} * small_h > 160 * 120 || small.size() != size_t{small_w} * small_h * 4 ||
+        std::abs(double(small_w) / small_h - double(w) / h) > 0.02 || small[(size_t{small_h} / 2 * small_w + small_w / 2) * 4] != 200)
+        std::printf("vktest: the bounded capture (%ux%u) lost its picture or proportions\n", small_w, small_h), ++failures;
     // Swapchains refused, as while another program has the screen: some pictures aren't shown, and then they are again.
     const auto shown_within = [&](int most) {
         for (int i = 0; i < most; ++i) {
@@ -287,7 +292,10 @@ int window_present_test() {
         return most;
     };
     d.refuse_swapchains_for_test(3);
-    if (const int n = shown_within(12); n < 3 || n == 12) std::printf("vktest: after 3 refused swapchains %d pictures weren't shown\n", n), ++failures;
+    d.poll();
+    if (d.present(64, 48, frame.data(), 4.0f / 3.0f, 48) || !d.capture(small_w, small_h).empty())
+        std::printf("vktest: a refused present was offered as a screenshot\n"), ++failures;
+    if (const int n = shown_within(12); n < 2 || n == 12) std::printf("vktest: after the remaining 2 refused swapchains %d pictures weren't shown\n", n), ++failures;
     // The window has a new surface, said by no event of SDL's, and it is gone again before it was asked anything (an app
     // left as it comes back), twice: the third is shown.
     d.lose_surfaces_for_test(2);

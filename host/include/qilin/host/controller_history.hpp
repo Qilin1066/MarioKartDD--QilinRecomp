@@ -1,10 +1,6 @@
 #pragma once
 
-#include <atomic>
-#include <cerrno>
-#include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -69,29 +65,6 @@ inline std::optional<std::pair<std::string, std::string>> read_entry(const std::
     return std::pair{std::string(key), std::string(token)};
 }
 
-inline bool write_entry(const std::filesystem::path& file, std::string_view text) {
-    namespace fs = std::filesystem;
-    static std::atomic<uint64_t> sequence{0};
-    fs::path temporary;
-    std::FILE* out = nullptr;
-    for (unsigned attempt = 0; attempt < 16 && !out; ++attempt) {
-        const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
-        const std::string name = ".pending-" + std::to_string(tick) + "-" + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
-        temporary = rt::storage_path(file.parent_path() / name);
-        out = rt::open_file(temporary, "wbx");
-        if (!out && errno != EEXIST) return false;
-    }
-    if (!out) return false;
-    const bool written = std::fwrite(text.data(), 1, text.size(), out) == text.size();
-    const bool closed = std::fclose(out) == 0;
-    std::error_code ec;
-    if (written && closed) {
-        fs::rename(temporary, file, ec);
-        if (!ec) return true;
-    }
-    fs::remove(temporary, ec);
-    return false;
-}
 } // namespace controller_history_detail
 
 // One record per explicitly assigned controller. Independent records let
@@ -121,7 +94,7 @@ inline bool remember_controller_path(const std::filesystem::path& directory, con
         if (old->first != key) return false;
         if (old->second == token) return true;
     }
-    return write_entry(file, key + "\n" + token + "\n");
+    return rt::write_file_atomically(file, key + "\n" + token + "\n");
 }
 
 } // namespace qilin::host

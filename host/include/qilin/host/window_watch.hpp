@@ -13,6 +13,18 @@
 
 namespace qilin::host {
 
+struct WindowPosition { int x, y; };
+
+inline WindowPosition keep_window_on_display(WindowPosition position, int left, int top, int width, int height,
+                                             uint32_t window_width, uint32_t window_height) {
+    if (width <= 0 || height <= 0) return position;
+    const auto keep = [](int coordinate, int origin, int available, uint32_t size) {
+        const int64_t last = int64_t(origin) + std::max<int64_t>(0, int64_t(available) - size);
+        return static_cast<int>(std::clamp<int64_t>(coordinate, origin, last));
+    };
+    return {keep(position.x, left, width, window_width), keep(position.y, top, height, window_height)};
+}
+
 // How long something has gone on failing, counting only while it is tried: a break of two seconds or more
 // (the window minimised, the computer asleep) starts the time anew. One refused try, a minute away from the
 // game and one more refused would otherwise end the run as if it had been refused for a minute.

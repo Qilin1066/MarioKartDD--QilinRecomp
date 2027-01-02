@@ -48,11 +48,11 @@ int main() {
                 for (size_t i = 0; i < block.size() / 2; ++i, ++at)
                     block[2 * i] = block[2 * i + 1] = static_cast<int16_t>(std::lrint(kLoud * std::sin(2 * kPi * hz * double(at) / kRate)));
                 out.push(block.data(), block.size() / 2, kRate);
-                if (given % 50 == 0) (void)out.keep_playing();
                 while (SDL_GetTicks() - start < given + 5) SDL_Delay(1);
             }
         };
-        play_for(900);  // (the device's rate is looked at twice a second)
+        // Exercise a format change without any main-thread audio health poll.
+        play_for(400);
         const SDL_AudioDeviceID on = out.stream_device_for_test();
         {
             const std::lock_guard lock(g_heard.mutex);

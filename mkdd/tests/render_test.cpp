@@ -5176,10 +5176,33 @@ int pack_test() {
     gx::texture_for(bp, 0, frame, w, h);
     end_frame();
     map_i8();
-    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    const int32_t shrunk_id = gx::texture_for(bp, 0, frame, w, h);
+    t = texture(shrunk_id);
     check(t && t->width == 32 && t->height == 16 && t->pixels().size() >= 4 && t->pixels()[1] == 180,
           "packs: a replacement too large for the GPU halved to fit (" + std::to_string(t ? t->width : 0) + "x" + std::to_string(t ? t->height : 0) + ")");
+    fs::rename(root / "load", root / "load-unavailable", ec);
+    check(!ec, "packs: move the loaded pack aside");
+    if (!ec) {
+        check(rt::write_file_atomically(root / "load", "folder temporarily unavailable"),
+              "packs: put a file where the folder should be");
+        gx::set_texture_packs(root / "load", {});
+        end_frame();
+        map_i8();
+        check(gx::texture_for(bp, 0, frame, w, h) == shrunk_id && gx::texture_pack_stats().files == 1,
+              "packs: a failed rescan preserves the replacement already in use");
+        fs::remove(root / "load", ec);
+        fs::rename(root / "load-unavailable", root / "load", ec);
+        check(!ec, "packs: restore the pack folder");
+    }
     gx::set_largest_texture(0);
+    end_frame();
+    map_i8();
+    gx::texture_for(bp, 0, frame, w, h);
+    end_frame();
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 128 && t->height == 64 && t->pixels()[1] == 180,
+          "packs: a new device limit rebuilds an unchanged replacement without reloading the folder");
 
     // A place whose texture changes every frame: dumped a few times, then not while it does.
     gx::set_texture_packs({}, root / "dump2");
@@ -5199,10 +5222,13 @@ int pack_test() {
 
     // A replacement that isn't a PNG: said in the log, and the game's own texture drawn, not a stop.
     fs::create_directories(root / "load_bad", ec);
-    {
-        std::FILE* bad = std::fopen((root / "load_bad" / gx::pack_name(id_i8_pack, 1, 16, 16)).string().c_str(), "wb");
-        if (bad) std::fputs("not a PNG", bad), std::fclose(bad);
-    }
+    const auto broken = root / "load_bad" / gx::pack_name(id_i8_pack, 1, 16, 16);
+    std::string repaired;
+    check(host::save_png(broken, 32, 32, yellow.data(), error) && rt::read_file(broken, repaired) &&
+              rt::write_file_atomically(broken, std::string(repaired.size(), 'x')),
+          "packs: a corrupt file has the same length as a usable version");
+    const auto broken_stamp = fs::last_write_time(broken, ec);
+    check(!ec, "packs: record the corrupt file's timestamp");
     gx::set_texture_packs(root / "load_bad", {});
     end_frame();
     map_i8();
@@ -5213,6 +5239,17 @@ int pack_test() {
     check(t && t->width == 16 && t->levels == 5 && std::equal(original.begin(), original.end(), t->pixels().begin()),
           "packs: a file that can't be read leaves the original");
     check(gx::texture_pack_stats().files == 1 && gx::texture_pack_stats().unread == 1, "packs: ... and is counted for the menu");
+    check(rt::write_file_atomically(broken, repaired), "packs: repair the bad file in place");
+    fs::last_write_time(broken, broken_stamp, ec);
+    check(!ec, "packs: preserve the timestamp as a file sync might");
+    gx::set_texture_packs(root / "load_bad", {});
+    end_frame();
+    map_i8();
+    gx::texture_for(bp, 0, frame, w, h);
+    end_frame();
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 32 && t->pixels()[0] == 250, "packs: Reload retries a failed replacement even with unchanged metadata");
 
     // A pack with Dolphin's names (pack_names.hpp), its file added while the game runs: found by the Reload.
     fs::create_directories(root / "load_names", ec);
@@ -5234,6 +5271,102 @@ int pack_test() {
     map_i8();
     t = texture(gx::texture_for(bp, 0, frame, w, h));
     check(t && t->width == 32 && t->pixels().size() >= 4 && t->pixels()[0] == 250, "packs: a file with Dolphin's name drawn after a Reload");
+    const int32_t mip_replacement = t ? t->id : -1;
+    const auto map_plain_i8 = [&] { map_i8(); bp[0x80] = 0; };
+    map_plain_i8();
+    gx::texture_for(bp, 0, frame, w, h);
+    end_frame();
+    map_plain_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 32 && t->levels == 1 && t->lod_shift == 0 && t->pixels()[0] == 250,
+          "packs: a shared Dolphin file is prepared separately for a draw with mipmapping off");
+    map_i8();
+    check(gx::texture_for(bp, 0, frame, w, h) == mip_replacement,
+          "packs: preparing the non-mipmapped variant keeps the mipmapped replacement cached");
+
+    const auto native_i8 = root / "load_names" / gx::pack_name(id_i8_pack, 1, 16, 16);
+    check(host::save_png(native_i8, 64, 64, blue.data(), error), "packs: add a native file alongside the active Dolphin file");
+    gx::set_texture_packs(root / "load_names", {});
+    end_frame();
+    map_i8();
+    gx::texture_for(bp, 0, frame, w, h);
+    end_frame();
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 64 && t->levels == 7 && t->pixels()[2] == 240,
+          "packs: the new native match takes precedence over a cached Dolphin replacement");
+    const int32_t native_i8_id = t ? t->id : -1;
+    gx::set_texture_packs(root / "load_names", root / "dump-with-replacements");
+    end_frame();
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 64 && t->pixels()[2] == 240 && t->id != native_i8_id,
+          "packs: enabling dumps retains the already prepared replacement for the next draw");
+    const int32_t with_dump_id = t ? t->id : -1;
+    gx::set_texture_packs(root / "load_names", {});
+    end_frame();
+    map_i8();
+    check(gx::texture_for(bp, 0, frame, w, h) == with_dump_id, "packs: disabling dumps keeps the replacement on screen");
+
+    const auto palette_pack = root / "load_palettes";
+    fs::create_directories(palette_pack, ec);
+    rt::guest_ptr(0x80000000u | kC4)[0] = 5;  // restore the original used by id_a_pack
+    gx::textures_invalidated();
+    const auto texels_hash = static_cast<unsigned long long>(gx::xxh64(rt::guest_ptr(0x80000000u | kC4), 32));
+    const auto palette_hash = static_cast<unsigned long long>(gx::xxh64(rt::guest_ptr(0x80000000u | kPalA), 32));
+    char wildcard[64], exact[64];
+    std::snprintf(wildcard, sizeof wildcard, "tex1_8x8_%016llx_$_8.png", texels_hash);
+    std::snprintf(exact, sizeof exact, "tex1_8x8_%016llx_%016llx_8.png", texels_hash, palette_hash);
+    const auto see_palette_a = [&] {
+        map_c4(0x40000);
+        gx::texture_for(bp, 0, frame, w, h);
+        end_frame();
+        map_c4(0x40000);
+        return texture(gx::texture_for(bp, 0, frame, w, h));
+    };
+    check(!ec && host::save_png(palette_pack / wildcard, 64, 64, blue.data(), error), "packs: write a palette wildcard");
+    gx::set_texture_packs(palette_pack, {});
+    end_frame();
+    t = see_palette_a();
+    check(t && t->width == 64 && t->pixels()[2] == 240, "packs: load the wildcard replacement first");
+    check(host::save_png(palette_pack / exact, 32, 32, yellow.data(), error), "packs: add a palette-specific replacement");
+    gx::set_texture_packs(palette_pack, {});
+    end_frame();
+    t = see_palette_a();
+    check(t && t->width == 32 && t->pixels()[0] == 250, "packs: an added exact palette match supersedes the wildcard after Reload");
+    const auto native_c4 = palette_pack / c4_file.filename();
+    check(rt::write_file_atomically(native_c4, "corrupt replacement"), "packs: add a corrupt native replacement above both valid alternatives");
+    gx::set_texture_packs(palette_pack, {});
+    end_frame();
+    t = see_palette_a();
+    check(t && t->width == 32 && t->pixels()[0] == 250, "packs: a corrupt native file falls back to the exact palette replacement");
+    check(rt::write_file_atomically(palette_pack / exact, "corrupt replacement"), "packs: damage the exact palette file too");
+    gx::set_texture_packs(palette_pack, {});
+    end_frame();
+    see_palette_a();  // (the corrupt native and exact files are each tried once)
+    t = see_palette_a();
+    check(t && t->width == 64 && t->pixels()[2] == 240, "packs: corrupt preferred files fall through to the valid wildcard");
+
+#if defined(_WIN32)
+    const fs::path deep = root / std::string(110, 'p') / std::string(110, 'q') / "packs";
+    const fs::path deep_load = deep / "load", deep_dump = deep / "dump";
+    fs::create_directories(rt::storage_path(deep_load), ec);
+    const std::string filename = gx::pack_name(id_i8_pack, 1, 16, 16);
+    check(!ec && host::save_png(deep_load / filename, 32, 32, yellow.data(), error),
+          "packs: write a replacement in a folder past the usual Windows path limit");
+    gx::set_texture_packs(deep_load, deep_dump);
+    end_frame();
+    map_i8();
+    gx::texture_for(bp, 0, frame, w, h);
+    end_frame();
+    map_i8();
+    t = texture(gx::texture_for(bp, 0, frame, w, h));
+    check(t && t->width == 32 && t->pixels()[0] == 250, "packs: the replacement loads from a long Windows path");
+    check(fs::is_regular_file(rt::storage_path(deep_dump / filename), ec) && !ec,
+          "packs: dumping creates the folder and writes a texture at a long Windows path");
+    fs::remove_all(rt::storage_path(deep), ec);
+    check(!ec, "packs: clean up the long pack directories");
+#endif
 
     // Packs off: the original again.
     gx::set_texture_packs({}, {});
