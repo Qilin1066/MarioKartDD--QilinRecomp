@@ -1382,14 +1382,20 @@ void z_on_time(Target& t, Stream& st) {
     constexpr uint32_t kZTile = 0x00990000u;
     std::memset(guest(kZTile), 0xFF, 64);
     std::atomic<bool> stop{false};
+    std::atomic<uint64_t> began{0}, taken{0}, drawn{0};  // the drawing thread's: told when the check fails
     std::thread drawer([&] {
+        began = gx::now_ns();
+        began.notify_one();
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         while (!stop.load())
             if (auto f = gx::next_frame(1)) {
+                taken = gx::now_ns();
                 t.renderer.render(*f);
+                drawn = gx::now_ns();
                 gx::recycle_frame(std::move(f));
             }
     });
+    began.wait(0);  // (the game's renderer runs already; on a busy PC a new thread had not begun after three seconds)
     stream_begin(st);
     stream_quad(st, 0, 0, 640, 528, -0.3f, 0x000000FFu);           // depth 0x4CCCCC
     st.bp(0x43, 3);
@@ -1407,6 +1413,10 @@ void z_on_time(Target& t, Stream& st) {
     std::snprintf(got, sizeof got, "%02X %02X %02X after %.0f ms", m[1], m[32], m[33], waited);
     check(answered && m[1] == 0x4C && m[32] == 0xCC && std::abs(int(m[33]) - 0xCC) <= 1,
           std::string("the game's read of a 2x2 Z copy waits for it and finds the frame's depth (4C CC CC): ") + got);
+    if (!answered) {  // (the read gives up after a second in which the renderer does nothing)
+        const auto ms = [t0](uint64_t at) { return at ? std::to_string((double(at) - double(t0)) / 1e6) + " ms" : std::string("not yet"); };
+        std::printf("     the drawing thread began at %s, took the frame at %s and had drawn it at %s\n", ms(began).c_str(), ms(taken).c_str(), ms(drawn).c_str());
+    }
     stop.store(true);
     drawer.join();
     check(gx::await_cpu_copy(kZTile), "... and a read with nothing on its way doesn't wait");

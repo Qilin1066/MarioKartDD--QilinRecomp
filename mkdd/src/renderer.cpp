@@ -1340,6 +1340,7 @@ struct Renderer::Impl {
         if (++crowd[uint64_t(w) << 32 | h] <= 32) return {};
         const uint32_t count = uint32_t(std::min<uint64_t>(32, (uint64_t(32) << 20) / std::max<uint64_t>(bytes, 1)));
         if (count < 2) return {};
+        keeper.making();
         const std::vector<Image> made = Image::create_together(gpu, w, h, kColor, kCopied, count);
         for (size_t i = 1; i < made.size(); ++i) spares.push_back({made[i], kCopied, frames});
         next_spare_expiry = std::min(next_spare_expiry, frames + kSpareFrames + 1);

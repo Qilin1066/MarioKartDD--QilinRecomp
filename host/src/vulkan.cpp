@@ -1188,8 +1188,8 @@ struct Together {
     std::atomic<uint32_t> left{0};
 };
 }  // namespace
-// Vulkan promises room for 4,096 allocations only, and with thousands held by one program NVIDIA's 581.80 (GTX 1080 Ti) lost
-// the pictures, then the device, of whatever program began to draw beside it.
+// Vulkan promises room for 4,096 allocations only. And the render tests that held thousands ruined the pictures, then lost the
+// device, of whatever program began to draw beside them (NVIDIA 581.80, GTX 1080 Ti): likely by their number, which isn't proved.
 std::vector<Image> Image::create_together(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t count) {
     if (!count || refuse_for_test.load() > 0) return {};
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
