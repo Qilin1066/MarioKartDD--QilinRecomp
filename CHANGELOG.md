@@ -100,6 +100,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Files that Finder or Explorer leave in the download's folder no longer have the game built again.
 - The first press of Enter, or of a controller's A, does what the menu's highlighted button says, in its questions too, and a key held since the game answers nothing. It did nothing where a mouse or the program itself had opened the question. The same goes for the launcher.
 - Launcher 48: moving the files folder, or unpacked discs, to another place no longer loses the rest of a file the drive couldn't read to its end. Such a file stays where it is, and the launcher names it.
+- The screen changing its mode just as the game starts (full screen, a monitor waking up) no longer ends the start with an error about the graphics card.
 
 ## [0.10.1] - 2026-12-29
 

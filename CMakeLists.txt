@@ -478,6 +478,12 @@ if(QILIN_HOST)
     add_executable(qilin_present_bench EXCLUDE_FROM_ALL host/tests/present_bench.cpp)  # (by hand: what each way of showing the picture costs)
     target_link_libraries(qilin_present_bench PRIVATE qilin_host qilin_warnings)
 
+    # The hidden window's surface lost three times before a graphics card is chosen: made again. (It ended the start.)
+    add_executable(qilin_first_surfaces_test host/tests/first_surfaces_test.cpp)
+    target_link_libraries(qilin_first_surfaces_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
+    add_test(NAME qilin_first_surfaces_test COMMAND qilin_first_surfaces_test)
+    set_tests_properties(qilin_first_surfaces_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 ENVIRONMENT QILIN_LOSE_FIRST_SURFACES=3)
+
     # The data folder from MKDD_SAVE_DIR named in Japanese and with accents, with
     # no UTF-8 manifest: created where it says, a file written and read back there.
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
@@ -606,7 +612,7 @@ if(QILIN_HOST)
     # the leak check, which then can't name (or suppress) what the driver keeps.
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
-        set_property(TEST qilin_vktest qilin_padtest mkdd_render_test mkdd_shader_journal_test mkdd_render_test_ubershader mkdd_render_test_specialized
+        set_property(TEST qilin_vktest qilin_first_surfaces_test qilin_padtest mkdd_render_test mkdd_shader_journal_test mkdd_render_test_ubershader mkdd_render_test_specialized
                      mkdd_render_test_full_vertices mkdd_render_test_msaa mkdd_render_test_msaa8 mkdd_no_dual_source_test mkdd_stencil_resolve_test mkdd_pipe_test mkdd_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
