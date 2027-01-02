@@ -19,6 +19,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Wide screen: the dark squares a race appears from cover the whole picture evenly. At the sides they were smaller, with gaps to those in the middle.
 - Wide screen: the map and the portraits stay in their places during the countdown. They jumped towards the middle and back at each number.
 - Wide screen: START keeps its shape. It was drawn too wide, and fell apart into two words as it faded.
+- Wide screen: GOAL! and the title of the award ceremony keep their shape too, and GOAL! no longer falls apart into two words as it fades.
+- The first time a course, an item's effect, split screen or the award ceremony is seen, what it is drawn with is ready already: the game now comes with it for every course.
 - "Soft bars": where the picture doesn't fill the window, it is shown there out of focus and dark, in place of black bars.
 - Display: 21:9 is exactly 21:9. It was a little wider (64:27).
 - What the game says of a network that can't be used, of a save that can't be read and of settings that can't be written has its reason in your language too. The reason was in English.

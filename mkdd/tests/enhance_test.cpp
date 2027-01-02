@@ -677,9 +677,11 @@ void test_hud_banner() {
     g.quad(457, 41, 602, 331);    // 5: the map
     for (const float y : {182.0f, 202.0f, 222.0f, 242.0f, 262.0f}) g.quad(304, y, 447, y + 6), g.quad(163, y, 304, y + 6);  // 6-15: the countdown's speed lines
     g.quad(90, 180, 150, 225);    // 16: another portrait, where they end
+    g.quad(25, 300, 585, 364);    // 17: GOAL! at rest, and the award's title
+    g.quad(0, 370, 560, 430);     // 18: a stripe from the view's edge
     auto f = g.end();
-    if (!f || f->draws.size() != 17) return check(false, "seventeen draws");
-    for (size_t i = 0; i < 5; ++i) f->draws[i].textures[0] = 0;
+    if (!f || f->draws.size() != 19) return check(false, "nineteen draws");
+    for (const size_t i : {0, 1, 2, 3, 4, 17, 18}) f->draws[i].textures[0] = 0;
     g_test_widening = 1.75f;
     hud::place(*f);
     const Span start = span_of(*f, 1), copy = span_of(*f, 2), back = span_of(*f, 3), side = span_of(*f, 0);
@@ -692,6 +694,9 @@ void test_hud_banner() {
     const Span portrait = span_of(*f, 16);
     check(close(portrait.x0, 90 / 1.75f) && close(portrait.x1, 150 / 1.75f), "and so does a portrait");
     check(close(line.x0, 304, 1.0f), "and they still start in the middle");
+    const Span goal = span_of(*f, 17), stripe = span_of(*f, 18);
+    check(close(goal.x1 - goal.x0, 560 / 1.75f) && close((goal.x0 + goal.x1) / 2, 304 + 1 / 1.75f), "GOAL! keeps its shape, in the middle");
+    check(close(stripe.x0, 0) && close(stripe.x1, 560), "a stripe from the view's edge is left as it is");
     g_test_widening = 1.0f;
 }
 

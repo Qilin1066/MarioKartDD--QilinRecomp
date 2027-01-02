@@ -110,13 +110,17 @@ struct Flat {
 // A word written across the view: START and the like, a picture far wider than tall, about the middle. It grows past
 // the view's edges (START's is 672 to 840 of 608 wide, its own margins outside), where it was taken for a screen effect
 // and left stretched; as it fades its two copies fly apart to the sides, and each jumped to its side's edge. Under
-// kBeyond a picture as wide as the view is a backdrop, which must fill it.
+// kBeyond a picture as wide as the view is a backdrop, which must fill it; GOAL! and the award's title, 560 wide and
+// with a margin at both sides, are words.
 constexpr float kBeyond = 1.04f;
+constexpr float kEdge = 0.001f;  // of the view's width: a picture that ends at the view's edge is made to fill it
 bool across_view(const Flat& f) {
     const float width = f.right - f.left, height = f.bottom - f.top, w = f.x1 - f.x0, h = f.y1 - f.y0;
     if (f.clip || f.follows || h < 0.1f * height || h > 0.6f * height || w < 0.6f * width) return false;
     if (w >= kBeyond * width) return true;
-    return std::abs(0.5f * (f.x0 + f.x1) - 0.5f * (f.left + f.right)) <= 0.15f * width && std::min(f.x1, f.right) - std::max(f.x0, f.left) < kFills * width;
+    if (std::abs(0.5f * (f.x0 + f.x1) - 0.5f * (f.left + f.right)) > 0.15f * width) return false;
+    if (std::min(f.x1, f.right) - std::max(f.x0, f.left) < kFills * width) return true;
+    return std::abs(f.x0 - f.left) > kEdge * width && std::abs(f.x1 - f.right) > kEdge * width;
 }
 
 // Whether `t` is the trail of `h`, a part at a side of the same view: a line under half h's height,
