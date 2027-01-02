@@ -23,10 +23,9 @@
 //                for whatever screen follows the race)
 //   MKDD_DEMOS=<course>/<views>:<seconds>,...  the demonstration races the title starts when nobody plays, one after
 //                                    the other on the courses given (ECourseID, hexadecimal: lap_book.cpp has the
-//                                    sixteen, 34 to 36, 38, 3A and 3B are the battle courses, which need `b`): the
-//                                    computer drives all eight karts. views: 1 to 4 players' views, or b: a battle of
-//                                    four, whose karts stand still (the game has no drivers for it)
-//   MKDD_COURSE=<course>[:<laps>]    every race played is on that course, of so many laps
+//                                    sixteen): the computer drives all eight karts. views: 1 to 4 players' views
+//   MKDD_COURSE=<course>[:<laps>[:last]]  every race played is on that course, of so many laps; with `last` the
+//                                    first race of a cup is its last, so that the award comes after it
 // (Both for GM4E01 alone: they write to the game's own tables.)
 // Positions are read through the supported build's addresses (names from the disc's map):
 // RaceMgr::sRaceManager, KartCtrl's instance, its kart bodies and their position.
@@ -191,7 +190,6 @@ namespace {
 constexpr uint32_t kApplication = 0x803CBDA0u, kScene = 0x803C9CE0u, kSequence = 0x803CBDB0u, kDemoCount = 0x803CB808u, kCourses = 0x803322E8u, kRaceInfoAt = 0x803B145Cu;
 struct Demo {
     uint32_t course = 0, views = 1, frames = 0;
-    bool battle = false;
 };
 std::vector<Demo> parse_demos(const char* text) {
     std::vector<Demo> out;
@@ -201,9 +199,9 @@ std::vector<Demo> parse_demos(const char* text) {
         left = comma == std::string::npos ? "" : left.substr(comma + 1);
         unsigned course = 0, seconds = 0;
         char views = 0;
-        if (std::sscanf(one.c_str(), "%x/%c:%u", &course, &views, &seconds) != 3 || !((views >= '1' && views <= '4') || views == 'b') || seconds == 0)
+        if (std::sscanf(one.c_str(), "%x/%c:%u", &course, &views, &seconds) != 3 || !(views >= '1' && views <= '4') || seconds == 0)
             rt::fatal(nullptr, "MKDD_DEMOS: \"%s\" isn't course/views:seconds", one.c_str());
-        out.push_back({course, views == 'b' ? 4u : uint32_t(views - '0'), seconds * 60, views == 'b'});
+        out.push_back({course, uint32_t(views - '0'), seconds * 60});
     }
     return out;
 }
@@ -237,13 +235,9 @@ void demo_frame() {
             state = title;
             return;
         }
-        if (!d.battle && d.views > 2 && application != 8 && rt::peek32(kRaceInfoAt + 0x28) != 0) {  // (as RaceInfo::setRace has it)
+        if (d.views > 2 && application != 8 && rt::peek32(kRaceInfoAt + 0x28) != 0) {  // (as RaceInfo::setRace has it)
             rt::poke16(kRaceInfoAt + 0x20, uint16_t(d.views)), rt::poke16(kRaceInfoAt + 0x22, uint16_t(d.views));
             rt::poke16(kRaceInfoAt + 0x24, 2), rt::poke8(kRaceInfoAt, 1);
-        }
-        if (d.battle && application != 8 && rt::peek32(kRaceInfoAt + 0x28) != 0) {  // a balloon battle of four, one view each: nobody drives in it
-            rt::poke32(kRaceInfoAt + 8, 4), rt::poke16(kRaceInfoAt + 0x1C, 4);
-            rt::poke16(kRaceInfoAt + 0x20, 4), rt::poke16(kRaceInfoAt + 0x22, 4), rt::poke16(kRaceInfoAt + 0x24, 2), rt::poke8(kRaceInfoAt, 0);
         }
         if (application == 8 && rt::peek32(race_manager())) {
             state = race, frames = 0;
@@ -263,8 +257,11 @@ void course_frame() {
     if (!text) return;
     static unsigned course = 0, laps = 0;
     static const int read = std::sscanf(text, "%x:%u", &course, &laps);
+    static const bool last = std::string_view(text).ends_with(":last");
+    constexpr uint32_t kCupCourse = 0x803B0FC8u;  // SequenceInfo: how many of the cup's races are over
     if (read < 1) rt::fatal(nullptr, "MKDD_COURSE: \"%s\" isn't a course", text);
     set_courses(course);
+    if (last && rt::peek32(kApplication) == 8 && rt::peek32(kCupCourse) < 3) rt::poke32(kCupCourse, 3);
     if (laps && rt::peek32(kApplication) != 8) rt::poke16(kRaceInfoAt + 0x1A, uint16_t(laps));
 }
 }  // namespace

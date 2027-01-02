@@ -263,8 +263,9 @@ addresses are the supported build's.
   <hex>`: kart 1 in a Grand Prix is one of the game's own drivers (a path to follow), kart 2 in a time trial is a
   loaded ghost.
 - `MKDD_DEMOS=<course>/<views>:<seconds>,...`: the title's own demonstration races, one after the other, on the courses
-  given (ECourseID, hexadecimal), the computer driving every kart; views 1 to 4, or `b` for a battle of four.
-  `MKDD_COURSE=<course>[:<laps>]`: every race played is on that course. Both for GM4E01 alone.
+  given (ECourseID, hexadecimal), the computer driving every kart; views 1 to 4.
+  `MKDD_COURSE=<course>[:<laps>[:last]]`: every race played is on that course; `last`: a cup's first race is its
+  last, and the award follows. Both for GM4E01 alone.
 - `MKDD_CARD_PULL_AT=<n>[:<seconds>]` (`card.cpp`): the card is pulled out halfway through the run's nth
   `CARDWrite` (its folder renamed to `card-a.pulled`), and put back that many seconds later if given.
 
