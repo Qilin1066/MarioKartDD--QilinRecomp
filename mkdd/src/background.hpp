@@ -12,6 +12,30 @@
 
 namespace mkdd {
 
+// Game and desktop lifecycle events can overlap. Notify the device only if
+// the combined pause changes, so completing one pause cannot end another.
+class SoundPause {
+public:
+    enum Reason : unsigned { menu = 1, focus = 2, background = 4, graphics = 8, shutdown = 16 };
+
+    void set(Reason reason, bool on) {
+        if (on) reasons_ |= reason;
+        else reasons_ &= ~unsigned(reason);
+    }
+
+    template<class SetPaused>
+    void sync(SetPaused apply) {
+        const bool paused = reasons_ != 0;
+        if (applied_ == paused) return;
+        applied_ = paused;
+        apply(paused);
+    }
+
+private:
+    unsigned reasons_ = 0;
+    bool applied_ = false;
+};
+
 class Background {
 public:
     // How long the game goes on for a save's sake, and how long it is then given to park. Together well

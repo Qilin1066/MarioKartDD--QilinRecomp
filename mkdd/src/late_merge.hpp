@@ -20,9 +20,11 @@ struct RawPad {
     std::array<int, 6> axes{};
 };
 
-// Held for the game and still down, or pressed since. (Down then and not held for the game: the
-// menu's, until it is let go. Held for the game and not down: a tap already over.)
-constexpr bool merge_key(bool published, bool then, bool now) { return now && (published || !then); }
+// Keep buffered taps from the main thread as well as presses since that sample.
+// A key held then but withheld from the game still belongs to the menu.
+constexpr bool merge_key(bool published, bool then, bool now) {
+    return then ? published && now : published || now;
+}
 
 inline void merge_pad(qilin::host::PadState& pad, const RawPad& then, const RawPad& now, unsigned stick_threshold,
                       unsigned trigger_threshold) {
@@ -30,7 +32,8 @@ inline void merge_pad(qilin::host::PadState& pad, const RawPad& then, const RawP
     constexpr uint32_t kept = kPadBack | kPadStart | kPadGuide | kPadClick;
     constexpr uint32_t analog = kPadLT | kPadRT | kPadLSUp | kPadLSDown | kPadLSLeft | kPadLSRight | kPadRSUp | kPadRSDown | kPadRSLeft | kPadRSRight;
     const uint32_t before = pad.buttons;
-    uint32_t held = (before & (kept | analog)) | (now.buttons & (before | ~then.buttons) & ~(kept | analog));
+    const uint32_t digital = (before & ~then.buttons) | (now.buttons & (before | ~then.buttons));
+    uint32_t held = (before & (kept | analog)) | (digital & ~(kept | analog));
     const auto unit = [](int v) { return std::clamp(float(v) / 32767.0f, -1.0f, 1.0f); };
     // An axis goes on only where the published value is the axis's own: not one the menu holds, nor a
     // trigger's peak between two polls.
@@ -40,6 +43,11 @@ inline void merge_pad(qilin::host::PadState& pad, const RawPad& then, const RawP
         if (value != of(then.axes[i])) return;
         value = of(now.axes[i]);
         held &= ~(negative | positive);
+        // A direction tapped between main-thread polls need not be held in
+        // either raw sample. A held direction below the release threshold is
+        // different and should be allowed to release immediately.
+        if ((before & negative) && !axis_pressed(-then.axes[i], threshold, true)) held |= negative;
+        if ((before & positive) && !axis_pressed(then.axes[i], threshold, true)) held |= positive;
         if (!trigger && axis_pressed(-now.axes[i], threshold, (before & negative) != 0)) held |= negative;
         if (axis_pressed(now.axes[i], threshold, (before & positive) != 0)) held |= positive;
     };

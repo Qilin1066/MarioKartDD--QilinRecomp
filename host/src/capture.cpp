@@ -313,7 +313,6 @@ void TarWriter::add_text(const std::string& name, std::string text) {
 
 bool TarWriter::add_text_file(const std::string& name, const std::filesystem::path& file) {
     const qilin::ProfileRedaction privacy;
-    if (!privacy.active()) return add_file(name, file);
     if (!out_ || !ok_ || !rt::valid_file_path(file)) return false;
     std::error_code ec;
     const auto source = detail::storage_path(file);  // (a long path on Windows, as add_file reads it)
@@ -407,7 +406,7 @@ CaptureFrames::Kept CaptureFrames::add(std::vector<uint8_t>&& rgba, uint32_t wid
         Frame frame;
         frame.width = width, frame.height = height;
         Kept kept = Kept::raw;
-        if (raw_bytes_ + rgba.size() > raw_limit_) {
+        if (rgba.capacity() > raw_limit_ - raw_bytes_) {
             frame.png = png_or_empty(rgba, width, height);
             if (frame.png.empty()) return Kept::none;
             kept = over_limit_ ? Kept::encoded : Kept::first_encoded;
@@ -415,7 +414,7 @@ CaptureFrames::Kept CaptureFrames::add(std::vector<uint8_t>&& rgba, uint32_t wid
         } else {
             frame.rgba = std::move(rgba);
         }
-        const size_t raw = frame.rgba.size();
+        const size_t raw = frame.rgba.capacity();
         frames_.push_back(std::move(frame));
         raw_bytes_ += raw;
         return kept;
@@ -424,21 +423,20 @@ CaptureFrames::Kept CaptureFrames::add(std::vector<uint8_t>&& rgba, uint32_t wid
     }
 }
 
-std::vector<std::vector<uint8_t>> CaptureFrames::take_pngs() {
-    std::vector<std::vector<uint8_t>> pngs;
-    for (Frame& frame : frames_) {
+size_t CaptureFrames::write_pngs(TarWriter& tar, const std::string& folder) {
+    size_t kept = 0;
+    for (size_t i = 0; i < frames_.size() && tar.ok(); ++i) {
+        Frame frame = std::move(frames_[i]);
         if (!frame.rgba.empty()) {
             frame.png = png_or_empty(frame.rgba, frame.width, frame.height);
             std::vector<uint8_t>().swap(frame.rgba);
         }
         if (frame.png.empty()) continue;
-        try {
-            pngs.push_back(std::move(frame.png));
-        } catch (const std::bad_alloc&) {
-        }
+        tar.add(folder + "/frame_" + std::to_string(i + 1) + ".png", frame.png.data(), frame.png.size());
+        if (tar.ok()) ++kept;
     }
     clear();
-    return pngs;
+    return kept;
 }
 
 void CaptureFrames::clear() {

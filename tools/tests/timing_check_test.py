@@ -151,16 +151,20 @@ class TimingTest(unittest.TestCase):
     def test_unindexed_numbered_frames_keep_numeric_order(self):
         frames = self.root / "frames"
         frames.mkdir()
-        for name in ("take-10.png", "take-2.png", "take-1.png"):
+        for name in ("take-10.png", "take-9.png", "take-8.png"):
             (frames / name).touch()
         capture = self.capture("capture.json", {"frames": "frames"})
         paths, indices = timing.video_frames(capture)
-        self.assertEqual([path.name for path in paths], ["take-1.png", "take-2.png", "take-10.png"])
+        self.assertEqual([path.name for path in paths], ["take-8.png", "take-9.png", "take-10.png"])
         self.assertEqual(indices, [0, 1, 2])
-        (frames / "take-01.png").touch()
+        (frames / "take-08.png").touch()
         capture = self.capture("capture.json", {"frames": "frames"})
         with self.assertRaisesRegex(ValueError, "duplicate frame numbers"):
             timing.video_frames(capture)
+        (frames / "take-08.png").unlink()
+        (frames / "take-9.png").unlink()
+        with self.assertRaisesRegex(ValueError, "missing frame numbers"):
+            timing.video_frames(self.capture("capture.json", {"frames": "frames"}))
 
     def test_video_roi_and_exact_channel_tolerance(self):
         try:

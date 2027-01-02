@@ -39,7 +39,7 @@ public:
         bool between = false;    // pictures between frames are asked for (and not already given up)
         unsigned pictures = 0;   // pictures shown in it, those between frames too (0: not known)
         double picture_ms = 0;   // the GPU's time for one picture between (0: not known: all of them go at once)
-        bool wide = false;       // the EFB has columns to give up (and hasn't yet)
+        bool wide = false;       // the current picture would use extra columns at full quality
         bool unlimited = false;  // as many pictures as the GPU can draw: it is always at work, and none are missing
         bool early = false;      // give up before frames are late
         unsigned scale = 0;      // the render resolution the window's size asks for, on auto (0: the player's own)
@@ -86,7 +86,7 @@ public:
         }
         // The fuller picture's time: twice the columns are at most twice the work; a picture between
         // frames is at most another frame.
-        const bool columns_next = columns_off_ && !columns_back_;
+        const bool columns_next = s.wide && columns_off_ && !columns_back_;
         const unsigned scale = scale_for(s.scale);
         const bool scale_next = !columns_next && scale && scale < s.scale && scale + 1 < never_;
         const bool between_next = !columns_next && !scale_next && between_off_ && !between_back_;
@@ -94,6 +94,10 @@ public:
         const double times = columns_next ? 2.0 : scale_next ? double((scale + 1) * (scale + 1)) / double(scale * scale)
                              : between_next ? (s.picture_hz > s.field_hz ? s.picture_hz / share_ / s.field_hz : 1.0)
                              : share_next && s.gpu_ms > 0 ? 1.0 + (s.picture_hz / double(std::max(share_ - 1, 1u)) - s.picture_hz / share_) / s.field_hz * s.picture_ms / s.gpu_ms : 0.0;
+        const Change recovery = columns_next ? Change::restore_columns : scale_next ? Change::raise_scale
+                                : between_next ? Change::restore_between : share_next ? Change::more_between : Change::none;
+        if (recovery != roomy_change_) roomy_ = 0;
+        roomy_change_ = recovery;
         roomy_ = times > 0 && timed && !late && s.gpu_ms * times < 0.75 * period ? roomy_ + 1 : 0;
         if (roomy_ < kRoomySeconds) return Change::none;
         roomy_ = slow_ = 0;
@@ -123,6 +127,7 @@ public:
 
 private:
     unsigned slow_ = 0, roomy_ = 0, ragged_ = 0;
+    Change roomy_change_ = Change::none;
     unsigned share_ = 1, raised_share_ = 0;  // the pictures between: one in so many, and that last tried again
     bool kept_share_ = false;                // it was too much again: not tried any more
     unsigned most_ = 8, raised_ = 0, never_ = 9;  // the resolution's limit now, the last size tried again, the least that never fits

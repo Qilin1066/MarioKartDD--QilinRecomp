@@ -2,6 +2,7 @@
 """One Windows download: Android runtime, native desktop tools and build UI."""
 import argparse
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -38,9 +39,9 @@ def kit_version(folder):
     marker = folder / "VERSION"
     if not marker.is_file():
         raise RuntimeError(f"Missing VERSION in {folder}.")
-    version = marker.read_text(encoding="utf-8").strip()
-    if not version or len(version.splitlines()) != 1:
-        raise RuntimeError(f"Expected one nonempty VERSION line in {folder}.")
+    version = marker.read_text(encoding="utf-8-sig").strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9]+-g[0-9a-f]+)?", version):
+        raise RuntimeError(f"Expected one valid VERSION line in {folder}.")
     return version
 
 
@@ -51,6 +52,9 @@ def main():
     parser.add_argument("--builder", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    inputs = (args.kit, args.builder, *(args.tools / leaf for leaf in ("VERSION", "qilin.exe", "qilin-disc.exe", "qilin-dsp.exe")))
+    if any(args.output.resolve() == item.resolve() or (args.output.exists() and item.exists() and args.output.samefile(item)) for item in inputs):
+        parser.error("The combined package output must be separate from all source artifacts")
     with tempfile.TemporaryDirectory(dir=file_path(tempfile.gettempdir())) as temporary:
         root = file_path(temporary)
         extract_zip(args.kit, root)

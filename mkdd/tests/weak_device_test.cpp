@@ -23,7 +23,7 @@ Change run(GpuLoad& g, unsigned n, unsigned frames, double gpu_ms, bool between,
     for (unsigned i = 1; i <= n; ++i) {
         GpuLoad::Second s;
         s.frames = frames, s.gpu_ms = gpu_ms, s.field_hz = 60, s.picture_hz = hz;
-        s.between = between && !g.between_off(), s.wide = wide && !g.columns_off();
+        s.between = between && !g.between_off(), s.wide = wide;
         if (const Change c = g.second(s); c != Change::none) {
             if (took) *took = i;
             return c;
@@ -55,6 +55,19 @@ int main() {
         check(g.between_off() && g.columns_off() && run(g, 600, 60, 3.0, true, true) == Change::none, "given up again, they stay so: no switching to and fro");
         g.reset();
         check(!g.between_off() && !g.columns_off(), "a setting chosen starts afresh");
+    }
+    {
+        GpuLoad g;
+        g.start_given_up(true);
+        unsigned took = 0;
+        check(run(g, 60, 60, 8.0, true, false, &took, 80) == Change::restore_between &&
+                  took == 30 && g.columns_off() && !g.between_off(),
+              "a 4:3 picture can take back interpolation without reserving time for wide columns");
+        g.reset();
+        g.start_given_up(true);
+        check(run(g, 29, 60, 6.0, true, false, nullptr, 80) == Change::none &&
+                  run(g, 60, 60, 6.0, true, true, &took, 80) == Change::restore_columns && took == 30,
+              "time with room for interpolation does not count toward restoring widescreen columns");
     }
     {   // Pictures between by their cost: a frame of 8 ms and pictures of 4 ms on a 240 Hz display (20 ms for a tick of 16.7).
         GpuLoad g;
@@ -181,6 +194,9 @@ int main() {
     constexpr uint64_t kGiB = uint64_t{1} << 30;
     static_assert(mkdd::low_end_gpu("Mali-G52", 8 * kGiB), "Redmi 14C's GPU (Vulkan's name)");
     static_assert(mkdd::low_end_gpu("Mali-G52 MC2", 0) && mkdd::low_end_gpu("Mali-G57 MC2", 0) && mkdd::low_end_gpu("Mali-G31 MP2", 0), "Bifrost's small Malis");
+    static_assert(mkdd::low_end_gpu("ARM Mali G52", 0) && mkdd::low_end_gpu("Mali T860", 0), "driver names with a space identify the same models");
+    static_assert(!mkdd::low_end_gpu("Mali-G510 MC6", 0) && !mkdd::low_end_gpu("Mali-G520 MC6", 0), "a longer model number is not a Bifrost model prefix");
+    static_assert(mkdd::low_end_gpu("Mali-G68 MP2", 0) && !mkdd::low_end_gpu("Mali-G68 MP4", 0), "the MP suffix also gives a Mali's core count");
     static_assert(mkdd::low_end_gpu("Mali-G68 MC2", 0) && !mkdd::low_end_gpu("Mali-G68 MC4", 0) && !mkdd::low_end_gpu("Mali-G76 MC10", 0), "a Mali by its cores");
     static_assert(!mkdd::low_end_gpu("Mali-G710", 0) && !mkdd::low_end_gpu("Mali-G615 MC6", 0) && !mkdd::low_end_gpu("Immortalis-G720", 0), "the faster Malis");
     static_assert(mkdd::low_end_gpu("Adreno (TM) 610", 0) && mkdd::low_end_gpu("Adreno (TM) 506", 0) && mkdd::low_end_gpu("Adreno (TM) 702", 0), "small Adrenos");

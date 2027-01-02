@@ -14,6 +14,7 @@
 
 namespace qilin::host {
 
+class TarWriter;
 // An RGBA8 picture as a PNG (8-bit RGB; the alpha is dropped). Stored, not
 // compressed: a capture is a few frames, and the archive is what gets sent.
 // Returns an empty result if the input is invalid or memory for the PNG is unavailable.
@@ -35,9 +36,9 @@ public:
     size_t size() const { return frames_.size(); }
     bool empty() const { return frames_.empty(); }
     size_t raw_bytes() const { return raw_bytes_; }
-    // The PNGs, encoding those still raw on the calling thread (each picture's memory let go as it is
-    // done); a picture that runs out of memory is left out, as it was. Empties this.
-    std::vector<std::vector<uint8_t>> take_pngs();
+    // Encode and write one frame at a time. Returns how many made it into the
+    // archive. A skipped frame keeps its number, leaving a gap in the archive.
+    size_t write_pngs(TarWriter& tar, const std::string& folder);
     void clear();
 
 private:

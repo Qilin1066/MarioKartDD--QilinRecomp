@@ -25,18 +25,19 @@ def build_settings(build):
     settings = {}
     cache = build / "CMakeCache.txt"
     if cache.is_file():
-        for line in cache.read_text(encoding="utf-8").splitlines():
-            key, separator, value = line.partition("=")
-            if separator:
-                settings[key.partition(":")[0]] = value
+        for line in cache.read_text(encoding="utf-8-sig").splitlines():
+            match = re.fullmatch(r"([^/#][^:=]*):[A-Z]+=(.*)", line)
+            if match:
+                settings[match[1]] = match[2]
     return settings
 
 
 def sdl_source(build, settings):
     if override := settings.get("FETCHCONTENT_SOURCE_DIR_SDL3"):
-        return Path(override)
+        if not override.endswith("-NOTFOUND"):
+            return build / override
     deps = settings.get("FETCHCONTENT_BASE_DIR") or build / "_deps"
-    return Path(deps) / "sdl3-src"
+    return (build / deps if isinstance(deps, str) else deps) / "sdl3-src"
 
 
 # The compiler's own headers for other processors than the phone's (vector intrinsics, megabytes of them),
@@ -160,6 +161,8 @@ def main():
         p.error("--device-zig and --ndk must be supplied together")
     if a.abi != "arm64-v8a" and a.device_zig is None:
         p.error("--abi x86_64 is only supported with the on-device builder")
+    if not a.licenses.is_dir():
+        p.error(f"The license directory is missing: {a.licenses}")
     settings = build_settings(a.build)
     for key in ("ANDROID_ABI", "CMAKE_ANDROID_ARCH_ABI"):
         cached_abi = settings.get(key)
@@ -168,13 +171,21 @@ def main():
     runtime_archive = a.build / "android-kit/lib/libmkdd_android_kit.a"
     if not runtime_archive.is_file() or not runtime_archive.stat().st_size:
         p.error(f"The Android runtime archive is missing or empty: {runtime_archive}")
+    if a.output.resolve() == runtime_archive.resolve() or (a.output.exists() and a.output.samefile(runtime_archive)):
+        p.error("The package output must be separate from the runtime archive")
     sdl_project = (a.sdl or sdl_source(a.build, settings)) / "android-project"
     for required in ("app/src/main/java/org/libsdl/app/SDLActivity.java", "gradlew", "gradlew.bat",
                      "gradle/wrapper/gradle-wrapper.jar"):
         if not (sdl_project / required).is_file():
             p.error(f"SDL3's Android project is missing {sdl_project / required}")
     root = Path(__file__).resolve().parents[2]
-    version = re.search(r"project\(MarioKartDDQilinRecomp VERSION ([0-9.]+)", (root / "CMakeLists.txt").read_text())[1]
+    version_match = re.search(r"^project\(MarioKartDDQilinRecomp VERSION ([0-9]+\.[0-9]+\.[0-9]+) ",
+                              (root / "CMakeLists.txt").read_text(encoding="utf-8"), re.M)
+    if not version_match:
+        p.error("CMakeLists.txt has no valid project version")
+    version = version_match[1]
+    if settings.get("CMAKE_PROJECT_VERSION", version) != version:
+        p.error(f"The runtime archive was configured for {settings['CMAKE_PROJECT_VERSION']}; rebuild it for {version}.")
     architecture = "arm64" if a.abi == "arm64-v8a" else a.abi
     with tempfile.TemporaryDirectory() as temporary:
         kit = Path(temporary) / f"MarioKartDD--QilinRecomp-{version}-android-{architecture}"

@@ -44,6 +44,11 @@ int main() {
     check(save_new_png(malformed, 2, 1, replacement.data(), error) == NewPng::failed,
           "an embedded NUL cannot make dump publication report an unrelated file");
     check(matches(png, original), "the original PNG is unchanged");
+    const auto occupied = png.parent_path() / (png.stem().string() + "-occupied.png");
+    fs::create_directory(occupied);
+    check(save_new_png(occupied, 2, 1, replacement.data(), error) == NewPng::occupied && fs::is_directory(occupied),
+          "an occupied screenshot filename is distinguishable from an encoding or write failure");
+    fs::remove(occupied);
 
     // The fast reader against SDL's own, on every filter, in RGB and RGBA, whole and damaged.
     const auto by_sdl = [&](const fs::path& file, uint32_t& sw, uint32_t& sh) {

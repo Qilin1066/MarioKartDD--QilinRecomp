@@ -45,6 +45,38 @@ int main() {
     }
     {
         MenuShortcut m;
+        m.button(3, true, true, false, true, 2000);
+        check(m.game_buttons(3, start, 2150) == start && !m.button(3, false, true, false, true, 2151),
+              "Back after the game received Start stays a gameplay press");
+        check(m.game_buttons(3, start | back, 2151) == (start | back), "both late presses reach the game");
+        m.clear();
+        m.button(3, false, true, false, true, 2200);
+        check(!m.button(3, true, true, false, true, 2350),
+              "the chord expires at its deadline even when the game hasn't polled");
+    }
+    {
+        MenuShortcut m;
+        m.button(3, false, true, false, true, 3000);
+        m.button(3, false, false, false, true, 3010);
+        m.button(3, true, true, false, true, 3070);
+        m.button(3, true, false, false, true, 3080);
+        check(m.game_buttons(3, 0, 3090) == (start | back), "both quick taps reach the game");
+        check(m.game_buttons(3, 0, 3110) == start, "Start doesn't extend the buffered Back tap");
+        check(m.game_buttons(3, 0, 3180) == 0, "each tap expires independently");
+    }
+    {
+        MenuShortcut m;
+        m.button(3, true, true, false, true, 4000, 4500);
+        check(!m.button(3, false, true, false, true, 4400, 4500),
+              "two events drained in the same poll can still be too far apart");
+        m.clear();
+        m.button(3, true, true, false, true, 4000, 4500);
+        m.button(3, true, false, false, true, 4020, 4500);
+        check(m.game_buttons(3, 0, 4500) == start && m.game_buttons(3, 0, 4600) == 0,
+              "a delayed quick tap is visible for its normal time after the poll");
+    }
+    {
+        MenuShortcut m;
         check(m.button(4, false, true, false, true, 0) == false && m.button(4, true, true, false, true, 30), "Back then Start opens");
         check(m.game_buttons(4, back | start, 40) == 0, "Back first is not seen by the game either");
     }

@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <new>
 #include <string>
 #include <vector>
@@ -28,9 +29,13 @@
 #include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace {
 std::atomic<uint64_t> g_allocations{0};
+bool g_capture_pixels = false;
+uint32_t g_pad_revision = 0;
+uint32_t g_pad_buttons = qilin::host::kPadA | qilin::host::kPadLB;
 void* counted(size_t n) {
     g_allocations.fetch_add(1, std::memory_order_relaxed);
     void* p = std::malloc(n ? n : 1);
@@ -76,9 +81,10 @@ std::string Display::player_controller_name(int place) const { return pad_connec
 PadState Display::pad_state(int place) const {
     PadState p;
     p.connected = pad_connected(place), p.lx = 0.4f, p.ry = -0.7f, p.lt = 0.5f, p.rt = 1.0f;
+    if (p.connected) p.id = impl_->pads[size_t(place)].id, p.mapping_revision = g_pad_revision;
     return p;
 }
-uint32_t Display::pad_buttons_for_menu(int) const { return kPadA | kPadLB; }
+uint32_t Display::pad_buttons_for_menu(int) const { return g_pad_buttons; }
 bool Display::focused() const { return true; }
 bool Display::cursor_hidden() const { return false; }
 void Display::set_input_thresholds(unsigned, unsigned) {}
@@ -87,14 +93,18 @@ const FrameTimes& Display::frame_times() const { return impl_->times; }
 const std::string& Display::mode_note() const { return impl_->note; }
 Gpu& Display::gpu() { return impl_->gpu; }
 VkPipelineCache Display::pipeline_cache() const { return VK_NULL_HANDLE; }
-std::vector<uint8_t> Display::capture(uint32_t&, uint32_t&) { return {}; }
+std::vector<uint8_t> Display::capture(uint32_t& w, uint32_t& h, uint32_t) {
+    if (!g_capture_pixels) return {};
+    w = h = 1;
+    return {10, 20, 30, 255};
+}
 const std::string& Display::device_name() const { return impl_->device; }
 bool Display::fsr_available() const { return true; }
 void Display::set_picture(const Picture& p) { impl_->picture = p; }
 bool Display::fullscreen() const { return false; }
-void Display::set_fullscreen(bool) {}
+bool Display::set_fullscreen(bool) { return true; }
 std::vector<std::string> Display::monitors() const { return {"DELL U2720Q", "LG TV SSCR2"}; }
-void Display::move_to(const std::string&) {}
+bool Display::move_to(const std::string&) { return true; }
 void* Display::sdl_window() const { return impl_->window; }
 VkFormat Display::swap_format() const { return VK_FORMAT_B8G8R8A8_UNORM; }
 uint32_t Display::swap_image_count() const { return 3; }
@@ -127,6 +137,11 @@ struct MenuProbe {
     static int page(const Menu& m) { return m.page_; }
     static bool quits(const Menu& m) { return m.quit_; }
     static bool closes(const Menu& m) { return m.close_asked_ || !m.open_; }
+    static bool capturing(const Menu& m) { return m.frames_wanted_ != 0; }
+    static void start_binding(Menu& m) { m.begin_capture(kCtlA); }
+    static bool binding_ready(Menu& m) { return m.capture_ready(); }
+    static bool binding_cancelled(const Menu& m) { return m.capture_ < 0 && m.note_ == "Binding cancelled: the controller changed."; }
+    static void expire_report(Menu& m) { m.capture_last_frame_ms_ = m.capture_last_picture_ms_ = SDL_GetTicks() - 1000; }
     static void send(Menu& m, const SDL_Event& e) { (void)m.handle(&e); }
     static const TouchLayout& touch(const Menu& m) { return m.touch_; }
 };
@@ -257,13 +272,77 @@ void first_press(const std::filesystem::path& data) {
     qilin::host::Display display(o);
     mkdd::Settings settings = mkdd::default_settings();
     settings.menu_language = "en", settings.first_start = false, settings.touch = mkdd::TouchControls::off;
+    settings.lan_peers = "capture-peer.invalid:27600";
     mkdd::Menu::forced_scale = 1;
-    mkdd::Menu menu(display, settings, data);
+    const auto fixture = data / ("report-test-" + std::to_string(SDL_GetTicksNS()));
+    std::filesystem::create_directories(fixture);
+    const auto log_file = fixture / "current.log";
+    qilin::rt::write_file_atomically(log_file, "current report log marker");
+    qilin::rt::write_file_atomically(fixture / "mkdd.log", "old report log marker");
+    mkdd::Menu menu(display, settings, fixture, log_file);
     const SDL_WindowID window = SDL_GetWindowID(static_cast<SDL_Window*>(display.sdl_window()));
-    const ImGuiContext& g = *ImGui::GetCurrentContext();
     const auto check = [](bool ok, const char* what) {
-        if (!ok) std::printf("PRESS %s\n", what), ++g_wrong;
+        if (!ok) std::printf("CHECK %s\n", what), ++g_wrong;
     };
+    settings.players[0].controller = "guid:a:1:0";
+    mkdd::MenuProbe::start_binding(menu);
+    check(mkdd::MenuProbe::binding_ready(menu), "the assigned controller can bind a control");
+    ++g_pad_revision;
+    check(!mkdd::MenuProbe::binding_ready(menu) && mkdd::MenuProbe::binding_cancelled(menu),
+          "a controller remap cancels an in-progress binding before using the new layout");
+    g_pad_revision = 0;
+    settings.players[0].controller.clear();
+    g_pad_buttons = 0;
+    menu.tick();
+    g_pad_buttons = qilin::host::kPadA | qilin::host::kPadLB;
+    {
+        auto& worker = qilin::host::file_writes();
+        auto release = std::make_shared<std::atomic<bool>>(false);
+        worker.post([release]() -> std::string {
+            while (!*release) SDL_Delay(1);
+            return {};
+        });
+        SDL_Event f9{};
+        f9.type = SDL_EVENT_KEY_DOWN;
+        f9.key.windowID = window;
+        f9.key.key = SDLK_F9;
+        mkdd::MenuProbe::send(menu, f9);
+        check(mkdd::MenuProbe::capturing(menu), "F9 starts a report while unrelated file work is pending");
+        g_capture_pixels = true;  // A previous picture exists, but no new frame arrived for this report.
+        mkdd::MenuProbe::expire_report(menu);
+        menu.tick();
+        g_capture_pixels = false;
+        mkdd::MenuProbe::send(menu, f9);
+        check(!mkdd::MenuProbe::capturing(menu), "F9 doesn't queue another report while one is waiting to save");
+        *release = true;
+        check(worker.wait(std::chrono::seconds(5)), "the first report finishes saving");
+        mkdd::MenuProbe::send(menu, f9);
+        check(mkdd::MenuProbe::capturing(menu), "F9 starts another report after the previous one is saved");
+        menu.frame_shown();  // an unreadable newly presented frame
+        g_capture_pixels = true;
+        menu.frame_shown();
+        g_capture_pixels = false;
+        menu.device_lost();
+        check(!mkdd::MenuProbe::capturing(menu) && worker.wait(std::chrono::seconds(5)),
+              "graphics recovery finishes saving the frames collected on the previous device");
+        unsigned archives = 0;
+        bool contains_frame = false, no_stale_frame = false;
+        for (const auto& file : std::filesystem::directory_iterator(fixture / "captures")) {
+            std::string bytes;
+            if (file.path().extension() != ".tar" || !qilin::rt::read_file(file.path(), bytes)) continue;
+            ++archives;
+            check(bytes.contains("current report log marker") && !bytes.contains("old report log marker") &&
+                      !bytes.contains("capture-peer.invalid"), "captures include the current log and omit configured LAN peers from settings");
+            contains_frame |= bytes.contains("frames captured: 1") && bytes.contains("frames requested: 4") &&
+                              bytes.contains("failed frame readbacks: 1") && bytes.contains("capture ended when the graphics device was lost");
+            no_stale_frame |= bytes.contains("frames captured: 0") &&
+                              bytes.contains("capture ended after a second without a newly displayed frame") && !bytes.contains("frame_1.png");
+        }
+        check(archives == 2 && contains_frame, "the partial report describes the graphics loss and has one saved picture");
+        check(no_stale_frame, "a report that times out cannot attach the picture from before it started");
+        menu.device_renewed();
+    }
+    const ImGuiContext& g = *ImGui::GetCurrentContext();
     const auto frames = [&](int count) {
         for (; count; --count) mkdd::MenuProbe::again(menu), menu.tick(), textures_made();
     };

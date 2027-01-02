@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <vector>
 
 namespace qilin::host {
@@ -35,16 +36,26 @@ public:
         }
     }
     bool active() const { return active_; }
+    void reset() { fresh_ = true; }
 
     // `frames` of `channels` each as the device can play them: `in` itself where there is nothing to take out,
     // else in a buffer of this object's, good until the next call.
-    const int16_t* process(const int16_t* in, size_t frames, unsigned channels) {
+    const int16_t* process(const int16_t* in, size_t frames, unsigned channels) noexcept {
         if (!active_ || !frames || !channels || channels > kMostChannels) return in;
+        if (frames > out_.max_size() / channels) return in;
+        const size_t samples = frames * channels;
+        if (out_.size() < samples) {
+            try {
+                out_.resize(samples);
+            } catch (const std::bad_alloc&) {
+                // Keep playing if the audio callback cannot grow its scratch buffer.
+                reset();
+                return in;
+            }
+        }
         if (channels != channels_) channels_ = channels, fresh_ = true;
         if (fresh_) settle(in);
         fresh_ = false;
-        const size_t samples = frames * channels;
-        if (out_.size() < samples) out_.resize(samples);
         for (unsigned c = 0; c < channels; ++c) {
             auto& state = state_[c];
             for (size_t i = c; i < samples; i += channels) {

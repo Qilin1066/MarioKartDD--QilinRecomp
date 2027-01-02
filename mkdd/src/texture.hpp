@@ -132,12 +132,13 @@ bool parse_pack_name(std::string_view file_name, PackId& id);
 std::string texture_format_name(unsigned format);
 // The folders, empty for off (any thread; the game's thread takes them at its next frame's end, after
 // the load folder has been read: every texture is then decoded again). The same ones again read the
-// load folder again, and only the textures whose file is new, edited (its time or size) or gone are
-// decoded again: a pack is changed while the game runs (the menu's Reload).
+// load folder again, so new, changed or deleted matches are applied while the game runs (the menu's
+// Reload). Native names take precedence over exact Dolphin names and then palette wildcards.
+// A replacement that cannot be decoded leaves the next match available.
 void set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump);
 // The largest texture the GPU takes, each way (the renderer's, from its limits; 0: no limit). A
-// replacement larger (16384 pixels where the GPU takes 4096) is halved until it fits, as its levels
-// would be, where making it would have failed.
+// replacement larger than the limit is halved until it fits. A new device limit invalidates the
+// replacements prepared using the previous limit.
 void set_largest_texture(uint32_t pixels);
 // Until the packs' thread has nothing left to do (tests).
 void wait_texture_packs();
