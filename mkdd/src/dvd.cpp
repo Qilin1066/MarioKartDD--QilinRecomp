@@ -600,8 +600,9 @@ void schedule_cover() {
     const std::string_view text(option);
     const size_t colon = text.find(':');
     const auto open = rt::parse_finite_real(text.substr(0, colon));
-    const auto shut = colon == text.npos ? std::optional<double>{} : rt::parse_finite_real(text.substr(colon + 1));
-    if (!open || *open < 0.0 || *open > 1e6 || (colon != text.npos && (!shut || *shut <= 0.0 || *shut > 1e6))) {
+    double stays = 1.0;  // seconds, where they are said
+    if (colon != text.npos) stays = rt::parse_finite_real(text.substr(colon + 1)).value_or(-1.0);
+    if (!open || *open < 0.0 || *open > 1e6 || stays <= 0.0 || stays > 1e6) {
         rt::log("MKDD_COVER_AT: expected the seconds until the cover opens, and optionally :the seconds it stays open");
         return;
     }
@@ -609,7 +610,7 @@ void schedule_cover() {
     // whatever its threads are doing then.
     static uint64_t open_at = UINT64_MAX, shut_at = UINT64_MAX;
     open_at = time_base() + ticks_from_us(static_cast<uint64_t>(*open * 1e6));
-    if (shut) shut_at = open_at + ticks_from_us(static_cast<uint64_t>(*shut * 1e6));
+    if (colon != text.npos) shut_at = open_at + ticks_from_us(static_cast<uint64_t>(stays * 1e6));
     add_timer_source(
         [] {
             const uint64_t now = time_base();

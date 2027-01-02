@@ -29,7 +29,7 @@ struct Seen {
     unsigned course = 0, level = 0, laps = 0, lap = 0, place = 0, players = 1;  // lap: those finished
     bool over = false;
     uint32_t total = 0;
-    std::vector<uint32_t> times;
+    std::vector<uint32_t> times{};
 };
 // One player's race from look to look: what has happened since the last.
 class Follow {
