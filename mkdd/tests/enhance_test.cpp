@@ -430,6 +430,11 @@ void test_hud() {
         };
         scene("a wipe of squares", hud::Place::edges, aspect, squares,
               {{0, 0, "a part beside them"}, {1, kLeave, "the first square"}, {3, kLeave, "one at the left"}, {4, kLeave, "one in the middle"}, {44, kLeave, "the last"}}, 45);
+        const auto stripes = [](Gx& g) {
+            g.quad(20, 20, 120, 60);  // 0
+            g.quad(0, 0, 40, 448), g.quad(76, 0, 106, 448), g.quad(540, 0, 560, 448);  // 1-3
+        };
+        scene("a wipe of stripes", hud::Place::edges, aspect, stripes, {{0, 0, "a part beside them"}, {1, kLeave, "the first"}, {3, kLeave, "the last"}}, 4);
         // Two views, one above the other, each the screen's width (the game's
         // sca3DViewPortDiv2): the 2D box is still the whole screen, cut by a scissor.
         const auto two_views = [](Gx& g) {

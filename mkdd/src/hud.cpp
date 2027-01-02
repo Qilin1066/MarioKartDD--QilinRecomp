@@ -139,9 +139,17 @@ bool between(const Flat& m, const Flat& a, const Flat& b) {
 
 // A wipe of squares (TWipeCheck: the screen's every second square, which darken before a race appears): many parts of
 // one size that reach from side to side and from top to bottom are one screen effect, not parts at its sides and in its
-// middle. Taken apart, they left gaps between the sides' squares and the middle's, and overlapped. Taken out here.
+// middle. Taken apart, they left gaps between the sides' squares and the middle's, and overlapped. Taken out here; so
+// are three or more stripes as high as the view (TWipeLineA's, which sweep across it).
 constexpr size_t kTiles = 20;  // at least
 void leave_tiles(std::vector<Flat>& flats) {
+    const auto stripe = [](const Flat& o) { return !o.clip && !o.follows && o.y0 <= o.top + 0.5f && o.y1 >= o.bottom - 0.5f; };
+    for (size_t i = 0; i < flats.size(); ++i) {
+        if (!stripe(flats[i])) continue;
+        const Flat one = flats[i];
+        const auto of_these = [&](const Flat& o) { return same_view(o, one) && stripe(o); };
+        if (std::count_if(flats.begin(), flats.end(), of_these) >= 3) std::erase_if(flats, of_these), i = size_t(-1);
+    }
     if (flats.size() < kTiles) return;
     thread_local std::vector<uint8_t> seen;
     seen.assign(flats.size(), 0);
