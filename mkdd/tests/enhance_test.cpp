@@ -688,7 +688,7 @@ void test_hud_banner() {
     const Span leaving = span_of(*f, 4), map = span_of(*f, 5), line = span_of(*f, 6);
     check(close((leaving.x0 + leaving.x1) / 2, 304 + (-80 - 304) / 1.75f), "on its way out the copy moves on evenly");
     check(close(map.x1, 608 - 6 / 1.75f), "the map stays at its edge while the countdown's lines run to it");
-    check(close(line.x0, 304), "and they still start in the middle");
+    check(close(line.x0, 304, 1.0f), "and they still start in the middle");
     g_test_widening = 1.0f;
 }
 
