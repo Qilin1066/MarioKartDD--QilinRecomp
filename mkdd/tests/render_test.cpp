@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <limits>
 #include <map>
@@ -64,6 +65,7 @@
 #include "qilin/host/image.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "../../host/tests/strange_memory.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
@@ -101,10 +103,11 @@ unsigned env_msaa() {
     return e ? unsigned(std::clamp(std::atoi(e), 1, 8)) : 1u;
 }
 
+std::function<void()> g_read_again;  // (Target's: says whether the picture of the first failed check is the same read again)
 void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     std::fflush(stdout);  // (kept if a later scenario stops the program)
-    if (!ok) ++g_failures;
+    if (!ok && ++g_failures == 1 && g_read_again) g_read_again();
 }
 
 uint32_t f2u(float f) {
@@ -237,11 +240,52 @@ void quad(Gx& g, float x0, float y0, float x1, float y1, float z, uint8_t r, uin
 constexpr float kShift = 1.0f / 12.0f;
 float pattern_edge(const mkdd::Renderer& renderer) { return renderer.msaa() > 4 ? kShift : 0.0f; }
 
+// What a test gives the GPU and waits for, as the renderer gives its frames (host::queue_submit): Windows refuses a
+// submission while other programs fill the card, nothing of it has run then, and a test that didn't look found
+// whatever the memory it read held before: "wrong" pixels that came and went with the PC's other work.
+void run_commands(const host::Gpu& gpu, VkCommandBuffer cmd) {
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};  // (what it wrote, for the CPU)
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1, di.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cmd, &di);
+    host::check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer (the test's)");
+    VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cbi.commandBuffer = cmd;
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.commandBufferInfoCount = 1, si.pCommandBufferInfos = &cbi;
+    host::queue_submit(gpu, si, VK_NULL_HANDLE);
+    host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle (the test's)");
+}
+// The buffer a picture is read into, full of a colour nothing draws, so that one never written shows.
+constexpr uint8_t kUnread = 0xA5;
+bool unread(const host::Buffer& b, size_t bytes) {
+    const auto* const p = static_cast<const uint8_t*>(b.mapped);
+    return std::all_of(p, p + bytes, [](uint8_t v) { return v == kUnread; });
+}
+// Said after the first failed check: the same picture read once more. The same pixels again: they are in the image, so
+// the drawing (or the driver's image) was at fault. Others: the reading was, or the GPU hadn't finished. And how
+// full the card was, other programs' share too.
+void say_memory(const host::Gpu& gpu) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+    vkGetPhysicalDeviceMemoryProperties2(gpu.physical, &mp);
+    for (uint32_t i = 0; i < mp.memoryProperties.memoryHeapCount; ++i)
+        if (mp.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            std::printf("     graphics memory: %llu MB used here, %llu MB to be had with what other programs hold, %llu MB in all\n",
+                        static_cast<unsigned long long>(budget.heapUsage[i] >> 20), static_cast<unsigned long long>(budget.heapBudget[i] >> 20),
+                        static_cast<unsigned long long>(mp.memoryProperties.memoryHeaps[i].size >> 20));
+}
+
 // The Vulkan side: render each frame the recorder hands over, read the XFB back.
 struct Target {
     host::Gpu& gpu;
     mkdd::Renderer renderer;
     Target(host::Gpu& g, unsigned scale = 1) : gpu(g), renderer(g, scale, 1, env_msaa()) {}
+    ~Target() { g_read_again = nullptr; }
+    Target(const Target&) = delete;
+    Target& operator=(const Target&) = delete;
 
     std::vector<uint8_t> finish(Gx& g, bool clear_after = true) {
         g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
@@ -257,6 +301,7 @@ struct Target {
     // The frames recorded are drawn, and the frame buffer read back.
     // `hold`: the renderer keeps the frame, for pictures between it and the one before.
     std::vector<uint8_t> shown(bool hold = false) {
+        g_read_again = nullptr;  // (the image may go as the next frame is drawn)
         while (auto f = gx::next_frame(0)) {
             last_draws = f->draws.size();
             if (hold) {
@@ -270,37 +315,48 @@ struct Target {
     }
     // The picture between the two frames held, at `phase`; empty if the renderer gives none.
     std::vector<uint8_t> between(float phase) {
+        g_read_again = nullptr;
         const host::Image* x = renderer.render_between(phase);
         return x ? read(x) : std::vector<uint8_t>{};
     }
     std::vector<uint8_t> read(const host::Image* x) {
-        vkDeviceWaitIdle(gpu.device);
+        auto px = read_image(gpu, x);
+        g_read_again = [&g = gpu, x, was = px] {
+            const auto now = read_image(g, x);
+            size_t others = 0;
+            for (size_t i = 0; i + 4 <= was.size() && now.size() == was.size(); i += 4) others += std::memcmp(&was[i], &now[i], 4) != 0;
+            if (others) std::printf("     read again, %zu of the picture's pixels are others: the reading was at fault, or the GPU wasn't done\n", others);
+            else std::puts("     read again, the picture last read is the same: it is in the image, so the drawing was at fault");
+            say_memory(g);
+            std::fflush(stdout);
+        };
+        return px;
+    }
+    static std::vector<uint8_t> read_image(host::Gpu& gpu, const host::Image* x) {
+        host::check(vkDeviceWaitIdle(gpu.device), "vkDeviceWaitIdle (the test's)");
         if (!x) rt::fatal(nullptr, "render_test: no XFB image");
         const VkImage image = x->image;
         const uint32_t w = x->width, h = x->height;
         host::Buffer buf = host::Buffer::host_visible(gpu, VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        std::memset(buf.mapped, kUnread, size_t(w) * h * 4);
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.queueFamilyIndex = gpu.family;
         VkCommandPool pool;
-        vkCreateCommandPool(gpu.device, &pci, nullptr, &pool);
+        host::check(vkCreateCommandPool(gpu.device, &pci, nullptr, &pool), "vkCreateCommandPool (the test's)");
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cai.commandPool = pool;
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cai.commandBufferCount = 1;
         VkCommandBuffer cmdbuf;
-        vkAllocateCommandBuffers(gpu.device, &cai, &cmdbuf);
+        host::check(vkAllocateCommandBuffers(gpu.device, &cai, &cmdbuf), "vkAllocateCommandBuffers (the test's)");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        vkBeginCommandBuffer(cmdbuf, &bi);
+        host::check(vkBeginCommandBuffer(cmdbuf, &bi), "vkBeginCommandBuffer (the test's)");
         VkBufferImageCopy r{};
         r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         r.imageExtent = {w, h, 1};
         vkCmdCopyImageToBuffer(cmdbuf, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf.buffer, 1, &r);
-        vkEndCommandBuffer(cmdbuf);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmdbuf;
-        vkQueueSubmit(gpu.queue, 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(gpu.queue);
+        run_commands(gpu, cmdbuf);
+        if (unread(buf, size_t(w) * h * 4)) rt::fatal(nullptr, "render_test: the picture was never copied out of the GPU's memory");
         std::vector<uint8_t> px(static_cast<const uint8_t*>(buf.mapped), static_cast<const uint8_t*>(buf.mapped) + size_t(w) * h * 4);
         vkDestroyCommandPool(gpu.device, pool, nullptr);
         buf.destroy(gpu);
@@ -1051,6 +1107,28 @@ void stream_begin(Stream& st) {
     st.xf(0x103F, {0});
     st.bp(0xF4, 0), st.bp(0xF5, 0), st.bp(0x42, 0);
 }
+
+// The card refuses the test's own submission once, as Windows does while other programs fill it: the picture read is
+// the one drawn, not what the memory held.
+PFN_vkQueueSubmit g_submit = nullptr;
+PFN_vkQueueSubmit2 g_submit2 = nullptr;
+int g_refuse_submits = 0;
+void reading_refused(Target& t, Stream& st) {
+    for (const uint32_t color : {0xFF0000FFu, 0x00FF00FFu}) {
+        stream_begin(st);
+        stream_quad(st, 0, 0, 640, 528, -0.5f, color);
+        st.end_frame();
+        st.send();
+        if (color == 0xFF0000FFu) t.shown();
+    }
+    while (auto f = gx::next_frame(0)) t.renderer.render(*f), gx::recycle_frame(std::move(f));
+    g_submit = vkQueueSubmit, g_submit2 = vkQueueSubmit2, g_refuse_submits = 1;
+    vkQueueSubmit = [](VkQueue q, uint32_t n, const VkSubmitInfo* si, VkFence f) { return g_refuse_submits-- > 0 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : g_submit(q, n, si, f); };
+    vkQueueSubmit2 = [](VkQueue q, uint32_t n, const VkSubmitInfo2* si, VkFence f) { return g_refuse_submits-- > 0 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : g_submit2(q, n, si, f); };
+    const auto px = t.read(t.renderer.xfb(kXfb));
+    vkQueueSubmit = g_submit, vkQueueSubmit2 = g_submit2;
+    check(near(at(px, 320, 240), 0, 255, 0), "a picture read while the card refuses work is the one drawn: " + rgb(at(px, 320, 240)));
+}
 uint8_t* guest(uint32_t physical) { return rt::guest_ptr(0x80000000u | physical); }
 
 // Unknown commands in the stream, which ended the game: in a display list (the rest of it is left out), among
@@ -1100,8 +1178,28 @@ void unknown_commands(Target& t, Stream& st) {
     }
 }
 
+// The allocations of graphics memory the renderer holds, counted from main on (any thread's).
+std::atomic<int> g_memories{0}, g_most_memories{0};
+PFN_vkAllocateMemory g_allocate = nullptr;
+PFN_vkFreeMemory g_free = nullptr;
+void count_memories() {
+    g_allocate = vkAllocateMemory, g_free = vkFreeMemory;
+    vkAllocateMemory = [](VkDevice d, const VkMemoryAllocateInfo* i, const VkAllocationCallbacks* c, VkDeviceMemory* m) {
+        const VkResult r = g_allocate(d, i, c, m);
+        if (r == VK_SUCCESS)
+            for (int now = ++g_memories, most = g_most_memories; most < now && !g_most_memories.compare_exchange_weak(most, now);) {}
+        return r;
+    };
+    vkFreeMemory = [](VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks* c) {
+        if (m) --g_memories;
+        g_free(d, m, c);
+    };
+}
+
 // More copies of the picture than sixteen descriptor pools hold: the seventeenth ended the game. Every draw and copy of it is there, and the next frame is as ever.
 void many_sets(Target& t, Stream& st) {
+    const int before = g_memories;
+    g_most_memories = before;
     stream_begin(st);
     stream_quad(st, 0, 0, 640, 528, -0.9f, 0x204060FFu);
     for (uint32_t i = 0; i < 5000; ++i) {  // (each to a texture of its own memory)
@@ -1114,6 +1212,10 @@ void many_sets(Target& t, Stream& st) {
     st.send();
     auto px = t.shown();
     check(near(at(px, 320, 220), 255, 0, 0) && near(at(px, 20, 400), 0x20, 0x40, 0x60), "5,000 copies in one frame: the draws after them are there");
+    // (Two frames on, when what the renderer makes ahead is made.) Vulkan promises 4,096 for the whole program.
+    const auto few = [&] {
+        check(g_most_memories - before < 1000, "5,000 copies in one frame take far fewer allocations of graphics memory: " + std::to_string(g_most_memories - before));
+    };
     for (int i = 0; i < 2; ++i) {
         stream_begin(st);
         stream_quad(st, 100, 100, 300, 300, -0.5f, 0xFF8040FFu);
@@ -1122,6 +1224,7 @@ void many_sets(Target& t, Stream& st) {
         px = t.shown();
         check(near(at(px, 200, 200), 255, 128, 64) && near(at(px, 400, 400), 0, 0, 0), "and the frames after them are as ever: " + rgb(at(px, 200, 200)));
     }
+    few();
 }
 
 // A model's display list as J3D's are: strips, a fan and quads of 16-bit
@@ -1279,14 +1382,20 @@ void z_on_time(Target& t, Stream& st) {
     constexpr uint32_t kZTile = 0x00990000u;
     std::memset(guest(kZTile), 0xFF, 64);
     std::atomic<bool> stop{false};
+    std::atomic<uint64_t> began{0}, taken{0}, drawn{0};  // the drawing thread's: told when the check fails
     std::thread drawer([&] {
+        began = gx::now_ns();
+        began.notify_one();
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         while (!stop.load())
             if (auto f = gx::next_frame(1)) {
+                taken = gx::now_ns();
                 t.renderer.render(*f);
+                drawn = gx::now_ns();
                 gx::recycle_frame(std::move(f));
             }
     });
+    began.wait(0);  // (the game's renderer runs already; on a busy PC a new thread had not begun after three seconds)
     stream_begin(st);
     stream_quad(st, 0, 0, 640, 528, -0.3f, 0x000000FFu);           // depth 0x4CCCCC
     st.bp(0x43, 3);
@@ -1304,6 +1413,10 @@ void z_on_time(Target& t, Stream& st) {
     std::snprintf(got, sizeof got, "%02X %02X %02X after %.0f ms", m[1], m[32], m[33], waited);
     check(answered && m[1] == 0x4C && m[32] == 0xCC && std::abs(int(m[33]) - 0xCC) <= 1,
           std::string("the game's read of a 2x2 Z copy waits for it and finds the frame's depth (4C CC CC): ") + got);
+    if (!answered) {  // (the read gives up after a second in which the renderer does nothing)
+        const auto ms = [t0](uint64_t at) { return at ? std::to_string((double(at) - double(t0)) / 1e6) + " ms" : std::string("not yet"); };
+        std::printf("     the drawing thread began at %s, took the frame at %s and had drawn it at %s\n", ms(began).c_str(), ms(taken).c_str(), ms(drawn).c_str());
+    }
     stop.store(true);
     drawer.join();
     check(gx::await_cpu_copy(kZTile), "... and a read with nothing on its way doesn't wait");
@@ -3300,11 +3413,7 @@ void motion_pass(host::Gpu& gpu) {
         VkBufferImageCopy r{};
         r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {kSize, kSize, 1};
         vkCmdCopyImageToBuffer(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buffer, 1, &r);
-        vkEndCommandBuffer(cmd);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1, si.pCommandBuffers = &cmd;
-        vkQueueSubmit(gpu.queue, 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(gpu.queue);
+        run_commands(gpu, cmd);
         // The triangles overlap to cover the middle of the picture whole: no pixel there may be left out.
         const float* const m = static_cast<const float*>(out.mapped);
         int drawn = 0, missing = 0;
@@ -4636,6 +4745,120 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     std::_Exit(0);  // (as main.cpp: the renderer's threads aren't waited for)
 }
 
+// mkdd_render_test --refused-pipelines: a driver that won't make some of the pipelines (a phone's compiler), or can't take
+// the start of a renderer. The picture is as ever for as long as either the general shader or the shape's own is made, and
+// without both the draws are left out and the game goes on. Each of them ended it.
+int refused_pipelines() {
+    constexpr uint32_t kW = 640, kH = 528;
+    host::Display::Options o;
+    o.title = "mkdd_render_test";
+    o.headless = true;
+    o.width = kW, o.height = kH;
+    o.picture.scaling = host::Scaling::integer;
+    o.picture.smooth = false;
+    gx::set_rendering(true);
+    for (uint32_t i = 0; i < 32 * 32; ++i) rt::guest_ptr(0x80000000u | kTexI8)[i] = uint8_t(i * 5);
+    const auto picture = [&](unsigned refused, bool plain, uint64_t& undrawn) {
+        host::Gpu::set_plain(plain);
+        host::Display display(o);
+        host::Gpu::set_plain(false);
+        check(display.gpu().plain == plain && (!plain || !display.gpu().dynamic_blend), "a plain device where one is asked for");
+        mkdd::Renderer::refuse_pipelines_for_test = refused;
+        std::vector<uint8_t> last;
+        {
+            mkdd::Renderer renderer(display.gpu(), 1, 1, env_msaa());
+            gx::send_textures_again(), renderer.after_device_loss();  // (the renderer before had some)
+            Gx g;
+            g.setup();
+            for (int i = 0; i < 12; ++i) {
+                quad(g, 20, 20, 120, 120, -0.5f, 200, 40, 10);
+                g.texture(kTexI8, 32, 32, 1), g.color_from(8, 4);
+                quad(g, 200, 100, 500, 400, -0.5f, 255, 255, 255, true);
+                g.no_texture(), g.color_from(10, 5);
+                g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
+                g.BP(0x4B, kXfb >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256);
+                g.BP(0x52, 1u << 14);
+                gx::record_copy(g.regs(), 1u << 14);
+                while (auto f = gx::next_frame(0)) {
+                    renderer.render(*f);
+                    for (const auto& c : f->copies)
+                        if (const host::Image* x = c.to_xfb ? renderer.xfb(c.dest) : nullptr) {
+                            display.present_image(x->image, x->view, x->width, x->height, float(x->width) / float(x->height), x->height);
+                            last = display.read_back();
+                        }
+                    gx::recycle_frame(std::move(f));
+                }
+                g.clear();
+                if (i > 6) std::this_thread::sleep_for(std::chrono::milliseconds(30));  // (the workers' too, by the last)
+            }
+            undrawn = renderer.draws_undrawn();
+        }
+        mkdd::Renderer::refuse_pipelines_for_test = 0;
+        return last;
+    };
+    const auto bright = [](const std::vector<uint8_t>& p) {
+        size_t n = 0;
+        for (size_t i = 0; i + 3 < p.size(); i += 4) n += p[i] > 30;
+        return n;
+    };
+    uint64_t left[6] = {};
+    const std::vector<uint8_t> whole = picture(0, false, left[0]);
+    check(bright(whole) > 1000 && !left[0], "refused pipelines: none, and everything is drawn");
+    check(picture(1, false, left[1]) == whole, "refused pipelines: without the general shader, the shapes' own draw the same picture");
+    check(picture(2, false, left[2]) == whole && !left[2], "refused pipelines: without the shapes' own, the general shader draws the same picture");
+    check(picture(0, true, left[3]) == whole && !left[3], "a plain device draws the same picture");
+    const std::vector<uint8_t> none = picture(7, false, left[4]);
+    check(!none.empty() && bright(none) == 0 && left[4] > 12, "refused pipelines: without any, the draws are left out and the frames go on");
+    // No memory for the textures: the game goes on with one colour in their place.
+    {
+        host::Display display(o);
+        mkdd::Renderer renderer(display.gpu(), 1, 1, env_msaa());
+        gx::send_textures_again(), renderer.after_device_loss();
+        Gx g;
+        unsigned frames = 0;
+        for (int i = 0; i < 3; ++i) {  // (the first may still go by the textures of before)
+            g.setup();
+            g.texture(kTexI8, 32, 32, 1), g.color_from(8, 4);
+            quad(g, 200, 100, 500, 400, -0.5f, 255, 255, 255, true);
+            g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
+            g.BP(0x4B, kXfb >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256);
+            g.BP(0x52, 1u << 14);
+            gx::record_copy(g.regs(), 1u << 14);
+            while (auto f = gx::next_frame(0)) {
+                const bool textures = !f->textures.empty();
+                host::Image::refuse_for_test = textures ? 2 : 0;
+                renderer.render(*f);
+                check(host::Image::refuse_for_test == 0, "no memory for a texture: asked for twice");
+                host::Image::refuse_for_test = 0;
+                frames += textures;
+                gx::recycle_frame(std::move(f));
+            }
+            g.clear();
+        }
+        check(frames >= 1, "no memory for a texture: the frame is drawn all the same");
+    }
+    // The device lost as the renderer is made: thrown to the one who asked, its threads and all it made gone.
+    {
+        host::Display display(o);
+        host::throw_lost(true);
+        host::lose_submit_for_test();
+        bool lost = false;
+        try {
+            mkdd::Renderer renderer(display.gpu(), 1, 1, env_msaa());
+        } catch (const host::DeviceLost&) {
+            lost = true;
+        }
+        host::throw_lost(false);
+        check(lost, "a device lost as the renderer is made is said, not the end");
+        display.renew_device();
+        mkdd::Renderer renderer(display.gpu(), 1, 1, env_msaa());
+        check(renderer.scale() == 1, "and the next device has one");
+    }
+    std::fflush(nullptr);
+    qilin::rt::flush_log();
+    std::_Exit(g_failures ? 1 : 0);
+}
+
 // mkdd_render_test --lost-device [file.dff]: the graphics device lost (made up) while frames are drawn, and everything
 // made again on a new one as main.cpp does it (device_loss.hpp): the picture after is the one before, its textures sent
 // again. Without a file, a frame of the test's own: a textured square and a plain one.
@@ -4644,8 +4867,8 @@ int lost_device(const char* path) {
     {
         mkdd::DeviceLosses losses;
         const auto t = std::chrono::steady_clock::now();
-        const bool twice = losses.another(t) == 500ms && losses.another(t + 1s) == 1000ms && !losses.another(t + 2s);
-        check(twice && losses.another(t + 10min) == 500ms, "a lost device: the third in two minutes is the end, and long after one counts anew");
+        const bool thrice = losses.another(t) == 500ms && losses.another(t + 1s) == 1000ms && losses.another(t + 2s) == 1500ms && !losses.another(t + 3s);
+        check(thrice && losses.another(t + 10min) == 500ms, "a lost device: the fourth in two minutes is the end, and long after one counts anew");
     }
     constexpr uint32_t kW = 640, kH = 528;
     host::Display::Options o;
@@ -5927,6 +6150,7 @@ int main(int argc, char** argv) {
     std::printf("device: %s (logic ops %s, wide lines %s, large points %s)\n", gpu.name.c_str(), gpu.logic_op ? "yes" : "no",
                 gpu.wide_lines ? "yes" : "no", gpu.large_points ? "yes" : "no");
     gx::set_rendering(true);
+    if (argc >= 2 && std::strcmp(argv[1], "--refused-pipelines") == 0) return refused_pipelines();
     if (argc >= 2 && std::strcmp(argv[1], "--shader-journal-test") == 0) {
         const int result = shader_journal_test(gpu);
         gpu.destroy();
@@ -6019,6 +6243,11 @@ int main(int argc, char** argv) {
         gpu.destroy();
         return 77;
     }
+    // QILIN_STRANGE_MEMORY=1: all graphics memory is full of a strange value as it is given out.
+    count_memories();
+    const char* const strange_wanted = std::getenv("QILIN_STRANGE_MEMORY");
+    const bool strange = strange_wanted && *strange_wanted == '1';
+    if (strange) host::strange::begin(gpu);
     {
         Target t(gpu);
         Gx g;
@@ -6042,6 +6271,7 @@ int main(int argc, char** argv) {
         t.finish(g, false);  // everything this renderer's textures are in, drawn by it
         Stream st;
         repeated_writes();
+        reading_refused(t, st);
         joined_primitives(t, st);
         degenerate_after_change(t, st);
         clear_by_z_texture(t, st);
@@ -6150,6 +6380,11 @@ int main(int argc, char** argv) {
             small.properties.limits.maxFramebufferHeight = 4096;
         mkdd::Renderer renderer(small, 8, 1);
         check(renderer.scale() == 6 && renderer.requested_scale() == 8, "an 8x EFB past the GPU's 4096 pixels is made at 6x");
+    }
+    if (strange) {
+        host::strange::end(gpu);
+        check(host::strange::state().filled > 20, "graphics memory was filled before use: " + std::to_string(host::strange::state().filled) + " pieces, " +
+                                                      std::to_string(host::strange::state().left) + " couldn't be");
     }
     gpu.destroy();
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

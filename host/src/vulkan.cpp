@@ -104,6 +104,16 @@ const char* result_name(VkResult r) {
     case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";
     case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
     case VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT: return "VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT";
+    case VK_ERROR_UNKNOWN: return "VK_ERROR_UNKNOWN";
+    case VK_ERROR_INVALID_EXTERNAL_HANDLE: return "VK_ERROR_INVALID_EXTERNAL_HANDLE";
+    case VK_ERROR_FRAGMENTATION: return "VK_ERROR_FRAGMENTATION";
+    case VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS: return "VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS";
+    case VK_PIPELINE_COMPILE_REQUIRED: return "VK_PIPELINE_COMPILE_REQUIRED";
+    case VK_ERROR_NOT_PERMITTED_KHR: return "VK_ERROR_NOT_PERMITTED_KHR";
+    case VK_ERROR_INCOMPATIBLE_DISPLAY_KHR: return "VK_ERROR_INCOMPATIBLE_DISPLAY_KHR";
+    case VK_ERROR_VALIDATION_FAILED_EXT: return "VK_ERROR_VALIDATION_FAILED_EXT";
+    case VK_ERROR_INVALID_SHADER_NV: return "VK_ERROR_INVALID_SHADER_NV";
+    case VK_ERROR_COMPRESSION_EXHAUSTED_EXT: return "VK_ERROR_COMPRESSION_EXHAUSTED_EXT";
     default: return "an unknown result";
     }
 }
@@ -145,6 +155,11 @@ void check(VkResult r, const char* what) {
     if (r == VK_ERROR_DEVICE_LOST && t_throw_lost) throw DeviceLost{what};
     // What a player can do about the commonest: a driver that stopped is the driver's (or the
     // GPU's) failure, not something a restart of this program alone prevents next time.
+#if defined(QILIN_ANDROID)
+    const char* hint = r == VK_ERROR_DEVICE_LOST ? ": the phone's graphics driver stopped or reset the GPU"
+                       : r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY ? ": out of memory"
+                                                                                               : "";
+#else
     const char* hint = r == VK_ERROR_DEVICE_LOST
                            ? ": the graphics driver stopped or reset the GPU (a driver crash or timeout, the GPU removed, or "
                              "the PC woken from sleep with a driver that loses its devices). Start the game again; if it "
@@ -152,6 +167,7 @@ void check(VkResult r, const char* what) {
                        : r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY
                            ? ": out of memory (a lower render resolution in the settings, F1, needs less)"
                            : "";
+#endif
     die("Vulkan: %s failed with %s (%d)%s", what, result_name(r), static_cast<int>(r), hint);
 }
 
@@ -168,6 +184,10 @@ void wait_fence(VkDevice device, VkFence fence, const char* what, uint64_t step_
         }
         if (r != VK_TIMEOUT) check(r, what);
         if (waited + 1 == kSaid) note("Vulkan: the GPU hasn't finished %s in %u s (still waiting)", what, kSaid);
+#if defined(QILIN_ANDROID)
+        if (waited + 1 == kGiveUp && !g_software.load(std::memory_order_relaxed))
+            die("Vulkan: the GPU hasn't finished %s in %u s: the phone's graphics driver has hung", what, kGiveUp);
+#endif
         if (waited + 1 == kGiveUp && !g_software.load(std::memory_order_relaxed))
             die("Vulkan: the GPU hasn't finished %s in %u s: the graphics driver has hung, or a Vulkan layer of another "
                 "program's (an overlay or recorder: Steam's, OBS's, RivaTuner's...; the log lists them) holds the GPU. "
@@ -277,8 +297,12 @@ constexpr Requirement kRequired13[] = {
 
 namespace {
 std::string g_preferred;
+std::atomic<bool> g_plain{false};
 }  // namespace
 void Gpu::prefer(const std::string& name) { g_preferred = name; }
+void Gpu::set_plain(bool on) { g_plain = on; }
+bool Gpu::plain_wanted() { return g_plain; }
+std::atomic<int> Gpu::refuse_devices_for_test{0};
 
 bool Gpu::overlay_layer(const std::string& name) {
     for (const char* start : kOverlayLayers) {
@@ -459,7 +483,7 @@ bool Gpu::wait_for_driver(unsigned wait_ms) {
         Early e = look_at_loader(true, true);
         bool ready = false;
         if (e.instance) {
-            const auto get = [&](const char* name) { return vkGetInstanceProcAddr(e.instance, name); };
+            const auto get = [&](const char* function) { return vkGetInstanceProcAddr(e.instance, function); };
             const auto list = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get("vkEnumeratePhysicalDevices"));
             const auto ask = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(get("vkGetPhysicalDeviceProperties"));
             std::vector<VkPhysicalDevice> devices;
@@ -487,6 +511,7 @@ bool Gpu::wait_for_driver(unsigned wait_ms) {
 namespace {
 // The window's surface, and another while it is lost already: the screen can change its mode as the game starts, and
 // then no card can show the window, which ended the start. Asked for again for ten seconds at most.
+// None to be had at all (Android: the app was left, or turned round, as the game starts) is waited out too.
 // QILIN_LOSE_FIRST_SURFACES=N (the tests): the first N are lost.
 VkSurfaceKHR kept_surface(VkInstance instance, VkSurfaceKHR (*make_surface)(VkInstance, void*), void* arg) {
     std::vector<VkPhysicalDevice> cards;
@@ -494,14 +519,25 @@ VkSurfaceKHR kept_surface(VkInstance instance, VkSurfaceKHR (*make_surface)(VkIn
           "vkEnumeratePhysicalDevices");
     const char* const e = std::getenv("QILIN_LOSE_FIRST_SURFACES");
     int lose = e ? std::atoi(e) : 0;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto from = std::chrono::steady_clock::now();
+#if defined(QILIN_ANDROID)
+    constexpr std::chrono::seconds kNone{30};
+#else
+    constexpr std::chrono::seconds kNone{3};
+#endif
     for (bool told = false;;) {
         VkSurfaceKHR surface = make_surface(instance, arg);
+        if (!surface) {
+            if (std::chrono::steady_clock::now() - from > kNone) return surface;
+            if (!std::exchange(told, true)) note("the system gives no surface for the window yet: asked for again");
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
         const bool lost = lose > 0 ? lose-- > 0 : std::any_of(cards.begin(), cards.end(), [&](VkPhysicalDevice card) {
             VkBool32 presents = VK_FALSE;
-            return surface && vkGetPhysicalDeviceSurfaceSupportKHR(card, 0, surface, &presents) == VK_ERROR_SURFACE_LOST_KHR;
+            return vkGetPhysicalDeviceSurfaceSupportKHR(card, 0, surface, &presents) == VK_ERROR_SURFACE_LOST_KHR;
         });
-        if (!lost || std::chrono::steady_clock::now() > until) return surface;
+        if (!lost || std::chrono::steady_clock::now() - from > std::chrono::seconds(10)) return surface;
         if (!std::exchange(told, true)) note("the window's surface was lost before a graphics card was chosen: made again");
         vkDestroySurfaceKHR(instance, surface, nullptr);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -520,9 +556,9 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     Gpu g;
     g.layers = std::move(early.layers);
     // Everything the window needs is in the instance made ahead: that one. (A missing extension is named below.)
-    const auto has = [](const std::vector<std::string>& list, const char* name) { return std::find(list.begin(), list.end(), name) != list.end(); };
+    const auto has = [](const std::vector<std::string>& list, const char* wanted) { return std::find(list.begin(), list.end(), wanted) != list.end(); };
     const bool ready = early.instance && std::all_of(instance_extensions.begin(), instance_extensions.end(),
-                                                     [&](const char* name) { return has(early.enabled, name); });
+                                                     [&](const char* wanted) { return has(early.enabled, wanted); });
     if (early.instance && !ready) {
         let_go_of_instance(early.instance);
         early.instance = VK_NULL_HANDLE;
@@ -543,6 +579,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     if (make_surface) {
         surface = kept_surface(g.instance, make_surface, surface_arg);
+        if (!surface) die("Vulkan: the system gives no surface for the window to draw on");
         if (surface_out) *surface_out = surface;
     }
 
@@ -551,10 +588,18 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     std::vector<VkPhysicalDevice> refused;
     std::string not_started;
     const Gpu empty = g;
-    for (;;) {
+    for (bool plain = g_plain;;) {
         g = empty;
+        g.plain = plain;
         const VkResult opened = open_device(g, want_swapchain, surface, surface_maintenance, refused, not_started);
         if (opened == VK_SUCCESS) break;
+        // (A driver that lists an extension and then refuses a device with it: once more without what the game can do without.)
+        if (!plain) {
+            note("the graphics driver of %s didn't start (%s): trying it without the optional extensions", g.name.c_str(), result_name(opened));
+            plain = true;
+            continue;
+        }
+        plain = g_plain;
         if (g.others == 0) check(opened, "vkCreateDevice");
         note("the graphics driver of %s didn't start (%s): trying the next device", g.name.c_str(), result_name(opened));
         refused.push_back(g.physical);
@@ -671,6 +716,8 @@ VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, SurfaceM
         g.driver = text + numbers;
     }
     if (!want_swapchain) selected_extensions = device_extensions(g.physical);
+    if (g.plain)  // (the swapchain's is asked for by name below, and Apple's subset must be)
+        std::erase_if(selected_extensions, [](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, "VK_KHR_portability_subset") != 0; });
     // (Said in the log, and why when it is here but can't be used.)
     if (!g_preferred.empty() && g.name != g_preferred) {
         const std::string why_not = rejected + not_started, prefix = "\n  " + g_preferred + ": ";
@@ -797,7 +844,8 @@ VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, SurfaceM
     // Optional: a fence for each present (see Gpu::present_fences).
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT fsm1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
     if (const char* const maintenance =
-            surface_maintenance.khr && has_extension(selected_extensions, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
+            !want_swapchain ? nullptr  // (it needs VK_KHR_swapchain beside it)
+            : surface_maintenance.khr && has_extension(selected_extensions, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
                 ? VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME
             : surface_maintenance.ext && has_extension(selected_extensions, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
                 ? VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME
@@ -852,6 +900,9 @@ VkResult open_device(Gpu& g, bool want_swapchain, VkSurfaceKHR surface, SurfaceM
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<uint32_t>(dext.size());
     dci.ppEnabledExtensionNames = dext.data();
+    g.extensions.assign(dext.begin(), dext.end());
+    for (int left = Gpu::refuse_devices_for_test.load(); left > 0;)
+        if (Gpu::refuse_devices_for_test.compare_exchange_weak(left, left - 1)) return VK_ERROR_EXTENSION_NOT_PRESENT;
     return vkCreateDevice(g.physical, &dci, nullptr, &g.device);
 }
 }  // namespace
@@ -968,6 +1019,39 @@ void Gpu::destroy() {
     instance = VK_NULL_HANDLE;
 }
 
+std::vector<std::string> Gpu::described() const {
+    std::vector<std::string> lines;
+    const VkPhysicalDeviceLimits& l = properties.limits;
+    char text[512];
+    std::snprintf(text, sizeof text,
+                  "limits: %u allocations of memory, %u samplers, images up to %u, %u bound sets, %u dynamic uniform buffers, %u sampled images a stage, "
+                  "uniform range %u at multiples of %llu, %u bytes of push constants, %u vertex inputs, samples a pixel: colour %#x, depth %#x",
+                  l.maxMemoryAllocationCount, l.maxSamplerAllocationCount, l.maxImageDimension2D, l.maxBoundDescriptorSets, l.maxDescriptorSetUniformBuffersDynamic,
+                  l.maxPerStageDescriptorSampledImages, l.maxUniformBufferRange, static_cast<unsigned long long>(l.minUniformBufferOffsetAlignment),
+                  l.maxPushConstantsSize, l.maxVertexInputAttributes, static_cast<unsigned>(l.framebufferColorSampleCounts),
+                  static_cast<unsigned>(l.framebufferDepthSampleCounts));
+    lines.emplace_back(text);
+    std::string kinds = "memory:";
+    for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+        std::snprintf(text, sizeof text, " heap %u of %llu MB%s", i, static_cast<unsigned long long>(memory.memoryHeaps[i].size >> 20),
+                      memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? " (the GPU's)," : ",");
+        kinds += text;
+    }
+    kinds += " types";
+    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+        std::snprintf(text, sizeof text, " %u:%#x", memory.memoryTypes[i].heapIndex, static_cast<unsigned>(memory.memoryTypes[i].propertyFlags));
+        kinds += text;
+    }
+    lines.push_back(std::move(kinds));
+    std::string with = plain ? "extensions (only what it can't do without):" : "extensions:";
+    for (const std::string& e : extensions) with += " " + e;
+    std::snprintf(text, sizeof text, "; dual-source blending %s, logic ops %s, depth clamp %s, wide lines %s, large points %s, anisotropy %.0f",
+                  dual_src_blend ? "yes" : "no", logic_op ? "yes" : "no", depth_clamp ? "yes" : "no", wide_lines ? "yes" : "no", large_points ? "yes" : "no",
+                  double(max_anisotropy));
+    lines.push_back(with + text);
+    return lines;
+}
+
 uint32_t Gpu::memory_type(uint32_t bits, VkMemoryPropertyFlags want) const {
     for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
         if ((bits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & want) == want) return i;
@@ -1002,15 +1086,31 @@ bool refused_for_test() {
 
 void making_ahead_on_this_thread() { t_making_ahead = true; }
 
+namespace {
+// What the game can't go on without, asked for again for two seconds where there is no memory for it: other programs'
+// (Android closes some of them then) may be given back meanwhile.
+template <class Make>
+auto patiently(VkResult& r, const Make& make) {
+    auto made = make();
+    for (int k = 0; out_of_memory(r) && k < 20; ++k) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) note("Vulkan: %s as the game needs more graphics memory: asking again for two seconds (said once)", result_name(r));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        made = make();
+    }
+    return made;
+}
+}  // namespace
+
 Buffer Buffer::host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
     VkResult r = VK_SUCCESS;
-    const Buffer b = make(gpu, size, usage, false, r);
+    const Buffer b = patiently(r, [&] { return make(gpu, size, usage, false, r); });
     if (!b.buffer) check(r, "vkAllocateMemory (a buffer)");
     return b;
 }
 Buffer Buffer::readback(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
     VkResult r = VK_SUCCESS;
-    const Buffer b = make(gpu, size, usage, true, r);
+    const Buffer b = patiently(r, [&] { return make(gpu, size, usage, true, r); });
     if (!b.buffer) check(r, "vkAllocateMemory (a buffer)");
     return b;
 }
@@ -1090,7 +1190,7 @@ bool is_depth(VkFormat f) {
 Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t levels,
                     VkSampleCountFlagBits samples, bool shared) {
     VkResult r = VK_SUCCESS;
-    const Image im = make(gpu, width, height, format, usage, levels, samples, shared, r);
+    const Image im = patiently(r, [&] { return make(gpu, width, height, format, usage, levels, samples, shared, r); });
     if (!im.image) check(r, "vkAllocateMemory (an image)");
     return im;
 }
@@ -1202,14 +1302,96 @@ Image Image::make(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat form
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vci.format = format;
     vci.subresourceRange = {is_depth(format) ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT), 0, levels, 0, 1};
-    check(vkCreateImageView(gpu.device, &vci, nullptr, &im.view), "vkCreateImageView");
+    result = vkCreateImageView(gpu.device, &vci, nullptr, &im.view);
+    if (out_of_memory(result)) {
+        im.view = VK_NULL_HANDLE;
+        im.destroy(gpu);
+        return {};
+    }
+    check(result, "vkCreateImageView");
     return im;
+}
+
+
+namespace {
+struct Together {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    std::atomic<uint32_t> left{0};
+};
+}  // namespace
+// Vulkan promises room for 4,096 allocations only. And the render tests that held thousands ruined the pictures, then lost the
+// device, of whatever program began to draw beside them (NVIDIA 581.80, GTX 1080 Ti): likely by their number, which isn't proved.
+std::vector<Image> Image::create_together(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t count) {
+    if (!count || refuse_for_test.load() > 0) return {};
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::vector<Image> made;
+    made.reserve(count);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    const auto none = [&] {
+        for (const Image& im : made) {
+            if (im.view) vkDestroyImageView(gpu.device, im.view, nullptr);
+            vkDestroyImage(gpu.device, im.image, nullptr);
+        }
+        if (memory) vkFreeMemory(gpu.device, memory, nullptr);
+        return std::vector<Image>{};
+    };
+    VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 needs{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    needs.pNext = &dedicated;
+    for (uint32_t i = 0; i < count; ++i) {
+        Image im;
+        im.format = format, im.width = width, im.height = height;
+        if (vkCreateImage(gpu.device, &ici, nullptr, &im.image) != VK_SUCCESS) return none();
+        made.push_back(im);
+        if (i) continue;  // (images made alike need memory alike)
+        VkImageMemoryRequirementsInfo2 info{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+        info.image = im.image;
+        vkGetImageMemoryRequirements2(gpu.device, &info, &needs);
+        if (dedicated.requiresDedicatedAllocation) return none();
+    }
+    const VkMemoryRequirements& req = needs.memoryRequirements;
+    const VkDeviceSize align = std::max<VkDeviceSize>(req.alignment, 1), each = (req.size + align - 1) / align * align;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = each * count;
+    mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (vkAllocateMemory(gpu.device, &mai, nullptr, &memory) != VK_SUCCESS) {
+        memory = VK_NULL_HANDLE;
+        return none();
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = made[i].image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = format;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkBindImageMemory(gpu.device, made[i].image, memory, each * i) != VK_SUCCESS || vkCreateImageView(gpu.device, &vci, nullptr, &made[i].view) != VK_SUCCESS) return none();
+    }
+    auto* const of = new Together;
+    of->memory = memory, of->left = count;
+    for (Image& im : made) im.memory = memory, im.together = of, im.pool_size = each;
+    g_images_alone.fetch_add(each * count, std::memory_order_relaxed);
+    return made;
 }
 
 void Image::destroy(const Gpu& gpu) {
     if (view) vkDestroyImageView(gpu.device, view, nullptr);
     if (image) vkDestroyImage(gpu.device, image, nullptr);
-    if (pool_block) {
+    if (together) {
+        auto* const of = static_cast<Together*>(together);
+        if (of->left.fetch_sub(1) == 1) {
+            vkFreeMemory(gpu.device, of->memory, nullptr);
+            delete of;
+        }
+        g_images_alone.fetch_sub(pool_size, std::memory_order_relaxed);
+    } else if (pool_block) {
         // Its range given back; a block left empty is freed while another empty one is kept.
         // (Freed with the lock let go: the driver can take milliseconds, and another thread may want an image.)
         VkDeviceMemory unused = VK_NULL_HANDLE;

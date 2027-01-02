@@ -151,6 +151,9 @@ public:
     void save_soon();
     // The system is short of memory: the images nothing uses just now are given back, rather than kept for the next use.
     void give_back_memory();
+    // (Tests.) Pipelines the driver refuses: 1 the general shader's, 2 those of the draws' shapes, 4 the clears'.
+    static std::atomic<unsigned> refuse_pipelines_for_test;
+    uint64_t draws_undrawn() const;  // draws left out, for want of any pipeline
     // Whether draws may use pipelines specialised to their shape (on unless
     // MKDD_UBERSHADER is set); off, everything draws with the ubershader.
     void set_specialization(bool on);

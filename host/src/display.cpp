@@ -107,6 +107,7 @@ bool by_player(const SDL_Event& event) {
 constexpr VkFormat kFrameFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
 std::atomic<bool> g_surface_renewed{false};  // (Display::surface_renewed)
+std::atomic<bool> g_app_away{false};         // the app is in the background (app_event_watch)
 
 #if !defined(QILIN_IOS)
 // (VK_NULL_HANDLE: none to be had.)
@@ -115,9 +116,24 @@ VkSurfaceKHR try_sdl_surface(VkInstance instance, void* window) {
     g_surface_renewed.store(false);  // (before the window is looked at: one told of later is made anew again)
     return SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(window), instance, nullptr, &s) ? s : VK_NULL_HANDLE;
 }
+// Left as the game starts (Android): nothing to draw on, and nothing tried, until the app is in front again.
+void wait_out_background() {
+#if defined(QILIN_ANDROID)
+    while (g_app_away.load()) {
+        SDL_PumpEvents();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+#endif
+}
+// (None: Gpu::create asks again for a while.)
 VkSurfaceKHR make_sdl_surface(VkInstance instance, void* window) {
+#if defined(QILIN_ANDROID)
+    SDL_PumpEvents();  // (the word that the app was left comes with them)
+#endif
+    wait_out_background();
     const VkSurfaceKHR s = try_sdl_surface(instance, window);
-    if (!s) die("cannot create a Vulkan surface for the window: %s", SDL_GetError());
+    static bool said = false;
+    if (!s && !std::exchange(said, true)) note("no Vulkan surface for the window: %s", SDL_GetError());
     return s;
 }
 #else
@@ -137,6 +153,7 @@ VkSurfaceKHR make_sdl_surface(VkInstance instance, void* window) {
     return s;
 }
 VkSurfaceKHR try_sdl_surface(VkInstance instance, void* window) { return make_sdl_surface(instance, window); }
+void wait_out_background() {}
 #endif
 
 void need_format(const Gpu& gpu, VkFormat f, VkFormatFeatureFlags want, const char* what) {
@@ -345,6 +362,8 @@ struct Display::Impl {
     SurfaceTries surface_tries;  // the surface lost, without a present between (display.hpp)
     int refuse_swapchains = 0;  // (tests)
     int lose_surfaces = 0;      // (tests)
+    int refuse_acquires = 0, refuse_presents = 0;  // (tests)
+    FailingFor window_refused;                     // other errors of the window's surface and images (refused)
     PassStamps stamps;          // measure_passes
     FailingFor swapchain_refused;                  // vkCreateSwapchainKHR's refusals (build_swapchain)
     ShowWatch watch;                               // pictures that don't reach the window, for the log
@@ -792,7 +811,19 @@ struct Display::Impl {
         present_fences = window && gpu.present_fences;
         if (window) {
             // An overlay still needs a format when there is no drawable extent.
-            for (int attempt = 0; attempt < 3 && swap_format == VK_FORMAT_UNDEFINED; ++attempt) build_swapchain();
+            // (The window may change as the game starts: a phone turned round, the app left and opened again. Three tries one
+            // right after the other were all it got.)
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            for (int attempt = 0; swap_format == VK_FORMAT_UNDEFINED && (attempt < 3 || std::chrono::steady_clock::now() < until); ++attempt) {
+                if (attempt >= 3) {
+#if defined(QILIN_ANDROID)
+                    SDL_PumpEvents();
+#endif
+                    wait_out_background();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                build_swapchain();
+            }
             if (swap_format == VK_FORMAT_UNDEFINED) die("the window's surface did not provide a pixel format");
         } else {
             set_format(looks, kFrameFormat);
@@ -926,7 +957,9 @@ struct Display::Impl {
         pci.pDynamicState = &ds;
         pci.layout = layout;
         VkPipeline p = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(gpu.device, pipeline_cache, 1, &pci, nullptr, &p), "vkCreateGraphicsPipelines");
+        // (Once more without the saved pipelines, which may be what a driver stumbles over.)
+        if (vkCreateGraphicsPipelines(gpu.device, pipeline_cache, 1, &pci, nullptr, &p) != VK_SUCCESS)
+            check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &p), "vkCreateGraphicsPipelines (the window's)");
         vkDestroyShaderModule(gpu.device, vert, nullptr);
         vkDestroyShaderModule(gpu.device, frag, nullptr);
         return p;
@@ -994,6 +1027,7 @@ struct Display::Impl {
             surface = VK_NULL_HANDLE;
             return;
         }
+        if (refused(asked, "vkGetPhysicalDeviceSurfaceSupportKHR")) return;
         check(asked, "vkGetPhysicalDeviceSurfaceSupportKHR");
         if (!can) die("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
         suboptimal_rebuilds = 0;
@@ -1012,6 +1046,21 @@ struct Display::Impl {
         sleep_until(hidden_next);
     }
 
+    // An error of the window's that is neither of the two Vulkan has for it (a phone maker's driver answers a window that is
+    // going with VK_ERROR_UNKNOWN or VK_ERROR_INITIALIZATION_FAILED, say): this picture isn't shown, and the next asks for a new
+    // surface, for ten seconds of such answers. Each ended the game at once.
+    bool refused(VkResult result, const char* operation) {
+        if (result >= VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) return false;
+        if (window_refused.failed(std::chrono::steady_clock::now()) > std::chrono::seconds(10)) check(result, operation);
+        static int said = 0;
+        if (said < 5) ++said, note("Vulkan: %s answered %s (%d): the window's images are made again", operation, result_name(result), static_cast<int>(result));
+        need_rebuild = true, rebuild_why = result_name(result);
+#if !defined(QILIN_IOS)
+        surface_stale = true;
+#endif
+        return true;
+    }
+
     bool surface_ready(VkResult result, const char* operation) {
         if (result == VK_ERROR_SURFACE_LOST_KHR) {
             recreate_surface();
@@ -1021,6 +1070,7 @@ struct Display::Impl {
             need_rebuild = true, rebuild_why = result_name(result);
             return false;
         }
+        if (refused(result, operation)) return false;
         check(result, operation);
         return true;
     }
@@ -1228,6 +1278,11 @@ struct Display::Impl {
         set_format(looks, swap_format);
         acquire_stuck = false;
         need_rebuild = check_size = false;
+        static int described = 0;  // (for a report: the first few)
+        if (described < 4)
+            ++described, note("display: the window has %u images of %ux%u, format %d, %s, present mode %d, transform %#x of %#x", n, extent.width, extent.height,
+                              static_cast<int>(swap_format), gpu.present_fences ? "presents fenced" : "presents unfenced", static_cast<int>(mode_now),
+                              static_cast<unsigned>(sci.preTransform), static_cast<unsigned>(caps.currentTransform));
         if (had.width == extent.width && had.height == extent.height)
             if (const std::string said = watch.made_again(std::chrono::steady_clock::now(), rebuild_why); !said.empty()) note("display: %s", said.c_str());
         rebuild_why = "it was asked for";
@@ -2213,6 +2268,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
                 return d.not_shown("the window's surface is lost");
             }
             present_timed_out = w == VK_TIMEOUT;
+            if (d.refused(w, "vkWaitForPresentKHR")) return d.not_shown("the window's images are refused");
             if (!present_timed_out && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
@@ -2221,7 +2277,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         // which isn't shown either) until an image comes again, paced as a minimised window is:
         // the quarter second is paid once, not by every picture (4 a second, the game crawling).
         rt::flight::begin(kDisplayWait);
-        const VkResult r =
+        const VkResult r = d.refuse_acquires > 0 ? (--d.refuse_acquires, VK_ERROR_UNKNOWN) :
             vkAcquireNextImageKHR(d.gpu.device, d.swapchain, d.acquire_stuck || present_timed_out ? 0 : 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
         rt::flight::begin(kPresent);
         const bool was_stuck = std::exchange(d.acquire_stuck, r == VK_TIMEOUT || r == VK_NOT_READY);
@@ -2239,6 +2295,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             if (d.watch.remake(std::chrono::steady_clock::now())) d.need_rebuild = true, d.rebuild_why = "no image came back";
             return false;
         }
+        if (d.refused(r, "vkAcquireNextImageKHR")) return d.not_shown("the window's images are refused");
         acquire_suboptimal = r == VK_SUBOPTIMAL_KHR;
         if (!acquire_suboptimal) check(r, "vkAcquireNextImageKHR");
         // This image's last present done with its semaphore, before it is signalled again (at once:
@@ -2322,7 +2379,8 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             times_info.pNext = pi.pNext;
             pi.pNext = &times_info;
         }
-        const VkResult r = vkQueuePresentKHR(d.gpu.queue, &pi);
+        VkResult r = vkQueuePresentKHR(d.gpu.queue, &pi);
+        if (d.refuse_presents > 0) --d.refuse_presents, r = VK_ERROR_INITIALIZATION_FAILED;
         if (r != VK_SUCCESS) d.rebuild_why = result_name(r);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) d.need_rebuild = true;
         else if (r == VK_SUBOPTIMAL_KHR || (r == VK_SUCCESS && acquire_suboptimal)) {
@@ -2332,7 +2390,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             }
         }
         else if (r == VK_ERROR_SURFACE_LOST_KHR) d.recreate_surface();
-        else {
+        else if (!d.refused(r, "vkQueuePresentKHR")) {
             check(r, "vkQueuePresentKHR");
             d.suboptimal_rebuilds = 0;
         }
@@ -2341,7 +2399,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
                                                              : "the window's surface is lost");
         if (const std::string said = d.watch.shown(std::chrono::steady_clock::now()); !said.empty()) note("display: %s", said.c_str());
         d.waitable_id = id;
-        d.surface_tries.shown();
+        d.surface_tries.shown(), d.window_refused.worked();
         d.hidden_next = {};
         ++d.present_stats.presents;
         d.look_for_vblank(id);
@@ -2402,6 +2460,7 @@ bool Display::present_image(VkImage image, VkImageView view, uint32_t width, uin
 
 void Display::surface_renewed() { g_surface_renewed.store(true); }
 void Display::lose_surfaces_for_test(int n) { impl_->lose_surfaces = n; }
+void Display::refuse_pictures_for_test(int acquires, int presents) { impl_->refuse_acquires = acquires, impl_->refuse_presents = presents; }
 void Display::refuse_swapchains_for_test(int n) {
     impl_->refuse_swapchains = n;
     impl_->need_rebuild = true;
@@ -2738,6 +2797,7 @@ bool Display::Impl::app_event_watch(void* user, SDL_Event* event) {
         // iPadOS allows no GPU work in the background, and Android takes the window's surface away: from "will enter the
         // background" (the app no longer in front: Control Centre, a call, the home screen) nothing is presented, and what
         // was submitted is let finish. The caller stops its own drawing too (in_background).
+        g_app_away = true;
         if (!std::exchange(d.background, true)) {
             d.finish_submitted();
             say("the app is in the background: the game is paused");
@@ -2746,6 +2806,7 @@ bool Display::Impl::app_event_watch(void* user, SDL_Event* event) {
         break;
     case SDL_EVENT_DID_ENTER_FOREGROUND:
         if (std::this_thread::get_id() != d.loop_thread) break;
+        g_app_away = false;
         // The window's images are made again (they may have changed size, or be out of date).
         if (std::exchange(d.background, false)) {
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;

@@ -44,6 +44,9 @@ struct ImVec2;
 
 namespace mkdd {
 
+// The language of the settings' menu_language: that one, or for "auto" the first of the system's that there are texts in.
+void speak_for(const std::string& menu_language);
+
 class Menu {
 public:
     // Without a window there is no menu (ok() is false); the game runs as before.

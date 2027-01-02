@@ -115,6 +115,10 @@ struct Gpu {
     // in (no pipeline to build when the game uses a new one). dynamic_logic:
     // the logic op too (with VK_EXT_extended_dynamic_state2's). QILIN_NO_DYNAMIC_BLEND=1: off.
     bool dynamic_blend = false, dynamic_logic = false;
+    // Made without any optional extension (set_plain, or its driver refused the device with them): for a driver that
+    // fails with one of them. The renderer then leaves out the saved pipelines and those made ahead too.
+    bool plain = false;
+    std::vector<std::string> extensions;  // the device's, as it was made
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
     // Whether a sampler's LOD bias has an effect. Metal's samplers have none (VK_KHR_portability_subset's
@@ -149,6 +153,12 @@ struct Gpu {
     // The device to use when it's there (by its name, or its label where two have the same; empty: the best one).
     // Set before create.
     static void prefer(const std::string& name);
+    // The next devices made are plain ones (see plain).
+    static void set_plain(bool on);
+    static bool plain_wanted();
+    static std::atomic<int> refuse_devices_for_test;  // how many vkCreateDevices from now on are refused
+    // For the log: the limits a phone's driver may have lower than others, its memory, and what the device was made with.
+    std::vector<std::string> described() const;
     // Other programs' overlay and capture layers (Steam's overlay and Fossilize, OBS, RivaTuner, Overwolf, Bandicam,
     // ReShade, Epic's overlay, MangoHud) left out of the game, through the loader's own switches, for when one stops
     // the game starting. Set before create (it sets the loader's environment variables for this process).
@@ -223,6 +233,7 @@ struct Image {
     // it; `memory` is then the block's, not to be freed with the image.
     void* pool_block = nullptr;
     VkDeviceSize pool_offset = 0, pool_size = 0;
+    void* together = nullptr;  // the memory it shares with those made with it (create_together): freed with the last of them
     // Depth formats get a depth view; others a colour view of every level. `samples`: a
     // multisampled image's, for drawing into (one level).
     // `shared`: its memory may be a range of a block shared with other images (a texture, an EFB
@@ -233,6 +244,9 @@ struct Image {
     // of the program: for what the game can do without, or at a smaller size.
     static Image try_create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
                             uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool shared = false);
+    // `count` images alike, to be drawn into, in one allocation: all are bound before any is used and its memory goes to no
+    // other image after. Empty where the device hasn't the memory, or wants each image alone.
+    static std::vector<Image> create_together(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t count);
     static std::atomic<int> refuse_for_test;  // tests: how many try_creates (and try_makes) from now on are refused
     void destroy(const Gpu& gpu);
 

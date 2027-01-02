@@ -66,6 +66,8 @@ def said():
     found.add("Mouse")
     network = (SOURCE / "eth.hpp").read_text(encoding="utf-8")
     found |= {text_of(m) for m in re.findall(LITERAL, re.search(r"lan_mismatch_text\(LanMatch m\) \{(.*?)\n\}", network, re.S)[1])}
+    stop = (SOURCE / "stop_words.hpp").read_text(encoding="utf-8")
+    found |= {text_of(m) for m in re.findall(rf"\btr\(({STRING})\)", stop)}
     tuning = (SOURCE / "tuning.hpp").read_text(encoding="utf-8")
     found |= {text_of(m[0]) for m in re.finditer(STRING, tuning.split("limit_text(", 1)[1])}
     return {text.split("##")[0] for text in found if worded(text)}

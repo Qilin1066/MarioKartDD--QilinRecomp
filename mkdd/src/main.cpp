@@ -67,6 +67,8 @@
 #include "lan.hpp"
 #include "hud.hpp"
 #include "sound_mix.hpp"
+#include "start_care.hpp"
+#include "stop_words.hpp"
 #include "interp.hpp"
 #include "input.hpp"
 #include "input_map.hpp"
@@ -83,6 +85,7 @@
 #include "settings.hpp"
 #include "save_history.hpp"
 #include "build.hpp"
+#include "qilin/host/cache_file.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/player_language.hpp"
@@ -680,6 +683,13 @@ void show_stop_reason(const char* why) {
 // The file a start leaves in the data folder until the game's first picture (main).
 std::filesystem::path starting_file(const std::filesystem::path& folder) { return folder / "mkdd.starting"; }
 bool g_starting = false;  // made by this run, and still there
+#if defined(QILIN_ANDROID)
+// What the last starts came to (start_care.hpp), until this one's first picture.
+std::optional<mkdd::StartCare> g_start_care;
+void keep_start_care(const std::string& text) {
+    if (!qilin::host::cache_file::write(qilin::host::user_folder() / "mkdd.starts", text)) qilin::rt::log("mkdd.starts can't be written");
+}
+#endif
 // Where a start's time goes, for the log's one line about it, at the first picture (ms since run()).
 struct StartTimes {
     std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
@@ -692,6 +702,9 @@ void start_done() {
         qilin::rt::log("start: the disc and main.dol read by %.0f ms, the window and the graphics device made by %.0f, the renderer by %.0f, "
                        "the sound device by %.0f; the first picture at %.0f ms",
                        g_start.disc, g_start.device, g_start.renderer, g_start.sound, g_start.now());
+#if defined(QILIN_ANDROID)
+    if (g_start_care) keep_start_care(g_start_care->shown()), g_start_care.reset();
+#endif
     if (!std::exchange(g_starting, false)) return;
     std::error_code ec;
     std::filesystem::remove(starting_file(qilin::host::user_folder()), ec);
@@ -957,6 +970,9 @@ static int run(int argc, char** argv) {
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems;
     mkdd::Settings settings = mkdd::load_settings(data, &settings_problems);
+#if defined(QILIN_ANDROID)
+    mkdd::speak_for(settings.menu_language);
+#endif
     // What a report needs of the computer, and what the player has changed.
     rt::log("computer: %s, %d threads, %d MB of memory%s", SDL_GetPlatform(), SDL_GetNumLogicalCPUCores(), SDL_GetSystemRAM(),
             SDL_GetPowerInfo(nullptr, nullptr) == SDL_POWERSTATE_ON_BATTERY ? ", on battery" : "");
@@ -1001,6 +1017,27 @@ static int run(int argc, char** argv) {
     float aspect = 4.0f / 3.0f;
     std::unique_ptr<qilin::host::Display> display;
     std::unique_ptr<mkdd::Renderer> renderer;
+    // A renderer on the display's device, and where that is lost meanwhile (a driver that can't take the start of it: it ended
+    // the game), twice more on another, a plain one.
+    const auto make_renderer = [&](unsigned at_scale) {
+        namespace host = qilin::host;
+        for (unsigned lost = 0;; ++lost) {
+            const bool was = host::throw_lost(lost < 2);
+            const char* call = nullptr;
+            try {
+                const bool plain = display->gpu().plain;
+                renderer = std::make_unique<mkdd::Renderer>(display->gpu(), at_scale, settings.anisotropy, plain ? 1 : settings.msaa);
+            } catch (const host::DeviceLost& why) {
+                call = why.call;
+            }
+            host::throw_lost(was);
+            if (!call) return;
+            rt::log("the graphics device was lost (%s) as the renderer was made: once more, without the driver's optional extensions", call);
+            host::Gpu::set_plain(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            display->renew_device();
+        }
+    };
     std::function<void()> renewed = [] {};  // (another renderer: what is saved at the exit is its)
     std::unique_ptr<mkdd::Menu> menu;
     // Texture packs (texture.hpp): textures/load and textures/dump in the data folder, as the settings
@@ -1036,6 +1073,19 @@ static int run(int argc, char** argv) {
                 g_starting = true;
             }
 #endif
+#if defined(QILIN_ANDROID)
+        {
+            std::string kept;
+            (void)rt::read_file(data / "mkdd.starts", kept);
+            g_start_care.emplace(kept, rt::build());
+            keep_start_care(g_start_care->begun());
+            if (g_start_care->careful()) {
+                qilin::host::Gpu::set_plain(true);
+                rt::log("this start goes without the graphics driver's optional extensions, the saved pipelines and those made ahead: %s (%u in a row)",
+                        g_start_care->failed() ? "the last didn't get as far as the first picture" : "only so did the last starts get that far", g_start_care->failed());
+            }
+        }
+#endif
         qilin::host::Display::Options o;
         o.title = "Mario Kart: Double Dash!!";
         o.headless = offscreen;
@@ -1062,6 +1112,7 @@ static int run(int argc, char** argv) {
         {
             const qilin::host::Gpu& gpu = display->gpu();
             rt::log("graphics driver: %s, %s", gpu.name.c_str(), gpu.driver.c_str());
+            for (const std::string& line : gpu.described()) rt::log("graphics driver: %s", line.c_str());
             std::string offered;
             for (const std::string& layer : gpu.layers) offered += (offered.empty() ? "" : "; ") + layer;
             rt::log("Vulkan layers the loader offers (another program's implicit ones load into the game unasked): %s", offered.empty() ? "none" : offered.c_str());
@@ -1115,7 +1166,7 @@ static int run(int argc, char** argv) {
         if (mkdd::enhance::frame_rate_supported()) mkdd::enhance::set_frame_rate(frame_rate_now(settings), 0);
         else rt::log("frame rate: the game's own (pictures between frames aren't in this build)");
         if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
-        renderer = std::make_unique<mkdd::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
+        make_renderer(scale);
         if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         g_vblank_display = display.get();
         display->set_pipeline_cache(renderer->pipeline_cache());  // (the window's own pipelines kept with the game's)
@@ -1381,6 +1432,9 @@ static int run(int argc, char** argv) {
             settings.window_maximized != settings_at_start.window_maximized)
             mkdd::save_settings_later(data, settings);
         g_start.said = true;
+#if defined(QILIN_ANDROID)
+        if (g_start_care) keep_start_care(g_start_care->left()), g_start_care.reset();
+#endif
         start_done();  // (closed by the player before the first picture: nothing went wrong)
         // Closed for the player now: the pipelines' last save, up to a second and a half, went on under a window that
         // stood still.
@@ -1507,8 +1561,13 @@ static int run(int argc, char** argv) {
         host::throw_lost(false);  // (lost again meanwhile: the end, with the reason)
         const auto began = std::chrono::steady_clock::now();
         const auto rest = losses.another(began);
-        rt::log("the graphics device was lost (%s): %s", call, rest ? "making everything again on a new one" : "for the third time in two minutes");
+        rt::log("the graphics device was lost (%s): %s", call, rest ? "making everything again on a new one" : "for the fourth time in two minutes");
         if (!rest) host::check(VK_ERROR_DEVICE_LOST, call);
+        const bool careful = losses.lately() > 1 && !host::Gpu::plain_wanted();
+        if (careful) {
+            rt::log("the second loss in two minutes: the next device goes without the driver's optional extensions, multisampling and the saved pipelines");
+            host::Gpu::set_plain(true);
+        }
         main_doing("waiting for the graphics driver, and making everything again after it stopped");
         rt::flight::begin(stage::renew);
         lost_while_held.reset();
@@ -1540,14 +1599,15 @@ static int run(int argc, char** argv) {
         if (waited == host::Display::CardWait::None) rt::log("no graphics card in 90 seconds");
         display->renew_device();
         if (std::exchange(card_away, false) && audio && !focus_paused) audio->set_paused(false);
-        renderer = std::make_unique<mkdd::Renderer>(display->gpu(), renderer_scale, settings.anisotropy, settings.msaa);
+        make_renderer(renderer_scale);
         renderer->after_device_loss();
         renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
         display->set_pipeline_cache(renderer->pipeline_cache());
         renewed();
         if (menu) {
             menu->device_renewed();
-            menu->notify("The graphics driver stopped and was started again: the game goes on.");
+            if (careful) menu->notify("The graphics driver stopped again: the game goes on in a simpler way of drawing, without anti-aliasing (MSAA), until you start it again.");
+            else menu->notify("The graphics driver stopped and was started again: the game goes on.");
         }
         beat.forget(), seen_at.forget(), next_present_ns = 0, own_shown = 0;
         shown_from = UINT64_MAX, shown_by = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -2010,7 +2070,7 @@ static int run(int argc, char** argv) {
             const mkdd::Fsr3 fsr3 = between ? mkdd::Fsr3::off : mkdd::fsr3_in_effect(settings, renderer->scale(), renderer->fsr3_refused());
             frames_made = fsr3 != mkdd::Fsr3::off && settings.fsr3_frame_generation && present_hz > 90.0 && !renderer->fsr3_frames_refused();
             renderer->set_fsr3(mkdd::fsr3_ratio(fsr3), settings.fsr3_frame_generation && present_hz > 90.0, float(settings.sharpness) / 100.0f);
-            renderer->set_msaa(fsr3 != mkdd::Fsr3::off ? 1 : settings.msaa);  // (applied between two frames, when changed)
+            renderer->set_msaa(fsr3 != mkdd::Fsr3::off || display->gpu().plain ? 1 : settings.msaa);  // (applied between two frames, when changed)
         }
         if (between != was_between) {
             renderer->discard_held();
@@ -2435,10 +2495,12 @@ int main(int argc, char** argv) {
     SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");  // our background loop parks the game and sound
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");  // tap/drag the F1 menu through ImGui's mouse input
     qilin::rt::on_fatal([](const char* message) {
+        static std::string said;  // (in plain words and the player's language, and the log's line last)
+        said = mkdd::stop_text(message);
         // (A call into Java, which looks at the stack it is made on: not on a guest thread's own.)
         mkdd::on_thread_stack([](void* text) {
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Double Dash", static_cast<const char*>(text), nullptr);
-        }, const_cast<char*>(message));
+        }, said.data());
     });
     // Android's Java-created SDL thread has a small stack. The lifted code
     // gets the same 16 MB as the guest's other host threads.
@@ -2453,6 +2515,7 @@ int main(int argc, char** argv) {
             // Initialise video here: SDL's video, events and all Vulkan
             // window operations must stay on this same thread.
             if (!SDL_Init(SDL_INIT_VIDEO)) qilin::rt::fatal(nullptr, "SDL can't start: %s", SDL_GetError());
+            mkdd::speak_for("auto");  // (what stops the start is said in the phone's language; the settings' is the menu's)
             s.result = run(s.argc, s.argv);
         }
         catch (const std::exception& e) { qilin::rt::fatal(nullptr, "%s", e.what()); }

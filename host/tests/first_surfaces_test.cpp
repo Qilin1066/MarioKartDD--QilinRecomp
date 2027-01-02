@@ -1,5 +1,6 @@
 // A window's surface lost before a graphics card is chosen (the screen changes its mode as the game starts): another is
-// made, and the card is found. No card could show the lost one, which ended the start. The window stays hidden.
+// made, and the card is found. No card could show the lost one, which ended the start. Nor does none at all end it. The window
+// stays hidden.
 #include "qilin/host/vulkan.hpp"
 
 #include <SDL3/SDL.h>
@@ -12,7 +13,7 @@
 namespace {
 int g_made = 0;
 VkSurfaceKHR make(VkInstance instance, void* window) {
-    ++g_made;
+    if (++g_made <= 2) return VK_NULL_HANDLE;  // (none to be had yet: a phone's app left as the game starts)
     VkSurfaceKHR s = VK_NULL_HANDLE;
     if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(window), instance, nullptr, &s)) std::printf("no surface: %s\n", SDL_GetError());
     return s;
@@ -57,9 +58,9 @@ int main() {
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     qilin::host::Gpu gpu = qilin::host::Gpu::create({ext, n}, true, make, window, &surface);
     VkBool32 shows = VK_FALSE;
-    const bool ok = g_made == 4 && gpu.device && surface &&
+    const bool ok = g_made == 6 && gpu.device && surface &&
                     vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &shows) == VK_SUCCESS && shows;
-    std::printf("%s the first three surfaces are lost: the fourth is used, and a card shows it (%d made)\n", ok ? "ok" : "FAIL", g_made);
+    std::printf("%s the first two surfaces are none at all and the next three lost: the sixth is used, and a card shows it (%d made)\n", ok ? "ok" : "FAIL", g_made);
     vkDestroySurfaceKHR(gpu.instance, surface, nullptr);
     gpu.destroy();
     SDL_DestroyWindow(window);

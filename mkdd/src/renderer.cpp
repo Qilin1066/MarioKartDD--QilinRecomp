@@ -744,7 +744,9 @@ struct Renderer::Impl {
         b.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
         for (uint8_t layout = 0; layout < 3; ++layout)
             motion_pipelines[layout] = make_pipeline(motion_vs, motion_fs, motion_layout, true, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, true, true, -1,
-                                                     false, nullptr, layout, false, false, 1, VK_FORMAT_R16G16_SFLOAT);
+                                                     false, nullptr, layout, false, false, 1, VK_FORMAT_R16G16_SFLOAT, nullptr, false);
+        for (const VkPipeline p : motion_pipelines)
+            if (!p) return false;
         return true;
     }
 
@@ -753,7 +755,7 @@ struct Renderer::Impl {
     // position, rounded alike: fsr3_object_motion.vert), nothing written to the depth.
     void draw_motion(VkCommandBuffer cmd, Slot& s, const gx::Frame& f) {
         if (!motion_layout && !make_motion()) {
-            rt::log("render: FSR 3: no motion vectors (their pipeline layout couldn't be made)");
+            rt::log("render: FSR 3: no motion vectors (their pipelines couldn't be made)");
             motion_off = true;
             return;
         }
@@ -1011,7 +1013,7 @@ struct Renderer::Impl {
     bool last_end_known = false;
     uint64_t frames = 0;
 
-    VkShaderModule gx_vert, fs_vert, clear_frag, copy_frag;
+    VkShaderModule gx_vert{}, fs_vert{}, clear_frag{}, copy_frag{};  // (none: destroy may come before create is through)
     // gx.frag's modules (tev_module): the ubershader, the same writing depth, the alpha test for each
     // sample (COVERAGE), then those specialised to 1-16 TEV stages and COVERAGE's to 1-4 (more: the
     // ubershader's, specialised by its constants).
@@ -1019,8 +1021,8 @@ struct Renderer::Impl {
     enum TevShader : unsigned { kTev, kTevDepth, kTevCover, kTevStages, kTevCoverStages = kTevStages + 16, kTevShaders = kTevCoverStages + kCoverStages };
     std::mutex tev_lock;
     VkShaderModule tev_modules[kTevShaders][2][2][2]{};  // [early depth test][centroid inputs][second output], as pipelines ask for them
-    VkDescriptorSetLayout states_layout, motion_states_layout, textures_layout, copy_set_layout;
-    VkPipelineLayout gx_layout, clear_layout, copy_layout;
+    VkDescriptorSetLayout states_layout{}, motion_states_layout{}, textures_layout{}, copy_set_layout{};
+    VkPipelineLayout gx_layout{}, clear_layout{}, copy_layout{};
     std::map<PipelineKey, VkPipeline> pipelines;  // the ubershader's (main thread)
     // Pipelines specialised to a draw's shape (gx.hpp, gx.frag): compiled by
     // worker threads into a pipeline cache kept on disk, the ubershader's
@@ -1330,10 +1332,27 @@ struct Renderer::Impl {
     static constexpr VkFormat kTexelFormats[3] = {kColor, VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM};
     static constexpr size_t kTexelBytes[3] = {4, 1, 2};
 
+    // Copies of one size beyond the thirty-second within eight frames are made many at once, in one allocation, the others
+    // kept as spares: a frame of 5,000 copies held as many allocations, more than many drivers give (Image::create_together).
+    std::unordered_map<uint64_t, uint32_t> crowd;  // by size: how many were made
+    uint64_t crowd_since = 0;
+    Image crowded(uint32_t w, uint32_t h) {
+        if (frames - crowd_since > 8) crowd.clear(), crowd_since = frames;
+        const uint64_t bytes = uint64_t(w) * h * 4;
+        if (++crowd[uint64_t(w) << 32 | h] <= 32) return {};
+        const uint32_t count = uint32_t(std::min<uint64_t>(32, (uint64_t(32) << 20) / std::max<uint64_t>(bytes, 1)));
+        if (count < 2) return {};
+        keeper.making();
+        const std::vector<Image> made = Image::create_together(gpu, w, h, kColor, kCopied, count);
+        for (size_t i = 1; i < made.size(); ++i) spares.push_back({made[i], kCopied, frames});
+        next_spare_expiry = std::min(next_spare_expiry, frames + kSpareFrames + 1);
+        return made.empty() ? Image{} : made[0];
+    }
     // An image of this size and use: a spare one if there is one.
     // `shared`: its memory may be part of a block shared with others (textures, EFB copies:
     // Image::create); a spare that is never goes to an image that may not (a picture shown).
-    Image obtain(uint32_t w, uint32_t h, uint32_t levels, VkImageUsageFlags usage, bool shared = false, Texels texels = Texels::kColour) {
+    // `or_none`: nothing where there is no memory, rather than the end.
+    Image obtain(uint32_t w, uint32_t h, uint32_t levels, VkImageUsageFlags usage, bool shared = false, Texels texels = Texels::kColour, bool or_none = false) {
         const VkFormat format = kTexelFormats[size_t(texels)];
         for (size_t i = 0; i < spares.size(); ++i) {
             const Image& im = spares[i].image;
@@ -1346,13 +1365,16 @@ struct Renderer::Impl {
             }
         }
         gx::recorder_stats().images_made.fetch_add(1, std::memory_order_relaxed);
+        if (usage == kCopied && format == kColor && levels == 1)
+            if (const Image im = crowded(w, h); im.image) return im;
         if (usage == kCopied) copies_missing.push_back({w, h, format, usage});
         const rt::flight::Scope making(kImageStage);
         keeper.making();
         Image im = Image::try_create(gpu, w, h, format, usage, levels, VK_SAMPLE_COUNT_1_BIT, shared);
         if (!im.image) {
             give_back_spares();
-            im = Image::create(gpu, w, h, format, usage, levels, VK_SAMPLE_COUNT_1_BIT, shared);
+            im = (or_none ? Image::try_create : Image::create)(gpu, w, h, format, usage, levels, VK_SAMPLE_COUNT_1_BIT, shared);
+            if (!im.image) return im;
         }
         if (texels != Texels::kColour) {  // read as the four channels it stands for
             vkDestroyImageView(gpu.device, im.view, nullptr);
@@ -1387,6 +1409,7 @@ struct Renderer::Impl {
         else for (size_t i = 0; i < n; ++i) to[2 * i] = from[4 * i], to[2 * i + 1] = from[4 * i + 3];
     }
     std::vector<Texels> upload_texels;  // (upload)
+    std::vector<bool> upload_short;     // (upload: no memory for the texture, which has its first pixel alone)
     // A frame's garbage, its fence passed: spare now. Old spares go.
     void recycle(Slot& s) {
         // The cap: at least a frame's worth of what comes back. A fight makes
@@ -1731,7 +1754,8 @@ struct Renderer::Impl {
                              const VkPipelineColorBlendAttachmentState& blend, bool depth, bool depth_dynamic, int logic_op = -1,
                              bool line_width_dynamic = false, const VkSpecializationInfo* fs_constants = nullptr,
                              uint8_t vertex_layout = gx::kLayoutFull, bool blend_dynamic = false, bool depth_clamp = false,
-                             uint32_t samples_here = 1, VkFormat color_format = kColor, const VkSpecializationInfo* vs_constants = nullptr) {
+                             uint32_t samples_here = 1, VkFormat color_format = kColor, const VkSpecializationInfo* vs_constants = nullptr,
+                             bool needed = true) {
         const VkPipelineShaderStageCreateInfo stages[2] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", vs_constants},
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", fs_constants}};
@@ -1823,15 +1847,51 @@ struct Renderer::Impl {
         static constexpr rt::flight::Stage kCompile{"the driver, compiling a pipeline a picture waits for", rt::flight::Kind::work},
             kAhead{"compiling a pipeline", rt::flight::Kind::background};
         const rt::flight::Scope compiling(compile_worker ? kAhead : kCompile);
-        const VkResult result = vkCreateGraphicsPipelines(gpu.device, pipeline_cache, 1, &pci, nullptr, &p);
+        VkResult result = vkCreateGraphicsPipelines(gpu.device, pipeline_cache, 1, &pci, nullptr, &p);
+        compile_result = result;
+        if (result == VK_SUCCESS) return p;
         // A worker's is a head start: without it the ubershader draws, or the drawing thread makes it. A lost
-        // device the drawing thread's next submission reports.
-        if (compile_worker && (result == VK_ERROR_DEVICE_LOST || result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY)) {
+        // device the drawing thread's next submission reports. (Any other refusal, one shader of a thousand a phone's
+        // compiler can't make, ended the game as it started.)
+        if (compile_worker) {
             compile_worker_lost = result == VK_ERROR_DEVICE_LOST;
             return VK_NULL_HANDLE;
         }
+        if (result != VK_ERROR_DEVICE_LOST) {  // once more without the saved pipelines, which may be what it stumbles over
+            if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) give_back_spares();
+            p = VK_NULL_HANDLE;
+            compile_result = result = vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &p);
+            if (result == VK_SUCCESS) return p;
+            if (!needed && result != VK_ERROR_DEVICE_LOST) return VK_NULL_HANDLE;  // (the caller draws without, and says so)
+        }
         check(result, "vkCreateGraphicsPipelines");
         return p;
+    }
+    // What the driver answered to this thread's last pipeline.
+    static inline thread_local VkResult compile_result = VK_SUCCESS;
+    std::atomic<unsigned> pipelines_refused{0};
+    // A pipeline the driver won't make, for the log: which, so that it can be tried elsewhere.
+    void say_refused(const char* what, const gx::PipelineKey& k, uint32_t shape, unsigned module_index, uint32_t n) {
+        if (pipelines_refused.fetch_add(1, std::memory_order_relaxed) >= 12) return;
+        rt::log("pipelines: the driver refuses %s: %s (%d). Shader %u, shape %u, topology %u, depth %u, vertices %u, blend %u %u %u %u, mask %u, logic %u, "
+                "%u samples%s. Drawn without it",
+                what, host::result_name(compile_result), int(compile_result), module_index, shape, k.topology, k.depth_out, k.small_vertices, k.blend, k.src, k.dst,
+                k.op, k.write_mask, k.logic, n, compile_worker ? ", made ahead" : "");
+    }
+    // Draws whose pipelines the driver refused, all of them: left out, as the game goes on.
+    uint64_t draws_undrawn = 0;
+    // What was refused on the drawing thread isn't asked for at every draw: not again, or after five seconds where it
+    // was for want of memory. (By the frame from which it may be.)
+    std::map<PipelineKey, uint64_t> uber_refused;
+    std::map<unsigned, uint64_t> clear_refused;
+    uint64_t ask_again() const {
+        return compile_result == VK_ERROR_OUT_OF_HOST_MEMORY || compile_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? frames + 300 : ~uint64_t{0};
+    }
+    template <class Key>
+    bool still_refused(const std::map<Key, uint64_t>& table, const Key& key) const {
+        if (table.empty()) return false;
+        const auto it = table.find(key);
+        return it != table.end() && frames < it->second;
     }
 
     // The blend state for a key, and its logic op (-1: none, or approximated
@@ -1951,10 +2011,17 @@ struct Renderer::Impl {
         const unsigned stages = shape ? (((*shape)[0] >> 10) & 15) : 0;  // (less one)
         const unsigned which = cover ? shape && stages < kCoverStages ? kTevCoverStages + stages : unsigned(kTevCover)
                                : shape ? kTevStages + stages : k.depth_out == 1 ? unsigned(kTevDepth) : unsigned(kTev);
-        const VkShaderModule fs = tev_module(which, early, n > 1, dual && by_second_output(k));
-        return make_pipeline(gx_vert, fs, gx_layout, true, kTopology[k.topology], b, true, true, logic,
-                             k.topology == 1 && gpu.wide_lines, given ? &info : nullptr, k.small_vertices, gpu.dynamic_blend,
-                             k.no_clip != 0, n, kColor, shape ? &vertex_info : nullptr);
+        VkPipeline made = VK_NULL_HANDLE;
+        if (Renderer::refuse_pipelines_for_test.load(std::memory_order_relaxed) & (shape ? 2u : 1u)) {
+            compile_result = VK_ERROR_UNKNOWN;
+        } else {
+            const VkShaderModule fs = tev_module(which, early, n > 1, dual && by_second_output(k));
+            made = make_pipeline(gx_vert, fs, gx_layout, true, kTopology[k.topology], b, true, true, logic,
+                                 k.topology == 1 && gpu.wide_lines, given ? &info : nullptr, k.small_vertices, gpu.dynamic_blend,
+                                 k.no_clip != 0, n, kColor, shape ? &vertex_info : nullptr, false);
+        }
+        if (!made && compile_result != VK_ERROR_DEVICE_LOST) say_refused(shape ? "a shape's own shader" : "the general shader", k, shape ? (*shape)[0] : 0, which, n);
+        return made;
     }
     // What a shape's pixels take from the vertices, as gx.vert's constants 80 and 81: the texture
     // coordinates, up to the last one read, and the colours.
@@ -2082,6 +2149,12 @@ struct Renderer::Impl {
             first = base_key(first);
             if (uber_requested.insert({first, samples}).second) uber.push_back({true, {first, 0, samples}});
         }
+        if (gpu.plain && !uber.empty()) {
+            // A start after one that came to nothing, or a driver that stopped twice: none made ahead but the first
+            // picture's, and what the game draws is made as it comes.
+            rt::log("pipelines: drawn with care: those remembered aren't made ahead");
+            uber.erase(uber.begin(), uber.end() - (seeded ? 1 : 0)), spec.clear();
+        }
         size_t now = uber.size();
         if (gpu.dynamic_blend && seeded) {
             // Blend states are set per draw: a few pipelines are left (each topology, depth-writing or not,
@@ -2133,11 +2206,15 @@ struct Renderer::Impl {
             for (size_t i = 0; i < most; ++i) first_makers.push_back(rt::start_thread([this] { make_first(); }));
         } catch (const std::system_error&) {}
         if (first_makers.empty()) make_first();
-        for (size_t i = 0; i < waited; ++i) await_first({first_jobs[i].key.k, first_jobs[i].key.samples});
+        // (Six seconds at most, a phone whose every blend state is a pipeline of its own having dozens: the rest go on beside
+        // the game, and a draw that needs one of them waits for that one.)
+        size_t there = 0;
+        for (; there < waited && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(6); ++there)
+            await_first({first_jobs[there].key.k, first_jobs[there].key.samples});
         if (!first_jobs.empty())
-            rt::log("pipelines: the ubershader's first %llu built in %.0f ms before the first frame, %llu more beside the game", static_cast<unsigned long long>(waited),
+            rt::log("pipelines: the ubershader's first %llu built in %.0f ms before the first frame, %llu more beside the game", static_cast<unsigned long long>(there),
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-                    static_cast<unsigned long long>(first_jobs.size() - waited));
+                    static_cast<unsigned long long>(first_jobs.size() - there));
         {
             std::lock_guard lock(spec_lock);
             spec_queue.insert(spec_queue.end(), spec.begin(), spec.end());
@@ -2221,7 +2298,8 @@ struct Renderer::Impl {
         }
         const uint64_t specialized_before = draws_specialized;
         VkPipeline p = gx_pipeline_lookup(raw, shape, output);
-        choice = {raw, shape, pipelines_version, p, draws_specialized != specialized_before, specialize_on, output};
+        // (None: asked for anew at the next draw.)
+        choice = {raw, shape, p ? pipelines_version : ~0ull, p, draws_specialized != specialized_before, specialize_on, output};
         chosen_specialized = choice.specialized;
         return p;
     }
@@ -2246,7 +2324,8 @@ struct Renderer::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         const gx::ShapeWords w = gx::shape_words(shape);
         const VkPipeline made = specialized[key] = build_gx(k, &w, samples);
-        ++pipelines_version, ++draws_specialized;
+        ++pipelines_version;
+        if (made) ++draws_specialized;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ++stalls, stall_ms += ms;
         if (stalls <= 64) rt::log("pipelines: a new blend state's first shape compiled on the drawing thread in %.0f ms", ms);
@@ -2278,28 +2357,33 @@ struct Renderer::Impl {
         const gx::PipelineKey k = base_key(raw);
         if (specialize != Specialize::kOff && specialize_on && k.depth_out != 1) {  // depth-writing draws (rare) keep the ubershader
             const SpecKey key{k, shape, samples};
-            if (auto it = specialized.find(key); it != specialized.end()) {
+            const auto general = [&] {
+                const auto it = pipelines.find({k, samples});
+                return it != pipelines.end() && it->second;
+            };
+            auto found = specialized.find(key);
+            if (found == specialized.end() && specialize == Specialize::kSync) {
+                const gx::ShapeWords w = gx::shape_words(shape);
+                if (requested.insert(key).second) remember(false, raw, shape);
+                ++pipelines_version;
+                if (const VkPipeline made = specialized[key] = build_gx(k, &w, samples)) return ++draws_specialized, made;
+                found = specialized.find(key);
+            }
+            if (found == specialized.end() && !general()) {
+                take_done();  // (a worker may have just finished either)
+                found = specialized.find(key);
+                if (found == specialized.end()) {
+                    if (!general()) await_first({k, samples});
+                    if (!general())
+                        if (const VkPipeline made = first_of_blend(raw, k, shape)) return made;
+                    found = specialized.find(key);
+                }
+            }
+            if (found != specialized.end() && found->second) {
                 ++draws_specialized;
                 if (output)
                     if (const VkPipeline p = output_pipeline(key, output)) return p;
-                return it->second;
-            }
-            if (specialize == Specialize::kSync) {
-                const gx::ShapeWords w = gx::shape_words(shape);
-                ++draws_specialized;
-                if (requested.insert(key).second) remember(false, raw, shape);
-                ++pipelines_version;
-                return specialized[key] = build_gx(k, &w, samples);
-            }
-            if (!pipelines.contains({k, samples})) {
-                take_done();  // (a worker may have just finished either)
-                if (auto it = specialized.find(key); it != specialized.end()) {
-                    ++draws_specialized;
-                    return it->second;
-                }
-                if (!pipelines.contains({k, samples})) await_first({k, samples});
-                if (!pipelines.contains({k, samples}))
-                    if (const VkPipeline made = first_of_blend(raw, k, shape)) return made;
+                return found->second;
             }
             if (requested.insert(key).second) {
                 remember(false, raw, shape);
@@ -2317,9 +2401,10 @@ struct Renderer::Impl {
         if (!p) {
             take_done();  // a worker may have just finished it
             if (!p) await_first({k, samples});
-            if (!p) {     // new to every run so far (or not reached yet): compile it here
+            if (!p && !still_refused(uber_refused, PipelineKey{k, samples})) {     // new to every run so far (or not reached yet): compile it here
                 const auto t0 = std::chrono::steady_clock::now();
                 p = build_gx(k, nullptr, samples);
+                if (!p) uber_refused[{k, samples}] = ask_again();
                 ++pipelines_version;
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 ++stalls, stall_ms += ms;
@@ -2338,7 +2423,6 @@ struct Renderer::Impl {
     // screen waited for both to finish one before its own was begun, drawn by the ubershader meanwhile
     // (several times a specialised pipeline's work for the GPU).
     static inline thread_local bool compile_worker = false, compile_worker_lost = false;  // (make_pipeline)
-    std::atomic<bool> compile_refused{false};
     void compile_specialized(bool urgent_only) {
         compile_worker = true;
         rt::set_thread_role("a pipeline compiler");
@@ -2379,10 +2463,7 @@ struct Renderer::Impl {
                 std::lock_guard lock(spec_lock);
                 if (!--spec_working && !spec_later.empty()) spec_wake.notify_all();
             }
-            if (!p) {
-                if (!compile_refused.exchange(true)) rt::log("pipelines: no memory for one of them: drawn without it");
-                continue;
-            }
+            if (!p) continue;  // (said: say_refused)
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::lock_guard lock(spec_lock);
             if (job.uber) {
@@ -2599,7 +2680,7 @@ struct Renderer::Impl {
         host::cache_file::Contents data;  // (its hash looked at: a driver given damaged data may crash, at every start)
         if (specialize != Specialize::kOff) {
             cache_path = host::user_folder() / "pipelines.bin";
-            data = host::cache_file::read_sealed(cache_path);
+            if (!gpu.plain) data = host::cache_file::read_sealed(cache_path);  // (a plain device's: made anew, and saved over them)
             // Another card's: it stays for that one, and this one has a file of its own (a laptop's two,
             // a card chosen in the menu: each change threw the other's away, and the stutter of the first
             // start came back). Another driver's of the same card is written over.
@@ -2658,6 +2739,18 @@ struct Renderer::Impl {
                 rt::log("render: the system has no thread to save the shader cache with: it isn't saved this time");
             }
     }
+    // Short of memory: the remembered shapes still waiting to be made ahead aren't (each pipeline is some memory of the
+    // driver's, and there are a thousand). A draw that needs one has it made then.
+    void drop_remembered() {
+        size_t dropped = 0;
+        {
+            std::lock_guard lock(spec_lock);
+            dropped = std::erase_if(spec_queue, [](const Job& j) { return !j.uber; }) + spec_later.size();
+            for (const Job& j : spec_later) requested.erase(j.key);
+            spec_later.clear();
+        }
+        if (dropped) rt::log("pipelines: the system is short of memory: %zu remembered ones aren't made ahead", dropped);
+    }
     void stop_specialization() {
         next_first.store(first_jobs.size() + first_clears.size(), std::memory_order_relaxed);
         for (std::thread& t : first_makers) t.join();
@@ -2685,14 +2778,21 @@ struct Renderer::Impl {
     VkPipeline clear_pipeline(unsigned mask) {  // (into the EFB: its samples; whether the depth too is dynamic)
         auto& p = clear_pipelines[mask | samples << 8];
         if (!p) await_makers([&] { return first_clears_making.contains(mask | samples << 8); });
-        if (!p) p = make_clear(mask);
+        if (!p && !still_refused(clear_refused, mask | samples << 8)) {
+            p = make_clear(mask);
+            if (!p) clear_refused[mask | samples << 8] = ask_again();
+        }
         return p;
     }
     VkPipeline make_clear(unsigned mask) {  // (any thread)
         VkPipelineColorBlendAttachmentState b{};
         b.colorWriteMask = mask;
-        return make_pipeline(fs_vert, clear_frag, clear_layout, false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, true, true, -1, false, nullptr,
-                             gx::kLayoutFull, false, false, samples);
+        VkPipeline made = VK_NULL_HANDLE;
+        if (Renderer::refuse_pipelines_for_test.load(std::memory_order_relaxed) & 4u) compile_result = VK_ERROR_UNKNOWN;
+        else made = make_pipeline(fs_vert, clear_frag, clear_layout, false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, b, true, true, -1, false, nullptr,
+                                  gx::kLayoutFull, false, false, samples, kColor, nullptr, false);
+        if (!made && compile_result != VK_ERROR_DEVICE_LOST) say_refused("a clear's shader", gx::PipelineKey{}, 0, mask, samples);
+        return made;
     }
 
     // The player's bias in quarters, 8 more, as state.glsl has it in a draw's flags: for a device whose samplers have none.
@@ -3371,7 +3471,9 @@ struct Renderer::Impl {
         return stencil_ref;
     }
     void constant_alpha_pass(VkCommandBuffer cmd, const gx::States& states, const gx::Draw& d, const VkRect2D& scissor) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, clear_pipeline(8u));  // (alpha alone, no blending)
+        const VkPipeline alone = clear_pipeline(8u);  // (alpha alone, no blending)
+        if (!alone) return;  // (refused: the pixels keep their own alpha)
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, alone);
         set_stencil(cmd, Stencil::kMarked, stencil_ref);
         vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
         vkCmdSetDepthTestEnable(cmd, VK_FALSE);
@@ -3622,11 +3724,19 @@ struct Renderer::Impl {
         upload_barriers.clear();
         upload_barriers.reserve(list.size());
         VkDeviceSize at = 0;
+        upload_short.assign(list.size(), false);
         for (size_t i = 0; i < list.size(); ++i) {
             const gx::Texture& t = list[i];
             put_texels(static_cast<uint8_t*>(staging.mapped) + at, t.pixels(), upload_texels[i]);
             at += room_for(t, upload_texels[i]);
-            const Image im = obtain(t.width, t.height, t.levels, kUploaded, true, upload_texels[i]);
+            Image im = obtain(t.width, t.height, t.levels, kUploaded, true, upload_texels[i], true);
+            if (!im.image) {
+                // The game goes on with one colour in the texture's place: it ended here. (Until it is sent again.)
+                static bool said = false;
+                if (!std::exchange(said, true)) rt::log("render: no graphics memory for a texture of %ux%u: one colour in its place (said once)", t.width, t.height);
+                upload_short[i] = true;
+                im = obtain(1, 1, 1, kUploaded, true, upload_texels[i]);
+            }
             upload_barriers.push_back(between_stages(host::image_barrier(im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
                                                      kPixels | kCopies, kCopies));
             const Spare fresh{im, kUploaded, 0, t.lod_shift, only_texel(t.pixels())};
@@ -3648,7 +3758,8 @@ struct Renderer::Impl {
             const auto& t = list[i];
             VkImageMemoryBarrier2& b = upload_barriers[i];
             VkDeviceSize off = at;
-            for (uint32_t l = 0, w = t.width, h = t.height; l < t.levels; ++l, w = std::max(1u, w / 2), h = std::max(1u, h / 2)) {
+            const uint32_t levels = upload_short[i] ? 1u : t.levels;
+            for (uint32_t l = 0, w = upload_short[i] ? 1u : t.width, h = upload_short[i] ? 1u : t.height; l < levels; ++l, w = std::max(1u, w / 2), h = std::max(1u, h / 2)) {
                 VkBufferImageCopy& r = regions[l];
                 r = {};
                 r.bufferOffset = off;
@@ -3656,7 +3767,7 @@ struct Renderer::Impl {
                 r.imageExtent = {w, h, 1};
                 off += VkDeviceSize(w) * h * kTexelBytes[size_t(upload_texels[i])];
             }
-            vkCmdCopyBufferToImage(cmd, staging.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t.levels, regions.data());
+            vkCmdCopyBufferToImage(cmd, staging.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, regions.data());
             b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             b = between_stages(b, kCopies, kPixels);
@@ -3893,7 +4004,9 @@ struct Renderer::Impl {
     void clear_now(VkCommandBuffer cmd, const gx::Copy& c) {
         if (c.clear && (c.clear_color || c.clear_alpha || c.clear_depth)) {
             const unsigned mask = (c.clear_color ? 7u : 0u) | (c.clear_alpha ? 8u : 0u);
-            if (mask == 15u || mask == 0u) {
+            const VkPipeline masked = mask == 15u || mask == 0u ? VK_NULL_HANDLE : clear_pipeline(mask);
+            // (Refused by the driver: the colour with its alpha, and alpha alone not at all.)
+            if (!masked) {
                 // All of the colour, or none, and the depth: the GPU's own clear (no
                 // pixel shader; a GPU can clear a whole surface without writing it
                 // pixel by pixel). Exactly the values the clear pipeline writes.
@@ -3901,7 +4014,7 @@ struct Renderer::Impl {
                 if (cs.extent.width && cs.extent.height) {
                     VkClearAttachment a[2];
                     uint32_t n = 0;
-                    if (mask == 15u) {
+                    if (mask & 7u) {
                         a[n] = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
                         for (int i = 0; i < 4; ++i) a[n].clearValue.color.float32[i] = float(c.clear_rgba[i]) / 255.0f;
                         ++n;
@@ -3918,7 +4031,7 @@ struct Renderer::Impl {
             }
             VkRect2D cs = efb_rect(c.src);
             if (!cs.extent.width || !cs.extent.height) return;
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, clear_pipeline(mask));
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, masked);
             set_stencil(cmd, Stencil::kOff, 0);
             vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
             vkCmdSetDepthTestEnable(cmd, c.clear_depth);
@@ -4766,6 +4879,10 @@ struct Renderer::Impl {
             if (!in_pass) begin_planned(cmd, &f, pi);  // (the first draw since a copy, or of the frame)
             DrawBlend db = draw_blend(f.states, d);
             VkPipeline p = gx_pipeline(db.key, d.shape, known_output(db.flags));
+            if (!p) [[unlikely]] {  // (refused, or still being made where the general shader is refused; not in `replay` either)
+                if (!draws_undrawn++) rt::log("render: a draw is left out: the driver has made no pipeline for it");
+                continue;
+            }
             if (leaving && gpu.dynamic_blend && !left_color[pk.index]) {  // (with no colour to write, most need no pixel shader)
                 db.key.blend = 0, db.key.write_mask = 0, db.key.logic = 0;
                 db.second_pass = false;
@@ -5375,7 +5492,12 @@ void Renderer::after_device_loss() { impl_->after_loss = true; }
 void Renderer::set_specialization(bool on) { impl_->specialize_on = on; }
 Renderer::Renderer(host::Gpu& gpu, unsigned scale, unsigned anisotropy, unsigned msaa) : impl_(std::make_unique<Impl>(gpu, scale)) {
     impl_->wanted_samples = msaa;  // (create keeps what the device has of it)
-    impl_->create();
+    try {
+        impl_->create();
+    } catch (const host::DeviceLost&) {  // (its threads and all it made: the caller tries again on another device)
+        impl_->destroy();
+        throw;
+    }
     impl_->set_texture_filtering(float(anisotropy), 0.0f);
 }
 void Renderer::set_anisotropy(unsigned level) { set_texture_filtering(level, impl_->lod_bias); }
@@ -5405,7 +5527,12 @@ uint64_t Renderer::efb_passes() const { return impl_->passes_begun; }
 unsigned Renderer::max_msaa() const { return impl_->max_samples; }
 void Renderer::set_racing(bool on) { impl_->racing = on; }
 void Renderer::save_soon() { impl_->save_soon(); }
-void Renderer::give_back_memory() { impl_->give_back_spares("the system is short of memory"), impl_->give_back_unused(0); }
+void Renderer::give_back_memory() {
+    impl_->give_back_spares("the system is short of memory"), impl_->give_back_unused(0);
+    impl_->drop_remembered();
+}
+std::atomic<unsigned> Renderer::refuse_pipelines_for_test{0};
+uint64_t Renderer::draws_undrawn() const { return impl_->draws_undrawn; }
 void Renderer::save_now() {
     if (impl_->saves_off.load(std::memory_order_relaxed)) return;
     // The records the saver hasn't taken, and those the drawing thread hasn't handed it yet (the

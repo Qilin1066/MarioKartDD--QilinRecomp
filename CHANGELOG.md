@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Android: a graphics driver that refuses some of what the game draws with no longer ends the game with a Vulkan error: it is drawn another way, or that part is left out.
+- Android: after a start that closed before the first picture, the next one asks less of the phone's graphics driver. Where that helps twice, the game stays with it until its next version.
+- Android: leaving the game, or turning the phone, while it starts no longer ends it.
+- Android: short of graphics memory, the game goes on with a texture in one colour rather than stop, and compiles fewer shaders ahead.
+- When the graphics driver stops for the second time within two minutes, the game goes on in a simpler way of drawing, and it ends at the fourth time rather than the third.
+- Android: when the game has to stop, it says why in your language, and how to send the troubleshooting log. The log now names what the graphics driver refused, and the driver's limits.
 - Sound: the music, the effects and the drivers' voices each have a volume of their own.
 - Races: a speedometer (km/h or mph) and "Show what is pressed" at the lower edge of each player's picture, both off until you choose them.
 - Races: "Field of view", 80 to 150 percent of the game's own, in split screen too.

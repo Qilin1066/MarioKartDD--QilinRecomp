@@ -464,9 +464,10 @@ uint32_t Menu::game_pad_buttons(uint32_t controller, uint32_t buttons) {
 }
 
 // The language set, or the first of the system's that the menu has.
-void Menu::speak_settings() {
-    speak(s_.menu_language);
-    if (s_.menu_language != "auto") return;
+void Menu::speak_settings() { speak_for(s_.menu_language); }
+void speak_for(const std::string& menu_language) {
+    speak(menu_language);
+    if (menu_language != "auto") return;
     int count = 0;
     SDL_Locale** wanted = SDL_GetPreferredLocales(&count);
     for (int i = 0; wanted && i < count; ++i) {

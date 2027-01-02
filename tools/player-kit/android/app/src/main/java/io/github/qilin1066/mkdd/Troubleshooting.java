@@ -29,6 +29,7 @@ final class Troubleshooting {
     private Troubleshooting() {}
 
     static final long EVENTS_LIMIT = 256 * 1024;   // app-events.log: past this, its older half goes
+    static final int SECTION_HEAD = 64 * 1024;     // and its start, where the game says what phone and graphics driver it has
     static final long SECTION_LIMIT = 768 * 1024;  // of each log in the saved one: its end, where a hang or crash is
 
     static final class Section {
@@ -164,23 +165,41 @@ final class Troubleshooting {
         }
     }
 
-    // The saved log: the summary, then each file (its end, past SECTION_LIMIT)
+    private static byte[] readStart(Path file, int limit) throws IOException {
+        try (RandomAccessFile in = new RandomAccessFile(file.toFile(), "r")) {
+            byte[] data = new byte[(int) Math.min(in.length(), limit)];
+            in.readFully(data);
+            int end = data.length;
+            while (end > 0 && data[end - 1] != '\n') --end;  // (whole lines)
+            return end == 0 ? new byte[0] : Arrays.copyOf(data, end);
+        }
+    }
+
+    // The saved log: the summary, then each file (its start and its end, past SECTION_LIMIT)
     // under its heading. A file that isn't there says so.
     static void write(OutputStream out, String summary, List<Section> sections) throws IOException {
         out.write(summary.getBytes(StandardCharsets.UTF_8));
         for (Section s : sections) {
             StringBuilder head = new StringBuilder("\n===== ").append(s.title);
-            byte[] body = null;
+            byte[] body = null, start = null;
             if (!Files.isRegularFile(s.file)) {
                 head.append(": none");
             } else {
                 long size = Files.size(s.file);
                 body = readEnd(s.file, SECTION_LIMIT);
                 head.append(" (").append(size).append(" bytes");
-                if (body.length < size) head.append(", the last ").append(body.length);
+                if (body.length < size) {
+                    start = readStart(s.file, (int) Math.min(SECTION_HEAD, size - body.length));
+                    if (start.length > 0) head.append(", the first ").append(start.length);
+                    head.append(", the last ").append(body.length);
+                }
                 head.append(")");
             }
             out.write(head.append(" =====\n").toString().getBytes(StandardCharsets.UTF_8));
+            if (start != null && start.length > 0) {
+                out.write(start);
+                out.write("[...]\n".getBytes(StandardCharsets.UTF_8));
+            }
             if (body != null) out.write(body);
         }
     }

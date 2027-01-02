@@ -551,6 +551,8 @@ if(QILIN_HOST)
     set_tests_properties(mkdd_vertex_array_test PROPERTIES TIMEOUT 60 ENVIRONMENT "MKDD_CHECK_DECODE=1")
     add_test(NAME mkdd_lost_device_test COMMAND mkdd_render_test --lost-device)
     set_tests_properties(mkdd_lost_device_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_test(NAME mkdd_refused_pipelines_test COMMAND mkdd_render_test --refused-pipelines)
+    set_tests_properties(mkdd_refused_pipelines_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     add_test(NAME mkdd_shader_journal_test COMMAND mkdd_render_test --shader-journal-test)
     set_tests_properties(mkdd_shader_journal_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "MKDD_SPECIALIZE_SYNC=1")
     add_test(NAME mkdd_scaled_copy_test COMMAND mkdd_render_test --scaled-copy-test)  # (the deflicker filter at 2x)
@@ -575,6 +577,9 @@ if(QILIN_HOST)
         add_test(NAME mkdd_render_test_msaa_stencil COMMAND mkdd_render_test)
         set_tests_properties(mkdd_render_test_msaa_stencil PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "MKDD_MSAA=4;MKDD_NO_DUAL_SOURCE=1")
     endif()
+    # And with every piece of graphics memory full of a strange value when it is given out: what is read unwritten shows.
+    add_test(NAME mkdd_render_test_strange_memory COMMAND mkdd_render_test)
+    set_tests_properties(mkdd_render_test_strange_memory PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "QILIN_STRANGE_MEMORY=1")
     # What reads the depth and the constant alpha, as on a GPU without dual-source blending (many
     # phones): the depth has a stencil beside it there.
     add_test(NAME mkdd_no_dual_source_test COMMAND mkdd_render_test --no-dual-source-test)
@@ -609,7 +614,7 @@ if(QILIN_HOST)
     # the leak check, which then can't name (or suppress) what the driver keeps.
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
-        set_property(TEST qilin_vktest qilin_first_surfaces_test qilin_padtest mkdd_render_test mkdd_shader_journal_test mkdd_render_test_ubershader mkdd_render_test_specialized
+        set_property(TEST qilin_vktest qilin_first_surfaces_test qilin_padtest mkdd_render_test mkdd_refused_pipelines_test mkdd_shader_journal_test mkdd_render_test_ubershader mkdd_render_test_specialized
                      mkdd_render_test_full_vertices mkdd_render_test_msaa mkdd_render_test_msaa8 mkdd_no_dual_source_test mkdd_stencil_resolve_test mkdd_pipe_test mkdd_scaled_copy_test APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
