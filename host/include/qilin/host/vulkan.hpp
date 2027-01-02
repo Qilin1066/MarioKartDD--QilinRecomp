@@ -115,6 +115,10 @@ struct Gpu {
     // in (no pipeline to build when the game uses a new one). dynamic_logic:
     // the logic op too (with VK_EXT_extended_dynamic_state2's). QILIN_NO_DYNAMIC_BLEND=1: off.
     bool dynamic_blend = false, dynamic_logic = false;
+    // Made without any optional extension (set_plain, or its driver refused the device with them): for a driver that
+    // fails with one of them. The renderer then leaves out the saved pipelines and those made ahead too.
+    bool plain = false;
+    std::vector<std::string> extensions;  // the device's, as it was made
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
     // Whether a sampler's LOD bias has an effect. Metal's samplers have none (VK_KHR_portability_subset's
@@ -149,6 +153,12 @@ struct Gpu {
     // The device to use when it's there (by its name, or its label where two have the same; empty: the best one).
     // Set before create.
     static void prefer(const std::string& name);
+    // The next devices made are plain ones (see plain).
+    static void set_plain(bool on);
+    static bool plain_wanted();
+    static std::atomic<int> refuse_devices_for_test;  // how many vkCreateDevices from now on are refused
+    // For the log: the limits a phone's driver may have lower than others, its memory, and what the device was made with.
+    std::vector<std::string> described() const;
     // Other programs' overlay and capture layers (Steam's overlay and Fossilize, OBS, RivaTuner, Overwolf, Bandicam,
     // ReShade, Epic's overlay, MangoHud) left out of the game, through the loader's own switches, for when one stops
     // the game starting. Set before create (it sets the loader's environment variables for this process).

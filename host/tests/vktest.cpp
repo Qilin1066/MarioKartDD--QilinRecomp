@@ -293,6 +293,9 @@ int window_present_test() {
     d.lose_surfaces_for_test(2);
     qilin::host::Display::surface_renewed();
     if (const int n = shown_within(12); n != 2) std::printf("vktest: after 2 lost surfaces %d pictures weren't shown\n", n), ++failures;
+    // Errors that aren't a lost surface's, from the acquire and from the present (a phone's driver, as its window goes).
+    d.refuse_pictures_for_test(2, 2);
+    if (const int n = shown_within(12); n < 4 || n == 12) std::printf("vktest: after 4 refused pictures %d weren't shown\n", n), ++failures;
     // The device lost under a window: the same window goes on with a new one.
     void* const window = d.sdl_window();
     qilin::host::throw_lost(true);
@@ -734,6 +737,25 @@ int main() {
             good = t.present(refused * 16u, 8, stairs.data(), 2.0f, 4) && good;
         }
         if (!good) std::puts("vktest: no memory for a screenshot or a picture: not left out, or not made after"), ++failures;
+    }
+    // A driver that refuses a device with the optional extensions gives one without: the same picture, and the next is whole again.
+    {
+        using qilin::host::Gpu;
+        pic = qilin::host::Picture{};
+        qilin::host::Display whole(o);
+        whole.set_picture(pic);
+        whole.present(16, 9, stairs.data(), 16.0f / 9.0f, 9);
+        Gpu::refuse_devices_for_test = 1;
+        qilin::host::Display t(o);
+        Gpu::refuse_devices_for_test = 0;
+        t.set_picture(pic);
+        t.present(16, 9, stairs.data(), 16.0f / 9.0f, 9);
+        const Gpu& g = t.gpu();
+        if (whole.gpu().plain || !g.plain || g.dynamic_blend || g.present_wait || g.device_fault || !g.extensions.empty() || t.read_back() != whole.read_back())
+            std::puts("vktest: a device refused with its extensions: none without, or another picture"), ++failures;
+        bool named = true;
+        for (const std::string& line : g.described()) named = named && line.size() > 20;
+        if (!named || g.described().size() != 3) std::puts("vktest: a device's description for the log"), ++failures;
     }
     // The device lost between two pictures: made again on a new one, the same.
     {

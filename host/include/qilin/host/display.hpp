@@ -189,6 +189,8 @@ public:
     void refuse_swapchains_for_test(int n);
     // (Tests.) The next `n` surfaces made anew for the window are lost again at once.
     void lose_surfaces_for_test(int n);
+    // (Tests.) The next `acquires` images of the window's and then `presents` presents answer with an error that isn't the surface's.
+    void refuse_pictures_for_test(int acquires, int presents);
     // Headless: the last frame presented, as RGBA8 at the target's size.
     std::vector<uint8_t> read_back();
     // The last picture as it is shown (through the settings' passes and look,
