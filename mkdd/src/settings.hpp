@@ -235,6 +235,7 @@ struct Settings {
     bool eu_rgb60 = false;            // OSGetEuRgb60Mode ("pal60"): the European disc's 60 Hz (EuRGB60) rather than 50; the game saves its own choice here
     bool skip_opening = false;        // the opening film passed by, straight to the title (driving.hpp)
     bool lap_times = false;           // each lap's time told against the best on that course (lap_book.hpp)
+    bool mods = true;                 // the mods folder's files in place of the disc's (boot.hpp's use_own_files), from the next start
     // [network]: LAN play through the Broadband Adapter (eth.hpp, lan.hpp), from the next start.
     bool lan = false;                 // the adapter fitted in serial port 1 (the game then offers LAN play)
     unsigned lan_port = 26510;        // the UDP port every copy of the game uses, 1024-65535

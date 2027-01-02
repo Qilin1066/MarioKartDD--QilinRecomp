@@ -897,6 +897,8 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!boolean(s.skip_opening)) return false;
             } else if (name == "lap_times") {
                 if (!boolean(s.lap_times)) return false;
+            } else if (name == "mods") {
+                if (!boolean(s.mods)) return false;
             } else if (name == "disc_speed") {
                 if (v == "console" || v == "1x" || v == "1") s.disc_speed = 1;
                 else if (v == "2x" || v == "2") s.disc_speed = 2;
@@ -905,7 +907,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 else if (v == "instant" || v == "0") s.disc_speed = 0;
                 else return fail("disc_speed is console, 2x, 4x, 8x or instant");
             } else {
-                return fail("[console] has no '" + name + "' (language sound progressive component_cable pal60 skip_opening lap_times disc_speed)");
+                return fail("[console] has no '" + name + "' (language sound progressive component_cable pal60 skip_opening lap_times mods disc_speed)");
             }
             return true;
         }
@@ -1346,6 +1348,9 @@ std::string settings_text(const Settings& s) {
          "skip_opening = " + b(s.skip_opening) + "\n"
          "# lap_times: at the end of each lap its time, and how far it is from your best on that course.\n"
          "lap_times = " + b(s.lap_times) + "\n"
+         "# mods: files in the folder mods (beside this one) named as the disc's are used in their place, from the next start:\n"
+         "# mods/Course/... or mods/<any name>/Course/...; a folder whose name begins with _ is put aside.\n"
+         "mods = " + b(s.mods) + "\n"
          "# disc_speed: how fast the disc drive reads: console (its loading times), 2x, 4x, 8x, or instant (as\n"
          "# fast as this computer reads the image). Takes effect at once; how the game plays doesn't change.\n"
          "disc_speed = " + (s.disc_speed == 1 ? std::string("console") : s.disc_speed == 0 ? std::string("instant") : std::to_string(s.disc_speed) + "x") + "\n"
@@ -1398,7 +1403,7 @@ std::map<std::string, std::string> setting_lines(const std::string& text) {
 }  // namespace
 
 bool waits_for_start(const Settings& chosen, const Settings& started) {
-    if (chosen.language != started.language || chosen.component_cable != started.component_cable || chosen.lan != started.lan) return true;
+    if (chosen.language != started.language || chosen.component_cable != started.component_cable || chosen.lan != started.lan || chosen.mods != started.mods) return true;
     return chosen.lan && (chosen.lan_port != started.lan_port || chosen.lan_multicast != started.lan_multicast || chosen.lan_peers != started.lan_peers);
 }
 

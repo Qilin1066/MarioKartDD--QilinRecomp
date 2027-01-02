@@ -19,6 +19,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -32,6 +35,7 @@
 #include "later.hpp"
 #include "build.hpp"
 #include "qilin/disc/disc.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/fine_condition.hpp"
 #include "qilin/rt/flight.hpp"
 #include "qilin/rt/options.hpp"
@@ -93,7 +97,35 @@ int32_t path_to_entry(std::string_view path) {
     return static_cast<int32_t>(dir);
 }
 
-// ---- the drive: one command at a time, the rest waiting by priority, each
+// ---- the player's own files in place of the disc's (boot.hpp's use_own_files): each has a place past the disc's end,
+// which a file opened gets as its start, and the drive reads there from the file.
+struct OwnFile {
+    std::filesystem::path file;
+    uint64_t at = 0;
+    uint32_t size = 0;
+};
+constexpr uint64_t kOwnFilesFrom = 0x60000000u;  // (a disc ends at 57058000)
+std::map<uint32_t, OwnFile> g_own_files;         // by entry; whole before the game starts, then only read
+
+const OwnFile* own_file_at(uint64_t offset) {
+    if (offset < kOwnFilesFrom) return nullptr;
+    for (const auto& [entry, own] : g_own_files)
+        if (offset >= own.at && offset < own.at + (uint64_t{own.size} + 63) / 32 * 32) return &own;
+    return nullptr;
+}
+// What a read gets: past the file's end, to the drive's next 32 bytes, zeros.
+bool read_own(const OwnFile& own, uint64_t offset, std::span<uint8_t> to, std::string& why) {
+    std::fill(to.begin(), to.end(), uint8_t{0});
+    const uint64_t from = offset - own.at;
+    const size_t n = from >= own.size ? 0 : size_t(std::min<uint64_t>(to.size(), own.size - from));
+    if (n == 0) return true;
+    std::ifstream in(own.file, std::ios::binary);
+    if (in && in.seekg(static_cast<std::streamoff>(from)) && in.read(reinterpret_cast<char*>(to.data()), static_cast<std::streamsize>(n))) return true;
+    why = qilin::utf8_path(own.file) + " can't be read";
+    return false;
+}
+
+// ---- the drive: one command at a time// ---- the drive: one command at a time, the rest waiting by priority, each
 // finishing as an interrupt after the time a drive takes. The game's own
 // bookkeeping counts on reads taking time (a completion callback that runs
 // before the call that started the read has returned finds it half done).
@@ -135,7 +167,8 @@ void read_into(Fetch& f) {
             f.error.clear();
         }
         f.data = std::make_unique_for_overwrite<uint8_t[]>(f.length);
-        if (auto read = game_disc().read(f.offset, std::span(f.data.get(), f.length)); !read) f.error = read.error();
+        if (const OwnFile* own = own_file_at(f.offset)) (void)read_own(*own, f.offset, std::span(f.data.get(), f.length), f.error);
+        else if (auto read = game_disc().read(f.offset, std::span(f.data.get(), f.length)); !read) f.error = read.error();
     } catch (const std::bad_alloc&) {
         f.error = "the system has no memory for it";
     }
@@ -633,8 +666,9 @@ bool open_entry(uint32_t n, uint32_t fi) {
     const std::string& path = entries[n].path;
     if (!say && path.size() > 4 && same_name(path.substr(path.size() - 4), ".thp"))
         rt::log("DVD: the game opens the movie %s (%u bytes)", path.c_str(), entries[n].size);
-    rt::poke32(fi + kFileStart, entries[n].offset);
-    rt::poke32(fi + kFileLength, entries[n].size);
+    const auto own = g_own_files.find(n);
+    rt::poke32(fi + kFileStart, own != g_own_files.end() ? uint32_t(own->second.at) : entries[n].offset);
+    rt::poke32(fi + kFileLength, own != g_own_files.end() ? own->second.size : entries[n].size);
     rt::poke32(fi + kTransferred, 0);
     rt::poke32(fi + kFileCallback, 0);
     rt::poke32(fi + kState, kEnd);
@@ -736,6 +770,67 @@ void DVDCheckDisk(Cpu& c) {
 void DVDGetCurrentDiskID(Cpu& c) { c.r[3] = 0x80000000u; }  // where the boot ROM read it to
 
 }  // namespace
+
+OwnFiles use_own_files(const std::filesystem::path& folder) {
+    namespace fs = std::filesystem;
+    OwnFiles found;
+    g_own_files.clear();
+    std::error_code ec;
+    const auto& entries = fst();
+    uint64_t next = kOwnFilesFrom;
+    // Every file under `from`; `root`: the folder the disc's own folders would lie in.
+    const auto take = [&](const fs::path& root, const fs::path& from) {
+        std::vector<fs::path> files;
+        for (fs::recursive_directory_iterator it(from, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code one;
+            if (it->is_regular_file(one)) files.push_back(it->path());
+        }
+        std::sort(files.begin(), files.end());
+        for (const fs::path& file : files) {
+            std::string name = qilin::utf8_path(file.lexically_relative(root));
+            std::replace(name.begin(), name.end(), '\\', '/');
+            const int32_t entry = path_to_entry(name);
+            std::error_code one;
+            const uint64_t size = fs::file_size(file, one);
+            if (entry <= 0 || entries[size_t(entry)].directory || one || size == 0 || size > 0x20000000u) {
+                if (found.unknown.size() < 20) found.unknown.push_back(name);
+                ++found.left_out;
+                continue;
+            }
+            OwnFile& own = g_own_files[uint32_t(entry)];
+            if (own.at == 0 || size > own.size) {  // (a second one of that file may need more room)
+                if (next + size + 64 > 0xFFFF0000u) {
+                    if (own.at == 0) g_own_files.erase(uint32_t(entry));
+                    ++found.left_out;
+                    continue;
+                }
+                own.at = next;
+                next += (size + 64 + 0x7FFF) & ~uint64_t{0x7FFF};
+            }
+            own.file = file, own.size = uint32_t(size);
+        }
+    };
+    std::vector<fs::path> folders;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code one;
+        if (it->is_directory(one)) folders.push_back(it->path());
+    }
+    std::sort(folders.begin(), folders.end());  // (the later name wins where two have the same file)
+    for (const fs::path& one : folders)
+        if (path_to_entry(qilin::utf8_path(one.filename())) > 0) take(folder, one);  // one of the disc's folders, right here
+    for (const fs::path& one : folders) {
+        const std::string name = qilin::utf8_path(one.filename());
+        if (name.starts_with('_') || path_to_entry(name) > 0) continue;  // (put aside, or taken above)
+        std::error_code is;
+        const fs::path root = fs::is_directory(one / "files", is) ? one / "files" : one;  // (as an extracted disc has them)
+        take(root, root);
+    }
+    found.used = g_own_files.size();
+    for (const auto& [entry, own] : g_own_files)
+        rt::log("DVD: %s comes from %s (%u bytes; the disc's has %u)", entries[entry].path.c_str(), qilin::utf8_path(own.file).c_str(), own.size, entries[entry].size);
+    for (const std::string& name : found.unknown) rt::log("DVD: %s in the mods folder is no file of the disc (or is empty): left out", name.c_str());
+    return found;
+}
 
 std::string dvd_last_open() {
     const int32_t n = g_last_opened.load(std::memory_order_acquire);

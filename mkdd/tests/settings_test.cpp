@@ -42,7 +42,7 @@ void check(bool ok, const std::string& what) { check(ok, what.c_str()); }
 bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
     if ( a.fullscreen != b.fullscreen || a.monitor != b.monitor || a.aspect_w != b.aspect_w ||
         a.aspect_h != b.aspect_h || a.hud != b.hud || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x ||
-        a.hud_inset_y != b.hud_inset_y || a.hud_size != b.hud_size || a.hud_hidden != b.hud_hidden || a.soft_bars != b.soft_bars || a.speedometer != b.speedometer || a.show_inputs != b.show_inputs || a.camera_view != b.camera_view || a.lap_times != b.lap_times ||
+        a.hud_inset_y != b.hud_inset_y || a.hud_size != b.hud_size || a.hud_hidden != b.hud_hidden || a.soft_bars != b.soft_bars || a.speedometer != b.speedometer || a.show_inputs != b.show_inputs || a.camera_view != b.camera_view || a.lap_times != b.lap_times || a.mods != b.mods ||
         a.music_volume != b.music_volume || a.effects_volume != b.effects_volume || a.voices_volume != b.voices_volume || a.key_ramp_ms != b.key_ramp_ms ||
         a.tilt_full != b.tilt_full || a.skip_opening != b.skip_opening || a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa ||
         a.fsr != b.fsr || a.sharpness != b.sharpness || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
@@ -651,7 +651,7 @@ int main() {
         mkdd::Settings s = d;
         s.fullscreen = true, s.monitor = "\"Odd\" #1 monitor ", s.aspect_w = 64, s.aspect_h = 27, s.hud = mkdd::Hud::stretched;
         s.hud_placement = mkdd::HudPlacement::custom, s.hud_inset_x = 7, s.hud_inset_y = 9;
-        s.speedometer = mkdd::Speedometer::mph, s.show_inputs = true, s.camera_view = 125, s.lap_times = true;
+        s.speedometer = mkdd::Speedometer::mph, s.show_inputs = true, s.camera_view = 125, s.lap_times = true, s.mods = false;
         s.hud_size = 65, s.hud_hidden = s.soft_bars = s.skip_opening = true, s.key_ramp_ms = 150, s.tilt_full = 20;
         s.music_volume = 30, s.effects_volume = 0, s.voices_volume = 55;
         s.scaling = host::Scaling::integer, s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 35, s.look = host::Look::crt;
@@ -948,6 +948,9 @@ int main() {
             check(mkdd::waits_for_start(chosen, d), "the game's language does");
             mkdd::Settings lan = d;
             lan.lan = true, chosen = lan, chosen.lan_peers = "10.0.0.2";
+            auto modded = d;
+            modded.mods = !modded.mods;
+            check(mkdd::waits_for_start(modded, d), "the mods folder does");
             check(mkdd::waits_for_start(lan, d) && mkdd::waits_for_start(chosen, lan) && !mkdd::waits_for_start(lan, lan), "LAN play does, and its players");
         }
         // A folder nothing can be written in (here: "inside" a file): the defaults, and the game goes on.

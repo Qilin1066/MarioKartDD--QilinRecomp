@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "android_touch.hpp"
+#include "boot.hpp"
 #include "builds.hpp"
 #include "card.hpp"
 #include "enhance.hpp"
@@ -2346,6 +2347,12 @@ void Menu::game_page() {
         }
         ImGui::TreePop();
     } else times_loaded_ = false;
+
+    ui::SeparatorText("Mods");
+    ui::Checkbox("Use the files in the mods folder", &s_.mods);
+    ui::TextWrapped("A changed course, music or other file of the game goes into the folder mods in the data folder, named as on the disc: mods/Course/Luigi.arc, or with a folder for each mod. From the next start.");
+    if (g_own_files_used || g_own_files_left_out)
+        ui::TextWrapped("In use now: %d files. Left out, as the disc has none of that name: %d.", int(g_own_files_used), int(g_own_files_left_out));
 
     ui::SeparatorText("Disc drive");
     {

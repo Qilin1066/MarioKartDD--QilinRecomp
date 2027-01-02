@@ -975,6 +975,11 @@ static int run(int argc, char** argv) {
             rt::log("settings: the first start, in this computer's language (%d)", own);
         }
     }
+    if (std::error_code ec; settings.mods && std::filesystem::is_directory(data / "mods", ec)) {
+        const mkdd::OwnFiles own = mkdd::use_own_files(data / "mods");
+        rt::log("mods: %zu files in place of the disc's, %zu left out", own.used, own.left_out);
+        mkdd::g_own_files_used = own.used, mkdd::g_own_files_left_out = own.left_out;
+    }
     // SRAM's language, sound mode and progressive flag; the component cable is the console's hardware (VIGetDTVStatus).
     mkdd::set_console(settings.language, settings.sound != 0, settings.progressive, settings.eu_rgb60);
     mkdd::g_component_cable.store(settings.component_cable, std::memory_order_relaxed);

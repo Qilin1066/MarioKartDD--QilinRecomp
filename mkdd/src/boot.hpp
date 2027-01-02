@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "qilin/rt/system.hpp"
 
@@ -24,6 +25,17 @@ const qilin::disc::Disc& game_disc();
 // running thread. False, and why, if not; `another` says it opened but is another disc (or
 // another revision): the drive then holds the wrong disc.
 bool reopen_game_disc(std::string* why, bool* another = nullptr);
+
+// Files of the player's own in place of the disc's (the data folder's mods, for changed courses, music and the like):
+// before the game starts, every file under `folder` named as one of the disc's is used for it, of whatever size. The
+// names are the disc's, right there (mods/Course/...) or in a folder for each mod (mods/<name>/Course/..., or
+// mods/<name>/files/Course/...); the later name wins, and one that begins with _ is put aside.
+struct OwnFiles {
+    size_t used = 0, left_out = 0;
+    std::vector<std::string> unknown;  // names the disc doesn't have, the first of them
+};
+OwnFiles use_own_files(const std::filesystem::path& folder);
+inline size_t g_own_files_used = 0, g_own_files_left_out = 0;  // for the settings menu: set before the game starts
 
 // __start, natively: registers, data, DBInit, OSInit, constructors, main, exit.
 [[noreturn]] void start_game();

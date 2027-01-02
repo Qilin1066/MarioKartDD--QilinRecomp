@@ -13,6 +13,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Controls: a controller with a motion sensor steers by tilting it, if you choose so.
 - Controls: a key or the D-pad can steer gradually, so that a short press steers a little.
 - "Skip the opening film": straight on to the title screen.
+- Mods: a changed course, music or other file of the game, put into the folder mods in the data folder under its name on the disc, is used in place of the disc's. Each mod can have a folder of its own.
 - "Soft bars": where the picture doesn't fill the window, it is shown there out of focus and dark, in place of black bars.
 - Display: 21:9 is exactly 21:9. It was a little wider (64:27).
 - What the game says of a network that can't be used, of a save that can't be read and of settings that can't be written has its reason in your language too. The reason was in English.

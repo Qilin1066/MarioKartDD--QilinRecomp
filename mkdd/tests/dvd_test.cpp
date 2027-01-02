@@ -155,6 +155,36 @@ int main() {
         std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(text)), p);
         return dvd("DVDOpen", text, fi);
     };
+    {   // Files of the player's own: another size, a folder of a mod's, one put aside, one the disc doesn't have.
+        namespace fs = std::filesystem;
+        const fs::path mods = path.parent_path() / (path.stem().string() + "-mods");
+        const auto write = [&](const char* name, size_t size, uint8_t fill) {
+            fs::create_directories((mods / name).parent_path());
+            std::ofstream(mods / name, std::ios::binary) << std::string(size, char(fill));
+        };
+        write("course/Luigi.arc", 0x3005, 0x11);
+        write("A pack/files/a.bin", 50, 0x22);
+        write("B pack/a.bin", 70, 0x33);
+        write("B pack/Course/none.arc", 10, 0x44);
+        write("_Aside/Course/big.bin", 10, 0x55);
+        const mkdd::OwnFiles own = mkdd::use_own_files(mods);
+        check(own.used == 2 && own.left_out == 1 && own.unknown.size() == 1 && own.unknown[0] == "Course/none.arc", "two files are the player's, one is none of the disc's");
+        dvd("DVDInit");
+        open("/Course/Luigi.arc", file1), open("/a.bin", file2), open("/Course/big.bin", file3);
+        check(rt::peek32(file1 + 0x34) == 0x3005 && rt::peek32(file2 + 0x34) == 70 && rt::peek32(file3 + 0x34) == kBigSize, "the game sees their sizes, and the disc's for the rest");
+        callbacks.clear();
+        dvd("DVDReadAsyncPrio", file1, buffer, 0x1020, 0x2000, cb, 2);
+        advance(cpu, ms(3000));
+        check(callbacks.size() == 1 && callbacks[0].a0 == 0x1020 && *rt::guest_ptr(buffer) == 0x11 && *rt::guest_ptr(buffer + 0x1004) == 0x11 && *rt::guest_ptr(buffer + 0x1005) == 0 &&
+                  *rt::guest_ptr(buffer + 0x101F) == 0, "one is read to its end, and zeros to the drive's next 32 bytes");
+        dvd("DVDReadAsyncPrio", file2, buffer, 0x40, 0, cb, 2), dvd("DVDReadAsyncPrio", file3, buffer2, 0x1000, 0x1000, cb, 2);
+        advance(cpu, ms(3000));
+        check(*rt::guest_ptr(buffer) == 0x33 && holds(buffer2, kBig + 0x1000, 0x1000), "the later mod wins, and the disc's own are read as ever");
+        check(mkdd::use_own_files(path.parent_path() / "no such folder").used == 0, "no folder, nothing of the player's");
+        callbacks.clear();
+        std::error_code ec;
+        fs::remove_all(mods, ec);
+    }
     dvd("DVDInit");
     dvd("DVDInit");  // the game calls it again after OSInit
     rt::poke32(file1 + 0x20, 123);
