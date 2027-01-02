@@ -165,6 +165,7 @@ private:
     };
     struct Prepared {
         uint8_t how;  // 0 as loaded, 1 paired, 2 alone (the newer matrix under the blended view)
+        bool rests;     // (1, 2) where it is before the camera at both ends: exactly the game's own matrix
         Motion motion;  // (alone: only m[1])
         float mv0[12];  // paired: the older frame's matrix as it was loaded (phase 0 is exactly it)
         uint32_t prev;  // paired: the older frame's load

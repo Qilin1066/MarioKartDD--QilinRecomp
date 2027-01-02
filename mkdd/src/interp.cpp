@@ -401,6 +401,12 @@ void texture_turned(const float a[2][4], const TextureTurn& turn, float t, float
     }
 }
 
+// The same matrix, but for the last digits that putting it together from a camera and a place can change.
+static bool near_equal(const float a[12], const float b[12]) {
+    for (int i = 0; i < 12; ++i)
+        if (!(std::fabs(a[i] - b[i]) <= 2e-6f * std::max(1.0f, std::fabs(b[i])))) return false;
+    return true;
+}
 void blend_matrix(const float a[12], const float b[12], float t, float out[12]) {
     Motion o{};
     motion_of(a, b, o);
@@ -679,6 +685,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
             else if (g_probe && l0 && l0->view != l1.view) ++g_probe->other_view;
             if (pr.how == 1) ++counts_.paired;
             else ++counts_.alone;
+            pr.rests = pr.how == 1 ? !pr.turned_on && near_equal(l0->mv, l1.mv) : std::memcmp(&vp.from, &vp.to, sizeof vp.to) == 0;
         }
         c = c_end;
     }
@@ -1028,7 +1035,9 @@ void Blender::move(const gx::Frame& cur, float t, const Out& out) {
         const Stand& stand = stands_[k];
         const Prepared& pr = prepared_[stand.load];
         float* const m = blended_.data() + 24 * k;
-        if (pr.how == 1 && t <= 0.0f) {
+        if (pr.rests) {  // as the game has it: put together again, what lies right at the edge of the view fell behind it
+            std::memcpy(m, cur.loads[stand.load].mv, 48);
+        } else if (pr.how == 1 && t <= 0.0f) {
             std::memcpy(m, pr.mv0, 48);
         } else {
             float model[12];

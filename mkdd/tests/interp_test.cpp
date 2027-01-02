@@ -862,6 +862,45 @@ void world_marks() {
     }
 }
 
+// A veil laid over the whole view at its very edge, while something else moves: at every phase exactly the game's own
+// matrix, whether the frame before had it or not. Put together again from camera and place, a last digit took it behind
+// the edge, and some pictures between were without it (Wii Fit Plus's gym: black flashes).
+void veil_at_the_edge() {
+    const float turn = 0.7f, c = std::cos(turn), s = std::sin(turn);
+    const float view[12] = {c, 0, s, 3.3f, 0, 1, 0, -1.7f, -s, 0, c, -11.3f};
+    gx::Frame prev, cur;
+    for (gx::Frame* f : {&prev, &cur}) {
+        add_view(*f);
+        std::memcpy(f->views[0].m, view, sizeof view);
+        add_model(*f, 0, f == &cur ? 1.2f : 1.0f), add_model(*f, 0, 0);
+        if (f == &cur) add_model(*f, 0, 0);  // (this one new)
+        std::vector<gx::State> states;
+        for (size_t i = 0; i < f->loads.size(); ++i) {
+            states.push_back(f->states[i]);
+            if (i == 0) continue;
+            gx::Load& veil = f->loads[i];
+            veil.tag = 0x80002000u + uint32_t(i) * 0x1000u;
+            veil.mv[3] = 0.1f, veil.mv[7] = 0.3f, veil.mv[11] = -999.99f;
+            std::memcpy(states[i].posmtx, veil.mv, sizeof veil.mv);
+        }
+        f->states.clear();
+        for (const gx::State& state : states) f->states.push(state);
+    }
+    interp::Blender b;
+    check(b.pair(prev, cur) && b.counts().paired == 2 && b.counts().alone == 1, "a veil over a scene that moves, and one that is new");
+    bool stays = true, fresh = true, moves = true;
+    std::vector<gx::State> out(cur.states.size());
+    for (int k = 1; k < 64; ++k) {
+        picture(b, cur, float(k) / 64.0f, out);
+        moves &= out[0].posmtx[0][3] > 1.0f && out[0].posmtx[0][3] < 1.2f;
+        stays &= std::memcmp(out[1].posmtx, cur.loads[1].mv, sizeof cur.loads[1].mv) == 0;
+        fresh &= std::memcmp(out[2].posmtx, cur.loads[2].mv, sizeof cur.loads[2].mv) == 0;
+    }
+    check(moves, "what moves is between its two places");
+    check(stays, "the veil stays exactly where the game has it in every picture between");
+    check(fresh, "and so does the new one under a camera that stands still");
+}
+
 // Nothing moved since the frame before (a paused scene): no pictures between, the frame is shown
 // again; one thing moving, or the camera, and they are drawn.
 void still_frames() {
@@ -913,6 +952,7 @@ int main() {
     even_pictures();
     projection_cuts();
     still_frames();
+    veil_at_the_edge();
     wheel_angle_starts_again();
     turning_texture();
     pose_maths();
