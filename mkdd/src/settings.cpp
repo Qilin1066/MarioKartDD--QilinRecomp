@@ -336,14 +336,14 @@ void set_original_display(Settings& s, bool original) {
         s.aspect_h = 3;
         s.hud_placement = Settings{}.hud_placement;
         s.hud_size = 100, s.hud_hidden = false, s.soft_bars = false;
-        s.speedometer = Speedometer::off, s.show_inputs = false, s.camera_view = 100;
+        s.speedometer = Speedometer::off, s.show_inputs = false, s.camera_view = 100, s.whole_karts = false;
         s.brightness = s.contrast = s.gamma = s.saturation = 100;  // (the colour aid stays: a player who needs it can't compare without)
         return;
     }
     const auto enhanced = std::move(s.enhanced_display);
     s.scaling = enhanced->scaling;
     s.hud_size = enhanced->hud_size, s.hud_hidden = enhanced->hud_hidden, s.soft_bars = enhanced->soft_bars;
-    s.speedometer = enhanced->speedometer, s.show_inputs = enhanced->show_inputs, s.camera_view = enhanced->camera_view;
+    s.speedometer = enhanced->speedometer, s.show_inputs = enhanced->show_inputs, s.camera_view = enhanced->camera_view, s.whole_karts = enhanced->whole_karts;
     s.anisotropy = enhanced->anisotropy;
     s.smaa = enhanced->smaa;
     s.fsr = enhanced->fsr;
@@ -412,7 +412,7 @@ void picture_defaults(Settings& s) {
     s.aspect_w = d.aspect_w, s.aspect_h = d.aspect_h;
     s.hud = d.hud, s.hud_placement = d.hud_placement, s.hud_inset_x = d.hud_inset_x, s.hud_inset_y = d.hud_inset_y;
     s.hud_size = d.hud_size, s.hud_hidden = d.hud_hidden, s.soft_bars = d.soft_bars;
-    s.speedometer = d.speedometer, s.show_inputs = d.show_inputs, s.camera_view = d.camera_view;
+    s.speedometer = d.speedometer, s.show_inputs = d.show_inputs, s.camera_view = d.camera_view, s.whole_karts = d.whole_karts;
     s.scaling = d.scaling, s.smooth = d.smooth, s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness;
     s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
     s.brightness = d.brightness, s.contrast = d.contrast, s.gamma = d.gamma, s.saturation = d.saturation;
@@ -684,6 +684,8 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!boolean(s.show_inputs)) return false;
             } else if (name == "camera_view") {
                 if (!number(s.camera_view, kCameraViewLeast, kCameraViewMost, "%")) return false;
+            } else if (name == "whole_karts") {
+                if (!boolean(s.whole_karts)) return false;
             } else if (name == "soft_bars") {
                 if (!boolean(s.soft_bars)) return false;
             } else if (name == "scaling") {
@@ -829,7 +831,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!boolean(s.pause_asleep)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y hud_size hud_hidden speedometer show_inputs camera_view soft_bars scaling smooth smaa fsr sharpness fsr3 "
+                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y hud_size hud_hidden speedometer show_inputs camera_view whole_karts soft_bars scaling smooth smaa fsr sharpness fsr3 "
                             "fsr3_frame_generation look scanlines mask brightness contrast gamma saturation colour_aid colour_aid_strength "
                             "render_resolution anisotropy msaa draw_distance low_end_gpu keep_speed texture_lod_bias true_color vsync low_latency frame_rate gpu performance_overlay performance_overlay_short menu_scale menu_language "
                             "match_refresh variable_refresh texture_dump texture_load window_width window_height window_x window_y "
@@ -1099,6 +1101,8 @@ std::string settings_text(const Settings& s) {
         "speedometer = " + kSpeedometers[unsigned(s.speedometer)] + "\n"
         "show_inputs = " + b(s.show_inputs) + "\n"
         "camera_view = " + std::to_string(s.camera_view) + "\n"
+        "# whole_karts: every kart and its drivers in full detail however far off; the game draws the far ones plainer.\n"
+        "whole_karts = " + b(s.whole_karts) + "\n"
         "# soft_bars: where the picture doesn't fill the window, itself out of focus and dark in place of black bars.\n"
         "soft_bars = " + b(s.soft_bars) + "\n"
         "# The picture's size: integer (whole multiples of the console's, the sharpest), fit (the largest that\n"

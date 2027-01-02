@@ -1716,6 +1716,8 @@ void Menu::display_page() {
             int view = int(s_.camera_view);
             if (ui::SliderInt("Field of view in races", &view, int(kCameraViewLeast), int(kCameraViewMost), "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.camera_view = unsigned(view);
             if (ImGui::IsItemHovered()) ui::SetTooltip("More takes in more of the course around the kart, and everything is smaller and seems faster. 100% is the game's own.");
+            ui::Checkbox("All karts in full detail", &s_.whole_karts);
+            if (ImGui::IsItemHovered()) ui::SetTooltip("The game draws karts and drivers far off with plainer models. A little more work for the graphics card, most in split screen.");
         }
         if (ui::Button("Reset to original")) s_.hud_placement = HudPlacement::original, s_.hud_inset_x = s_.hud_inset_y = 0, s_.hud_size = 100, s_.hud_hidden = false;
         ui::TextDisabled("Parts at the sides move in by the horizontal inset, and those also at the top or bottom by the vertical one; "

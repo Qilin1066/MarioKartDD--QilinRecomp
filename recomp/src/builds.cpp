@@ -296,6 +296,7 @@ constexpr Place kGm4e01Places[] = {
     {"SetClipper__7KartCamFv", 0x802B3190u, true},
     {"CheckClipper__7KartCamFv", 0x802B3200u, true},
     {"GetCamFovy__8KartCtrlFi", 0x802B1254u, true},
+    {"DoLod__8KartCtrlFv", 0x802B0E40u, true},  // which karts are drawn plainer (enhance.cpp's set_whole_karts)
 };
 
 // The EABI runtime's memcpy and __fill_mem in .init (native_memory.hpp's helpers).

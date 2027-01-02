@@ -65,6 +65,7 @@ constexpr uint32_t kCameras = 0x200;      // KartCtrl: KartCam* for each camera 
 constexpr uint32_t kCameraFar = 0x154;    // KartCam: copied to the clipper and used by GrafPort
 constexpr uint32_t kCameraAspect = 0x168; // KartCam: the aspect DoPort gave it (8029E194)
 constexpr uint32_t kCameraFovy = 0x148;   // KartCam: its angle of view up and down, in degrees (802B3544)
+constexpr uint32_t kCameraDetail = 0x198;  // KartCam: how far off a kart is given its plainer model (802B0ECC)
 constexpr uint32_t kCameraKart = 0xE3;    // KartCam: the kart it follows (802B358C)
 constexpr uint32_t kBodies = 0xA0;        // KartCtrl: KartBody* for each kart (GetCarSpeed, 802B146C)
 constexpr uint32_t kBodyState = 0x578, kBodyHeld = 0x200, kBodySpeed = 0x444;  // KartBody: the same function's
@@ -158,12 +159,20 @@ void camera_angle(Cpu& c) {
     const float view = g_view.load(std::memory_order_relaxed), own = float(c.ps0[1]);
     if (view != 1.0f && own >= 10.0f && own <= 120.0f) give(c, seen_angle(own, view));
 }
+// Every kart at the detail of a near one (set_whole_karts): KartCtrl::DoLod gives a kart its plainer model when it is
+// further from a camera than that camera says; while it looks, each says further than any course reaches.
+std::atomic<bool> g_whole_karts{false};
+void kart_detail(Cpu& c) {
+    static const rt::GuestFn original = rt::wrapped(build::at("DoLod__8KartCtrlFv"));
+    with_whole_karts(c, original);
+}
 const build::Native kWrappers[] = {
     {kWipeCircle, wipe_circle, "TWipeCircle::drawBufferImage"},
     {"setPort__8GrafPortFv", port_set, "GrafPort::setPort"},
     {"SetClipper__7KartCamFv", clipper_set, "KartCam::SetClipper"},
     {"CheckClipper__7KartCamFv", clipper_checked, "KartCam::CheckClipper"},
     {"GetCamFovy__8KartCtrlFi", camera_angle, "KartCtrl::GetCamFovy"},
+    {"DoLod__8KartCtrlFv", kart_detail, "KartCtrl::DoLod"},
 };
 
 // A race in progress holds copies of the getters' values: each camera's is
@@ -242,6 +251,24 @@ float seen_angle(float degrees, float view) {
 }
 void set_camera_view(unsigned percent) { g_view.store(float(std::clamp(percent, 50u, 200u)) / 100.0f, std::memory_order_relaxed); }
 
+void set_whole_karts(bool on) { g_whole_karts.store(on, std::memory_order_relaxed); }
+void with_whole_karts(Cpu& c, rt::GuestFn original) {
+    if (!g_whole_karts.load(std::memory_order_relaxed)) return original(c);
+    const uint32_t ctrl = c.r[3];
+    std::array<uint32_t, 4> at{};
+    std::array<float, 4> own{};
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t cam = in_ram(ctrl) ? rt::peek32(ctrl + kCameras + 4 * i) : 0;
+        if (!in_ram(cam) || std::find(at.begin(), at.end(), cam + kCameraDetail) != at.end()) continue;
+        own[i] = peekf(cam + kCameraDetail);
+        if (!(own[i] > 0.0f && own[i] < 1e9f)) continue;
+        at[i] = cam + kCameraDetail;
+        pokef(at[i], 1e9f);
+    }
+    original(c);
+    for (size_t i = 0; i < 4; ++i)
+        if (at[i]) pokef(at[i], own[i]);
+}
 void set_draw_distance(unsigned multiplier) {
     g_distance.store(std::clamp(multiplier, 1u, 16u), std::memory_order_relaxed);
 }

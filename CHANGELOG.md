@@ -7,6 +7,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Sound: the music, the effects and the drivers' voices each have a volume of their own.
 - Races: a speedometer (km/h or mph) and "Show what is pressed" at the lower edge of each player's picture, both off until you choose them.
 - Races: "Field of view", 80 to 150 percent of the game's own, in split screen too.
+- Races: "All karts in full detail": karts and drivers far off keep their near models.
 - "Say each lap's time": at the end of a lap its time and how far it is from your best on that course and in that class. The races you drive to the end are kept in race-times.csv in the data folder, and the Game page lists your best of each course.
 - The HUD's parts at the sides can be made smaller, or left out while you drive; a key or button of your choice switches them off and on.
 - Controls: "The kart accelerates by itself", for each player; B still brakes.

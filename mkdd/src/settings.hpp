@@ -138,6 +138,7 @@ struct Settings {
     Speedometer speedometer = Speedometer::off;  // each view's kart's speed at its lower edge (race_readouts.hpp)
     bool show_inputs = false;         // ... and what its player presses
     unsigned camera_view = 100;       // percent: how much more or less a race's cameras take in (enhance.hpp's set_camera_view)
+    bool whole_karts = false;         // every kart with its near model however far off (enhance.hpp's set_whole_karts)
     bool soft_bars = false;           // the window's bare parts beside a picture: itself out of focus, not black (host::Picture)
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel

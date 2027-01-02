@@ -645,10 +645,28 @@ void test_camera_view() {
     check(close(enhance::seen_angle(60.0f, 1.0f), 60.0f, 0.001f) && close(enhance::seen_angle(60.0f, 1.5f), 81.787f, 0.01f) && enhance::seen_angle(115.0f, 2.0f) <= 130.0f,
           "half as much again is taken in, and never a half circle");
     const auto wrapped = enhance::wrappers();
-    check(wrapped.size() == 5, "the wipe and the four places a camera's angle is read");
+    check(wrapped.size() == 6, "the wipe, the four places a camera's angle is read and the karts' detail");
 }
 
-// The player's volumes, as the game's mixers// The player's volumes, as the game's mixers see them: turned while one runs, and as they were after.
+// Karts far off in full detail: each camera's distance is beyond every course while the game chooses, and its own after.
+std::array<float, 2> g_detail_seen;
+void test_whole_karts() {
+    race(2, {kWhole, kHalf});
+    pokef(cam(0) + 0x198, 3000.0f), pokef(cam(1) + 0x198, 1500.0f);
+    rt::Cpu c = rt::new_cpu();
+    const auto look = [](rt::Cpu&) { g_detail_seen = {peekf(cam(0) + 0x198), peekf(cam(1) + 0x198)}; };
+    c.r[3] = kKartCtrl;
+    enhance::with_whole_karts(c, look);
+    check(g_detail_seen[0] == 3000.0f && g_detail_seen[1] == 1500.0f, "off, the game chooses by its own distances");
+    enhance::set_whole_karts(true);
+    enhance::with_whole_karts(c, look);
+    check(g_detail_seen[0] >= 1e9f && g_detail_seen[1] >= 1e9f && peekf(cam(0) + 0x198) == 3000.0f && peekf(cam(1) + 0x198) == 1500.0f,
+          "on, no kart is too far, and the cameras keep their own distances after");
+    enhance::set_whole_karts(false);
+    rt::poke32(kRaceMgrPtr, 0);
+}
+
+// The player's volumes, as the game's mixers see them: turned while one runs, and as they were after.
 std::array<float, 17> g_heard;
 void listen(rt::Cpu&) {
     for (unsigned i = 0; i < 16; ++i) g_heard[i] = peekf(0x80300000u + 28 + 108 * i);
@@ -674,7 +692,7 @@ void test_sound_mix() {
     check(g_heard[16] == 0.8f && g_heard[3] == 0.53f, "at their usual volumes nothing is touched");
 }
 
-// The HUD smaller, and hidden while driving// The HUD smaller, and hidden while driving: a part at a side shrinks about its edge, the middle stays, and only a
+// The HUD smaller, and hidden while driving: a part at a side shrinks about its edge, the middle stays, and only a
 // driven race hides anything.
 void test_hud_size() {
     hud::set_widening_source([] { return g_test_widening; });
@@ -1125,6 +1143,7 @@ int main() {
     test_sound_mix();
     test_race_readouts();
     test_camera_view();
+    test_whole_karts();
     test_confirming_shape();
     test_partial_matrix();
     test_frame_buffer_lines();

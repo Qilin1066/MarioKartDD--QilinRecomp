@@ -261,6 +261,7 @@ constexpr Place kGm4p01Places[] = {
     {"SetClipper__7KartCamFv", 0x802B3154u, true},  // symbols.yml (-0x3C, as its neighbours)
     {"CheckClipper__7KartCamFv", 0x802B31C4u, true},  // symbols.yml (-0x3C, as its neighbours)
     {"GetCamFovy__8KartCtrlFi", 0x802B1218u, true},  // symbols.yml (-0x3C, as its neighbours)
+    {"DoLod__8KartCtrlFv", 0x802B0E04u, true},  // symbols.yml (-0x3C, as its neighbours)
     {"OSGetLanguage", 0x800EABE0u, true},  // symbols.yml (the PAL SDK's own)
 };
 // .init is the same in both builds (symbols.yml: memset, __fill_mem and memcpy where GM4E01

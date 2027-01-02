@@ -131,6 +131,7 @@ FUNCTIONS = {
     "SetClipper__7KartCamFv": ("wrap", "game: KartCam::SetClipper (the race cameras' angle)"),
     "CheckClipper__7KartCamFv": ("wrap", "game: KartCam::CheckClipper (the race cameras' angle)"),
     "GetCamFovy__8KartCtrlFi": ("wrap", "game: KartCtrl::GetCamFovy (the race cameras' angle)"),
+    "DoLod__8KartCtrlFv": ("wrap", "game: KartCtrl::DoLod (the karts' detail far off)"),
     "OSReport": ("lift", "dolphin/os: OSReport (formats through MSL's vprintf)"),
     "__PADDisableRecalibration": ("lift", "dolphin/pad: __PADDisableRecalibration (a flag in low memory)"),
     "EXIGetType": ("lift", "dolphin/exi: EXIGetType (a table over EXIGetID)"),

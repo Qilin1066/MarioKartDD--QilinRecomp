@@ -1818,6 +1818,7 @@ static int run(int argc, char** argv) {
             mkdd::hud::set_size(float(settings.hud_size) / 100.0f);
             mkdd::hud::set_hidden(settings.hud_hidden);
             mkdd::enhance::set_camera_view(settings.camera_view);
+            mkdd::enhance::set_whole_karts(settings.whole_karts);
             mkdd::driving::set_skip_opening(settings.skip_opening);
         }
         if (display && look_over && mkdd::enhance::aspect_supported()) {  // the picture's shape and the HUD's place, as they are now

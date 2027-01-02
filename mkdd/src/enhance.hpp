@@ -26,6 +26,9 @@ void set_aspect(float aspect, Hud hud);
 // distance; seen_angle: a camera's angle so, in degrees.
 void set_camera_view(unsigned percent);
 float seen_angle(float degrees, float view);
+// Every kart drawn with its near model however far off; with_whole_karts: the game's choice of them, made so.
+void set_whole_karts(bool on);
+void with_whole_karts(qilin::rt::Cpu& c, qilin::rt::GuestFn original);
 void set_draw_distance(unsigned multiplier);
 // The shape to show the newest recorded frame at: the aspect asked for if it
 // was drawn during a race, else 4:3.
