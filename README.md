@@ -34,7 +34,7 @@ Run **Play Mario Kart Arcade GP.bat** from this checkout and choose Arcade GP (U
 
 Use [Dolphin 2512-395 or newer](https://dolphin-emu.org/download/). You can set `QILIN_ARCADE_DOLPHIN` or pass `-DolphinPath` with the path to `Dolphin.exe` or its installation folder. To start a specific game, pass `-Game gp`, `-Game gp2-us`, or `-Game gp2-jp` to the batch file. Use `-RomDirectory` to select a different folder.
 
-The arcade launcher accepts raw ISO and GCM disc images. If it finds more than one copy of a game, the menu asks which file to use. To play an image by path, drop it onto **Play Mario Kart Arcade GP.bat**, pass `-Image "path to game.iso"`, or give the path after `"Play Double Dash.bat" -Arcade`. When you choose an image directly, the launcher looks next to it for `segaboot.gcm`. Use `-RomDirectory` with `-Image` if you keep Segaboot elsewhere.
+The arcade launcher accepts `.iso`, `.gcm`, `.rvz`, `.wia` and `.ciso` disc images, in the folder itself or in folders inside it. If it finds more than one copy of a game, the menu asks which file to use. To play an image by path, drop it onto **Play Mario Kart Arcade GP.bat**, pass `-Image "path to game.iso"`, or give the path after `"Play Double Dash.bat" -Arcade`. When you choose an image directly, the launcher looks next to it for `segaboot.gcm`. Use `-RomDirectory` with `-Image` if you keep Segaboot elsewhere.
 
 Run `"Play Mario Kart Arcade GP.bat" -List` for a JSON inventory of detected images, read errors, and the SegaBoot file in the ROMs folder. Listing does not start Dolphin.
 

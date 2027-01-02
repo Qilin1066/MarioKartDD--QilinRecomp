@@ -190,6 +190,37 @@ try {
     Assert-True ($launches.Count -eq 8) 'A truncated duplicate prevented a readable ISO from launching.'
     Assert-True ($warnings -match 'Truncated GP 2') 'The launcher did not identify the truncated ISO.'
 
+    # Compressed images, which Dolphin reads itself, and discs in folders of their own.
+    $packedRoms = Join-Path $root 'Packed ROMs'
+    $packedFolder = Join-Path $packedRoms 'Arcade\GP 2'
+    $null = [IO.Directory]::CreateDirectory($packedFolder)
+    $disc = New-DiscHeader 'GGPE02' 0x80
+    $rvz = [byte[]]::new(0x200)
+    [Array]::Copy([byte[]]@(0x52, 0x56, 0x5A, 1), $rvz, 4)
+    $rvz[0x32] = 2  # as long as it says: 0x200 bytes
+    [Array]::Copy($disc, 0, $rvz, 0x58, $disc.Length)
+    $rvzPath = Join-Path $packedFolder 'GP 2.rvz'
+    [IO.File]::WriteAllBytes($rvzPath, $rvz)
+    $ciso = [byte[]]::new(0x8100)
+    [Array]::Copy([Text.Encoding]::ASCII.GetBytes('CISO'), $ciso, 4)
+    $ciso[6] = 0x20  # blocks of 2 MiB
+    $ciso[8] = 1
+    [Array]::Copy((New-DiscHeader 'GGPE01' 0x80), 0, $ciso, 0x8000, 0x80)
+    $cisoPath = Join-Path $packedRoms 'GP.ciso'
+    [IO.File]::WriteAllBytes($cisoPath, $ciso)
+    $packed = & $launcher -List -RomDirectory $packedRoms | ConvertFrom-Json
+    Assert-True ($packed.games[1].images -ccontains $rvzPath) 'A compressed image in a folder of its own was not found.'
+    Assert-True ($packed.games[0].images -ccontains $cisoPath -and $packed.issues.Count -eq 0) 'A CISO image was not found.'
+    $launched = $launches.Count
+    $warnings = & $launcher -Image $rvzPath -DolphinPath $dolphin -DolphinUserDirectory (Join-Path $root 'Profile without firmware') 3>&1
+    Assert-True ($launches.Count -eq $launched + 1 -and $launches[-1].CommandLine.Contains('-e "{0}"' -f $rvzPath)) 'A compressed image did not launch.'
+    Assert-True ($warnings -match 'no segaboot.gcm') 'Missing firmware was not mentioned.'
+    $launches.RemoveAt($launches.Count - 1)
+    $rvz[0x31] = 1  # says it is 64 KiB longer than it is
+    [IO.File]::WriteAllBytes($rvzPath, $rvz)
+    $short = (& $launcher -List -RomDirectory $packedRoms | ConvertFrom-Json).issues
+    Assert-True ($short.Count -eq 1 -and $short[0].error -like '*cut short*') 'A compressed image cut short was not reported.'
+
     $unavailableDolphin = Join-Path $root 'Not installed.exe'
     $inventory = & $launcher -List -RomDirectory $roms -DolphinPath $unavailableDolphin | ConvertFrom-Json
     Assert-True ($inventory.games.Count -eq 3 -and $launches.Count -eq 8) 'Listing images required or launched Dolphin.'

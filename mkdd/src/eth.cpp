@@ -44,6 +44,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -84,6 +85,11 @@ struct Adapter {
     std::atomic<lan::Link*> wire{nullptr};  // the link once it is there: at the start, or later (keep_looking)
     std::mutex note_lock;
     std::string link_note, problem;         // what it is on; what the player is to be told (take_lan_problem)
+    struct Heard {
+        std::string address;
+        std::chrono::steady_clock::time_point at;
+    };
+    std::map<Mac, Heard> heard;  // (note_lock) the other consoles, by their adapters' addresses
     std::thread opening;  // opens the link while the game starts (set_lan); joined by ETHInit
     std::string open_note;
     // The receiver thread's side.
@@ -215,6 +221,21 @@ uint64_t adapter_deadline() {
     return !a.posted && a.on_header && a.waiting.load(std::memory_order_relaxed) ? 0 : UINT64_MAX;
 }
 
+// Who is there, for the menu: each other console's frames say whose they are. Once a second of each is enough.
+void note_console(Adapter& a, const std::vector<uint8_t>& frame, const lan::Link* link) {
+    Mac from;
+    std::copy_n(frame.begin() + 6, from.size(), from.begin());
+    if (from == a.mac) return;  // (the group gives back what this one sent)
+    const auto now = std::chrono::steady_clock::now();
+    static Mac last{};
+    static std::chrono::steady_clock::time_point last_at{};
+    if (from == last && now - last_at < std::chrono::seconds(1)) return;
+    last = from, last_at = now;
+    const std::lock_guard l(a.note_lock);
+    if (a.heard.size() >= 64 && !a.heard.contains(from)) return;
+    a.heard[from] = {link->sender(), now};
+}
+
 void receive_loop(lan::Link* link) {
     run_on_any_core();
     // It only passes frames on, and the race on every console waits for them: ahead of the work that
@@ -225,6 +246,7 @@ void receive_loop(lan::Link* link) {
     for (;;) {
         if (!link->receive(frame, 200)) continue;
         a.received.fetch_add(1, std::memory_order_relaxed);
+        note_console(a, frame, link);
         if (!a.listening.load(std::memory_order_relaxed)) continue;  // muted: the adapter takes nothing in
         {
             std::lock_guard l(a.lock);
@@ -423,6 +445,16 @@ std::string lan_status() {
                   static_cast<unsigned long long>(a.sent.load()), static_cast<unsigned long long>(a.received.load()),
                   static_cast<unsigned long long>(a.delivered.load()), static_cast<unsigned long long>(a.dropped.load()), on.c_str());
     return text;
+}
+
+std::vector<std::string> lan_heard() {
+    Adapter& a = adapter();
+    std::vector<std::string> out;
+    const auto now = std::chrono::steady_clock::now();
+    const std::lock_guard l(a.note_lock);
+    for (const auto& [mac, heard] : a.heard)
+        if (now - heard.at < std::chrono::seconds(15)) out.push_back(heard.address);
+    return out;
 }
 
 std::string take_lan_problem() {

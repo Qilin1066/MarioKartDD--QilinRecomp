@@ -17,6 +17,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Display: 21:9 is exactly 21:9. It was a little wider (64:27).
 - What the game says of a network that can't be used, of a save that can't be read and of settings that can't be written has its reason in your language too. The reason was in English.
 - German: the memory cards are called Memory Cards, as the game calls them.
+- LAN play: the settings say which other consoles are heard, and this computer's own address, for the others to type in.
+- Mario Kart Arcade GP: compressed disc images (.rvz, .wia, .ciso) and discs in folders of their own inside the ROMs folder are found. Where there is no segaboot.gcm, the launcher says so before the game starts.
 - Where the graphics chip can't draw sixty pictures a second, the game keeps its speed: some pictures are left out, where everything ran slow, the sound with it (#8). "Keep the game's speed when the GPU can't keep up" on the Display page switches it off.
 - On a graphics chip that is too slow, a race no longer stands still in every frame until the chip has answered whether a player's mark or the sun is hidden; such a mark may come or go a picture later (#8).
 - Controls: "Stick all the way at" for a worn stick that no longer gets to its edge, and "Gentler near the middle" for finer steering.

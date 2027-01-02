@@ -25,6 +25,8 @@
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -134,9 +136,47 @@ bool parse_peers(const std::string& text, std::vector<std::string>& out, std::st
     return true;
 }
 
+std::vector<std::string> own_addresses() {
+    std::vector<std::string> out;
+    const auto add = [&](const in_addr& at) {
+        char text[INET_ADDRSTRLEN] = {};
+        const uint32_t v = ntohl(at.s_addr);
+        // (Not the loopback interface's, nor one a network card gives itself when nobody gives it one.)
+        if ((v >> 24) == 127 || (v >> 16) == 0xA9FE || v == 0 || !inet_ntop(AF_INET, &at, text, sizeof text)) return;
+        if (std::find(out.begin(), out.end(), text) == out.end()) out.push_back(text);
+    };
+#if defined(_WIN32)
+    std::string why;
+    char host[256] = {};
+    if (!start_sockets(why) || gethostname(host, sizeof host - 1) != 0) return out;
+    addrinfo hints{}, *found = nullptr;
+    hints.ai_family = AF_INET, hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, nullptr, &hints, &found) != 0) return out;
+    for (const addrinfo* a = found; a; a = a->ai_next)
+        if (a->ai_family == AF_INET && a->ai_addr) {
+            sockaddr_in at{};
+            std::memcpy(&at, a->ai_addr, sizeof at);
+            add(at.sin_addr);
+        }
+    freeaddrinfo(found);
+#else
+    ifaddrs* found = nullptr;
+    if (getifaddrs(&found) != 0) return out;
+    for (const ifaddrs* a = found; a; a = a->ifa_next)
+        if (a->ifa_addr && a->ifa_addr->sa_family == AF_INET && (a->ifa_flags & IFF_UP)) {
+            sockaddr_in at{};
+            std::memcpy(&at, a->ifa_addr, sizeof at);
+            add(at.sin_addr);
+        }
+    freeifaddrs(found);
+#endif
+    return out;
+}
+
 struct Link::Impl {
     Socket s = kNoSocket;
     sockaddr_in group{};
+    sockaddr_in from{};  // the last datagram's
     uint16_t port = 0;
     std::atomic<bool> multicast{false};
     bool group_missing = false;        // asked for, not joined (look_again's own)
@@ -333,6 +373,11 @@ bool Link::send(const uint8_t* frame, size_t size) {
     return any;
 }
 
+std::string Link::sender() const {
+    char text[INET_ADDRSTRLEN] = {};
+    return impl_ && inet_ntop(AF_INET, &impl_->from.sin_addr, text, sizeof text) ? text : "";
+}
+
 bool Link::receive(std::vector<uint8_t>& frame, int timeout_ms) {
     if (!impl_) return false;
     Impl& d = *impl_;
@@ -355,7 +400,8 @@ bool Link::receive(std::vector<uint8_t>& frame, int timeout_ms) {
 #endif
     if (ready == 0) return false;
     if (ready < 0) return failed();
-    const auto got = ::recvfrom(d.s, reinterpret_cast<char*>(d.datagram.data()), int(d.datagram.size()), 0, nullptr, nullptr);
+    socklen_t from_size = sizeof d.from;
+    const auto got = ::recvfrom(d.s, reinterpret_cast<char*>(d.datagram.data()), int(d.datagram.size()), 0, reinterpret_cast<sockaddr*>(&d.from), &from_size);
     if (got < 0) {
 #if defined(_WIN32)
         if (WSAGetLastError() == WSAEMSGSIZE) return false;  // a datagram too large for a frame: skipped

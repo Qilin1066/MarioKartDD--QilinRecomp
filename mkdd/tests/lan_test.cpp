@@ -5,6 +5,7 @@
 // callbacks, a send reaching the other console and its completion.
 // Exits 77 (skipped) where no UDP socket can be had on the loopback interface.
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <random>
@@ -209,6 +210,12 @@ int main() {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     deliver(cpu);
+    {   // Who was heard: the other console once, whatever it sent; this one's own frames come back and are nobody's.
+        const auto heard = mkdd::lan_heard();
+        check(heard.size() == 1 && heard[0] == "127.0.0.1", "the other console is heard, by its computer's address");
+        for (const std::string& own : mkdd::lan::own_addresses())
+            check(!own.starts_with("127.") && !own.starts_with("169.254.") && std::count(own.begin(), own.end(), '.') == 3, "this computer's own addresses are ones another can reach");
+    }
     check(headers.size() == 2 && headers[0].type == 0x0800 && headers[0].length == ours.size() + 4 && headers[1].type == 0x0806,
           "only frames for this adapter, of the types asked for, reach the header callback, with the checksum counted");
     check(callbacks.size() == 2 && callbacks[0].fn == kOnFrame && callbacks[0].a0 == kBuffer && callbacks[0].a1 == ours.size() + 4,

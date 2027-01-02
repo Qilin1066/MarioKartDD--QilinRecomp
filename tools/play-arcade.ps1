@@ -80,11 +80,39 @@ function Assert-ArcadeFileTable([byte[]]$Table, [long]$ImageSize) {
     }
 }
 
+# The ID in a compressed image (.rvz, .wia) or one with its empty parts left out (.ciso), which Dolphin reads itself:
+# the disc's first bytes are kept as they are, in the format's own header or its first block.
+function Read-PackedArcadeDiscId([IO.BinaryReader]$Reader, [byte[]]$Header) {
+    $length = $Reader.BaseStream.Length
+    if ([Text.Encoding]::ASCII.GetString($Header, 0, 4) -ceq 'CISO') {
+        if ($Header[8] -ne 1) { return }
+        $at = 0x8000
+    } else {
+        $whole = ([long](Read-DiscInteger $Header 0x2C) -shl 32) -bor ([long](Read-DiscInteger $Header 0x30) -band 0xFFFFFFFFL)
+        $at = 0x58
+    }
+    $Reader.BaseStream.Position = $at
+    $start = $Reader.ReadBytes(0x20)
+    if ($start.Length -lt 0x20) { return }
+    $id = [Text.Encoding]::ASCII.GetString($start, 0, 6)
+    if ($id -cnotin $games.Values.Id) { return }
+    if ([BitConverter]::ToString($start, 28, 4) -ne 'C2-33-9F-3D') {
+        throw [IO.InvalidDataException]::new('The arcade image has an invalid GameCube disc signature.')
+    }
+    if ($whole -and $length -lt $whole) {
+        throw [IO.InvalidDataException]::new("The arcade image is cut short: $length of its $whole bytes are there.")
+    }
+    return $id
+}
+
 function Read-ArcadeDiscId([IO.FileInfo]$Image) {
     $reader = [IO.BinaryReader]::new($Image.OpenRead())
     try {
         $header = $reader.ReadBytes(0x42C)
         if ($header.Length -lt 6) { return }
+        if ($header.Length -ge 0x34 -and [Text.Encoding]::ASCII.GetString($header, 0, 4) -cin @("RVZ$([char]1)", "WIA$([char]1)", 'CISO')) {
+            return (Read-PackedArcadeDiscId $reader $header)
+        }
         $id = [Text.Encoding]::ASCII.GetString($header, 0, 6)
         if ($id -cnotin $games.Values.Id) { return }
         if ($header.Length -lt 0x42C) {
@@ -155,8 +183,9 @@ function Get-ArcadeLibrary([string]$Directory) {
         throw "Arcade ROM folder not found: $Directory"
     }
     $result = @{ Images = @{}; Issues = [Collections.Generic.List[object]]::new() }
-    foreach ($candidate in Get-ChildItem -LiteralPath $Directory -Force -File) {
-        if ($candidate.Extension -notin @('.iso', '.gcm')) { continue }
+    # (Discs sorted into folders of their own too.)
+    foreach ($candidate in Get-ChildItem -LiteralPath $Directory -Force -File -Recurse -Depth 2 -ErrorAction SilentlyContinue) {
+        if ($candidate.Extension -notin @('.iso', '.gcm', '.rvz', '.wia', '.ciso')) { continue }
         try {
             $id = Read-ArcadeDiscId $candidate
         } catch [IO.IOException], [IO.InvalidDataException], [UnauthorizedAccessException] {
@@ -183,7 +212,7 @@ function Select-ArcadeImage([string]$Directory, [string]$Game) {
     if ($interactive) {
         $available = @($games.Keys | Where-Object { $imagesById.ContainsKey($games[$_].Id) })
         if (-not $available.Count) {
-            throw "No Arcade GP or Arcade GP 2 ISO or GCM found in $Directory."
+            throw "No Arcade GP or Arcade GP 2 disc image (.iso, .gcm, .rvz, .wia or .ciso) found in $Directory."
         }
         $choice = Select-ArcadeOption ($available | ForEach-Object { $games[$_].Name }) 'Choose a game number'
         if ($null -eq $choice) { return }
@@ -278,7 +307,10 @@ function Install-Segaboot([string]$Source, [string]$UserDirectory) {
         Read-Segaboot $destination
         return
     }
-    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { return }
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
+        Write-Warning "There is no segaboot.gcm in the Dolphin profile ($triforce) nor at $Source. If the game stops at a black screen or a board error, put your own there."
+        return
+    }
     $bytes = Read-Segaboot $Source $true
 
     [void][IO.Directory]::CreateDirectory($triforce)

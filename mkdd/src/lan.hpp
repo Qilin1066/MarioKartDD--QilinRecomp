@@ -80,6 +80,9 @@ private:
     std::chrono::steady_clock::time_point tried_{};
 };
 
+// This computer's own addresses on its networks (IPv4, none of the loopback interface's): what another player types in.
+std::vector<std::string> own_addresses();
+
 class Link {
 public:
     // Open the socket, join the group and look up the peers. Null, with why,
@@ -96,6 +99,7 @@ public:
     // Wait up to `timeout_ms` for a datagram that carries a frame: true with
     // the frame in `frame`. Other datagrams on the port are skipped.
     bool receive(std::vector<uint8_t>& frame, int timeout_ms);
+    std::string sender() const;  // whose the last received one is (the receiver's own thread): "192.168.1.20"
     // What the log says of it: the port, the group, the peers.
     std::string description() const;
     size_t peer_count() const;

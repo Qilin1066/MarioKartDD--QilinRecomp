@@ -222,6 +222,8 @@ private:
     std::optional<laps::Book> book_;  // (read at the first lap)
     std::vector<laps::Book::Row> times_;
     bool times_loaded_ = false;
+    std::string own_addresses_;  // this computer's, looked up now and then while the page is open
+    uint64_t own_addresses_at_ = 0;
     std::vector<SaveBackup> save_history_;
     std::filesystem::path restore_file_;  // the one asked about (restore_question); empty: none
     std::string restore_label_;
