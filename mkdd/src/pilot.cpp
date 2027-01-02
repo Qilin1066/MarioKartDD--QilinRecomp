@@ -24,7 +24,8 @@
 //   MKDD_DEMOS=<course>/<views>:<seconds>,...  the demonstration races the title starts when nobody plays, one after
 //                                    the other on the courses given (ECourseID, hexadecimal: lap_book.cpp has the
 //                                    sixteen, 34 to 36, 38, 3A and 3B are the battle courses, which need `b`): the
-//                                    computer drives all eight karts. views: 1 to 4 players' views, or b, a battle of four
+//                                    computer drives all eight karts. views: 1 to 4 players' views, or b: a battle of
+//                                    four, whose karts stand still (the game has no drivers for it)
 //   MKDD_COURSE=<course>[:<laps>]    every race played is on that course, of so many laps
 // (Both for GM4E01 alone: they write to the game's own tables.)
 // Positions are read through the supported build's addresses (names from the disc's map):
@@ -187,7 +188,7 @@ bool pilot_pad(GcPad& pad) {
 }
 
 namespace {
-constexpr uint32_t kApplication = 0x803CBDA0u, kScene = 0x803C9CE0u, kSequence = 0x803CBDB0u, kDemoCount = 0x803CB7F8u, kCourses = 0x803322E8u, kRaceInfoAt = 0x803B145Cu;
+constexpr uint32_t kApplication = 0x803CBDA0u, kScene = 0x803C9CE0u, kSequence = 0x803CBDB0u, kDemoCount = 0x803CB808u, kCourses = 0x803322E8u, kRaceInfoAt = 0x803B145Cu;
 struct Demo {
     uint32_t course = 0, views = 1, frames = 0;
     bool battle = false;
@@ -227,14 +228,22 @@ void demo_frame() {
         if (application == 0xC || application == 8) g_demo_buttons = start;  // (the film, or the demonstration before)
         if (screen < 0x80000000u || screen >= 0x81700000u || rt::peek32(screen + 0x15C) != 1) return;
         set_courses(d.course);
-        rt::poke16(kDemoCount, d.battle ? 2 : d.views == 1 ? 0 : 1);
+        rt::poke16(kDemoCount, d.views == 1 ? 0 : 1);  // (one view or two: of three kinds the third is the first again)
         rt::poke32(screen + 0x170, 899);  // (a quarter of a minute without a press)
         rt::poke32(kRaceInfoAt + 0x28, 0);
         state = loading, frames = 0;
     } else if (state == loading) {
+        if (application == 0xC) {  // (after three of them the title shows its film again)
+            state = title;
+            return;
+        }
         if (!d.battle && d.views > 2 && application != 8 && rt::peek32(kRaceInfoAt + 0x28) != 0) {  // (as RaceInfo::setRace has it)
             rt::poke16(kRaceInfoAt + 0x20, uint16_t(d.views)), rt::poke16(kRaceInfoAt + 0x22, uint16_t(d.views));
             rt::poke16(kRaceInfoAt + 0x24, 2), rt::poke8(kRaceInfoAt, 1);
+        }
+        if (d.battle && application != 8 && rt::peek32(kRaceInfoAt + 0x28) != 0) {  // a balloon battle of four, one view each: nobody drives in it
+            rt::poke32(kRaceInfoAt + 8, 4), rt::poke16(kRaceInfoAt + 0x1C, 4);
+            rt::poke16(kRaceInfoAt + 0x20, 4), rt::poke16(kRaceInfoAt + 0x22, 4), rt::poke16(kRaceInfoAt + 0x24, 2), rt::poke8(kRaceInfoAt, 0);
         }
         if (application == 8 && rt::peek32(race_manager())) {
             state = race, frames = 0;

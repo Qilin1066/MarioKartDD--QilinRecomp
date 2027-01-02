@@ -64,6 +64,8 @@ def said():
     found |= {text for text in (text_of(m) for m in re.findall(LITERAL, pads)) if re.match(r"((Left|Right) |C-)?stick |D-pad |Pad (Up|Down|Left|Right)$|. \(trigger|Cross$|Circle$|Square$|Stick half way|Triangle$", text, re.I)}
     found |= {text_of(m) for m in re.findall(LITERAL, re.search(r"kHotkeyLabels\[\w*\] = \{(.*?)\};", settings, re.S)[1])}
     found.add("Mouse")
+    network = (SOURCE / "eth.hpp").read_text(encoding="utf-8")
+    found |= {text_of(m) for m in re.findall(LITERAL, re.search(r"lan_mismatch_text\(LanMatch m\) \{(.*?)\n\}", network, re.S)[1])}
     tuning = (SOURCE / "tuning.hpp").read_text(encoding="utf-8")
     found |= {text_of(m[0]) for m in re.finditer(STRING, tuning.split("limit_text(", 1)[1])}
     return {text.split("##")[0] for text in found if worded(text)}
