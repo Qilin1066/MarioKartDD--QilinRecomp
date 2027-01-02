@@ -72,6 +72,7 @@ TouchRace race_state() {
     out.finished = *rt::guest_ptr(director + 0x2a) != 0;
     out.replay = (rt::peek16(race + 0x2c) & 1) != 0;
     out.demo = rt::peek32(info + 0x28) != 0;
+    out.counting = rt::peek32(director + 0x30) != 0;  // (RaceDirector::doRunning, 8019FC38: 1 once Lakitu counts, 2 once the karts may go)
     out.paused = *rt::guest_ptr(places.pause) != 0;
     return out;
 }

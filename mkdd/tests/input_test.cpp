@@ -15,6 +15,7 @@
 #include "input.hpp"
 #include "driving.hpp"
 #include "input_map.hpp"
+#include "touch.hpp"
 #include "lap_book.hpp"
 #include "late_merge.hpp"
 #include "settings.hpp"
@@ -244,6 +245,13 @@ int main() {
         const GcPad g = map(one, rest);
         check(g.buttons == 0 && g.stick_x == 0 && g.stick_y == 0 && g.c_x == 0 && g.c_y == 0 && g.l == 0 && g.r == 0,
               "a controller at rest: nothing held, both sticks at the centre");
+    }
+    {
+        mkdd::TouchRace race;
+        race.phase = mkdd::kDrivingRacePhase, race.mode = 2, race.counting = false;
+        check(!mkdd::race_display_up(race), "while the cameras fly to the karts nothing of ours is over them");
+        race.counting = true;
+        check(mkdd::race_display_up(race), "once Lakitu counts down, it is");
     }
     {
         // A worn controller's stick rests off its centre: only that player's gets more room there.

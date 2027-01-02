@@ -169,7 +169,7 @@ void PADRead(Cpu& c) {  // (PADStatus[4]) -> the ports whose controllers can rum
     const TouchRace race = android_touch::race_now();
     const bool driven = touch_can_accelerate(race);
     hud::set_driven(driven);
-    readouts::g_driving.store(driven, std::memory_order_relaxed);
+    readouts::g_driving.store(race_display_up(race), std::memory_order_relaxed);
     laps::watch();
     static driving::OpeningSkip skips;
     static const uint32_t application = build::at_if_sure("msGameApp__6AppMgr");

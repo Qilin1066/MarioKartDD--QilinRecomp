@@ -421,6 +421,15 @@ void test_hud() {
               {{0, kLeave, "a part at the left"}, {1, kLeave, "a part at the right"}, {2, kLeave, "a part in the middle"}, {5, kLeave, "a line"}},
               10);
 
+        // The squares a race appears from: one effect over the whole screen, with a part of the HUD under it.
+        const auto squares = [](Gx& g) {
+            g.quad(20, 20, 120, 60);  // 0: top left
+            for (int row = 0; row < 8; ++row)
+                for (int column = row & 1; column < 11; column += 2)
+                    g.quad(float(column) * 56, float(row) * 56, float(column + 1) * 56, float(row + 1) * 56);  // 1-44
+        };
+        scene("a wipe of squares", hud::Place::edges, aspect, squares,
+              {{0, 0, "a part beside them"}, {1, kLeave, "the first square"}, {3, kLeave, "one at the left"}, {4, kLeave, "one in the middle"}, {44, kLeave, "the last"}}, 45);
         // Two views, one above the other, each the screen's width (the game's
         // sca3DViewPortDiv2): the 2D box is still the whole screen, cut by a scissor.
         const auto two_views = [](Gx& g) {

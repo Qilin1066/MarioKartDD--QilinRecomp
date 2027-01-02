@@ -137,6 +137,39 @@ bool between(const Flat& m, const Flat& a, const Flat& b) {
            std::abs(0.5f * (m.x0 + m.x1) - 0.5f * (one + other)) <= kTwinsEven * width && std::min(m.y1, a.y1) > std::max(m.y0, a.y0);
 }
 
+// A wipe of squares (TWipeCheck: the screen's every second square, which darken before a race appears): many parts of
+// one size that reach from side to side and from top to bottom are one screen effect, not parts at its sides and in its
+// middle. Taken apart, they left gaps between the sides' squares and the middle's, and overlapped. Taken out here.
+constexpr size_t kTiles = 20;  // at least
+void leave_tiles(std::vector<Flat>& flats) {
+    if (flats.size() < kTiles) return;
+    thread_local std::vector<uint8_t> seen;
+    seen.assign(flats.size(), 0);
+    bool any = false;
+    for (size_t i = 0; i + kTiles <= flats.size(); ++i) {
+        if (seen[i]) continue;
+        const Flat& one = flats[i];
+        const float w = one.x1 - one.x0, h = one.y1 - one.y0;
+        const auto alike = [&](const Flat& o) {
+            return same_view(o, one) && !o.clip && !o.follows && std::abs(o.x1 - o.x0 - w) < 0.01f * w + 0.01f && std::abs(o.y1 - o.y0 - h) < 0.01f * h + 0.01f;
+        };
+        size_t n = 0;
+        float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+        for (size_t j = i; j < flats.size(); ++j)
+            if (!seen[j] && alike(flats[j])) ++n, x0 = std::min(x0, flats[j].x0), x1 = std::max(x1, flats[j].x1), y0 = std::min(y0, flats[j].y0), y1 = std::max(y1, flats[j].y1);
+        const bool tiles = n >= kTiles && std::min(x1, one.right) - std::max(x0, one.left) >= kFills * (one.right - one.left) &&
+                           std::min(y1, one.bottom) - std::max(y0, one.top) >= kFills * (one.bottom - one.top);
+        any = any || tiles;
+        for (size_t j = flats.size(); j-- > i;)
+            if (!seen[j] && alike(flats[j])) seen[j] = tiles ? 2 : 1;
+    }
+    if (!any) return;
+    size_t kept = 0;
+    for (size_t i = 0; i < flats.size(); ++i)
+        if (seen[i] != 2) flats[kept++] = flats[i];
+    flats.resize(kept);
+}
+
 // The extent of a draw's vertices as the vertex shader places them.
 template <class VertexAt>
 void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, VertexAt v, float lo[2], float hi[2]) {
@@ -328,6 +361,7 @@ void place(gx::Frame& f) {
         fl.lane = anchor == fl.left ? -1 : anchor == fl.right ? 1 : 0;
         flats.push_back(fl);
     }
+    leave_tiles(flats);
     if (flats.empty()) return;
 
     // An expanding centre overlay must not absorb the right-hand map.
