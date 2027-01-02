@@ -662,6 +662,36 @@ void test_camera_view() {
     check(wrapped.size() == 6, "the wipe, the four places a camera's angle is read and the karts' detail");
 }
 
+// A word across the view keeps its shape in the middle, whatever it touches and however far it grows; a backdrop fills it.
+void test_hud_banner() {
+    hud::set_follows_world(nullptr);
+    hud::set_place(hud::Place::edges);
+    Gx g;
+    g_test_widening = 1.0f;
+    g.setup();
+    g.quad(10, 180, 60, 260);     // 0: a portrait at the left
+    g.quad(-31, 162, 641, 288);   // 1: START at rest
+    g.quad(62, 170, 590, 280);    // 2: a copy of it as it fades, beside the portrait
+    g.quad(0, 0, 608, 200);       // 3: a picture as wide as the view
+    g.quad(-416, 182, 256, 267);  // 4: the copy on its way out at the left
+    g.quad(457, 41, 602, 331);    // 5: the map
+    for (const float y : {182.0f, 202.0f, 222.0f}) g.quad(304, y, 447, y + 6), g.quad(163, y, 304, y + 6);  // 6-11: the countdown's speed lines
+    auto f = g.end();
+    if (!f || f->draws.size() != 12) return check(false, "twelve draws");
+    for (size_t i = 0; i < 5; ++i) f->draws[i].textures[0] = 0;
+    g_test_widening = 1.75f;
+    hud::place(*f);
+    const Span start = span_of(*f, 1), copy = span_of(*f, 2), back = span_of(*f, 3), side = span_of(*f, 0);
+    check(close(start.x1 - start.x0, 672 / 1.75f) && close(start.x0 + start.x1, 304 + 304 + (610 - 608) / 1.75f), "START keeps its shape, in the middle");
+    check(close(copy.x1 - copy.x0, 528 / 1.75f) && close((copy.x0 + copy.x1) / 2, 304 + (326 - 304) / 1.75f), "its copy stays with it");
+    check(close(back.x0, 0) && close(back.x1, 608) && close(side.x0, 10 / 1.75f), "a backdrop still fills the view, and the portrait is at its edge");
+    const Span leaving = span_of(*f, 4), map = span_of(*f, 5), line = span_of(*f, 6);
+    check(close((leaving.x0 + leaving.x1) / 2, 304 + (-80 - 304) / 1.75f), "on its way out the copy moves on evenly");
+    check(close(map.x1, 608 - 6 / 1.75f), "the map stays at its edge while the countdown's lines run to it");
+    check(close(line.x0, 304), "and they still start in the middle");
+    g_test_widening = 1.0f;
+}
+
 // Karts far off in full detail: each camera's distance is beyond every course while the game chooses, and its own after.
 std::array<float, 2> g_detail_seen;
 void test_whole_karts() {
@@ -1154,6 +1184,7 @@ int main() {
     test_hud();
     test_insets();
     test_hud_size();
+    test_hud_banner();
     test_sound_mix();
     test_race_readouts();
     test_camera_view();

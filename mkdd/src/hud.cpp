@@ -104,15 +104,31 @@ struct Flat {
     int lane;              // left, centre or right anchor; overlays cannot join another lane
     bool twin;             // one of two alike beside a part midway between them: goes with that part alone
     bool twins_trail;      // a trail (below) that ends at a twin: carries nothing else
+    bool banner;           // a word across the view (below): about the view's middle, and goes with nothing
 };
+
+// A word written across the view: START and the like, a picture far wider than tall, about the middle. It grows past
+// the view's edges (START's is 672 to 840 of 608 wide, its own margins outside), where it was taken for a screen effect
+// and left stretched; as it fades its two copies fly apart to the sides, and each jumped to its side's edge. Under
+// kBeyond a picture as wide as the view is a backdrop, which must fill it.
+constexpr float kBeyond = 1.04f;
+bool across_view(const Flat& f) {
+    const float width = f.right - f.left, height = f.bottom - f.top, w = f.x1 - f.x0, h = f.y1 - f.y0;
+    if (f.clip || f.follows || h < 0.1f * height || h > 0.6f * height || w < 0.6f * width) return false;
+    if (w >= kBeyond * width) return true;
+    return std::abs(0.5f * (f.x0 + f.x1) - 0.5f * (f.left + f.right)) <= 0.15f * width && std::min(f.x1, f.right) - std::max(f.x0, f.left) < kFills * width;
+}
 
 // Whether `t` is the trail of `h`, a part at a side of the same view: a line under half h's height,
 // inside it, with one end at the view's middle and the other at h (within a line's gap of it). The
 // end-of-race menu draws each star's trail as three such lines (608 wide: 120..304 to a star at
 // 77..123, each line 4 pixels high beside the star's 45). The countdown, which also overlaps the map, crosses the
-// middle, so it is no trail and leaves the map at its edge.
+// middle, so it is no trail and leaves the map at its edge. Its speed lines do run from the middle to the map for six
+// frames of each number, and took it with them, there and back: what a trail carries is no taller than kTrailed.
+constexpr float kTrailed = 0.2f;  // of the view's height (a star's 45 of 448; the map's 290)
 bool trails_to(const Flat& t, const Flat& h) {
     if (h.lane == 0) return false;  // (the two are in one view: the caller has seen to it)
+    if (h.y1 - h.y0 > kTrailed * (h.bottom - h.top)) return false;
     if (!(2 * (t.y1 - t.y0) < h.y1 - h.y0) || t.y0 < h.y0 || t.y1 > h.y1) return false;
     const float width = t.right - t.left, middle = 0.5f * (t.left + t.right), reach = kReaches * width, gap = kLineGap * width;
     const float inner = h.lane < 0 ? t.x1 : t.x0, outer = h.lane < 0 ? t.x0 : t.x1;
@@ -353,7 +369,8 @@ void place(gx::Frame& f) {
         }
         fl.left = view.x0, fl.right = view.x1, fl.top = view.y0, fl.bottom = view.y1;
         if (fl.x1 <= fl.left || fl.x0 >= fl.right || fl.y1 <= fl.top || fl.y0 >= fl.bottom) continue;
-        if (std::min(fl.x1, fl.right) - std::max(fl.x0, fl.left) >= kFills * (fl.right - fl.left)) continue;
+        fl.banner = d.textures[0] >= 0 && across_view(fl);
+        if (!fl.banner && std::min(fl.x1, fl.right) - std::max(fl.x0, fl.left) >= kFills * (fl.right - fl.left)) continue;
         // Read back by a texture copy later in the frame: something's work area.
         const Box visible{std::max(fl.x0, view.x0), std::max(fl.y0, view.y0),
                           std::min(fl.x1, view.x1), std::min(fl.y1, view.y1)};
@@ -365,7 +382,9 @@ void place(gx::Frame& f) {
             })) continue;
         fl.follows = follows && follows(f, d);
         float anchor;
-        if (!anchor_of(lanes, fl.left, fl.right, fl.x0, fl.x1, fl.follows, anchor)) continue;
+        fl.banner = fl.banner && !fl.follows;
+        if (fl.banner) anchor = 0.5f * (fl.left + fl.right);
+        else if (!anchor_of(lanes, fl.left, fl.right, fl.x0, fl.x1, fl.follows, anchor)) continue;
         fl.lane = anchor == fl.left ? -1 : anchor == fl.right ? 1 : 0;
         flats.push_back(fl);
     }
@@ -406,7 +425,7 @@ void place(gx::Frame& f) {
         for (uint32_t j = i + 1; j < flats.size(); ++j) {
             const Flat& a = flats[i];
             const Flat& b = flats[j];
-            if (!same_view(a, b) || a.follows || b.follows || a.twin || b.twin) continue;
+            if (!same_view(a, b) || a.follows || b.follows || a.twin || b.twin || a.banner || b.banner) continue;
             const float gap = std::max(a.x0, b.x0) - std::min(a.x1, b.x1);
             const float ha = a.y1 - a.y0, hb = b.y1 - b.y0;
             if (a.lane != b.lane && (gap < 0 || std::max(ha, hb) > 2 * std::min(ha, hb)) && !carries(a, b) && !carries(b, a)) continue;
@@ -439,7 +458,7 @@ void place(gx::Frame& f) {
         // A group of small sprites spanning the view is still HUD, not a fade.
         if (squeezing) {
             if (fl.follows) at = fl.original_center;  // a clipped mark still points at the same place in the scene
-            else anchor_of(p, fl.left, fl.right, x0[r], x1[r], false, at);
+            else if (!fl.banner) anchor_of(p, fl.left, fl.right, x0[r], x1[r], false, at);
         }
         float dx = 0, dy = 0;  // the insets' move, EFB pixels (a mark over the scene stays on what it marks)
         const bool moved = insets && !fl.follows && inset_of(fl.left, fl.right, fl.top, fl.bottom, x0[r], x1[r], y0[r], y1[r], across, down, dx, dy);
