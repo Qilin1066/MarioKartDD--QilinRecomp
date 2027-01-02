@@ -21,6 +21,7 @@
 
 #include "lan.hpp"
 #include "menu_text.hpp"
+#include "stop_words.hpp"
 #include "disc_names.hpp"
 #include "settings.hpp"
 #include "qilin/host/file_worker.hpp"
@@ -853,6 +854,13 @@ int main() {
                       std::string(mkdd::label("Add##reset")) == "Hinzufügen###Add##reset" && std::string(mkdd::label("##hint")) == "##hint" &&
                       mkdd::filled("Deleted {0} from card {1}.", "{1}", "B") == "{1} von Karte B gelöscht.",
                   "the menu in German");
+            // What a phone's player reads as the game stops: why, how to send the log, and the log's line.
+            const std::string line = "Vulkan: vkCreateDevice failed with VK_ERROR_UNKNOWN (-13)", refused = mkdd::stop_text(line);
+            check(refused.find("Grafiktreiber") != std::string::npos && refused.find("Fehlerprotokoll speichern") != std::string::npos && refused.ends_with(line) &&
+                      mkdd::stop_kind("Vulkan: vkAllocateMemory (an image) failed with VK_ERROR_OUT_OF_DEVICE_MEMORY (-2): out of memory") == mkdd::StopKind::memory &&
+                      mkdd::stop_kind("Vulkan: vkQueueSubmit2 failed with VK_ERROR_DEVICE_LOST (-4)") == mkdd::StopKind::graphics_lost &&
+                      mkdd::stop_kind("no replacement yet for 80001234") == mkdd::StopKind::other,
+                  "a game that stops on a phone says why in the player's language");
             for (const char* other : {"ja", "d", "", "deu", "auto"}) {
                 mkdd::speak(other);
                 check(mkdd::spoken() == "en" && std::string(mkdd::label("Add")) == "Add", "another language is English");

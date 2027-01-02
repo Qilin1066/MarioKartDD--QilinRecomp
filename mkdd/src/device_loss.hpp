@@ -24,7 +24,9 @@
 
 namespace mkdd {
 
-// How often is too often: the third loss within two minutes ends the program with the reason, as the first did before.
+// How often is too often: the fourth loss within two minutes ends the program with the reason, as the first did before. From
+// the second on the new device is a plain one (host::Gpu::set_plain), and the third may be the first that was lost with all
+// of that care, so it has one more go (from Ridge Racer 7 QilinRecomp).
 class DeviceLosses {
 public:
     using Time = std::chrono::steady_clock::time_point;
@@ -32,7 +34,7 @@ public:
     std::optional<std::chrono::milliseconds> another(Time now) {
         std::erase_if(at_, [now](Time t) { return now - t > std::chrono::minutes(2); });
         at_.push_back(now);
-        if (at_.size() >= 3) return std::nullopt;
+        if (at_.size() >= 4) return std::nullopt;
         return std::chrono::milliseconds(500) * int(at_.size());
     }
     std::size_t lately() const { return at_.size(); }

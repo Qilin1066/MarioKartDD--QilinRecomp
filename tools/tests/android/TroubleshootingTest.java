@@ -170,7 +170,15 @@ public final class TroubleshootingTest {
             out.reset();
             Troubleshooting.write(out, "", List.of(new Troubleshooting.Section("The game", game)));
             text = out.toString(StandardCharsets.UTF_8);
-            check(text.contains(", the last " + Troubleshooting.SECTION_LIMIT + ")") && text.endsWith("THE END\n"), "a long log keeps its end");
+            check(text.contains(" bytes, the last " + Troubleshooting.SECTION_LIMIT + ")") && text.endsWith("THE END\n"), "a long log keeps its end");
+            byte[] first = ascii("graphics driver: a phone's\n");
+            System.arraycopy(first, 0, big, 0, first.length);
+            Files.write(game, big);
+            out.reset();
+            Troubleshooting.write(out, "", List.of(new Troubleshooting.Section("The game", game)));
+            text = out.toString(StandardCharsets.UTF_8);
+            check(text.contains(", the first " + first.length + ", the last ") && text.contains("=====\ngraphics driver: a phone's\n[...]\na") && text.endsWith("THE END\n"),
+                "and its start, where the phone and its graphics driver are named");
             Files.writeString(game, "\u00e9abc");
             check(new String(Troubleshooting.readEnd(game, 4), StandardCharsets.UTF_8).equals("abc"),
                 "a capped diagnostic tail cannot begin inside a UTF-8 character");

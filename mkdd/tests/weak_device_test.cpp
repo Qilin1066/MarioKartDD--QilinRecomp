@@ -7,11 +7,13 @@
 #include "picture_rate.hpp"
 #include "picture_skip.hpp"
 #include "priority.hpp"
+#include "start_care.hpp"
 #include "qilin/host/rumble.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 namespace {
@@ -37,7 +39,33 @@ Change run(GpuLoad& g, unsigned n, unsigned frames, double gpu_ms, bool between,
 }
 }  // namespace
 
+// Starts that showed no picture: the next goes without what a driver may fail with, and the count begins anew with another
+// version, a start that worked, or a file that can't be read.
+static void start_care_test() {
+    using mkdd::StartCare;
+    const StartCare fresh("", "1.0");
+    check(!fresh.careful() && !StartCare(fresh.shown(), "1.0").careful() && !StartCare(fresh.left(), "1.0").careful(), "starts: one that worked, or was left, changes nothing");
+    const StartCare second(fresh.begun(), "1.0");
+    check(second.careful() && second.failed() == 1, "starts: after one without a picture, with care");
+    check(!StartCare(fresh.begun(), "1.1").careful(), "starts: another version begins anew");
+    const StartCare again(second.shown(), "1.0");
+    check(!again.careful(), "starts: helped once, all is tried again");
+    const StartCare helped(StartCare(again.begun(), "1.0").shown(), "1.0");
+    check(helped.careful() && StartCare(helped.shown(), "1.0").careful() && helped.failed() == 0, "starts: helped twice, it stays with care");
+    std::string kept;
+    int careful = 0;
+    for (int i = 0; i < 7; ++i) {
+        const StartCare s(kept, "1.0");
+        careful += s.careful() ? 1 << i : 0, kept = s.begun();
+    }
+    check(careful == 0b0110110, "starts: none works: each third has everything again");
+    bool sound = true;
+    for (const char* text : {"1.0", "1.0\n", "1.0\nx", "1.0\n3", "1.0\n3 ", "1.0\n-1 2\n", "\n9 9\n", "1.0\n99999999999 1\n"}) sound = sound && !StartCare(text, "1.0").careful();
+    check(sound, "starts: a file that can't be read counts for nothing");
+}
+
 int main() {
+    start_care_test();
     {   // Which frame rate is drawn, by each reason not to draw what was asked.
         using mkdd::FrameRate;
         using mkdd::rate_drawn;

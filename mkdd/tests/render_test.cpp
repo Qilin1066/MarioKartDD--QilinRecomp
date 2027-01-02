@@ -4745,6 +4745,120 @@ int render_dff(const char* path, const char* out, unsigned loops) {
     std::_Exit(0);  // (as main.cpp: the renderer's threads aren't waited for)
 }
 
+// mkdd_render_test --refused-pipelines: a driver that won't make some of the pipelines (a phone's compiler), or can't take
+// the start of a renderer. The picture is as ever for as long as either the general shader or the shape's own is made, and
+// without both the draws are left out and the game goes on. Each of them ended it.
+int refused_pipelines() {
+    constexpr uint32_t kW = 640, kH = 528;
+    host::Display::Options o;
+    o.title = "mkdd_render_test";
+    o.headless = true;
+    o.width = kW, o.height = kH;
+    o.picture.scaling = host::Scaling::integer;
+    o.picture.smooth = false;
+    gx::set_rendering(true);
+    for (uint32_t i = 0; i < 32 * 32; ++i) rt::guest_ptr(0x80000000u | kTexI8)[i] = uint8_t(i * 5);
+    const auto picture = [&](unsigned refused, bool plain, uint64_t& undrawn) {
+        host::Gpu::set_plain(plain);
+        host::Display display(o);
+        host::Gpu::set_plain(false);
+        check(display.gpu().plain == plain && (!plain || !display.gpu().dynamic_blend), "a plain device where one is asked for");
+        mkdd::Renderer::refuse_pipelines_for_test = refused;
+        std::vector<uint8_t> last;
+        {
+            mkdd::Renderer renderer(display.gpu(), 1, 1, env_msaa());
+            gx::send_textures_again(), renderer.after_device_loss();  // (the renderer before had some)
+            Gx g;
+            g.setup();
+            for (int i = 0; i < 12; ++i) {
+                quad(g, 20, 20, 120, 120, -0.5f, 200, 40, 10);
+                g.texture(kTexI8, 32, 32, 1), g.color_from(8, 4);
+                quad(g, 200, 100, 500, 400, -0.5f, 255, 255, 255, true);
+                g.no_texture(), g.color_from(10, 5);
+                g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
+                g.BP(0x4B, kXfb >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256);
+                g.BP(0x52, 1u << 14);
+                gx::record_copy(g.regs(), 1u << 14);
+                while (auto f = gx::next_frame(0)) {
+                    renderer.render(*f);
+                    for (const auto& c : f->copies)
+                        if (const host::Image* x = c.to_xfb ? renderer.xfb(c.dest) : nullptr) {
+                            display.present_image(x->image, x->view, x->width, x->height, float(x->width) / float(x->height), x->height);
+                            last = display.read_back();
+                        }
+                    gx::recycle_frame(std::move(f));
+                }
+                g.clear();
+                if (i > 6) std::this_thread::sleep_for(std::chrono::milliseconds(30));  // (the workers' too, by the last)
+            }
+            undrawn = renderer.draws_undrawn();
+        }
+        mkdd::Renderer::refuse_pipelines_for_test = 0;
+        return last;
+    };
+    const auto bright = [](const std::vector<uint8_t>& p) {
+        size_t n = 0;
+        for (size_t i = 0; i + 3 < p.size(); i += 4) n += p[i] > 30;
+        return n;
+    };
+    uint64_t left[6] = {};
+    const std::vector<uint8_t> whole = picture(0, false, left[0]);
+    check(bright(whole) > 1000 && !left[0], "refused pipelines: none, and everything is drawn");
+    check(picture(1, false, left[1]) == whole, "refused pipelines: without the general shader, the shapes' own draw the same picture");
+    check(picture(2, false, left[2]) == whole && !left[2], "refused pipelines: without the shapes' own, the general shader draws the same picture");
+    check(picture(0, true, left[3]) == whole && !left[3], "a plain device draws the same picture");
+    const std::vector<uint8_t> none = picture(7, false, left[4]);
+    check(!none.empty() && bright(none) == 0 && left[4] > 12, "refused pipelines: without any, the draws are left out and the frames go on");
+    // No memory for the textures: the game goes on with one colour in their place.
+    {
+        host::Display display(o);
+        mkdd::Renderer renderer(display.gpu(), 1, 1, env_msaa());
+        gx::send_textures_again(), renderer.after_device_loss();
+        Gx g;
+        unsigned frames = 0;
+        for (int i = 0; i < 3; ++i) {  // (the first may still go by the textures of before)
+            g.setup();
+            g.texture(kTexI8, 32, 32, 1), g.color_from(8, 4);
+            quad(g, 200, 100, 500, 400, -0.5f, 255, 255, 255, true);
+            g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
+            g.BP(0x4B, kXfb >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256);
+            g.BP(0x52, 1u << 14);
+            gx::record_copy(g.regs(), 1u << 14);
+            while (auto f = gx::next_frame(0)) {
+                const bool textures = !f->textures.empty();
+                host::Image::refuse_for_test = textures ? 2 : 0;
+                renderer.render(*f);
+                check(host::Image::refuse_for_test == 0, "no memory for a texture: asked for twice");
+                host::Image::refuse_for_test = 0;
+                frames += textures;
+                gx::recycle_frame(std::move(f));
+            }
+            g.clear();
+        }
+        check(frames >= 1, "no memory for a texture: the frame is drawn all the same");
+    }
+    // The device lost as the renderer is made: thrown to the one who asked, its threads and all it made gone.
+    {
+        host::Display display(o);
+        host::throw_lost(true);
+        host::lose_submit_for_test();
+        bool lost = false;
+        try {
+            mkdd::Renderer renderer(display.gpu(), 1, 1, env_msaa());
+        } catch (const host::DeviceLost&) {
+            lost = true;
+        }
+        host::throw_lost(false);
+        check(lost, "a device lost as the renderer is made is said, not the end");
+        display.renew_device();
+        mkdd::Renderer renderer(display.gpu(), 1, 1, env_msaa());
+        check(renderer.scale() == 1, "and the next device has one");
+    }
+    std::fflush(nullptr);
+    qilin::rt::flush_log();
+    std::_Exit(g_failures ? 1 : 0);
+}
+
 // mkdd_render_test --lost-device [file.dff]: the graphics device lost (made up) while frames are drawn, and everything
 // made again on a new one as main.cpp does it (device_loss.hpp): the picture after is the one before, its textures sent
 // again. Without a file, a frame of the test's own: a textured square and a plain one.
@@ -4753,8 +4867,8 @@ int lost_device(const char* path) {
     {
         mkdd::DeviceLosses losses;
         const auto t = std::chrono::steady_clock::now();
-        const bool twice = losses.another(t) == 500ms && losses.another(t + 1s) == 1000ms && !losses.another(t + 2s);
-        check(twice && losses.another(t + 10min) == 500ms, "a lost device: the third in two minutes is the end, and long after one counts anew");
+        const bool thrice = losses.another(t) == 500ms && losses.another(t + 1s) == 1000ms && losses.another(t + 2s) == 1500ms && !losses.another(t + 3s);
+        check(thrice && losses.another(t + 10min) == 500ms, "a lost device: the fourth in two minutes is the end, and long after one counts anew");
     }
     constexpr uint32_t kW = 640, kH = 528;
     host::Display::Options o;
@@ -6036,6 +6150,7 @@ int main(int argc, char** argv) {
     std::printf("device: %s (logic ops %s, wide lines %s, large points %s)\n", gpu.name.c_str(), gpu.logic_op ? "yes" : "no",
                 gpu.wide_lines ? "yes" : "no", gpu.large_points ? "yes" : "no");
     gx::set_rendering(true);
+    if (argc >= 2 && std::strcmp(argv[1], "--refused-pipelines") == 0) return refused_pipelines();
     if (argc >= 2 && std::strcmp(argv[1], "--shader-journal-test") == 0) {
         const int result = shader_journal_test(gpu);
         gpu.destroy();
