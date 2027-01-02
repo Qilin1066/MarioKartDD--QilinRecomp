@@ -67,6 +67,7 @@
 #include "lan.hpp"
 #include "hud.hpp"
 #include "sound_mix.hpp"
+#include "hitches.hpp"
 #include "interp.hpp"
 #include "input.hpp"
 #include "input_map.hpp"
@@ -1279,6 +1280,16 @@ static int run(int argc, char** argv) {
     const auto tick_ns = [] { return 1e9 / mkdd::vi_field_hz(); };
     uint32_t vi_xfb = 0, vi_h = 0;
     bool was_between = false, was_unlimited = false;
+    mkdd::Hitches hitches;
+    const auto note_hitch = [&] {  // one long frame, and what the time went on (hitches.hpp)
+        const mkdd::gx::RecorderStats& g = mkdd::gx::recorder_stats();
+        const auto of = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
+        const mkdd::Hitches::Hitch h = hitches.picture(clock_ns(), {of(g.gpu_wait_ns), of(g.render_ns), of(g.decode_ns), of(g.record_ns)}, mkdd::enhance::frame_in_race());
+        if (h.cause == mkdd::Hitches::none) return;
+        char more[48] = "";
+        if (h.unsaid) std::snprintf(more, sizeof more, " (and %u before it)", h.unsaid);
+        rt::log("a picture came after %u ms%s, at %.1f s of game time; %u ms of it: %s", h.ms, more, mkdd::frame_count() / 60.0, h.its_ms, mkdd::Hitches::words(h.cause));
+    };
     double shown_phase = 1.0;
     uint8_t trigger_clicks[mkdd::kPlayers] = {};
     mkdd::LetGo let_go;
@@ -1577,6 +1588,8 @@ static int run(int argc, char** argv) {
             qilin::host::lose_submit_for_test();
         }
         main_doing("the window's events, input and settings");
+        if (menu && menu->is_open()) hitches.parked();
+        else hitches.pass(clock_ns());
         rt::flight::begin(stage::input);
         if (look_over) {  // What the game itself set in SRAM (os.hpp) goes into the settings file, as the console keeps it.
             const auto take_change = [](std::atomic<int>& setting) {
@@ -2078,7 +2091,9 @@ static int run(int argc, char** argv) {
                 renderer->set_racing(mkdd::enhance::frame_in_race());
                 if (between) {  // drawn as ever, and kept: the pictures until the next one are blended towards it
                     mkdd::gx::Frame* kept = f.get();
+                    const bool copied_only = f->confirming;
                     renderer->render_held(std::move(f));
+                    if (!copied_only) note_hitch();
                     mkdd::latency::frame_drawn(taken);
                     beat.frame(kept->ended_ns, tick_ns()), frame_came = true;
                     pace_log.frame(kept->ended_ns, clock_ns());
@@ -2087,7 +2102,7 @@ static int run(int argc, char** argv) {
                 }
                 renderer->render(*f);
                 if (slow_draw > 0 && !f->confirming) qilin::host::sleep_for(std::chrono::microseconds(int64_t(slow_draw * 1000)));
-                if (!f->confirming) frame_drawn_ns = clock_ns();
+                if (!f->confirming) frame_drawn_ns = clock_ns(), note_hitch();
                 mkdd::latency::frame_drawn(taken);
                 if (mkdd::latency::hashing_frames() && display && !display->sdl_window())  // MKDD_PICTURE_HASHES: each frame's own picture
                     for (const auto& c : f->copies)

@@ -14,6 +14,7 @@
 
 #include "input.hpp"
 #include "driving.hpp"
+#include "hitches.hpp"
 #include "input_map.hpp"
 #include "touch.hpp"
 #include "lap_book.hpp"
@@ -154,7 +155,45 @@ void test_laps() {
         if (*laps::course_name(id)) check(id >= 0x21 && id <= 0x33, "only the sixteen courses");
 }
 
+static void test_hitches() {
+    {  // One long frame, and what it was.
+        using H = mkdd::Hitches;
+        constexpr uint64_t kMs = 1'000'000;
+        H watch;
+        H::Work work{};
+        uint64_t now = 1000 * kMs;
+        const auto picture = [&](uint64_t after_ms, uint64_t wait, uint64_t render, uint64_t decode, uint64_t record, bool running = true, bool racing = false) {
+            if (running)
+                for (uint64_t k = 4; k < after_ms; k += 4) watch.pass(now + k * kMs);
+            now += after_ms * kMs;
+            work.gpu_wait += wait * kMs, work.render += render * kMs, work.decode += decode * kMs, work.record += record * kMs;
+            watch.pass(now);
+            return watch.picture(now, work, racing);
+        };
+        (void)picture(16, 1, 3, 0, 2);
+        check(picture(17, 1, 3, 0, 2).cause == H::none && picture(50, 30, 33, 0, 2).cause == H::none, "a picture a little late isn't a hitch");
+        H::Hitch h = picture(90, 70, 75, 0, 2);
+        check(h.cause == H::card && h.ms == 90 && h.its_ms == 70, "90 ms, 70 of them waiting for the graphics card");
+        check(picture(90, 1, 70, 0, 2).cause == H::none, "the next within two seconds isn't said");
+        for (int k = 0; k < 130; ++k) (void)picture(16, 1, 3, 0, 2);
+        h = picture(100, 1, 4, 65, 70);
+        check(h.cause == H::textures && h.its_ms == 65 && h.unsaid == 1, "but counted with the one after; new textures");
+        for (int k = 0; k < 130; ++k) (void)picture(16, 1, 3, 0, 2);
+        check(picture(200, 1, 3, 0, 2).cause == H::none, "the game itself drew none (it loads): not ours");
+        h = picture(50, 1, 3, 0, 2, true, true);
+        check(h.cause == H::game && h.ms == 50, "but in a race it has one every time");
+        for (int k = 0; k < 130; ++k) (void)picture(16, 1, 3, 0, 2);
+        h = picture(200, 1, 3, 0, 2, false);
+        check(h.cause == H::computer && h.its_ms == 197, "the program stood still");
+        for (int k = 0; k < 130; ++k) (void)picture(16, 1, 3, 0, 2);
+        check(picture(5000, 1, 3, 0, 2, false).cause == H::none, "a pause is none");
+        now += 1500 * kMs, watch.parked();
+        check(picture(16, 1, 3, 0, 2, false, true).cause == H::none, "nor is the menu, however short");
+    }
+}
+
 int main() {
+    test_hitches();
     test_driving();
     test_laps();
     {

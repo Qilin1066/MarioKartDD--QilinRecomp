@@ -44,6 +44,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Another language, the component cable or LAN play chosen in the menu: a button there restarts the game with them, as they are used from the next start.
 - Sound: another device, output or latency chosen in the menu is used at once, no longer from the next start. The list of devices is the one of this moment, and the page says when the chosen device isn't there and another one plays.
 - LAN play: when another console has other mods than yours, or the other release of the disc, the game says so as soon as it hears that console, and the settings name it. The races of such consoles drift apart.
+- The log names what made a picture come late: the graphics card, new textures, another program, the game's own work.
 - Something in the game's drawing commands that this program doesn't know no longer ends the game: it goes on at the next command it knows, and the log has the place.
 - LAN play: a player whose name can't be found yet, or a network that isn't there yet at the start, is looked for again every five seconds. The game says what is wrong; it went on alone without a word.
 - The European disc at 50 Hz: full screen picks a screen mode of 50 or 100 Hz where there is one, and the menu names the rates as they are (#14).
