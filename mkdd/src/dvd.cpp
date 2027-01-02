@@ -832,6 +832,30 @@ OwnFiles use_own_files(const std::filesystem::path& folder) {
     return found;
 }
 
+uint64_t own_files_mark() {
+    std::map<std::string, const OwnFile*> by_name;
+    for (const auto& [entry, own] : g_own_files) {
+        const std::string& name = fst()[entry].path;
+        const std::string_view plain = std::string_view(name).substr(name.starts_with('/') ? 1 : 0);
+        constexpr std::string_view kHarmless[] = {"AudioRes/", "Movie/", "StaffGhosts/", "CourseName/", "opening.bnr", "debugInfoS.MAP"};
+        if (std::none_of(std::begin(kHarmless), std::end(kHarmless), [&](std::string_view one) { return plain.starts_with(one); }))
+            by_name.emplace(plain, &own);
+    }
+    if (by_name.empty()) return 0;
+    uint64_t mark = 0xCBF29CE484222325u;  // FNV-1a
+    const auto take = [&mark](const char* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) mark = (mark ^ uint8_t(p[i])) * 0x100000001B3u;
+    };
+    std::vector<char> piece(1u << 20);
+    for (const auto& [name, own] : by_name) {
+        take(name.c_str(), name.size() + 1);
+        take(std::to_string(own->size).c_str(), std::to_string(own->size).size() + 1);
+        std::ifstream f(own->file, std::ios::binary);
+        while (f.read(piece.data(), std::streamsize(piece.size())), f.gcount() > 0) take(piece.data(), size_t(f.gcount()));
+    }
+    return mark ? mark : 1;
+}
+
 std::string dvd_last_open() {
     const int32_t n = g_last_opened.load(std::memory_order_acquire);
     if (n < 0) return "the game has opened no file on the disc yet";

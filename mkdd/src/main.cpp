@@ -989,6 +989,7 @@ static int run(int argc, char** argv) {
         lan.on = settings.lan;
         lan.port = static_cast<uint16_t>(settings.lan_port);
         lan.multicast = settings.lan_multicast;
+        if (lan.on) lan.files = mkdd::own_files_mark();
         std::string why;
         if (!mkdd::lan::parse_peers(settings.lan_peers, lan.peers, why)) rt::log("LAN: the peers are left out: %s", why.c_str());
         mkdd::set_lan(lan);
@@ -1806,6 +1807,8 @@ static int run(int argc, char** argv) {
             if (const std::string note = mkdd::take_card_problem(); !note.empty()) menu->notify(note);
             if (lan_on)
                 if (const std::string why = mkdd::take_lan_problem(); !why.empty()) menu->notify(mkdd::filled("LAN play: {0}. It is looked for again every few seconds.", mkdd::reason(why)));
+            if (mkdd::LanConsole other; lan_on && mkdd::take_lan_mismatch(other))
+                menu->notify(mkdd::filled(mkdd::lan_mismatch_text(other.match), other.address), 40000);
         }
         if (renderer && look_over) {
             if (menu)

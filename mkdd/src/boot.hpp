@@ -35,6 +35,9 @@ struct OwnFiles {
     std::vector<std::string> unknown;  // names the disc doesn't have, the first of them
 };
 OwnFiles use_own_files(const std::filesystem::path& folder);
+// A number for those of them a race is computed from (the courses, the karts, the items: not the music, the films or the
+// staff's ghosts), by their names and every byte: 0 for none. Two consoles of a LAN race need the same.
+uint64_t own_files_mark();
 inline size_t g_own_files_used = 0, g_own_files_left_out = 0;  // for the settings menu: set before the game starts
 
 // __start, natively: registers, data, DBInit, OSInit, constructors, main, exit.

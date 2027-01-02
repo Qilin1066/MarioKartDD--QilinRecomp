@@ -165,6 +165,7 @@ int main() {
         return host == "console-b" && known.load();
     };
     mkdd::g_lan_retry_ms = 20;
+    settings.files = 0xABCDEF0123456789u, mkdd::g_lan_hello_ms = 50;
     settings.peers = {"console-b:" + std::to_string(port_b)};
     check(mkdd::lan_status() == "off", "before it's fitted the adapter is off");
     mkdd::set_lan(settings);
@@ -216,6 +217,37 @@ int main() {
         for (const std::string& own : mkdd::lan::own_addresses())
             check(!own.starts_with("127.") && !own.starts_with("169.254.") && std::count(own.begin(), own.end(), '.') == 3, "this computer's own addresses are ones another can reach");
     }
+    {   // What the other console plays with: nothing said yet, then other mods, then the same, then another disc.
+        const auto match = [&](mkdd::LanMatch wanted) {
+            for (int i = 0; i < 100; ++i) {
+                const auto all = mkdd::lan_consoles();
+                if (all.size() == 1 && all[0].match == wanted) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return false;
+        };
+        mkdd::LanConsole which;
+        check(match(mkdd::LanMatch::unsaid) && !mkdd::take_lan_mismatch(which), "a copy that says nothing of its mods isn't blamed for them");
+        mkdd::lan::Hello hello;
+        std::memcpy(hello.mac.data(), mac_y, 6), std::memcpy(hello.disc.data(), "GM4E01", 6);
+        hello.files = 0x1234;
+        check(b->send_hello(hello) && match(mkdd::LanMatch::other_files), "other mods over there are noticed");
+        check(mkdd::take_lan_mismatch(which) && which.address == "127.0.0.1" && which.match == mkdd::LanMatch::other_files && !mkdd::take_lan_mismatch(which),
+              "and told, once");
+        b->send_hello(hello), std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        check(!mkdd::take_lan_mismatch(which), "not again each time it says so");
+        hello.files = settings.files;
+        check(b->send_hello(hello) && match(mkdd::LanMatch::same) && !mkdd::take_lan_mismatch(which), "the same mods: nothing to tell");
+        hello.disc[3] = 'P';
+        check(b->send_hello(hello) && match(mkdd::LanMatch::other_disc) && mkdd::take_lan_mismatch(which) && which.match == mkdd::LanMatch::other_disc,
+              "another release of the game is told too");
+        // And what this one says of itself.
+        std::optional<mkdd::lan::Hello> own;
+        std::vector<uint8_t> none;
+        for (int i = 0; i < 100 && !own; ++i) (void)b->receive(none, 50), own = b->take_hello();
+        check(own && std::memcmp(own->mac.data(), mac, 6) == 0 && own->files == settings.files && std::string(own->disc.begin(), own->disc.end()) == "GM4E01",
+              "this console says its own disc and mods");
+    }
     check(headers.size() == 2 && headers[0].type == 0x0800 && headers[0].length == ours.size() + 4 && headers[1].type == 0x0806,
           "only frames for this adapter, of the types asked for, reach the header callback, with the checksum counted");
     check(callbacks.size() == 2 && callbacks[0].fn == kOnFrame && callbacks[0].a0 == kBuffer && callbacks[0].a1 == ours.size() + 4,
@@ -231,7 +263,8 @@ int main() {
     advance(cpu, ms(1));
     check(callbacks.size() == 1 && callbacks[0].fn == kOnSent && callbacks[0].a0 == 0, "it is done, cleanly, as an interrupt");
     std::vector<uint8_t> heard;
-    check(b->receive(heard, 2000) && heard == out, "and the other console has the frame");
+    for (int i = 0; i < 40 && heard != out; ++i) (void)b->receive(heard, 200);  // (hellos between)
+    check(heard == out, "and the other console has the frame");
     callbacks.clear();
     call("ETHSendAsync", kOut, 8, kOnSent);
     advance(cpu, ms(1));

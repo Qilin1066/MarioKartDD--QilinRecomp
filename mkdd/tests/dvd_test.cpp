@@ -180,7 +180,16 @@ int main() {
         dvd("DVDReadAsyncPrio", file2, buffer, 0x40, 0, cb, 2), dvd("DVDReadAsyncPrio", file3, buffer2, 0x1000, 0x1000, cb, 2);
         advance(cpu, ms(3000));
         check(*rt::guest_ptr(buffer) == 0x33 && holds(buffer2, kBig + 0x1000, 0x1000), "the later mod wins, and the disc's own are read as ever");
+        // What the other consoles of a LAN race are told of them: the same files, whatever the mod's folder is called.
+        const uint64_t mark = mkdd::own_files_mark();
+        fs::rename(mods / "B pack", mods / "C pack");
+        (void)mkdd::use_own_files(mods);
+        check(mark != 0 && mkdd::own_files_mark() == mark, "the same files have the same mark");
+        write("C pack/a.bin", 70, 0x34);
+        (void)mkdd::use_own_files(mods);
+        check(mkdd::own_files_mark() != mark, "one byte more or less and it is another");
         check(mkdd::use_own_files(path.parent_path() / "no such folder").used == 0, "no folder, nothing of the player's");
+        check(mkdd::own_files_mark() == 0, "and no mark");
         callbacks.clear();
         std::error_code ec;
         fs::remove_all(mods, ec);

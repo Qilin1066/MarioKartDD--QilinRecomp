@@ -88,6 +88,8 @@ struct Adapter {
     struct Heard {
         std::string address;
         std::chrono::steady_clock::time_point at;
+        LanMatch match = LanMatch::unsaid;
+        bool told = false;  // (take_lan_mismatch)
     };
     std::map<Mac, Heard> heard;  // (note_lock) the other consoles, by their adapters' addresses
     std::thread opening;  // opens the link while the game starts (set_lan); joined by ETHInit
@@ -233,7 +235,37 @@ void note_console(Adapter& a, const std::vector<uint8_t>& frame, const lan::Link
     last = from, last_at = now;
     const std::lock_guard l(a.note_lock);
     if (a.heard.size() >= 64 && !a.heard.contains(from)) return;
-    a.heard[from] = {link->sender(), now};
+    Adapter::Heard& heard = a.heard[from];
+    heard.address = link->sender(), heard.at = now;
+}
+
+lan::Hello own_hello(const Adapter& a) {
+    lan::Hello hello;
+    hello.mac = a.mac;
+    const std::string_view disc = build::current().disc_id;
+    std::copy_n(disc.begin(), std::min(disc.size(), hello.disc.size()), hello.disc.begin());
+    hello.files = a.settings.files;
+    return hello;
+}
+
+// What another console says it plays with, against what this one does.
+void note_hello(Adapter& a, const lan::Hello& hello, const lan::Link* link) {
+    if (hello.mac == a.mac) return;
+    const lan::Hello own = own_hello(a);
+    const LanMatch match = hello.disc != own.disc ? LanMatch::other_disc : hello.files != own.files ? LanMatch::other_files : LanMatch::same;
+    const std::string from = link->sender();
+    {
+        const std::lock_guard l(a.note_lock);
+        if (a.heard.size() >= 64 && !a.heard.contains(hello.mac)) return;
+        Adapter::Heard& heard = a.heard[hello.mac];
+        heard.address = from, heard.at = std::chrono::steady_clock::now();
+        if (heard.match == match) return;
+        heard.match = match, heard.told = false;
+    }
+    rt::log("LAN: %s (%s) plays %s", from.c_str(), mac_text(hello.mac).c_str(),
+            match == LanMatch::same ? "what this one does"
+            : match == LanMatch::other_disc ? "another release of the game: a race with it drifts apart"
+                                            : "with other mods than this one: a race with it drifts apart");
 }
 
 void receive_loop(lan::Link* link) {
@@ -243,8 +275,16 @@ void receive_loop(lan::Link* link) {
     set_this_thread_priority(Priority::high);
     Adapter& a = adapter();
     std::vector<uint8_t> frame;
+    std::chrono::steady_clock::time_point said{};
     for (;;) {
-        if (!link->receive(frame, 200)) continue;
+        if (const auto now = std::chrono::steady_clock::now(); now - said >= std::chrono::milliseconds(g_lan_hello_ms.load(std::memory_order_relaxed))) {
+            said = now;
+            (void)link->send_hello(own_hello(a));
+        }
+        if (!link->receive(frame, 200)) {
+            if (const auto hello = link->take_hello()) note_hello(a, *hello, link);
+            continue;
+        }
         a.received.fetch_add(1, std::memory_order_relaxed);
         note_console(a, frame, link);
         if (!a.listening.load(std::memory_order_relaxed)) continue;  // muted: the adapter takes nothing in
@@ -447,14 +487,32 @@ std::string lan_status() {
     return text;
 }
 
-std::vector<std::string> lan_heard() {
+std::vector<LanConsole> lan_consoles() {
     Adapter& a = adapter();
-    std::vector<std::string> out;
+    std::vector<LanConsole> out;
     const auto now = std::chrono::steady_clock::now();
     const std::lock_guard l(a.note_lock);
     for (const auto& [mac, heard] : a.heard)
-        if (now - heard.at < std::chrono::seconds(15)) out.push_back(heard.address);
+        if (now - heard.at < std::chrono::seconds(15)) out.push_back({heard.address, heard.match});
     return out;
+}
+
+std::vector<std::string> lan_heard() {
+    std::vector<std::string> out;
+    for (const LanConsole& one : lan_consoles()) out.push_back(one.address);
+    return out;
+}
+
+bool take_lan_mismatch(LanConsole& which) {
+    Adapter& a = adapter();
+    const std::lock_guard l(a.note_lock);
+    for (auto& [mac, heard] : a.heard) {
+        if (heard.told || (heard.match != LanMatch::other_disc && heard.match != LanMatch::other_files)) continue;
+        heard.told = true;
+        which = {heard.address, heard.match};
+        return true;
+    }
+    return false;
 }
 
 std::string take_lan_problem() {

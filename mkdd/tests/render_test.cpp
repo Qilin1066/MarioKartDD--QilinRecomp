@@ -1053,6 +1053,77 @@ void stream_begin(Stream& st) {
 }
 uint8_t* guest(uint32_t physical) { return rt::guest_ptr(0x80000000u | physical); }
 
+// Unknown commands in the stream, which ended the game: in a display list (the rest of it is left out), among
+// the FIFO's commands, and after a primitive sized by the wrong vertex format. What follows in the same frame is
+// drawn, in pieces as the pipe brings it or all at once, and the next frame is whole.
+void unknown_commands(Target& t, Stream& st) {
+    constexpr uint32_t kList = 0x00900000u;
+    std::vector<uint8_t> whole;
+    for (const size_t piece : {size_t{1} << 30, size_t{32}, size_t{7}}) {
+        const std::string how = piece > 1000 ? " (at once)" : " (in pieces of " + std::to_string(piece) + ")";
+        stream_begin(st);
+        stream_quad(st, 0, 0, 100, 100, -0.5f, 0xFF0000FFu);
+        {  // a list: a quad, a byte that is no command, and what would be a white quad over everything
+            Stream list;
+            stream_quad(list, 100, 0, 200, 100, -0.5f, 0x00FF00FFu);
+            list.u8(0x01);
+            stream_quad(list, 0, 0, 640, 528, -0.1f, 0xFFFFFFFFu);
+            while (list.b.size() % 32) list.u8(0);
+            std::memcpy(guest(kList), list.b.data(), list.b.size());
+            st.call(kList, uint32_t(list.b.size()));
+        }
+        stream_quad(st, 200, 0, 300, 100, -0.5f, 0x0000FFFFu);
+        for (int i = 0; i < 90; ++i) st.u8(0x60);  // no commands at all
+        stream_quad(st, 300, 0, 400, 100, -0.5f, 0xFFFF00FFu);
+        stream_format(st, false);  // a quad off the picture with texture coordinates nobody said are there
+        st.u8(0x80), st.u16(4);
+        for (int i = 0; i < 4; ++i) st.u32(f2u(-900.0f)), st.u32(f2u(-900.0f)), st.u32(f2u(-0.5f)), st.u32(0xFFFFFFFFu), st.u32(0xC1C2C3C4u), st.u32(0xC5C6C7C8u);
+        st.bp(0x41, 1u << 3), st.bp(0x43, 0);
+        stream_quad(st, 400, 0, 500, 100, -0.5f, 0x00FFFFFFu);
+        st.end_frame();
+        for (size_t i = 0; i < st.b.size(); i += piece) mkdd::decode_commands(st.b.data() + i, std::min(piece, st.b.size() - i));
+        Stream::sent += st.b.size(), st.b.clear();
+        const auto px = t.shown();
+        check(near(at(px, 50, 50), 255, 0, 0) && near(at(px, 150, 50), 0, 255, 0) && near(at(px, 250, 50), 0, 0, 255) &&
+                  near(at(px, 350, 50), 255, 255, 0) && near(at(px, 450, 50), 0, 255, 255) && near(at(px, 320, 300), 0, 0, 0),
+              "unknown commands are passed over, and the quads after them are drawn" + how + ": " + rgb(at(px, 50, 50)) + " | " + rgb(at(px, 150, 50)) + " | " +
+                  rgb(at(px, 250, 50)) + " | " + rgb(at(px, 350, 50)) + " | " + rgb(at(px, 450, 50)) + " | " + rgb(at(px, 320, 300)));
+        stream_begin(st);
+        for (int i = 0; i < 6; ++i) stream_quad(st, float(100 * i), 100, float(100 * i + 60), 400, -0.5f, 0xFF8000FFu + 0x10000u * uint32_t(i));
+        st.end_frame();
+        st.send();
+        const auto next = t.shown();
+        if (whole.empty()) whole = next;
+        bool right = next == whole;
+        for (int i = 0; i < 6; ++i) right &= near(at(next, 100 * i + 30, 250), 255, 128 + i, 0);
+        check(right, "the next frame is whole" + how);
+    }
+}
+
+// More copies of the picture than sixteen descriptor pools hold: the seventeenth ended the game. Every draw and copy of it is there, and the next frame is as ever.
+void many_sets(Target& t, Stream& st) {
+    stream_begin(st);
+    stream_quad(st, 0, 0, 640, 528, -0.9f, 0x204060FFu);
+    for (uint32_t i = 0; i < 5000; ++i) {  // (each to a texture of its own memory)
+        st.bp(0x49, 0), st.bp(0x4A, 7u | (7u << 10));
+        st.bp(0x4B, (0x00900000u + 32 * 8 * (i % 64)) >> 5), st.bp(0x4D, 1);
+        st.bp(0x52, 6u << 3 | 1u << 15);
+    }
+    stream_quad(st, 300, 200, 340, 240, -0.5f, 0xFF0000FFu);
+    st.end_frame();
+    st.send();
+    auto px = t.shown();
+    check(near(at(px, 320, 220), 255, 0, 0) && near(at(px, 20, 400), 0x20, 0x40, 0x60), "5,000 copies in one frame: the draws after them are there");
+    for (int i = 0; i < 2; ++i) {
+        stream_begin(st);
+        stream_quad(st, 100, 100, 300, 300, -0.5f, 0xFF8040FFu);
+        st.end_frame();
+        st.send();
+        px = t.shown();
+        check(near(at(px, 200, 200), 255, 128, 64) && near(at(px, 400, 400), 0, 0, 0), "and the frames after them are as ever: " + rgb(at(px, 200, 200)));
+    }
+}
+
 // A model's display list as J3D's are: strips, a fan and quads of 16-bit
 // indices, one after another with no state between them. They become one
 // draw, and with culling on show whole or not at all (a joined strip's
@@ -5130,6 +5201,27 @@ int display_list_copy_test() {
     mkdd::sync_decoder();
     const mkdd::Stats after = mkdd::gpu_stats();
     later.join();
+    // A list outside memory and bytes that are no commands: after either the guest's side copied no list any more, and
+    // every later one was read from memory as it was by then. It starts again with the decoder.
+    const auto cleared_list = [&](const char* what) {
+        for (int i = 0; i < 96; ++i) u8(0);
+        write_list(kList, 3);
+        mkdd::sync_decoder();
+        const mkdd::Stats s0 = mkdd::gpu_stats();
+        u8(0x40), u32(kList & 0x03FFFFFFu), u32(32);
+        for (int i = 0; i < 55; ++i) u8(0);
+        write_list(kList, 5);
+        mkdd::sync_decoder();
+        const mkdd::Stats s1 = mkdd::gpu_stats();
+        check(s1.display_lists_copied - s0.display_lists_copied == 1 && s1.vertices - s0.vertices == 3,
+              std::string("display list copies: a list called after ") + what + " is decoded as it was when called (" + std::to_string(s1.vertices - s0.vertices) + " vertices)");
+    };
+    u8(0x40), u32(0x02000000u), u32(32);
+    cleared_list("a list outside memory");
+    for (int i = 0; i < 300; ++i) u8(0xFF);
+    for (int i = 0; i < 4; ++i) bp(0xE0, uint32_t(i));
+    for (int i = 0; i < 600; ++i) u8(0);
+    cleared_list("bytes that are no commands");
     stop.store(true);
     renderer.join();
     check(after.display_lists - before.display_lists == 2, "display list copies: the lists called are decoded once each");
@@ -5960,6 +6052,8 @@ int main(int argc, char** argv) {
         cpu_frame_buffer(t, st);
         if (gpu.dual_src_blend) constant_alpha(t, st, "dual-source blending");
         split_screen(t, st);
+        unknown_commands(t, st);
+        many_sets(t, st);
         wild_viewports(t, st);
         undefined_color_formats(t, st);
         indexed_matrices(t, st);

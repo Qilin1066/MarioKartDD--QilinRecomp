@@ -2405,9 +2405,13 @@ void Menu::game_page() {
             for (const std::string& one : all) out += (out.empty() ? "" : ", ") + one;
             return out;
         };
-        const std::vector<std::string> heard = lan_heard();
+        const std::vector<LanConsole> consoles = lan_consoles();
+        std::vector<std::string> heard;
+        for (const LanConsole& one : consoles) heard.push_back(one.address);
         if (heard.empty()) ui::TextWrapped("No other console heard so far: on each one, start LAN play in the game.");
         else ui::TextWrapped("Consoles heard: %d (%s)", int(heard.size()), listed(heard).c_str());
+        for (const LanConsole& one : consoles)
+            if (one.match != LanMatch::same) ImGui::TextWrapped("%s", filled(lan_mismatch_text(one.match), one.address).c_str());
         if (const uint64_t now = SDL_GetTicks(); own_addresses_at_ == 0 || now - own_addresses_at_ > 5000)
             own_addresses_ = listed(lan::own_addresses()), own_addresses_at_ = std::max<uint64_t>(now, 1);
         if (!own_addresses_.empty()) ui::TextWrapped("This computer's address, for the others' \"Other computers\": %s", own_addresses_.c_str());

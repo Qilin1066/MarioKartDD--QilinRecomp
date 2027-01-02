@@ -3697,9 +3697,8 @@ struct Renderer::Impl {
         for (VkResult r; (r = vkAllocateDescriptorSets(gpu.device, &ai, &set)) != VK_SUCCESS;) {
             if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) check(r, "vkAllocateDescriptorSets");
             if (s.more_used == s.more_descriptors.size()) {
-                if (s.more_descriptors.size() == 15) rt::fatal(nullptr, "render: out of descriptor sets in a frame");
-                s.more_descriptors.push_back(descriptor_pool());
-                rt::log("render: a frame needs more descriptor sets: %zu pools of them", s.more_descriptors.size() + 1);
+                s.more_descriptors.push_back(descriptor_pool());  // (as many as the frame asks for: 4,096 copies ended the game)
+                if (std::has_single_bit(s.more_descriptors.size())) rt::log("render: a frame needs more descriptor sets: %zu pools of them", s.more_descriptors.size() + 1);
             }
             ai.descriptorPool = s.more_descriptors[s.more_used++];
         }

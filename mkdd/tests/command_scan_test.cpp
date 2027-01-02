@@ -2,6 +2,7 @@
 // CP register writes, display list calls and vertex sizes, at the same stream offsets, as a
 // scan that gathers every command a byte at a time; and it stops at an unknown command.
 #include "command_scan.hpp"
+#include "command_seek.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -214,6 +215,49 @@ double seconds_to_scan(const std::vector<uint8_t>& s, int times, uint64_t& at) {
     }
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
+// After an unknown command: the next place that reads as commands (command_seek.hpp).
+void seeking() {
+    const auto vertex = [](unsigned) { return 16u; };
+    const auto in_memory = [](uint32_t address, uint32_t bytes) { return address + uint64_t{bytes} <= 0x01800000u; };
+    const auto seek = [&](const std::vector<uint8_t>& s) { return mkdd::seek_commands(s.data(), s.size(), vertex, in_memory); };
+    const auto bp = [](std::vector<uint8_t>& s, uint32_t v) { s.push_back(0x61), put32(s, v); };
+    std::vector<uint8_t> lost;  // (the tail of a primitive's vertices: floats and colours, some of their bytes commands')
+    for (const uint32_t v : {0x43A08000u, 0xC3200000u, 0x6161FF08u, 0x80FFFFFFu, 0x3F800000u, 0x00000000u, 0x98000308u, 0x40404040u}) put32(lost, v);
+    {
+        std::vector<uint8_t> s = lost;
+        bp(s, 0x00000011u), s.push_back(0x08), s.push_back(0x50), put32(s, 0x2200), bp(s, 0x28000000u);
+        s.push_back(0x90), s.push_back(0), s.push_back(3), s.insert(s.end(), 48, 0xEE);
+        const mkdd::Seek all = seek(s);
+        check(all.found && all.pass == lost.size(), "the first command after the vertices is found (" + std::to_string(all.pass) + ")");
+        s.resize(s.size() - 1);
+        const mkdd::Seek cut = seek(s);
+        check(!cut.found && cut.pass <= lost.size(), "a triangle still on its way: nothing that may be a command is let go (" + std::to_string(cut.pass) + ")");
+    }
+    {
+        std::vector<uint8_t> s = lost;
+        bp(s, 0x52004800u), bp(s, 0x45000002u), s.insert(s.end(), 20, 0x00);
+        const mkdd::Seek end = seek(s);
+        check(end.found && end.pass == lost.size(), "a frame's copy and its draw-done are found with only padding behind them");
+    }
+    {
+        std::vector<uint8_t> s(60'000, 0xFF);  // nothing that is a command
+        check(!seek(s).found && seek(s).pass == s.size(), "bytes that can't be commands are all let go");
+        s.assign(40'000, 0xFF), s[0] = 0x80, s[1] = 0xFF, s[2] = 0xFC;  // a primitive of a million bytes, by chance
+        check(!seek(s).found && seek(s).pass == s.size() - mkdd::kSeekKept, "and no more than 8 KB wait for the rest of one");
+    }
+    {  // A call to a list outside memory, a register there isn't, an XF load between its halves, two thirds of a triangle.
+        for (const std::vector<uint8_t>& head : {std::vector<uint8_t>{0x40, 0x03, 0, 0, 0, 0, 0, 0, 0x20}, std::vector<uint8_t>{0x61, 0x7F, 0, 0, 0},
+                                                 std::vector<uint8_t>{0x08, 0x99, 0, 0, 0, 0}, std::vector<uint8_t>{0x10, 0, 0, 0x09, 0, 0, 0, 0, 0},
+                                                 std::vector<uint8_t>{0x90, 0, 2}}) {
+            std::vector<uint8_t> s = head;
+            s.insert(s.end(), 64, 0x00);
+            bp(s, 0x45000002u);
+            check(mkdd::reads_as_commands(s.data(), s.size(), vertex, in_memory) == mkdd::Reads::no,
+                  "not a command of the SDK's: " + std::to_string(head[0]) + " " + std::to_string(head[1]));
+        }
+    }
+}
+
 int bench() {
     for (const bool state_heavy : {false, true}) {
         std::mt19937 rng(7);
@@ -255,6 +299,7 @@ int main(int argc, char** argv) {
         events += static_cast<int>(count.events.size());
     }
     check(events > 5000, "the streams exercise the scan (" + std::to_string(events) + " events)");
+    seeking();
     // A command whose head is cut off by the piece's end, then finished by the next.
     {
         std::vector<uint8_t> s{0x08, 0x71};

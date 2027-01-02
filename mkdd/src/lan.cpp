@@ -8,6 +8,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -40,6 +41,8 @@ namespace mkdd::lan {
 namespace {
 
 constexpr uint8_t kMagic[4] = {'Q', 'B', 'A', '1'};
+constexpr uint8_t kHelloMagic[4] = {'Q', 'B', 'H', '1'};
+constexpr size_t kHelloSize = sizeof kHelloMagic + 6 + 6 + 8;  // (a later version may add to its end)
 
 #if defined(_WIN32)
 using Socket = SOCKET;
@@ -186,7 +189,8 @@ struct Link::Impl {
     std::vector<sockaddr_in> peers;
     std::string description;
     std::vector<uint8_t> datagram = std::vector<uint8_t>(sizeof kMagic + kMaxFrame + 64);
-    GroupRoute route;  // the interface the group is sent on
+    std::optional<Hello> hello;  // the last datagram's (take_hello)
+    GroupRoute route;  // (lock) the interface the group is sent on
     ~Impl() {
         if (s != kNoSocket) close_socket(s);
     }
@@ -340,11 +344,29 @@ Link::~Link() = default;
 
 bool Link::send(const uint8_t* frame, size_t size) {
     if (!impl_ || size < kMinFrame || size > kMaxFrame) return false;
-    Impl& d = *impl_;
     uint8_t out[sizeof kMagic + kMaxFrame];
     std::memcpy(out, kMagic, sizeof kMagic);
     std::memcpy(out + sizeof kMagic, frame, size);
-    const int n = int(sizeof kMagic + size);
+    return put(out, sizeof kMagic + size);
+}
+
+bool Link::send_hello(const Hello& hello) {
+    if (!impl_) return false;
+    uint8_t out[kHelloSize];
+    std::memcpy(out, kHelloMagic, 4);
+    std::memcpy(out + 4, hello.mac.data(), 6);
+    std::memcpy(out + 10, hello.disc.data(), 6);
+    for (unsigned i = 0; i < 8; ++i) out[16 + i] = uint8_t(hello.files >> (56 - 8 * i));
+    return put(out, sizeof out);
+}
+
+std::optional<Hello> Link::take_hello() { return impl_ ? std::exchange(impl_->hello, std::nullopt) : std::nullopt; }
+
+// One datagram to the group and every peer. (The game's thread sends its frames, the receiver's the hellos.)
+bool Link::put(const uint8_t* out, size_t size) {
+    Impl& d = *impl_;
+    const std::lock_guard l(d.lock);
+    const int n = int(size);
     bool any = false;
     const auto to = [&](const sockaddr_in& a) {
         any = ::sendto(d.s, reinterpret_cast<const char*>(out), n, 0, reinterpret_cast<const sockaddr*>(&a), sizeof a) == n || any;
@@ -368,7 +390,6 @@ bool Link::send(const uint8_t* frame, size_t size) {
             setsockopt(d.s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof join);
         }
     }
-    const std::lock_guard l(d.lock);
     for (const sockaddr_in& peer : d.peers) to(peer);
     return any;
 }
@@ -411,6 +432,13 @@ bool Link::receive(std::vector<uint8_t>& frame, int timeout_ms) {
         return failed();
     }
     const size_t n = size_t(got);
+    if (n >= kHelloSize && std::memcmp(d.datagram.data(), kHelloMagic, sizeof kHelloMagic) == 0) {
+        Hello& h = d.hello.emplace();
+        std::memcpy(h.mac.data(), d.datagram.data() + 4, 6);
+        std::memcpy(h.disc.data(), d.datagram.data() + 10, 6);
+        for (unsigned i = 0; i < 8; ++i) h.files = h.files << 8 | d.datagram[16 + i];
+        return false;
+    }
     if (n < sizeof kMagic + kMinFrame || n > sizeof kMagic + kMaxFrame || std::memcmp(d.datagram.data(), kMagic, sizeof kMagic) != 0)
         return false;
     frame.assign(d.datagram.begin() + sizeof kMagic, d.datagram.begin() + long(n));

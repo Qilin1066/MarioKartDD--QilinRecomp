@@ -7,6 +7,10 @@
 // multicast group on the local network (every copy on this computer and on the
 // others of its network that joined it), and to each peer named in the
 // settings (a computer the group doesn't reach: another network, over a VPN).
+// Beside the frames each copy says every few seconds what it plays with (Hello,
+// magic "QBH1"): the consoles of a LAN race each compute it for themselves
+// from everybody's buttons, so a changed course on one of them lets the races
+// drift apart without a word. An older copy takes no notice of it.
 // What comes in is every datagram that carries a frame; whether a frame is for
 // this console is the adapter's to decide, as a hub delivers every frame to
 // every port.
@@ -19,7 +23,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +39,14 @@ struct Options {
     uint16_t port = kDefaultPort;  // the UDP port every copy uses
     bool multicast = true;         // join the group (the local network); off: the peers only
     std::vector<std::string> peers;  // "host" or "host:port", each sent every frame
+};
+
+// What a copy of the game plays with.
+struct Hello {
+    std::array<uint8_t, 6> mac{};   // its adapter's address: whose frames are meant
+    std::array<char, 6> disc{};     // "GM4E01"
+    uint64_t files = 0;             // the player's own files a race is computed from (boot.hpp's own_files_mark); 0: none
+    bool operator==(const Hello&) const = default;
 };
 
 // Tests: names looked up here instead of by the system. True with the address (in network order) of one that is known.
@@ -99,6 +113,9 @@ public:
     // Wait up to `timeout_ms` for a datagram that carries a frame: true with
     // the frame in `frame`. Other datagrams on the port are skipped.
     bool receive(std::vector<uint8_t>& frame, int timeout_ms);
+    // What the last datagram said of its console, if it was a Hello (receive was false then); the receiver's own thread.
+    std::optional<Hello> take_hello();
+    bool send_hello(const Hello& hello);  // to everybody, as a frame
     std::string sender() const;  // whose the last received one is (the receiver's own thread): "192.168.1.20"
     // What the log says of it: the port, the group, the peers.
     std::string description() const;
@@ -111,6 +128,7 @@ public:
 
 private:
     Link() = default;
+    bool put(const uint8_t* datagram, size_t size);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

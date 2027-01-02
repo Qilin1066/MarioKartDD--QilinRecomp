@@ -19,6 +19,7 @@
 // VertexLoader_*.h, PixelEngine.h; GPL-2.0-or-later; facts only, our code).
 #include "builds.hpp"
 #include "command_scan.hpp"
+#include "command_seek.hpp"
 #include "gpu.hpp"
 #include "hw.hpp"
 #include "list_store.hpp"
@@ -715,8 +716,16 @@ void set_cp_register(uint8_t reg, uint32_t value, bool in_display_list) {
     g_cp_writes[g_cp_write_count++ % 8] = {reg, value, in_display_list};
 }
 
-[[noreturn]] void bad_command(Cpu& c, const uint8_t* base, size_t used, size_t left, bool in_display_list) {
+// An unknown command: what led to it, said in full the first time, and the next ones counted. (It ended the game. The
+// console's GPU would hang; what is lost here is a part of one picture.)
+bool g_decoder_lost = false;  // the decoder is between an unknown command and the next place that reads as commands
+unsigned g_bad_commands = 0;
+void bad_command(const uint8_t* base, size_t used, size_t left, bool in_display_list) {
     const uint8_t* at = base + used;
+    if (++g_bad_commands > 1) {
+        if (std::has_single_bit(g_bad_commands)) rt::log("GPU: unknown commands in the game's stream: %u so far (frame %u)", g_bad_commands, unsigned(frame_count()));
+        return;
+    }
     char before[3 * 48 + 1] = {}, bytes[3 * 16 + 1] = {};
     const size_t back = used < 48 ? used : 48;
     for (size_t i = 0; i < back; ++i) std::snprintf(before + 3 * i, 4, "%02X ", base[used - back + i]);
@@ -734,11 +743,11 @@ void set_cp_register(uint8_t reg, uint32_t value, bool in_display_list) {
         const CpWrite& w = g_cp_writes[(g_cp_write_count - std::min(g_cp_write_count, 8u) + i) % 8];
         n += static_cast<unsigned>(std::snprintf(cp + n, sizeof cp - n, "%02X=%08X%s ", w.reg, w.value, w.in_display_list ? "(DL)" : ""));
     }
-    rt::fatal(reported(c),
-              "GX command stream: unknown command %02X %s(before: %s| from it: %s); the decoder has lost its place. "
-              "The last primitive: %02X, %u vertices of %u bytes (VCD %08X %08X, VAT %08X %08X %08X); the last CP registers changed: %s",
-              at[0], where, before, bytes, l.op, l.count, l.size, l.vcd_lo, l.vcd_hi,
-              l.vat[0], l.vat[1], l.vat[2], cp);
+    rt::log("GPU: unknown command %02X %sin frame %u (before: %s| from it: %s): %s. "
+            "The last primitive: %02X, %u vertices of %u bytes (VCD %08X %08X, VAT %08X %08X %08X); the last CP registers changed: %s",
+            at[0], where, unsigned(frame_count()), before, bytes,
+            in_display_list ? "the rest of the list is left out" : "the picture goes on with the next commands that can be read", l.op, l.count, l.size, l.vcd_lo, l.vcd_hi,
+            l.vat[0], l.vat[1], l.vat[2], cp);
 }
 
 uint32_t be32(const uint8_t* p) {  // (a load and a byte swap, which MSVC doesn't find in shifts and ors)
@@ -1271,6 +1280,14 @@ void dff_after(const uint8_t* p, size_t n) {
 
 void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands source) {
     const bool in_display_list = source == Commands::display_list;
+    // After an unknown command: on to the next place that reads as commands, or false if it isn't here yet.
+    const auto found_place = [&] {
+        const Seek next = seek_commands(data + used, size - used, [](unsigned format) { return vertex_size(format); }, gx::in_memory);
+        used += next.pass;
+        g_decoder_lost = !next.found;
+        return next.found;
+    };
+    if (g_decoder_lost && !in_display_list && !found_place()) [[unlikely]] return;
     while (used < size) {
         const uint8_t* p = data + used;
         const size_t left = size - used;
@@ -1280,12 +1297,12 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
         // frame: 34,000 BP writes, 28,000 primitives, 21,000 CP writes, 9,000 XF loads, 2,000 NOP runs).
         switch (op >> 3) {
         case 0x00 >> 3:  // NOPs, in a run (display lists are padded to 32 bytes with them)
-            if (op != 0x00) bad_command(c, data, used, left, in_display_list);
+            if (op != 0x00) [[unlikely]] goto unknown;
             n = 1;
             while (n < left && p[n] == 0x00) ++n;
             break;
         case 0x08 >> 3: {  // LOAD_CP_REG: register, value
-            if (op != 0x08) bad_command(c, data, used, left, in_display_list);
+            if (op != 0x08) [[unlikely]] goto unknown;
             if (left < 6) return;
             const uint32_t v = be32(p + 2);
             // Vertex formats and arrays: read by each primitive, not part of a draw's state. (The game writes
@@ -1301,7 +1318,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
             break;
         }
         case 0x10 >> 3: {  // LOAD_XF_REG: (count - 1) << 16 | address, then the values
-            if (op != 0x10) bad_command(c, data, used, left, in_display_list);
+            if (op != 0x10) [[unlikely]] goto unknown;
             if (left < 5) return;
             const uint32_t h = be32(p + 1), count = ((h >> 16) & 0xF) + 1, addr = h & 0xFFFF;
             if (left < 5 + 4 * count) return;
@@ -1312,7 +1329,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
             break;
         }
         case 0x20 >> 3: case 0x28 >> 3: case 0x30 >> 3: case 0x38 >> 3: {  // LOAD_INDX_A-D
-            if (op & 7) bad_command(c, data, used, left, in_display_list);
+            if (op & 7) [[unlikely]] goto unknown;
             if (left < 5) return;
             load_indexed(op, be32(p + 1));
             n = 5;
@@ -1323,7 +1340,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
                 n = 1;
                 break;
             }
-            if (op != 0x40) bad_command(c, data, used, left, in_display_list);
+            if (op != 0x40) [[unlikely]] goto unknown;
             if (left < 9) return;
             if (in_display_list) {  // (the command processor doesn't nest display lists: the call is passed over)
                 skipped(3, "a GX display list calls another display list (at %08X)", unsigned(be32(p + 1)));
@@ -1347,11 +1364,11 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
             n = 9;
             break;
         case 0x48 >> 3:  // invalidate the vertex cache
-            if (op != 0x48) bad_command(c, data, used, left, in_display_list);
+            if (op != 0x48) [[unlikely]] goto unknown;
             n = 1;
             break;
         case 0x60 >> 3:  // LOAD_BP_REG: register in the top byte, 24-bit value
-            if (op != 0x61) bad_command(c, data, used, left, in_display_list);
+            if (op != 0x61) [[unlikely]] goto unknown;
             if (left < 5) return;
             // (They come in runs: the next is taken here, without the jump above. MKDD_DFF looks after each.)
             for (n = 0;;) {
@@ -1398,10 +1415,15 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, Commands sou
             n = 3 + bytes;
             break;
         }
-        default: bad_command(c, data, used, left, in_display_list);
+        default: goto unknown;
         }
         used += n;
         if (g_dff && !in_display_list && g_dff->state < 2) dff_after(p, n);
+        continue;
+    unknown:
+        bad_command(data, used, left, in_display_list);
+        if (in_display_list) return;  // (the list's length is the caller's: the commands after the call are as ever)
+        if (!found_place()) return;
     }
 }
 
@@ -1512,10 +1534,7 @@ void ListScan::walk_list(const uint8_t* d, size_t size, StoredList* kept) {
     for (size_t used = 0; used < size;) {
         const uint8_t op = d[used];
         const size_t left = size - used, h = head_size(op);
-        if (h == 0) {
-            lost = true;
-            return;
-        }
+        if (h == 0) return;  // (an unknown command: the decoder leaves the rest of the list out too)
         if (left < h) return;
         size_t n = h;
         if (op == 0x10) n += 4u * ((d[used + 2] & 0xFu) + 1);
@@ -1553,10 +1572,7 @@ void ListScan::pass_list(StoredList& l) {
 void ListScan::called(uint64_t call_at, uint32_t address, uint32_t size) {
     const uint32_t physical = address & 0x03FFFFE0u;
     size &= ~31u;
-    if (!gx::in_memory(physical, size)) {
-        lost = true;  // the decoder stops at it
-        return;
-    }
+    if (!gx::in_memory(physical, size)) return;  // (the decoder passes over the call)
     const uint8_t* list = rt::guest_ptr(0x80000000u | physical);
     if (g_keep_lists && size && size <= kMaxListCopy) {
         if (StoredList* const l = g_lists.at(physical, size, list, [](StoredList* old) { g_retired_out.push_back(old); })) {
@@ -1582,6 +1598,7 @@ void scan_bursts(bool all) {
     g_call_near = (g_scan.have && g_scan.head[0] == 0x40) || (g_scanned != whole && g_pipe[g_scanned] == 0x40) || (g_call_near && gathered() != whole);
 }
 void consume(Cpu& c, const uint8_t* bytes, size_t n, size_t room = 0);
+void rejoin_scan();
 
 // The GPU thread (v0.17.0): the guest's thread only queues the pipe's bursts;
 // this one decodes and records them, as the console's GPU works beside its
@@ -1749,6 +1766,24 @@ void hand_over(bool wake_now, Cpu* c) {
     l.unlock();  // (woken before, the thread would wait for the lock first)
     if (wake) g_gpu_cv.notify_all();
     take_whole();
+    if (g_scan.lost && g_copy_lists) [[unlikely]] rejoin_scan();
+}
+
+// After an unknown command in the stream the decoder finds its place again (command_seek.hpp) from bytes the scan saw
+// in other pieces: the scan takes the place, and the vertex formats, from the decoder once that has decoded all it was
+// handed. Until then lists are read from memory.
+void rejoin_scan() {
+    std::unique_lock l(g_gpu_lock);
+    g_asleep_on_work = false, g_hand_at = kHandOver;
+    g_gpu_cv.notify_all();
+    g_gpu_cv.wait(l, [] { return incoming() == 0 && !g_gpu_busy; });
+    set_room();
+    if (g_decoder_lost) return;
+    g_scan.cp = g_cpmem, g_scan.known = 0, ++g_scan.serial;
+    g_scan.have = 0, g_scan.skip = 0, g_scan.lost = false, g_scan.at = g_stream_base + g_fifo_at;
+    (void)g_scan.feed(g_fifo.data() + g_fifo_at, g_fifo.size() - g_fifo_at);
+    g_call_near = true;  // (what it is in the middle of isn't known by its bytes alone: each burst is looked at until one has none)
+    set_room();
 }
 
 // The GPU's side of the FIFO: decode what has arrived (the GPU thread, or the
@@ -1853,7 +1888,7 @@ void abort_fifo() {
         set_room();
     }
     dropped += g_fifo.size() - g_fifo_at;
-    g_fifo.clear(), g_fifo_at = 0;
+    g_fifo.clear(), g_fifo_at = 0, g_decoder_lost = false;
     g_stream_base = g_forwarded;  // what was sent is decoded or dropped
     rt::log("GPU: the FIFO is reset (GXAbortFrame), %llu bytes of commands dropped", static_cast<unsigned long long>(dropped));
 }
