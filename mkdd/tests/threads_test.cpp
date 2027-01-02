@@ -1315,7 +1315,7 @@ int main(int argc, char** argv) {
         p.r[1] = kStack, p.r[6] = kName, p.r[7] = uint32_t(-7), p.r[8] = 0xBEEF, p.r[9] = 5, p.r[10] = 'x', p.ps0[1] = 1.5;
         rt::poke32(kStack + 8, 42), rt::poke32(kStack + 16, 1), rt::poke32(kStack + 20, 2);
         const bool all = said("%s: %d, %04x %3d%% %c %d %.2f") == "Baby Park: -7, beef   5% x 42 1.50";
-        const bool pair = said("%d %lld") == std::to_string(int32_t(kName)) + " " + std::to_string((uint64_t{0xBEEF} << 32) | 5);
+        const bool pair = said("%d %lld") == std::to_string(int32_t(kName)) + " " + std::to_string(int64_t(uint64_t{0xFFFFFFF9u} << 32 | 0xBEEF));
         p.r[6] = 0x12345678u;
         const bool wrong = said("%s %y %") == "(no text at 12345678) %y %" && mkdd::guest_format(p, 0, 6) == "(no text at 00000000)";
         const bool ok = all && pair && wrong;

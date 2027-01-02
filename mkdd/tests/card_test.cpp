@@ -428,26 +428,27 @@ int main(int argc, char** argv) {
 
     {   // A save that can't be swapped in (a folder stands where its copy is written): the old one stays, and the player is told.
         (void)mkdd::take_card_problem();
-        const std::string stood = bytes(save);
-        fs::create_directories(tmp_of(save) / "in the way");
+        const fs::path open_one = folder / "card-a" / "GM4E01-Other.gci";  // (what `info` has open)
+        const std::string stood = bytes(open_one);
+        fs::create_directories(tmp_of(open_one) / "in the way");
         std::memset(rt::guest_ptr(buffer), 0x55, 0x2000);
         const int32_t r = call("CARDWrite", info, buffer, 0x2000, 0);
-        fs::remove_all(tmp_of(save));
+        fs::remove_all(tmp_of(open_one));
         const std::string said = mkdd::take_card_problem();
-        check(r == -5 && bytes(save) == stood && said.contains("Not saved") && said.contains(qilin::utf8_path(save.filename())),
+        check(r == -5 && !stood.empty() && bytes(open_one) == stood && said.contains("Not saved") && said.contains("GM4E01-Other.gci"),
               "a save that can't be written is said with its name, the one before it kept");
         std::memset(rt::guest_ptr(buffer), 0x22, 0x2000);
         check(call("CARDWrite", info, buffer, 0x2000, 0) == 0 && mkdd::take_card_problem().empty(), "and with the way free again the game saves without a word");
         // One cut short under the game (a sync program, a bad disk): not written over as if it were whole.
-        const std::string whole = bytes(save);
-        fs::resize_file(save, 64 + 4096);
+        const std::string whole = bytes(open_one);
+        fs::resize_file(open_one, 64 + 4096);
         const int32_t cut = call("CARDWrite", info, buffer, 0x2000, 0);
-        check(cut == -5 && fs::file_size(save) == 64 + 4096 && mkdd::take_card_problem().contains("isn't whole any more"), "a save cut short meanwhile is said, and left as it is");
+        check(cut == -5 && fs::file_size(open_one) == 64 + 4096 && mkdd::take_card_problem().contains("isn't whole any more"), "a save cut short meanwhile is said, and left as it is");
         mkdd::set_card_words([](const char* text) { return std::strncmp(text, "Not saved", 9) ? text : "Nicht gespeichert: {0} {2}"; });
         (void)call("CARDWrite", info, buffer, 0x2000, 0);
-        check(mkdd::take_card_problem() == "Nicht gespeichert: " + qilin::utf8_path(save.filename()) + " " + qilin::utf8_path(save.parent_path()), "and in the player's language");
+        check(mkdd::take_card_problem() == "Nicht gespeichert: GM4E01-Other.gci " + qilin::utf8_path(mkdd::card_folder(0)), "and in the player's language");
         mkdd::set_card_words(nullptr);
-        std::ofstream(save, std::ios::binary) << whole;
+        std::ofstream(open_one, std::ios::binary) << whole;
     }
 
     // ---- a card pulled out while it writes: NOCARD, and the file as it was

@@ -5678,6 +5678,7 @@ int cpu_copy_test() {
         gx::cpu_copy_waits(waits1, ns1);
         check(waits1 == waits0 && ns1 == ns0, "... and none of them is counted as a wait");
         gx::set_copies_awaited(true);
+        gx::frame_dropped(frame);  // (the one the renderer that stood still never drew: one is outstanding again)
         std::thread again = run(4, 0, 200);
         read("taken back, a copy is waited for again", true, 100, 2000);
         again.join();

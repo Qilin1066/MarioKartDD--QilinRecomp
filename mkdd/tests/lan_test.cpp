@@ -135,7 +135,7 @@ int main() {
         check(link && link->incomplete() && link->peer_count() == 1 && why.find("late") != std::string::npos, "a peer that can't be found leaves the link open for the others");
         check(link && !link->look_again(found) && link->incomplete(), "still unknown, it stays looked for");
         known = true;
-        check(link && link->look_again(found) && found == "late" && !link->incomplete() && link->peer_count() == 2 && link->description().find("late") != std::string::npos,
+        check(link && link->look_again(found) && found == two.peers[1] && !link->incomplete() && link->peer_count() == 2 && link->description().find("late") != std::string::npos,
               "known at last, it is sent to as well");
         mkdd::lan::g_resolve_for_test = nullptr;
     }
