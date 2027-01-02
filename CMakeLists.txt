@@ -1288,7 +1288,7 @@ endif()
 # The settings menu, its hint, the readout and the touch controls drawn in memory (no window, no graphics device),
 # in every language and on many screens: nothing cut off or out of a finger's reach. With a folder: as pictures.
 # (With the player kit too: its build of the same sources left this test out without a word.)
-if(QILIN_HOST AND NOT QILIN_GAME_DOL AND NOT ANDROID AND NOT QILIN_IOS)
+if(QILIN_HOST AND NOT ANDROID AND NOT QILIN_IOS)
     if(NOT MSVC)
         set_source_files_properties(mkdd/src/renderer.cpp mkdd/src/menu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()

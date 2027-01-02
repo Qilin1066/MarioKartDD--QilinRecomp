@@ -506,11 +506,11 @@ int main() {
                 d.set_picture(p);
                 d.present(8, 6, grey.data(), 4.0f / 3.0f, 6);
                 const std::vector<uint8_t> s = d.read_back();
-                const auto at = [&](int x, int y) { return int(s[static_cast<size_t>(y * 64 + x) * 4]); };
+                const auto shade = [&](int x, int y) { return int(s[static_cast<size_t>(y * 64 + x) * 4]); };
                 const int bar = soft ? 70 : 0;
-                if (std::abs(at(3, 18) - bar) > 2 || std::abs(at(60, 1) - bar) > 2 || std::abs(at(7, 35) - bar) > 2 || std::abs(at(32, 18) - 200) > 2 ||
-                    std::abs(at(9, 18) - 200) > 2)
-                    std::printf("vktest: the bars (soft: %d, smoothed: %d) are %d, %d and %d, the picture %d\n", soft, smoothed, at(3, 18), at(60, 1), at(7, 35), at(32, 18)), ++failures;
+                if (std::abs(shade(3, 18) - bar) > 2 || std::abs(shade(60, 1) - bar) > 2 || std::abs(shade(7, 35) - bar) > 2 || std::abs(shade(32, 18) - 200) > 2 ||
+                    std::abs(shade(9, 18) - 200) > 2)
+                    std::printf("vktest: the bars (soft: %d, smoothed: %d) are %d, %d and %d, the picture %d\n", soft, smoothed, shade(3, 18), shade(60, 1), shade(7, 35), shade(32, 18)), ++failures;
             }
     }
     // A CRT: mid grey on 4 raster lines into 36 rows (9 a line, enough for the

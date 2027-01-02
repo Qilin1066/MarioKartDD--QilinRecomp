@@ -69,7 +69,7 @@ constexpr uint32_t kCameraDetail = 0x198;  // KartCam: how far off a kart is giv
 constexpr uint32_t kCameraKart = 0xE3;    // KartCam: the kart it follows (802B358C)
 constexpr uint32_t kBodies = 0xA0;        // KartCtrl: KartBody* for each kart (GetCarSpeed, 802B146C)
 constexpr uint32_t kBodyState = 0x578, kBodyHeld = 0x200, kBodySpeed = 0x444;  // KartBody: the same function's
-constexpr float kKmh = 2.16f;             // units a frame as km/h, its own factor
+constexpr float kKmh = 2.16f / 2;         // units a frame as km/h, as the race's own meter shows them: that function's factor, then half (Race2D, 8014A350)
 constexpr uint32_t kPortFovy = 0xBC;      // GrafPort: what its projection is made with (802B3370)
 
 constexpr float kOriginal = 4.0f / 3.0f;  // the shape the unwidened frame is shown at

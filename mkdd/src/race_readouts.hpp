@@ -39,7 +39,7 @@ inline Area view(Area p, unsigned count, unsigned i) {
     if (count > 2) return {p.x + p.w / 2 * float(i % 2), p.y + p.h / 2 * float(i / 2), p.w / 2, p.h / 2};
     return p;
 }
-// The speed as it is written; the mile an hour for those who drive in it.
-inline int shown_speed(float kmh, bool miles) { return int(std::lround(std::fabs(kmh) * (miles ? 0.621371f : 1.0f))); }
+// The speed as it is written, the same number as the race's own meter: its miles are 0.7 of its kilometres (8014A508).
+inline int shown_speed(float kmh, bool miles) { return int(std::lround(std::fabs(kmh) * (miles ? 0.7f : 1.0f))); }
 
 }  // namespace mkdd::readouts

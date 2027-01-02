@@ -624,14 +624,14 @@ void test_race_readouts() {
     for (unsigned k = 0; k < 2; ++k) rt::poke32(kKartCtrl + 0xA0 + 4 * k, kBody + 0x1000 * k), rt::poke32(kBody + 0x1000 * k + 0x578, 0);
     pokef(kBody + 0x444, 50.0f), pokef(kBody + 0x1444, -20.0f);
     (void)frame();
-    check(readouts::g_views == 2 && close(readouts::g_kmh[0], 108.0f, 0.01f) && close(readouts::g_kmh[1], 43.2f, 0.01f), "each view has its own kart's speed, backwards too");
+    check(readouts::g_views == 2 && close(readouts::g_kmh[0], 54.0f, 0.01f) && close(readouts::g_kmh[1], 21.6f, 0.01f), "each view has its own kart's speed, backwards too");
     rt::poke32(kBody + 0x578, 0x200), rt::poke32(kKartCtrl + 0xA4, 0);
     (void)frame();
     check(readouts::g_kmh[0] == 0.0f && readouts::g_kmh[1] < 0, "a kart held still stands, and one that isn't there has no speed");
     rt::poke32(kRaceMgrPtr, 0);
     (void)frame();
     check(readouts::g_views == 0, "outside a race there is none");
-    check(readouts::shown_speed(100.0f, false) == 100 && readouts::shown_speed(100.0f, true) == 62, "in km/h or mph");
+    check(readouts::shown_speed(100.0f, false) == 100 && readouts::shown_speed(100.0f, true) == 70, "in km/h or mph, as the game counts them");
     const readouts::Area wide = readouts::picture(1920, 1080, 4.0f / 3.0f), tall = readouts::picture(1000, 1000, 2.0f);
     check(wide.x == 240 && wide.w == 1440 && wide.h == 1080 && tall.y == 250 && tall.h == 500, "over the picture, not the bars beside it");
     const readouts::Area low = readouts::view(wide, 2, 1), fourth = readouts::view(wide, 4, 3);

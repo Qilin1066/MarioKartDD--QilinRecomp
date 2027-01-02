@@ -1204,8 +1204,9 @@ void Menu::draw_hint() {
     ImVec2 at, size;
     usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
     const float pad = ImGui::GetFontSize() * 0.75f;
-    // (Bottom left; with the touch controls there, between the thumbs instead: it lay over the stick and Start.)
+    // (Bottom left; in a race at the top in the middle, as the game's lap counter is in that corner; with the touch controls there, between the thumbs instead: it lay over the stick and Start.)
     if (touch_shown_) ImGui::SetNextWindowPos(ImVec2(at.x + size.x * 0.5f, at.y + size.y * 0.62f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    else if (readouts::g_driving.load(std::memory_order_relaxed)) ImGui::SetNextWindowPos(ImVec2(at.x + size.x * 0.5f, at.y + pad), ImGuiCond_Always, ImVec2(0.5f, 0));
     else ImGui::SetNextWindowPos(ImVec2(at.x + pad, at.y + size.y - pad), ImGuiCond_Always, ImVec2(0, 1));
     ImGui::SetNextWindowBgAlpha(0.6f);
     ImGui::Begin("##hint", nullptr,

@@ -456,8 +456,16 @@ void own_keys(const std::filesystem::path& data) {
     float lowest = 0, highest = 1e9f;
     for (const ImDrawVert& at : ImGui::GetBackgroundDrawList()->VtxBuffer) lowest = std::max(lowest, at.pos.y), highest = std::min(highest, at.pos.y);
     check(!paused && both > one && one > speed && speed > 0 && highest > 720 * 0.85f && lowest <= 720, "the speed and what is pressed stand at each view's lower edge");
-    readouts::g_driving = false;
     settings.speedometer = mkdd::Speedometer::off;
+    // What is said: out of the way of the game's lap counter in the lower left corner while a race is driven.
+    menu.notify("Lap 1: 0:53.517");
+    frames(4);
+    const ImGuiWindow* said = ImGui::FindWindowByName("##hint");
+    check(said && said->Active && said->Pos.y < 720 * 0.1f && std::abs(said->Pos.x + said->Size.x / 2 - 640) < 4, "in a race, a word is at the top in the middle");
+    readouts::g_driving = false;
+    frames(4);
+    check(said && said->Active && said->Pos.y > 720 * 0.8f && said->Pos.x < 100, "and elsewhere in the lower left corner");
+    mkdd::MenuProbe::quiet(menu);
 
     // What the open menu says: over the page, wherever that is scrolled to.
     mkdd::MenuProbe::open(menu);
