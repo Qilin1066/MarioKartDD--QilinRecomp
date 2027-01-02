@@ -788,15 +788,15 @@ int main(int argc, char** argv) {
         check(call("CARDOpen", 0, name2, info2) == -4 && kept_copy, "gone from the mounted card, kept in the history, which says so");
         check(!mkdd::card_import(0, folder / "exports" / "nothing.txt", false, said, error), "only .gci, .gcs and .sav are imported");
 
-        const auto verify_occupied = [&](const fs::path& path, const auto& save) {
+        const auto verify_occupied = [&](const fs::path& path, const auto& operation) {
             std::error_code ec;
             fs::create_symlink(folder / "missing.gci", path, ec);
             const bool link = !ec;
             if (!link) std::ofstream(path, std::ios::binary) << "existing file";
-            const bool saved = save();
-            const bool kept = link ? fs::is_symlink(fs::symlink_status(path)) : bytes(path) == "existing file";
+            const bool saved = operation();
+            const bool path_preserved = link ? fs::is_symlink(fs::symlink_status(path)) : bytes(path) == "existing file";
             fs::remove(path);
-            return saved && kept;
+            return saved && path_preserved;
         };
         const auto created = card / "GM4E01-NameTaken.gci";
         set(name2, "NameTaken");

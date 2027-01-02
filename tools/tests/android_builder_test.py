@@ -906,7 +906,7 @@ class WindowsPackagingTests(unittest.TestCase):
             self.package()
         self.assertEqual(self.output.read_bytes(), b"previous archive")
 
-    def test_desktop_tools_require_one_nonempty_version_line(self):
+    def test_desktop_tools_require_one_valid_version_line(self):
         self.make_runtime()
         self.output.write_bytes(b"previous archive")
         marker = self.tools / "VERSION"
@@ -914,10 +914,10 @@ class WindowsPackagingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Missing VERSION"):
             self.package()
         self.assertEqual(self.output.read_bytes(), b"previous archive")
-        for value in (" \n", "1.2.3\n1.2.4\n"):
+        for value in (" \n", "1.2.3\n1.2.4\n", "not-a-version\n"):
             with self.subTest(value=value):
                 marker.write_text(value, encoding="utf-8")
-                with self.assertRaisesRegex(RuntimeError, "one nonempty VERSION line"):
+                with self.assertRaisesRegex(RuntimeError, "one valid VERSION line"):
                     self.package()
                 self.assertEqual(self.output.read_bytes(), b"previous archive")
 
@@ -929,7 +929,7 @@ class WindowsPackagingTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Android runtime kit is missing"):
                     self.package()
         self.make_runtime(version="  \n")
-        with self.assertRaisesRegex(RuntimeError, "nonempty VERSION"):
+        with self.assertRaisesRegex(RuntimeError, "one valid VERSION line"):
             self.package()
         self.assertFalse(self.output.exists())
 
