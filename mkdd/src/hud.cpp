@@ -420,7 +420,13 @@ void place(gx::Frame& f) {
             flats[t].twins_trail = true;
             part[root(t)] = root(i);
         }
-    const auto carries = [](const Flat& t, const Flat& h) { return !t.twins_trail && trails_to(t, h); };
+    // (The countdown's speed lines are as many rows, one below the other, over more than a part's height: they took the
+    // players' portraits at the left with them as they took the map.)
+    const auto carries = [](const Flat& t, const Flat& h) {
+        return !t.twins_trail && trails_to(t, h) && std::none_of(flats.begin(), flats.end(), [&](const Flat& u) {
+            return same_view(u, t) && std::abs(u.x0 - t.x0) < 1 && std::abs(u.x1 - t.x1) < 1 && std::abs((u.y1 - u.y0) - (t.y1 - t.y0)) < 1 && (u.y1 <= h.y0 || u.y0 >= h.y1);
+        });
+    };
     for (uint32_t i = 0; i < flats.size(); ++i)
         for (uint32_t j = i + 1; j < flats.size(); ++j) {
             const Flat& a = flats[i];

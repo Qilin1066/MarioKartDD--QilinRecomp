@@ -676,8 +676,9 @@ void test_hud_banner() {
     g.quad(-416, 182, 256, 267);  // 4: the copy on its way out at the left
     g.quad(457, 41, 602, 331);    // 5: the map
     for (const float y : {182.0f, 202.0f, 222.0f}) g.quad(304, y, 447, y + 6), g.quad(163, y, 304, y + 6);  // 6-11: the countdown's speed lines
+    g.quad(90, 180, 150, 225);    // 12: another portrait, where they end
     auto f = g.end();
-    if (!f || f->draws.size() != 12) return check(false, "twelve draws");
+    if (!f || f->draws.size() != 13) return check(false, "thirteen draws");
     for (size_t i = 0; i < 5; ++i) f->draws[i].textures[0] = 0;
     g_test_widening = 1.75f;
     hud::place(*f);
@@ -688,6 +689,8 @@ void test_hud_banner() {
     const Span leaving = span_of(*f, 4), map = span_of(*f, 5), line = span_of(*f, 6);
     check(close((leaving.x0 + leaving.x1) / 2, 304 + (-80 - 304) / 1.75f), "on its way out the copy moves on evenly");
     check(close(map.x1, 608 - 6 / 1.75f), "the map stays at its edge while the countdown's lines run to it");
+    const Span portrait = span_of(*f, 12);
+    check(close(portrait.x0, 90 / 1.75f) && close(portrait.x1, 150 / 1.75f), "and so does a portrait");
     check(close(line.x0, 304, 1.0f), "and they still start in the middle");
     g_test_widening = 1.0f;
 }

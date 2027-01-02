@@ -17,7 +17,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - "Skip the opening film": straight on to the title screen.
 - Mods: a changed course, music or other file of the game, put into the folder mods in the data folder under its name on the disc, is used in place of the disc's. Each mod can have a folder of its own.
 - Wide screen: the dark squares a race appears from cover the whole picture evenly. At the sides they were smaller, with gaps to those in the middle.
-- Wide screen: the map stays in its place during the countdown. It jumped towards the middle and back at each number.
+- Wide screen: the map and the portraits stay in their places during the countdown. They jumped towards the middle and back at each number.
 - Wide screen: START keeps its shape. It was drawn too wide, and fell apart into two words as it faded.
 - "Soft bars": where the picture doesn't fill the window, it is shown there out of focus and dark, in place of black bars.
 - Display: 21:9 is exactly 21:9. It was a little wider (64:27).
