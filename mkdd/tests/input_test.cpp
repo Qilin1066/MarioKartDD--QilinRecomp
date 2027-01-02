@@ -246,6 +246,16 @@ int main() {
               "a controller at rest: nothing held, both sticks at the centre");
     }
     {
+        // A worn controller's stick rests off its centre: only that player's gets more room there.
+        host::PadState worn = rest;
+        worn.lx = 0.25f;
+        mkdd::BoundControls more = one;
+        more.more_dead_zone = 20;
+        check(map(one, worn).stick_x > 0 && map(more, worn).stick_x == 0, "more dead zone for one player's worn stick");
+        worn.lx = 1.0f;
+        check(map(more, worn).stick_x == map(one, worn).stick_x, "and it still steers all the way");
+    }
+    {
         // The pad by position: an Xbox pad's A, X, B, Y are the GameCube's A, B, X, Y.
         host::PadState p = rest;
         p.buttons = host::kPadA;

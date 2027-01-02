@@ -71,6 +71,7 @@ struct Player {
     std::string controller;
     bool rumble = true;
     unsigned rumble_strength = 100;  // percent, of Settings::rumble_strength
+    unsigned more_dead_zone = 0;     // percent more than Settings::stick_deadzone, 0-40: a worn stick that doesn't come back to its centre
     // What the port holds: a standard controller, or the Logitech Speed Force steering wheel
     // (pad.cpp: the game's own wheel support, its force feedback as the controller's rumble). The
     // wheel is played with the same controls: the stick's left and right steer, A and B are the

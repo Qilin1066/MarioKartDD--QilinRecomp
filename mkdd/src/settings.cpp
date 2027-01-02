@@ -993,6 +993,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             return true;
         }
         if (name == "rumble_strength") return number(p.rumble_strength, 0, 100, "%");
+        if (name == "more_dead_zone") return number(p.more_dead_zone, 0, 40, "%");
         if (name == "device") {
             if (v == "controller") p.wheel = false;
             else if (v == "wheel") p.wheel = true;
@@ -1006,7 +1007,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
             return fail("'" + name + "' isn't one of a GameCube controller's controls (a b x y z l r start up down left right "
-                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right stick_half), controller, rumble, rumble_strength, device, dpad_steers, accelerates or tilt_steers");
+                        "stick_up stick_down stick_left stick_right c_up c_down c_left c_right stick_half), controller, rumble, rumble_strength, more_dead_zone, device, dpad_steers, accelerates or tilt_steers");
         std::string why;
         if (!parse_bindings(value, p.controls[c], why)) return fail(why);
         return true;
@@ -1311,13 +1312,15 @@ std::string settings_text(const Settings& s) {
         "# controller is.\n"
         "# stick_half: while held, the stick goes half as far, for gentle turns with keys or a D-pad. None by default.\n"
         "# accelerates: in a race the kart accelerates by itself; B brakes. tilt_steers: tilting the controller to\n"
-        "# the sides steers in a race (one that has a motion sensor), beside the stick.\n";
+        "# the sides steers in a race (one that has a motion sensor), beside the stick.\n"
+        "# more_dead_zone: this much more than stick_deadzone for this player's controller alone, 0-40 percent.\n";
     for (unsigned p = 0; p < kPlayers; ++p) {
         const Player& pl = s.players[p];
         t += "\n[player" + std::to_string(p + 1) + "]\n";
         t += "controller = " + q(pl.controller) + "\n";
         t += std::string("rumble = ") + b(pl.rumble) + "\n";
         t += "rumble_strength = " + std::to_string(pl.rumble_strength) + "\n";
+        t += "more_dead_zone = " + std::to_string(pl.more_dead_zone) + "\n";
         t += std::string("device = ") + (pl.wheel ? "wheel" : "controller") + "\n";
         t += std::string("dpad_steers = ") + b(pl.dpad_steers) + "\n";
         t += std::string("accelerates = ") + b(pl.accelerates) + "\n";

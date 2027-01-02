@@ -64,7 +64,7 @@ bool same(const mkdd::Settings& a, const mkdd::Settings& b) {
         !std::equal(std::begin(a.hotkeys), std::end(a.hotkeys), std::begin(b.hotkeys)) || a.touch_opacity != b.touch_opacity || a.touch_places != b.touch_places)
         return false;
     for (unsigned p = 0; p < mkdd::kPlayers; ++p) {
-        if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble || a.players[p].rumble_strength != b.players[p].rumble_strength || a.players[p].wheel != b.players[p].wheel || a.players[p].dpad_steers != b.players[p].dpad_steers || a.players[p].accelerates != b.players[p].accelerates || a.players[p].tilt_steers != b.players[p].tilt_steers) return false;
+        if (a.players[p].controller != b.players[p].controller || a.players[p].rumble != b.players[p].rumble || a.players[p].rumble_strength != b.players[p].rumble_strength || a.players[p].more_dead_zone != b.players[p].more_dead_zone || a.players[p].wheel != b.players[p].wheel || a.players[p].dpad_steers != b.players[p].dpad_steers || a.players[p].accelerates != b.players[p].accelerates || a.players[p].tilt_steers != b.players[p].tilt_steers) return false;
         for (unsigned c = 0; c < mkdd::kControlCount; ++c)
             if (a.players[p].controls[c] != b.players[p].controls[c]) return false;
     }
@@ -671,7 +671,7 @@ int main() {
         s.lod_bias = -3;
         s.keep_speed = false, s.overlay_short = true, s.stick_range = 80, s.stick_curve = 35;
         for (unsigned h = 0; h < mkdd::kHotkeyCount; ++h) s.hotkeys[h] = {{Binding::kKey, 0, "F" + std::to_string(13 + h)}, {Binding::kPad, host::kPadGuide, {}}};
-        for (unsigned p = 0; p < mkdd::kPlayers; ++p) s.players[p].rumble_strength = 20 + p;
+        for (unsigned p = 0; p < mkdd::kPlayers; ++p) s.players[p].rumble_strength = 20 + p, s.players[p].more_dead_zone = 5 + p;
         for (unsigned p = 0; p < mkdd::kPlayers; ++p) {  // every control of every player away from its default
             s.players[p].rumble = false;
             s.players[p].wheel = true;

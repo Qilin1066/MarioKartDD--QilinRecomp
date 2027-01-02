@@ -34,6 +34,7 @@ struct BoundControls {
     std::vector<BoundInput> controls[kControlCount];
     bool has_keys = false;  // a key or the mouse plays this port: it is always connected
     bool no_dead_zone = false;  // the stick is a steering wheel's (fit_controls)
+    unsigned more_dead_zone = 0;  // percent, over everyone's: this player's controller is worn (Settings::Player)
 };
 
 // What a controller lacks or is, for fit_controls.

@@ -1220,6 +1220,7 @@ static int run(int argc, char** argv) {
             mkdd::PadShape shape = mkdd::late_input::pad_shape(bound_for[p]);
             shape.wheel = shape.wheel && !settings.players[p].wheel;
             mkdd::fit_controls(bound[p], shape, settings.players[p].dpad_steers);
+            bound[p].more_dead_zone = settings.players[p].more_dead_zone;
         }
     };
     look_up_controls();

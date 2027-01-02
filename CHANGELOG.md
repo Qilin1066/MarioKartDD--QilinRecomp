@@ -13,6 +13,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Controls: "The kart accelerates by itself", for each player; B still brakes.
 - Controls: a controller with a motion sensor steers by tilting it, if you choose so.
 - Controls: a key or the D-pad can steer gradually, so that a short press steers a little.
+- Controls: more dead zone for one player alone, for a worn stick that makes the kart pull to one side.
 - "Skip the opening film": straight on to the title screen.
 - Mods: a changed course, music or other file of the game, put into the folder mods in the data folder under its name on the disc, is used in place of the disc's. Each mod can have a folder of its own.
 - "Soft bars": where the picture doesn't fill the window, it is shown there out of focus and dark, in place of black bars.

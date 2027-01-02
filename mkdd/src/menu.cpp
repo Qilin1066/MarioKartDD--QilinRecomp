@@ -1485,6 +1485,9 @@ void Menu::controls_page() {
     {
         int strength = int(s_.players[player_].rumble_strength);
         if (ui::SliderInt("This player's rumble", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.players[player_].rumble_strength = unsigned(strength);
+        int dead = int(s_.players[player_].more_dead_zone);
+        if (ui::SliderInt("More dead zone for this player", &dead, 0, 40, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.players[player_].more_dead_zone = unsigned(dead), controls_changed_ = true;
+        if (ImGui::IsItemHovered()) ui::SetTooltip("For a worn controller whose stick doesn't come back to its middle: the kart pulls to one side. The others keep their precise sticks.");
     }
     // Another player's buttons taken over: those of a controller only, as a key presses one control in all.
     if (ui::BeginCombo("Take the buttons of", "...")) {

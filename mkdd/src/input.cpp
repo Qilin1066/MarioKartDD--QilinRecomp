@@ -215,11 +215,11 @@ GcPad map_gc_pad(const BoundControls& bound, const host::PadState& pad, const Ke
     if (pad.connected) {
         if (lx != 0.0f || ly != 0.0f) {
             // (A wheel turns as far as it is turned: its own range and no dead zone.)
-            host::stick_deadzone(lx, ly, bound.no_dead_zone ? 0 : feel.deadzone, bound.no_dead_zone ? 100 : feel.range);
+            host::stick_deadzone(lx, ly, bound.no_dead_zone ? 0 : std::min(feel.deadzone + bound.more_dead_zone, 90u), bound.no_dead_zone ? 100 : feel.range);
             host::stick_curve(lx, ly, feel.curve);
         }
         if (rx != 0.0f || ry != 0.0f) {
-            host::stick_deadzone(rx, ry, feel.deadzone, feel.range);
+            host::stick_deadzone(rx, ry, std::min(feel.deadzone + bound.more_dead_zone, 90u), feel.range);
             host::stick_curve(rx, ry, feel.curve);
         }
     }
