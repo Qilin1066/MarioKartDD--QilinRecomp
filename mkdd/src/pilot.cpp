@@ -21,6 +21,12 @@
 //                one after the other; `-` for none. After the last, `*` repeats it every 2.5 s until the
 //                next step begins, `~` holds it but for a moment every 2.5 s (driving, and still a press
 //                for whatever screen follows the race)
+//   MKDD_DEMOS=<course>/<views>:<seconds>,...  the demonstration races the title starts when nobody plays, one after
+//                                    the other on the courses given (ECourseID, hexadecimal: lap_book.cpp has the
+//                                    sixteen, 34 to 36, 38, 3A and 3B are the battle courses, which need `b`): the
+//                                    computer drives all eight karts. views: 1 to 4 players' views, or b, a battle of four
+//   MKDD_COURSE=<course>[:<laps>]    every race played is on that course, of so many laps
+// (Both for GM4E01 alone: they write to the game's own tables.)
 // Positions are read through the supported build's addresses (names from the disc's map):
 // RaceMgr::sRaceManager, KartCtrl's instance, its kart bodies and their position.
 #include "pilot.hpp"
@@ -143,8 +149,16 @@ std::vector<Step> parse_steps(std::string text) {
 // race still have a kart and a held A, and backing out of "being stuck" there would press B.
 bool g_driving = true;
 
+namespace {
+const bool g_demos = std::getenv("MKDD_DEMOS") != nullptr;
+uint16_t g_demo_buttons = 0;  // the first port's, while the demonstrations are shown
+}  // namespace
 // Port 1's pad by MKDD_PILOT_STEPS.
 bool pilot_pad(GcPad& pad) {
+    if (g_demos) {
+        pad = GcPad{true, g_demo_buttons, 0, 0, 0, 0, 0, 0};
+        return true;
+    }
     static const char* text = std::getenv("MKDD_PILOT_STEPS");
     if (!text) return false;
     g_driving = false;
@@ -172,7 +186,85 @@ bool pilot_pad(GcPad& pad) {
     return true;
 }
 
+namespace {
+constexpr uint32_t kApplication = 0x803CBDA0u, kScene = 0x803C9CE0u, kSequence = 0x803CBDB0u, kDemoCount = 0x803CB7F8u, kCourses = 0x803322E8u, kRaceInfoAt = 0x803B145Cu;
+struct Demo {
+    uint32_t course = 0, views = 1, frames = 0;
+    bool battle = false;
+};
+std::vector<Demo> parse_demos(const char* text) {
+    std::vector<Demo> out;
+    for (std::string left = text ? text : ""; !left.empty();) {
+        const size_t comma = left.find(',');
+        const std::string one = left.substr(0, comma);
+        left = comma == std::string::npos ? "" : left.substr(comma + 1);
+        unsigned course = 0, seconds = 0;
+        char views = 0;
+        if (std::sscanf(one.c_str(), "%x/%c:%u", &course, &views, &seconds) != 3 || !((views >= '1' && views <= '4') || views == 'b') || seconds == 0)
+            rt::fatal(nullptr, "MKDD_DEMOS: \"%s\" isn't course/views:seconds", one.c_str());
+        out.push_back({course, views == 'b' ? 4u : uint32_t(views - '0'), seconds * 60, views == 'b'});
+    }
+    return out;
+}
+void set_courses(uint32_t course) {
+    for (uint32_t i = 0; i < 16; ++i) rt::poke32(kCourses + 12 * i, course);
+}
+
+void demo_frame() {
+    static const std::vector<Demo> demos = parse_demos(std::getenv("MKDD_DEMOS"));
+    static size_t at = 0;
+    static uint32_t frames = 0;
+    static enum { title, loading, race } state = title;
+    ++frames;
+    g_demo_buttons = 0;
+    if (at >= demos.size()) return;
+    const Demo& d = demos[at];
+    const uint32_t application = rt::peek32(kApplication);
+    const uint16_t start = frames % 40 < 6 ? uint16_t(kGcStart) : uint16_t(0);
+    if (state == title) {
+        const uint32_t sequence = application == 0xA && rt::peek32(kScene) == 0 ? rt::peek32(kSequence) : 0;
+        const uint32_t screen = sequence >= 0x80000000u && sequence < 0x81700000u ? rt::peek32(sequence + 0xC) : 0;
+        if (application == 0xC || application == 8) g_demo_buttons = start;  // (the film, or the demonstration before)
+        if (screen < 0x80000000u || screen >= 0x81700000u || rt::peek32(screen + 0x15C) != 1) return;
+        set_courses(d.course);
+        rt::poke16(kDemoCount, d.battle ? 2 : d.views == 1 ? 0 : 1);
+        rt::poke32(screen + 0x170, 899);  // (a quarter of a minute without a press)
+        rt::poke32(kRaceInfoAt + 0x28, 0);
+        state = loading, frames = 0;
+    } else if (state == loading) {
+        if (!d.battle && d.views > 2 && application != 8 && rt::peek32(kRaceInfoAt + 0x28) != 0) {  // (as RaceInfo::setRace has it)
+            rt::poke16(kRaceInfoAt + 0x20, uint16_t(d.views)), rt::poke16(kRaceInfoAt + 0x22, uint16_t(d.views));
+            rt::poke16(kRaceInfoAt + 0x24, 2), rt::poke8(kRaceInfoAt, 1);
+        }
+        if (application == 8 && rt::peek32(race_manager())) {
+            state = race, frames = 0;
+            rt::log("pilot: demonstration %zu: course %X, %u views", at + 1, d.course, unsigned(rt::peek16(kRaceInfoAt + 0x20)));
+        }
+    } else if (frames >= d.frames) {
+        rt::log("pilot: demonstration %zu is over", at + 1);
+        state = title, frames = 0, ++at;
+        if (at == demos.size()) rt::log("pilot: no more demonstrations");
+    } else if (application != 8) {
+        rt::log("pilot: demonstration %zu ended by itself after %.1f s", at + 1, frames / 60.0);
+        state = title, frames = 0, ++at;
+    }
+}
+void course_frame() {
+    static const char* const text = std::getenv("MKDD_COURSE");
+    if (!text) return;
+    static unsigned course = 0, laps = 0;
+    static const int read = std::sscanf(text, "%x:%u", &course, &laps);
+    if (read < 1) rt::fatal(nullptr, "MKDD_COURSE: \"%s\" isn't a course", text);
+    set_courses(course);
+    if (laps && rt::peek32(kApplication) != 8) rt::poke16(kRaceInfoAt + 0x1A, uint16_t(laps));
+}
+}  // namespace
+
 void pilot_frame() {
+    if (build::current().disc_id == "GM4E01") {
+        if (g_demos) demo_frame();
+        course_frame();
+    }
     static const std::string spec = qilin::utf8_path(rt::environment_path("MKDD_PILOT_RECORD"));
     if (spec.empty()) return;
     static uint32_t kart = 0, frame = 0;

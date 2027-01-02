@@ -216,6 +216,17 @@ consoles, each with its own screens) then runs as it would on a network of
 consoles. The link is said to be up at 100 Mbit/s; a send is reported done
 after the time its bytes would take at that rate.
 
+Each console computes the race itself from everyone's controllers, so all
+need the same game. Beside the game's frames each copy therefore sends a
+short hello every three seconds (magic `QBH1`, 24 bytes: its adapter address,
+the disc's ID, and `own_files_mark()` of `dvd.cpp`: one number over the names,
+sizes and bytes of the mods, but for sound, films, staff ghosts and the
+pictures of course names, which no race depends on). A console with another
+disc or another mark is named once in a message and in the settings' network
+page. Cameras, field of view, detail and the automatic accelerator aren't
+compared: each console has its own anyway, and the accelerator is a button
+held, which the game sends like any other.
+
 Unchecked: a LAN race between copies of the game has not been played
 through; the game's network code is the console's own, unchanged, and runs
 over the same frames it would send on a real network.
@@ -251,6 +262,9 @@ addresses are the supported build's.
   `MKDD_PILOT_RECORD=<file>:<kart>` writes a kart's positions every 10 frames, each race headed `# race course
   <hex>`: kart 1 in a Grand Prix is one of the game's own drivers (a path to follow), kart 2 in a time trial is a
   loaded ghost.
+- `MKDD_DEMOS=<course>/<views>:<seconds>,...`: the title's own demonstration races, one after the other, on the courses
+  given (ECourseID, hexadecimal), the computer driving every kart; views 1 to 4, or `b` for a battle of four.
+  `MKDD_COURSE=<course>[:<laps>]`: every race played is on that course. Both for GM4E01 alone.
 - `MKDD_CARD_PULL_AT=<n>[:<seconds>]` (`card.cpp`): the card is pulled out halfway through the run's nth
   `CARDWrite` (its folder renamed to `card-a.pulled`), and put back that many seconds later if given.
 

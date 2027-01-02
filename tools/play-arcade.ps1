@@ -410,6 +410,7 @@ $dolphin = Get-Item -LiteralPath $DolphinPath
 # version (2512-395; a development build's own number after the dash; the old series' 5.0-21088): an
 # older one is named before it starts, rather than leaving a black screen or a board error to
 # guess from. A version that can't be read (a build of one's own) is let through.
+$said = $false
 $dolphinVersion = "$($dolphin.VersionInfo.ProductVersion)".Trim()
 $tooOld = $false
 if ($dolphinVersion -match '^([0-9]{4})(?:[-.]([0-9]{1,8}))?') {
@@ -419,6 +420,7 @@ if ($dolphinVersion -match '^([0-9]{4})(?:[-.]([0-9]{1,8}))?') {
     $tooOld = $true  # the 5.0 series and before: years older than the Triforce support
 }
 if ($tooOld) {
+    $said = $true
     Write-Warning "Dolphin $dolphinVersion ($($dolphin.FullName)) is older than 2512-395, which Mario Kart Arcade GP needs: it may not start. Newer builds: https://dolphin-emu.org/download/"
 }
 $dolphinArguments = @('-b', '-e', ('"{0}"' -f $selected.Image.FullName))
@@ -432,6 +434,25 @@ if ($DolphinUserDirectory) {
     $userDirectory = Get-DolphinUserPath $dolphin
 }
 Install-Segaboot (Join-Path $RomDirectory 'segaboot.gcm') $userDirectory
+$triforce = Join-Path $userDirectory 'Triforce'
+if (-not (Test-Path -LiteralPath (Join-Path $triforce 'segaboot.gcm') -PathType Leaf)) { $said = $true }
+
+# Dolphin keeps each cabinet's own settings as backup_<ID>.bin. Without one this is the cabinet's first start,
+# and it stops at the camera few players have: what to do is said before the game covers it.
+if (-not (Test-Path -LiteralPath (Join-Path $triforce "backup_$($selected.Game.Id).bin"))) {
+    $said = $true
+    Write-Host @"
+This is the first start of $($selected.Game.Name) in this Dolphin profile.
+If it stops at CAMERA ERROR, switch the camera off, once:
+  1. During the device check press Test (key 1).
+  2. Open Enter Game Test > Game Options (Service, key 2, moves; Test chooses).
+  3. Set the camera to Off and leave the menus, which saves it.
+Playing: 3 coin, Enter start, Left/Right steer, W accelerate, Q brake, X item.
+(These are Dolphin's own keys; its Triforce controller settings change them.)
+"@
+}
+# The console the launcher opened closes as soon as Dolphin runs: what was said is read first.
+if ($said -and $PauseOnError) { [void](Read-Host 'Press Enter to start the game') }
 
 Write-Host "Starting $($selected.Game.Name) in Dolphin."
 Start-Process -FilePath $dolphin.FullName -WorkingDirectory $dolphin.DirectoryName `

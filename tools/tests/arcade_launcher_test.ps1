@@ -20,8 +20,10 @@ function Start-Process {
     })
 }
 
+$prompts = [Collections.Generic.List[string]]::new()
 function Read-Host {
     param([string]$Prompt)
+    $prompts.Add($Prompt)
     if ($replies.Count) { return $replies.Dequeue() }
     $selection
 }
@@ -343,6 +345,24 @@ try {
         $env:LOCALAPPDATA = $savedLocalAppData
         $env:QILIN_ARCADE_DOLPHIN = $savedDolphin
     }
+
+    # A cabinet's first start tells how to get past the camera; the launcher's console waits until it is read, and
+    # neither happens once the cabinet has its settings.
+    $newCabinet = Join-Path $root 'New cabinet'
+    $prompts.Clear()
+    $text = (& $launcher -Game gp2-us -RomDirectory $roms -DolphinPath $dolphin -DolphinUserDirectory $newCabinet -PauseOnError 3>$null 6>&1) -join "`n"
+    Assert-True ($text -like '*CAMERA ERROR*Game Options*' -and $prompts.Count -eq 1 -and $prompts[0] -like '*start the game*') 'The first start of a cabinet was not explained.'
+    [IO.File]::WriteAllBytes((Join-Path $newCabinet 'Triforce\backup_GGPE02.bin'), [byte[]]@(0))
+    $prompts.Clear()
+    $text = (& $launcher -Game gp2-us -RomDirectory $roms -DolphinPath $dolphin -DolphinUserDirectory $newCabinet -PauseOnError 3>$null 6>&1) -join "`n"
+    Assert-True ($text -notlike '*CAMERA ERROR*' -and -not $prompts.Count) 'A cabinet with its settings was explained again.'
+    # A warning waits to be read too: the console closes when Dolphin has started.
+    $bare = Join-Path $root 'No firmware'
+    $null = [IO.Directory]::CreateDirectory((Join-Path $bare 'Triforce'))
+    [IO.File]::WriteAllBytes((Join-Path $bare 'Triforce\backup_GGPE02.bin'), [byte[]]@(0))
+    $prompts.Clear()
+    & $launcher -Image $rvzPath -RomDirectory $bare -DolphinPath $dolphin -DolphinUserDirectory $bare -PauseOnError 3>$null 6>$null
+    Assert-True ($prompts.Count -eq 1) 'The warning about missing firmware went with its console.'
 
     # Invoke the real batch scripts with short probes in place of the build and Dolphin.
     $fixtureTools = Join-Path $root 'tools'

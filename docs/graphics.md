@@ -24,6 +24,7 @@ The rest of the PI's block (interrupt cause and mask at `00`/`04`, the reset reg
 
 What the command stream holds, and how this SDK differs from the Wii's the base met:
 - **No `GXBeginDisplayList`, `GXEndDisplayList` or `GXRedirectWriteGatherPipe`** in the DOL. J3D builds its display lists in its own buffers with the GD library (`J3DDisplayListObj::beginDL`, the `J3DGD*` family), interrupts off, and calls them with `GXCallDisplayList`. Material state (TEV, textures, fog, blending) reaches the GPU only this way, never through the GX API. The pipe is never pointed at memory, though the unlinked path still works.
+- **An unknown command** is logged with its place and no longer fatal: the decoder looks for the next place from which a run of commands makes sense (`command_seek.hpp`), and the scan for lists ahead of it joins it there (`rejoin_scan`).
 - **Display lists don't nest** (23 callers of `GXCallDisplayList`, none inside a list; no raw `0x40` written by code). A nested call is still fatal.
 - **Indexed matrix loads `0x20` and `0x28`** are written raw by J3D (`J3DSys::loadPosMtxIndx`, `loadNrmMtxIndx`); `0x30`, `0x38` aren't used. So are CP loads of the matrix indices (`0x30`, `0x40`), XF `0x1018`, and the array bases `0xA0`-`0xA2`.
 - **No token** (`GXSetDrawSync` is absent), no raw `0x44` or `0x48` from code; `GXInvalidateVtxCache` writes `0x48` and the metrics calls `0x44`, both one byte, skipped.

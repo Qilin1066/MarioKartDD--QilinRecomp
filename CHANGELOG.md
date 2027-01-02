@@ -25,6 +25,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - German: the memory cards are called Memory Cards, as the game calls them.
 - LAN play: the settings say which other consoles are heard, and this computer's own address, for the others to type in.
 - Mario Kart Arcade GP: compressed disc images (.rvz, .wia, .ciso) and discs in folders of their own inside the ROMs folder are found. Where there is no segaboot.gcm, the launcher says so before the game starts.
+- Mario Kart Arcade GP: at the first start the launcher tells how to get past CAMERA ERROR, and which keys play. What it has to say stays until you press Enter; its window closed at once.
 - Where the graphics chip can't draw sixty pictures a second, the game keeps its speed: some pictures are left out, where everything ran slow, the sound with it (#8). "Keep the game's speed when the GPU can't keep up" on the Display page switches it off.
 - On a graphics chip that is too slow, a race no longer stands still in every frame until the chip has answered whether a player's mark or the sun is hidden; such a mark may come or go a picture later (#8).
 - Controls: "Stick all the way at" for a worn stick that no longer gets to its edge, and "Gentler near the middle" for finer steering.
@@ -42,6 +43,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Restoring an earlier save is asked about first. One press ended the race and put the old save back.
 - Another language, the component cable or LAN play chosen in the menu: a button there restarts the game with them, as they are used from the next start.
 - Sound: another device, output or latency chosen in the menu is used at once, no longer from the next start. The list of devices is the one of this moment, and the page says when the chosen device isn't there and another one plays.
+- LAN play: when another console has other mods than yours, or the other release of the disc, the game says so as soon as it hears that console, and the settings name it. The races of such consoles drift apart.
+- Something in the game's drawing commands that this program doesn't know no longer ends the game: it goes on at the next command it knows, and the log has the place.
 - LAN play: a player whose name can't be found yet, or a network that isn't there yet at the start, is looked for again every five seconds. The game says what is wrong; it went on alone without a word.
 - The European disc at 50 Hz: full screen picks a screen mode of 50 or 100 Hz where there is one, and the menu names the rates as they are (#14).
 - The European disc: a picture mode of the other television system no longer ends the game (#14).
